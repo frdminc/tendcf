@@ -19,7 +19,9 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import textwrap
+import threading
 import types
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -30,6 +32,7 @@ import pytest
 import rfc8785
 
 from tendcf import plugins as tendcf_plugins
+from tendcf import release_job_a
 from tendcf import verify_patch as vp
 from tendcf.release_job_a import compile_fleet_job_a
 from tendcf.verify_patch import (
@@ -335,6 +338,7 @@ class Cand:
     site: Path
     manifest: Path | None
     handoff: str | None  # Job B handoff commitment captured at release time, independent of later edits
+    handoff_record: Path | None = None  # the trusted Job B handoff record the pin was read from
 
 
 @dataclass
@@ -344,6 +348,7 @@ class Env:
     snapshot_sha: str
     base: Path
     base_digests: dict[str, str]
+    base_head_tree: str
     v11: V11Spec | None
     counter: int = 0
 
@@ -371,10 +376,22 @@ class Env:
             edit(site)
         if not job_a:
             return Cand(site, None, None)
+        return self.release(site, work)
+
+    def release(self, site: Path, work: Path) -> Cand:
+        """Run Job A, then record the Job B handoff the way the pipeline does: from the value Job A
+        RETURNED, written to a separate trusted record, never recomputed from the manifest file later."""
         out = work / "job-a"
-        run_job_a(site, out, git_tree(site, work), run_id=f"gha-{self.counter}-1")
+        returned = run_job_a(site, out, git_tree(site, work), run_id=f"gha-{self.counter}-1")
         manifest = out / "job-a-manifest.json"
-        return Cand(site, manifest, vp._sha(manifest.read_bytes()))
+        record = work / "trusted" / "job-b-handoff.json"
+        record.parent.mkdir(exist_ok=True)
+        record.write_text(
+            json.dumps({"job_a_manifest_sha256": vp._sha(rfc8785.dumps(returned)), "job_a_run_id": f"gha-{self.counter}-1"}),
+            encoding="utf-8",
+        )
+        pin = json.loads(record.read_text(encoding="utf-8"))["job_a_manifest_sha256"]
+        return Cand(site, manifest, pin, record)
 
     def verify(
         self,
@@ -399,6 +416,7 @@ class Env:
             "approved_baseline_goal_sha256": digests if digests is not None else self.base_digests,
             "approved_coverage_changes": coverage,
             "approved_source_changes": sources,
+            "approved_baseline_head_tree": self.base_head_tree,
             "job_a_manifest_path": cand.manifest,
             "job_b_handoff_manifest_sha256": cand.handoff,
             "pw_dir_resolver": resolver,
@@ -422,9 +440,12 @@ def snapshot(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, str]:
 def _make_env(root: Path, snap: tuple[Path, str], services: str, v11: V11Spec | None) -> Env:
     base = root / "base" / "site"
     write_site(base, services, v11=v11)
-    manifest = run_job_a(base, root / "base" / "job-a", git_tree(base, root / "base"))
+    base_tree = git_tree(base, root / "base")
+    manifest = run_job_a(base, root / "base" / "job-a", base_tree)
     digests = {host: manifest["artifacts"][f"targets/{host}.goal.json"]["sha256"] for host in ("host-a", "host-b")}
-    return Env(root=root, snapshot=snap[0], snapshot_sha=snap[1], base=base, base_digests=digests, v11=v11)
+    return Env(
+        root=root, snapshot=snap[0], snapshot_sha=snap[1], base=base, base_digests=digests, base_head_tree=base_tree, v11=v11
+    )
 
 
 @pytest.fixture(scope="module")
@@ -477,6 +498,35 @@ def rewrite_manifest(cand: Cand, mutate: Callable[[dict[str, Any]], None]) -> Ca
 
 def entry_ids(res: vp.VerifyPatchResult, code: str) -> set[str | None]:
     return {d.entry_id for d in res.diagnostics if d.code == code}
+
+
+def bounded(fn: Callable[[], Any], timeout: float = 60.0) -> Any:
+    """Run `fn` on a daemon thread; a verifier that blocks on a special file fails the test instead of hanging it."""
+    box: dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            box["value"] = fn()
+        except BaseException as exc:  # noqa: BLE001
+            box["error"] = exc
+
+    th = threading.Thread(target=run, daemon=True)
+    th.start()
+    th.join(timeout)
+    assert not th.is_alive(), "verifier hung on a special file"
+    if "error" in box:
+        raise box["error"]
+    return box["value"]
+
+
+def copy_base(env: Env, name: str, edit: Callable[[Path], None]) -> tuple[Path, str]:
+    """A tampered copy of the approved base plus its (caller-computed) git tree id."""
+    dst = env.root / f"tampered-{name}" / "site"
+    shutil.copytree(env.base, dst)
+    edit(dst)
+    scratch = env.root / f"tampered-{name}" / "scratch"
+    scratch.mkdir()
+    return dst, git_tree(dst, scratch)
 
 
 # --------------------------------------------------------------------------- happy path
@@ -1134,6 +1184,30 @@ def test_policy_tree_tar_is_checked_for_membership_bytes_and_baseline_packaging(
     assert res.verdict is Verdict.FAILED and entry_ids(res, "E_V4_JOB_A_MANIFEST_MISMATCH") == {rel}
 
 
+def test_extra_on_disk_target_with_untouched_manifest_and_handoff_fails(env: Env) -> None:
+    """Job B refuses any undeclared entry under targets/; so does V4, with manifest and handoff intact."""
+    for rel in ("targets/extra.bin", "targets/blobs/sha256-" + "ef" * 32, "targets/trees/stray.tar"):
+        cand = env.candidate()
+        assert cand.manifest is not None
+        before = cand.manifest.read_bytes()
+        (cand.manifest.parent / rel).parent.mkdir(parents=True, exist_ok=True)
+        (cand.manifest.parent / rel).write_bytes(b"undeclared payload")
+        assert cand.manifest.read_bytes() == before and cand.handoff == vp._sha(before)
+        res = env.verify(cand)
+        assert res.verdict is Verdict.FAILED, (rel, res.to_dict())
+        assert entry_ids(res, "E_V4_JOB_A_MANIFEST_MISMATCH") == {rel}
+    for make in (
+        lambda out: (out / "targets" / "surprise").mkdir(),
+        lambda out: (out / "targets" / "link").symlink_to(out / "targets" / "host-a.goal.json"),
+        lambda out: os.mkfifo(out / "targets" / "pipe"),
+    ):
+        cand = env.candidate()
+        assert cand.manifest is not None
+        make(cand.manifest.parent)
+        res = bounded(lambda cand=cand: env.verify(cand))
+        assert res.verdict is Verdict.FAILED and "E_V4_JOB_A_MANIFEST_MISMATCH" in codes(res)
+
+
 def test_extra_and_unlisted_artifacts_are_membership_mismatches(env: Env) -> None:
     # an artifact name outside the manifest schema is refused outright
     cand = env.candidate()
@@ -1558,3 +1632,252 @@ def test_l6_redaction_of_errors_paths_and_secrets(env: Env) -> None:
         for d in res.diagnostics:
             assert d.code in vp.ERROR_CODES
     assert any("opaque:" in json.dumps(r.to_dict()) for r in results)
+
+
+# --------------------------------------------------------------------------- round 3
+
+
+def test_base_source_tree_must_match_the_approved_release_commitment(env: Env) -> None:
+    cand = env.candidate()
+    missing = env.verify(cand, approved_baseline_head_tree=None)
+    assert missing.verdict is Verdict.INCONCLUSIVE
+    assert [(d.code, d.kind) for d in missing.diagnostics] == [("E_V4_BASELINE_DIGEST_MISMATCH", "source")]
+    for bad in ("1" * 40, "not-a-tree"):
+        res = env.verify(cand, approved_baseline_head_tree=bad)
+        assert res.verdict is Verdict.FAILED and "E_V4_BASELINE_DIGEST_MISMATCH" in codes(res)
+
+
+def test_tampered_base_that_already_contains_the_out_of_scope_change_is_refused(env: Env) -> None:
+    """Both trees carry notes.txt, so a base-vs-candidate diff sees nothing; the base commitment does."""
+
+    def add_notes(site: Path) -> None:
+        (site / "notes.txt").write_text("smuggled in the base\n", encoding="utf-8")
+
+    cand = env.candidate(edit=add_notes)
+    tampered, _ = copy_base(env, "notes", add_notes)
+    res = env.verify(cand, base_site_dir=tampered)  # still pinned to the genuinely approved base tree
+    assert res.verdict is Verdict.FAILED
+    assert "E_V4_BASELINE_DIGEST_MISMATCH" in codes(res)
+    assert not [d for d in res.diagnostics if d.code == "E_V4_DIFF_OUT_OF_SCOPE" and d.kind == "source"]
+    honest = env.verify(cand)  # against the real base the same candidate is simply out of scope
+    assert honest.verdict is Verdict.FAILED and entry_ids(honest, "E_V4_DIFF_OUT_OF_SCOPE") == {"notes.txt"}
+
+
+def test_file_directory_transitions_need_source_approval(env: Env) -> None:
+    # tracked file -> empty directory: the file disappears from the git tree
+    base1, pin1 = copy_base(env, "f2d", lambda s: (s / "notes.txt").write_text("tracked\n", encoding="utf-8"))
+    cand = env.candidate(edit=lambda s: (s / "notes.txt").mkdir())
+    res = env.verify(cand, base_site_dir=base1, approved_baseline_head_tree=pin1)
+    assert res.verdict is Verdict.FAILED
+    assert [(d.code, d.kind, d.entry_id) for d in res.diagnostics] == [("E_V4_DIFF_OUT_OF_SCOPE", "source", "notes.txt")]
+    ok = env.verify(cand, base_site_dir=base1, approved_baseline_head_tree=pin1, sources=("services.yml", "notes.txt"))
+    assert ok.verdict is Verdict.VERIFIED, ok.to_dict()
+    # empty directory -> tracked file
+    base2, pin2 = copy_base(env, "d2f", lambda s: (s / "keep").mkdir())
+    cand2 = env.candidate(edit=lambda s: (s / "keep").write_text("now a file\n", encoding="utf-8"))
+    res2 = env.verify(cand2, base_site_dir=base2, approved_baseline_head_tree=pin2)
+    assert res2.verdict is Verdict.FAILED
+    assert [(d.code, d.kind, d.entry_id) for d in res2.diagnostics] == [("E_V4_DIFF_OUT_OF_SCOPE", "source", "keep")]
+    ok2 = env.verify(cand2, base_site_dir=base2, approved_baseline_head_tree=pin2, sources=("services.yml", "keep"))
+    assert ok2.verdict is Verdict.VERIFIED, ok2.to_dict()
+    # a directory appearing or disappearing with no file involved is not a source change
+    cand3 = env.candidate(edit=lambda s: (s / "empty-only").mkdir())
+    assert env.verify(cand3).verdict is Verdict.VERIFIED
+
+
+def test_fleet_and_lock_paths_must_stay_inside_the_staged_tree(env: Env) -> None:
+    cand = env.candidate()
+    outside = env.root / "outside"
+    outside.mkdir(exist_ok=True)
+    (outside / "fleet.yml").write_text(fleet_yml(), encoding="utf-8")
+    shutil.copy2(cand.site / "site.lock", outside / "site.lock")
+    for kw in (
+        {"fleet_manifest_relpath": str(outside / "fleet.yml")},
+        {"fleet_manifest_relpath": "../outside/fleet.yml"},
+        {"fleet_manifest_relpath": "sub/../fleet.yml"},
+        {"site_lock_relpath": str(outside / "site.lock")},
+        {"site_lock_relpath": "../outside/site.lock"},
+        {"site_lock_relpath": "sub/../site.lock"},
+    ):
+        res = env.verify(cand, **kw)
+        assert res.verdict is Verdict.FAILED and codes(res) == {"E_V1_PARSE_FAILED"}, kw
+    assert env.verify(cand).verdict is Verdict.VERIFIED  # and the defaults still work
+
+
+def test_job_b_handoff_comes_from_a_trusted_record_and_swapped_or_mismatched_evidence_fails(env: Env) -> None:
+    cand = env.candidate()
+    other = env.candidate(services_yml(alpha_keep=True, gamma_keep=False))
+    assert cand.handoff_record is not None and other.handoff_record is not None
+    record = json.loads(cand.handoff_record.read_text(encoding="utf-8"))
+    assert record["job_a_manifest_sha256"] == cand.handoff != other.handoff
+    assert env.verify(cand).verdict is Verdict.VERIFIED
+    swapped = env.verify(cand, job_b_handoff_manifest_sha256=other.handoff)
+    assert swapped.verdict is Verdict.FAILED and "E_V4_JOB_B_HANDOFF_MISMATCH" in codes(swapped)
+    mismatched = env.verify(cand, job_b_handoff_manifest_sha256="sha256:" + "7" * 64)
+    assert mismatched.verdict is Verdict.FAILED and "E_V4_JOB_B_HANDOFF_MISMATCH" in codes(mismatched)
+    # the right record for the wrong manifest: other's manifest with cand's trusted pin
+    crossed = env.verify(Cand(cand.site, other.manifest, cand.handoff))
+    assert crossed.verdict is Verdict.FAILED
+    assert {"E_V4_JOB_B_HANDOFF_MISMATCH", "E_V4_JOB_A_MANIFEST_MISMATCH"} & codes(crossed)
+    assert env.verify(cand, job_b_handoff_manifest_sha256=None).verdict is Verdict.INCONCLUSIVE
+
+
+def test_coverage_checks_expected_resource_identities_not_service_counts(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The number of present services is unchanged, but an expected local service rendered under a
+    different (imported-looking) identity: exact membership catches what a count cannot."""
+    real = vp.compile_host
+
+    def swap_identity(model: Any, spec: Any, *a: Any, **kw: Any) -> Any:
+        res = real(model, spec, *a, **kw)
+        if spec.name != "host-a":
+            return res
+        goal = json.loads(res.canonical)
+        services = goal["domains"]["supervision"]["entries"]["service"]
+        before = len(services)
+        services["com.example.imported"] = services.pop(GAMMA)
+        assert len(services) == before
+        return dataclasses.replace(res, canonical=rfc8785.dumps(goal))
+
+    cand = env.candidate(job_a=False)
+    monkeypatch.setattr(vp, "compile_host", swap_identity)
+    res = env.verify(cand)
+    assert res.verdict is Verdict.INCONCLUSIVE, res.to_dict()
+    gaps = {(d.host, d.domain, d.kind, d.entry_id) for d in res.diagnostics if d.code == "E_V1_EMPTY_COVERAGE"}
+    assert gaps == {("host-a", "supervision", "service", GAMMA)}
+
+
+def test_policy_executable_files_and_empty_directories_survive_staging_and_match_job_a(
+    env: Env, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    mod = tmp_path / "snap"
+    shutil.copytree(env.snapshot, mod)
+    script = mod / "policy" / "bin" / "run.sh"
+    script.parent.mkdir()
+    script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    script.chmod(0o755)
+    (mod / "policy" / "empty-dir").mkdir()
+    pin = vp._snapshot_digest(mod)
+    assert pin != env.snapshot_sha  # the commitment covers modes and directories, not just bytes
+    plain = mod.parent / "snap-plain"
+    shutil.copytree(env.snapshot, plain)
+    assert vp._snapshot_digest(plain) == env.snapshot_sha
+    script_plain = mod.parent / "snap-noexec"
+    shutil.copytree(mod, script_plain)
+    (script_plain / "policy" / "bin" / "run.sh").chmod(0o644)
+    assert vp._snapshot_digest(script_plain) != pin  # mode alone changes the pin
+
+    # real Job A packaging of this very policy tree
+    monkeypatch.setattr(release_job_a, "in_tree_tendcf_for_file", lambda _f: mod)
+    site = env.candidate(job_a=False).site
+    cand = env.release(site, site.parent)
+    assert cand.manifest is not None
+    with tarfile.open(cand.manifest.parent / "targets" / "policy-tree.tar") as tf:
+        members = {m.name: m for m in tf.getmembers()}
+    assert members["policy/empty-dir"].isdir() and members["policy/bin/run.sh"].mode == 0o755
+    res = env.verify(cand, baseline_tendcf_snapshot=mod, expected_baseline_snapshot_sha256=pin)
+    assert res.verdict is Verdict.VERIFIED, res.to_dict()
+    with vp._baseline_session(mod, (env.base,), pin) as baseline:
+        expected = release_job_a._build_deterministic_policy_tar_bytes(mod / "policy")
+        assert baseline.policy_tar_sha256 == vp._sha(expected) and baseline.policy_tar_len == len(expected)
+
+
+def test_special_files_are_refused_without_hanging(env: Env, tmp_path: Path) -> None:
+    # FIFO at an expected payload path under the Job A output
+    cand = env.candidate()
+    assert cand.manifest is not None
+    goal = cand.manifest.parent / "targets" / "host-b.goal.json"
+    goal.unlink()
+    os.mkfifo(goal)
+    res = bounded(lambda: env.verify(cand))
+    assert res.verdict is Verdict.FAILED and "E_V4_JOB_A_MANIFEST_MISMATCH" in codes(res)
+
+    # FIFO as the manifest itself
+    fifo = tmp_path / "job-a-manifest.json"
+    os.mkfifo(fifo)
+    res = bounded(lambda: env.verify(env.candidate(), job_a_manifest_path=fifo))
+    assert res.verdict is Verdict.INCONCLUSIVE and "E_V4_JOB_A_MANIFEST_MISMATCH" in codes(res)
+
+    # FIFO inside the candidate source tree
+    cand_src = env.candidate(edit=lambda site: os.mkfifo(site / "pipe"), job_a=False)
+    res = bounded(lambda: env.verify(cand_src, sources=("services.yml", "pipe")))
+    assert res.verdict is Verdict.INCONCLUSIVE and codes(res) == {"E_V4_TREE_DIGEST_FAILED"}
+
+    # FIFO in place of a required snapshot tool, and inside a snapshot content directory
+    for rel in ("tools/projector.py", "schema/stray-pipe"):
+        snap = tmp_path / ("snap-" + rel.replace("/", "-"))
+        shutil.copytree(env.snapshot, snap)
+        victim = snap / rel
+        victim.unlink(missing_ok=True)
+        os.mkfifo(victim)
+        res = bounded(lambda snap=snap: _verify_with_snapshot(env, snap, env.snapshot_sha))
+        assert res.verdict is Verdict.INCONCLUSIVE and codes(res) == {"E_BASELINE_SNAPSHOT_INVALID"}, rel
+
+
+def test_site_reached_through_a_symlinked_ancestor_is_refused(env: Env, tmp_path: Path) -> None:
+    cand = env.candidate(job_a=False)
+    alias = tmp_path / "alias-cand"
+    alias.symlink_to(cand.site.parent, target_is_directory=True)
+    res = env.verify(Cand(alias / "site", None, None))
+    assert res.verdict is Verdict.INCONCLUSIVE and codes(res) == {"E_V4_TREE_DIGEST_FAILED"}
+    base_alias = tmp_path / "alias-base"
+    base_alias.symlink_to(env.base.parent, target_is_directory=True)
+    res = env.verify(cand, base_site_dir=base_alias / "site")
+    assert res.verdict is Verdict.INCONCLUSIVE and codes(res) == {"E_V4_TREE_DIGEST_FAILED"}
+
+
+def test_root_walk_refuses_dotdot_and_symlink_components(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    (real / "inner").mkdir(parents=True)
+    (tmp_path / "link").symlink_to(real, target_is_directory=True)
+    os.close(vp._open_root_nofollow(real / "inner"))
+    for bad in (tmp_path / "link" / "inner", real / ".." / "real", tmp_path / "link"):
+        with pytest.raises(OSError):
+            vp._open_root_nofollow(bad)
+
+
+def test_overlapping_sessions_never_leave_bytecode_writing_disabled(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "dont_write_bytecode", False)
+    reached = threading.Event()
+    real_seal = vp._seal
+
+    def seal_then_signal(path: Path) -> None:
+        real_seal(path)
+        reached.set()  # the next statement of the session is the _LOAD_LOCK critical section
+
+    monkeypatch.setattr(vp, "_seal", seal_then_signal)
+
+    def session() -> None:
+        with vp._baseline_session(env.snapshot, (env.base,), env.snapshot_sha):
+            pass
+
+    errors: list[BaseException] = []
+
+    def guarded() -> None:
+        try:
+            session()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    vp._LOAD_LOCK.acquire()
+    try:
+        sys.dont_write_bytecode = True  # another session is mid-load and has the flag temporarily on
+        th = threading.Thread(target=guarded, daemon=True)
+        th.start()
+        assert reached.wait(60)
+        sys.dont_write_bytecode = False  # that session finishes and restores the original value
+    finally:
+        vp._LOAD_LOCK.release()
+    th.join(120)
+    assert not th.is_alive() and not errors
+    assert sys.dont_write_bytecode is False
+
+    monkeypatch.setattr(vp, "_seal", real_seal)
+    threads = [threading.Thread(target=guarded, daemon=True) for _ in range(4)]
+    for x in threads:
+        x.start()
+    for x in threads:
+        x.join(180)
+    assert not any(x.is_alive() for x in threads) and not errors
+    assert sys.dont_write_bytecode is False

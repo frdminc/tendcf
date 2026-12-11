@@ -62,13 +62,14 @@ from typing import Any
 import rfc8785
 
 from . import plugins as _plugins
-from .compile import HostSpec, compile_host
+from .compile import SUPERVISION_DOMAIN, HostSpec, compile_host
 from .lockfile import LockfileError, load_site_lock, open_trusted_dir_fd, read_regular_file_from_dir_fd
 from .plugins import PluginError, load_plugin
 from .release_job_a import (
     ReleaseJobAError,
     _build_deterministic_policy_tar_bytes,
     _read_regular_file_pinned,
+    _validate_confined_relpath,
     load_fleet_manifest,
 )
 from .sitemodel import Schemas, SiteModel, SiteModelError, validate_site_model
@@ -171,7 +172,9 @@ _LOAD_LOCK = threading.Lock()
 _SHARED_MODULE_NAMES = ("_tendcf_projector_jcs", "_tendcf_v11_contract")
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
-_FILE_FLAGS = os.O_RDONLY | _NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+# O_NONBLOCK: opening a FIFO for reading must not wait for a writer; the descriptor type is
+# checked with fstat before any read, so a special file is refused instead of hanging.
+_FILE_FLAGS = os.O_RDONLY | _NOFOLLOW | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
 
 
 class Verdict(enum.StrEnum):
@@ -402,6 +405,77 @@ def _seal(path: Path) -> None:
         os.chmod(dirpath, 0o500)
 
 
+def _open_root_nofollow(path: Path | str) -> int:
+    """Open `path` by walking from `/` with a no-follow directory open per component.
+
+    Returns a descriptor the caller keeps for the whole traversal; a symlink anywhere on the path
+    (ancestors included) or a `..` component is refused, so the claimed path policy cannot be
+    bypassed between a pathname check and a later reopen.
+    """
+    raw = os.fspath(path)
+    if "\x00" in raw or ".." in raw.split(os.sep):
+        raise OSError("path contains a forbidden component")
+    parts = [p for p in os.path.abspath(raw).split(os.sep) if p]
+    fd = os.open(os.sep, _DIR_FLAGS)
+    try:
+        for part in parts:
+            nxt = os.open(part, _DIR_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _open_regular(dir_fd: int, name: str) -> int:
+    """Non-blocking, no-follow open of `name` under `dir_fd`; the descriptor must be a regular file."""
+    fd = os.open(name, _FILE_FLAGS, dir_fd=dir_fd)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("not a regular file")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _read_fd_bounded(fd: int, max_bytes: int) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        buf = os.read(fd, 1 << 20)
+        if not buf:
+            return b"".join(chunks)
+        total += len(buf)
+        if total > max_bytes:
+            raise OSError("file too large")
+        chunks.append(buf)
+
+
+def _read_regular_nofollow(root_dir: Path, relpath: str, *, max_bytes: int) -> bytes:
+    """Read a regular file strictly under `root_dir` (non-blocking, no-follow, bounded)."""
+    parts = _validate_confined_relpath(relpath, label="verify-patch path").split("/")
+    try:
+        cur = os.open(os.fspath(root_dir), _DIR_FLAGS)
+    except OSError as exc:
+        raise ReleaseJobAError("cannot open root") from exc
+    try:
+        for part in parts[:-1]:
+            nxt = os.open(part, _DIR_FLAGS, dir_fd=cur)
+            os.close(cur)
+            cur = nxt
+        fd = _open_regular(cur, parts[-1])
+        try:
+            return _read_fd_bounded(fd, max_bytes)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise ReleaseJobAError("cannot read file") from exc
+    finally:
+        os.close(cur)
+
+
 def _hash_regular_file_pinned(root_dir: Path, relpath: str, *, max_bytes: int) -> tuple[int, str]:
     """Stream-hash a regular, non-symlink file strictly under `root_dir` via descriptor-relative opens."""
     parts = relpath.split("/")
@@ -416,10 +490,8 @@ def _hash_regular_file_pinned(root_dir: Path, relpath: str, *, max_bytes: int) -
             nxt = os.open(part, _DIR_FLAGS, dir_fd=cur)
             os.close(cur)
             cur = nxt
-        fd = os.open(parts[-1], _FILE_FLAGS, dir_fd=cur)
+        fd = _open_regular(cur, parts[-1])
         try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise ReleaseJobAError("not a regular file")
             h = hashlib.sha256()
             total = 0
             while True:
@@ -514,7 +586,7 @@ def _stage_tree(src: Path, dest: Path) -> _Records:
                 raise _stop("PRE", Verdict.INCONCLUSIVE, "E_V4_TREE_DIGEST_FAILED")
 
     try:
-        root_fd = os.open(os.fspath(src), _DIR_FLAGS)
+        root_fd = _open_root_nofollow(src)
     except OSError as exc:
         raise _stop("PRE", Verdict.INCONCLUSIVE, "E_V4_TREE_DIGEST_FAILED") from exc
     try:
@@ -599,100 +671,124 @@ _REQUIRED_API = (
 )
 
 
-def _refuse_symlink_ancestors(path: Path) -> Path:
-    """Absolute path of `path` with every component lstat-checked; any symlink is refused."""
-    absolute = Path(os.path.abspath(path))
-    cur = Path(absolute.anchor)
-    for part in absolute.parts[1:]:
-        cur = cur / part
-        try:
-            st = os.lstat(cur)
-        except OSError as exc:
-            raise _BaselineSnapshotError("snapshot path component missing") from exc
-        if stat.S_ISLNK(st.st_mode):
-            raise _BaselineSnapshotError("symlink on snapshot path")
-    return absolute
+@dataclass(frozen=True)
+class _SnapshotMembers:
+    files: Mapping[str, bytes]
+    execs: frozenset[str]  # relative paths of files with an executable bit
+    dirs: frozenset[str]  # every directory under the snapshot's content roots, empty ones included
 
 
-def _read_snapshot(root: Path) -> dict[str, bytes]:
-    """Read every member exactly once (no symlinks, bounded size); the returned bytes are what is verified AND executed."""
-    members: dict[str, bytes] = {}
+def _read_snapshot_fd(root_fd: int) -> _SnapshotMembers:
+    """Read every member exactly once through `root_fd` (no symlinks, bounded size, never blocking).
+
+    The returned bytes are what is verified AND executed; executable bits and directories are
+    kept because Job A's deterministic policy tar commits to both.
+    """
+    files: dict[str, bytes] = {}
+    execs: set[str] = set()
+    dirs: set[str] = set()
     total = 0
 
-    def read_file(rel: str) -> None:
+    def read_file(dir_fd: int, name: str, rel: str) -> None:
         nonlocal total
-        parts = rel.split("/")
         try:
-            cur = os.open(os.fspath(root), _DIR_FLAGS)
+            fd = _open_regular(dir_fd, name)
         except OSError as exc:
-            raise _BaselineSnapshotError("snapshot unreadable") from exc
+            raise _BaselineSnapshotError("snapshot member unreadable or not a regular file") from exc
         try:
-            for part in parts[:-1]:
-                nxt = os.open(part, _DIR_FLAGS, dir_fd=cur)
-                os.close(cur)
-                cur = nxt
-            fd = os.open(parts[-1], _FILE_FLAGS, dir_fd=cur)
-            try:
-                if not stat.S_ISREG(os.fstat(fd).st_mode):
-                    raise _BaselineSnapshotError("snapshot member is not a regular file")
-                chunks = []
-                while True:
-                    buf = os.read(fd, 1 << 20)
-                    if not buf:
-                        break
-                    total += len(buf)
-                    if total > MAX_SNAPSHOT_BYTES:
-                        raise _BaselineSnapshotError("snapshot too large")
-                    chunks.append(buf)
-                members[rel] = b"".join(chunks)
-            finally:
-                os.close(fd)
+            if os.fstat(fd).st_mode & 0o111:
+                execs.add(rel)
+            chunks = []
+            while True:
+                buf = os.read(fd, 1 << 20)
+                if not buf:
+                    break
+                total += len(buf)
+                if total > MAX_SNAPSHOT_BYTES:
+                    raise _BaselineSnapshotError("snapshot too large")
+                chunks.append(buf)
+            files[rel] = b"".join(chunks)
         except OSError as exc:
             raise _BaselineSnapshotError("snapshot member unreadable") from exc
         finally:
-            os.close(cur)
+            os.close(fd)
 
-    for name in _REQUIRED_TOOLS:
-        read_file(f"tools/{name}")
-    for top in _SNAPSHOT_DIRS:
+    def walk(dir_fd: int, rel_dir: str) -> None:
         try:
-            if not stat.S_ISDIR(os.lstat(root / top).st_mode):
-                raise _BaselineSnapshotError("snapshot directory missing")
+            with os.scandir(dir_fd) as it:
+                names = sorted((e.name for e in it), key=os.fsencode)
+        except OSError as exc:
+            raise _BaselineSnapshotError("unreadable snapshot directory") from exc
+        for name in names:
+            if name == "__pycache__" or name.endswith(".pyc"):
+                continue
+            rel = f"{rel_dir}/{name}"
+            try:
+                st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            except OSError as exc:
+                raise _BaselineSnapshotError("snapshot member unreadable") from exc
+            if stat.S_ISLNK(st.st_mode):
+                raise _BaselineSnapshotError("symlink in snapshot")
+            if stat.S_ISDIR(st.st_mode):
+                dirs.add(rel)
+                try:
+                    child = os.open(name, _DIR_FLAGS, dir_fd=dir_fd)
+                except OSError as exc:
+                    raise _BaselineSnapshotError("snapshot directory unreadable") from exc
+                try:
+                    walk(child, rel)
+                finally:
+                    os.close(child)
+            elif stat.S_ISREG(st.st_mode):
+                read_file(dir_fd, name, rel)
+            else:
+                raise _BaselineSnapshotError("special file in snapshot")
+
+    def open_child(parent_fd: int, name: str) -> int:
+        try:
+            return os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
         except OSError as exc:
             raise _BaselineSnapshotError("snapshot directory missing") from exc
-        stack = [top]
-        while stack:
-            rel_dir = stack.pop()
-            try:
-                names = sorted(os.listdir(root / rel_dir))
-            except OSError as exc:
-                raise _BaselineSnapshotError("unreadable snapshot directory") from exc
-            for name in names:
-                if name == "__pycache__" or name.endswith(".pyc"):
-                    continue
-                rel = f"{rel_dir}/{name}"
-                st = os.lstat(root / rel)
-                if stat.S_ISLNK(st.st_mode):
-                    raise _BaselineSnapshotError("symlink in snapshot")
-                if stat.S_ISDIR(st.st_mode):
-                    stack.append(rel)
-                elif stat.S_ISREG(st.st_mode):
-                    read_file(rel)
-                else:
-                    raise _BaselineSnapshotError("special file in snapshot")
-    return members
+
+    tools_fd = open_child(root_fd, "tools")
+    try:
+        for name in _REQUIRED_TOOLS:
+            read_file(tools_fd, name, f"tools/{name}")
+    finally:
+        os.close(tools_fd)
+    for top in _SNAPSHOT_DIRS:
+        top_fd = open_child(root_fd, top)
+        try:
+            dirs.add(top)
+            walk(top_fd, top)
+        finally:
+            os.close(top_fd)
+    return _SnapshotMembers(files, frozenset(execs), frozenset(dirs))
 
 
-def _members_digest(members: Mapping[str, bytes]) -> str:
+def _members_digest(members: _SnapshotMembers) -> str:
+    """Length-framed digest over file bytes, executable bits and directories."""
     h = hashlib.sha256()
-    for rel in sorted(members):
-        h.update(rel.encode("utf-8") + b"\0" + hashlib.sha256(members[rel]).digest())
+    for rel in sorted(members.files, key=os.fsencode):
+        name = rel.encode("utf-8")
+        h.update(b"F" + struct.pack(">Q", len(name)) + name)
+        h.update(hashlib.sha256(members.files[rel]).digest() + (b"\x01" if rel in members.execs else b"\x00"))
+    for rel in sorted(members.dirs, key=os.fsencode):
+        name = rel.encode("utf-8")
+        h.update(b"D" + struct.pack(">Q", len(name)) + name)
     return "sha256:" + h.hexdigest()
 
 
 def _snapshot_digest(root: Path) -> str:
     """The commitment a caller pins before authoring starts."""
-    return _members_digest(_read_snapshot(Path(root).resolve(strict=True)))
+    try:
+        root_fd = _open_root_nofollow(root)
+    except OSError as exc:
+        raise _BaselineSnapshotError("snapshot path refused") from exc
+    try:
+        return _members_digest(_read_snapshot_fd(root_fd))
+    finally:
+        os.close(root_fd)
 
 
 def _inside(child: Path, parent: Path) -> bool:
@@ -727,39 +823,45 @@ def _baseline_session(
     """Verify the snapshot against the pinned commitment, stage and load it; always clean up."""
     if expected_sha256 is None or not _SHA256_RE.match(expected_sha256):
         raise _BaselineSnapshotError("snapshot commitment missing or malformed")
-    root = _refuse_symlink_ancestors(Path(snapshot))
     try:
-        root = root.resolve(strict=True)
-    except (OSError, RuntimeError) as exc:
-        raise _BaselineSnapshotError("snapshot unresolvable") from exc
+        root_fd = _open_root_nofollow(snapshot)
+    except OSError as exc:
+        raise _BaselineSnapshotError("snapshot path refused") from exc
+    try:
+        members = _read_snapshot_fd(root_fd)
+    finally:
+        os.close(root_fd)
+    root = Path(os.path.abspath(snapshot))  # symlink-free by construction (no-follow walk above)
     for site in site_dirs:
-        try:
-            resolved = Path(site).resolve(strict=True)
-        except (OSError, RuntimeError) as exc:
-            raise _BaselineSnapshotError("site tree unresolvable") from exc
-        if _inside(resolved, root) or _inside(root, resolved):
+        site_abs = Path(os.path.abspath(site))
+        if _inside(site_abs, root) or _inside(root, site_abs):
             raise _BaselineSnapshotError("site tree overlaps baseline snapshot")
-    members = _read_snapshot(root)
     digest = _members_digest(members)
     if digest != expected_sha256:
         raise _BaselineSnapshotError("snapshot digest differs from the pinned commitment")
 
     stage = Path(tempfile.mkdtemp(prefix=f"tendcf-vp-baseline-{digest[7:19]}-"))
     unique = f"_tendcf_verify_patch_baseline_{digest[7:23]}_{os.urandom(4).hex()}"
-    saved_flag = sys.dont_write_bytecode
     try:
-        for rel, data in members.items():
+        for rel in sorted(members.dirs):
+            (stage / rel).mkdir(parents=True, exist_ok=True)
+        (stage / "tools").mkdir(exist_ok=True)
+        for rel, data in members.files.items():
             dest = stage / rel
-            dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(data)
+            if rel in members.execs:
+                dest.chmod(0o700)
         _seal(stage)
         with _LOAD_LOCK:
+            # Process-wide import state is saved AND restored inside this one critical section,
+            # so overlapping sessions can never capture each other's temporary value.
+            saved_flag = sys.dont_write_bytecode
             saved = {n: sys.modules.pop(n, None) for n in _SHARED_MODULE_NAMES}
             sys.dont_write_bytecode = True
             try:
                 try:
                     enforce = _exec_verified_module(
-                        unique, stage / "tools" / "approval_enforce.py", members["tools/approval_enforce.py"]
+                        unique, stage / "tools" / "approval_enforce.py", members.files["tools/approval_enforce.py"]
                     )
                     v11 = enforce._get_v11_contract()
                     projector = enforce._PROJECTOR
@@ -817,7 +919,7 @@ class _CompiledHost:
     canonical: bytes
     sha256: str
     inventory: Mapping[str, tuple[int, str]] = field(default_factory=dict)  # v11 blob/tree artifacts
-    expected_services: int = 0
+    expected_resources: frozenset[tuple[str, str, str]] = frozenset()  # (domain, kind, entry_id) that must render
     skipped_services: frozenset[str] = frozenset()
 
 
@@ -827,10 +929,14 @@ class _CompiledSite:
     lock_sha256: str | None
 
 
-def _bound_services(model: SiteModel, host_name: str) -> tuple[list[str], list[str]]:
-    """(rendered-expected, bound-but-skipped) service names for one host, derived from the Site Model."""
+def _bound_services(model: SiteModel, host_name: str) -> tuple[frozenset[tuple[str, str, str]], list[str]]:
+    """(expected rendered `(domain, kind, entry_id)` resources, bound-but-skipped service names) for one host.
+
+    Derived from the Site Model alone, so a compiler that silently skips a bound service is visible:
+    only `cfengine`-managed services render, and a launchd service's entry id is its `launchd.label`.
+    """
     roles = model.roles.data.get("roles", {}) or {}
-    rendered: list[str] = []
+    expected: set[tuple[str, str, str]] = set()
     skipped: list[str] = []
     for record in model.services.data.get("services", []) or []:
         if not isinstance(record, dict):
@@ -843,16 +949,16 @@ def _bound_services(model: SiteModel, host_name: str) -> tuple[list[str], list[s
             bound = True
         if not bound:
             continue
-        (rendered if record.get("managed_by") == "cfengine" else skipped).append(name)
-    return rendered, skipped
-
-
-def _service_entry_count(goal: Mapping[str, Any]) -> int:
-    count = 0
-    for dom in (goal.get("domains") or {}).values():
-        bucket = ((dom or {}).get("entries") or {}).get("service") or {}
-        count += sum(1 for e in bucket.values() if isinstance(e, Mapping) and e.get("state") == "present")
-    return count
+        if record.get("managed_by") != "cfengine":
+            skipped.append(name)
+            continue
+        launchd = record.get("launchd")
+        label = launchd.get("label") if isinstance(launchd, dict) else None
+        if isinstance(label, str) and label:
+            expected.add((SUPERVISION_DOMAIN, "service", label))
+        else:
+            expected.add((SUPERVISION_DOMAIN, "service", f"<unlabelled:{name}>"))  # can never render: fail closed
+    return frozenset(expected), skipped
 
 
 def _compile_site(
@@ -861,11 +967,17 @@ def _compile_site(
     *,
     fleet_relpath: str,
     site_lock_relpath: str,
+    records: Mapping[str, tuple[str, int, str]],
     input_cache: Path | None,
     max_v11_total_bytes: int,
 ) -> _CompiledSite:
     """Parse, validate and compile every declared host in two fleet-wide passes (as Job A does)."""
     schemas = baseline.schemas
+    try:  # the configurable fleet/lock paths must stay inside the staged tree
+        fleet_rel = _validate_confined_relpath(fleet_relpath, label="fleet manifest path")
+        lock_rel = _validate_confined_relpath(site_lock_relpath, label="site.lock path")
+    except ReleaseJobAError as exc:
+        raise _stop("V1", Verdict.FAILED, "E_V1_PARSE_FAILED") from exc
     site_fd: int | None = None
     try:
         try:
@@ -889,13 +1001,15 @@ def _compile_site(
                 user_scope_root=site_resolved,
                 user_scope_dir_fd=site_fd,
             )
-            fleet = load_fleet_manifest(site_resolved / fleet_relpath)
-            lock_path = site_resolved / site_lock_relpath
+            fleet = load_fleet_manifest(site_resolved / fleet_rel)
             lock_sha: str | None = None
             site_lock = None
-            if lock_path.exists():
-                lock_sha = _sha(lock_path.read_bytes())
-                site_lock = load_site_lock(lock_path, schemas=schemas)
+            lock_record = records.get(lock_rel)
+            if lock_record is not None:
+                if lock_record[0] != "f":
+                    raise _stop("V1", Verdict.FAILED, "E_V1_PARSE_FAILED")
+                lock_sha = "sha256:" + lock_record[2]  # the staging hash, not a second live read
+                site_lock = load_site_lock(site_resolved / lock_rel, schemas=schemas)
         except _GateStop:
             raise
         except (PluginError, SiteModelError, LockfileError, ReleaseJobAError, OSError, ValueError) as exc:
@@ -953,7 +1067,7 @@ def _compile_site(
             goal = json.loads(first.canonical.decode("utf-8"))
             if rfc8785.dumps(goal) != first.canonical or len(first.canonical) > MAX_GOAL_BYTES:
                 raise _stop("V1", Verdict.FAILED, "E_V1_NONDETERMINISTIC", host=entry.host)
-            rendered, skipped = _bound_services(model, entry.host)
+            expected_resources, skipped = _bound_services(model, entry.host)
             inventory = {
                 rel: (len(data), _sha(data)) for rel, data in sorted((*first.blobs.items(), *first.trees.items()))
             }
@@ -967,7 +1081,7 @@ def _compile_site(
                 canonical=first.canonical,
                 sha256=_sha(first.canonical),
                 inventory=inventory,
-                expected_services=len(rendered),
+                expected_resources=expected_resources,
                 skipped_services=frozenset(skipped),
             )
         return _CompiledSite(hosts=out, lock_sha256=lock_sha)
@@ -977,7 +1091,7 @@ def _compile_site(
 
 
 def _positive_coverage(compiled: Mapping[str, _CompiledHost]) -> list[TypedDiagnostic]:
-    """Each host needs managed entries outside `device-trust`, and every expected service must have rendered."""
+    """Each host needs managed entries outside `device-trust`, and every expected resource identity must render."""
     bad: list[TypedDiagnostic] = []
     for name, ch in sorted(compiled.items()):
         domains = ch.goal.get("domains")
@@ -990,8 +1104,14 @@ def _positive_coverage(compiled: Mapping[str, _CompiledHost]) -> list[TypedDiagn
                     continue
                 for bucket in (dom.get("entries") or {}).values():
                     managed += len(bucket) if isinstance(bucket, dict) else 0
-        if managed == 0 or _service_entry_count(ch.goal) < ch.expected_services:
+        if managed == 0:
             bad.append(TypedDiagnostic(gate="V1", code="E_V1_EMPTY_COVERAGE", host=name))
+        for dom, kind, eid in sorted(ch.expected_resources):
+            entry = _entry(ch.goal, dom, kind, eid)
+            if not isinstance(entry, Mapping) or entry.get("state") != "present":
+                bad.append(
+                    TypedDiagnostic(gate="V1", code="E_V1_EMPTY_COVERAGE", host=name, domain=dom, kind=kind, entry_id=eid)
+                )
     return bad
 
 
@@ -1277,6 +1397,47 @@ def _structural_checks(
 # --------------------------------------------------------------------------- V4 helpers
 
 
+def _disk_targets(out_dir: Path) -> set[str]:
+    """Confined inventory of `targets/` (mirrors Job B): regular files, plus `blobs/` and `trees/` only."""
+    found: set[str] = set()
+    try:
+        root_fd = os.open(os.fspath(out_dir), _DIR_FLAGS)
+    except OSError as exc:
+        raise ReleaseJobAError("cannot open Job A output") from exc
+    try:
+        try:
+            t_fd = os.open("targets", _DIR_FLAGS, dir_fd=root_fd)
+        except OSError as exc:
+            raise ReleaseJobAError("cannot open targets/") from exc
+        try:
+            for name in sorted(os.listdir(t_fd)):
+                st = os.lstat(name, dir_fd=t_fd)
+                if stat.S_ISLNK(st.st_mode):
+                    raise ReleaseJobAError("symlink in targets/")
+                if stat.S_ISDIR(st.st_mode):
+                    if name not in ("blobs", "trees"):
+                        raise ReleaseJobAError("unexpected subdirectory in targets/")
+                    sub_fd = os.open(name, _DIR_FLAGS, dir_fd=t_fd)
+                    try:
+                        for sub in sorted(os.listdir(sub_fd)):
+                            if not stat.S_ISREG(os.lstat(sub, dir_fd=sub_fd).st_mode):
+                                raise ReleaseJobAError("non-regular entry in targets/")
+                            found.add(f"targets/{name}/{sub}")
+                    finally:
+                        os.close(sub_fd)
+                elif stat.S_ISREG(st.st_mode):
+                    found.add(f"targets/{name}")
+                else:
+                    raise ReleaseJobAError("non-regular entry in targets/")
+        except OSError as exc:
+            raise ReleaseJobAError("cannot list targets/") from exc
+        finally:
+            os.close(t_fd)
+    finally:
+        os.close(root_fd)
+    return found
+
+
 def _job_a_binding(
     cand: Mapping[str, _CompiledHost],
     *,
@@ -1302,7 +1463,7 @@ def _job_a_binding(
     try:
         manifest_path = Path(manifest_path)
         out_dir = manifest_path.parent.resolve(strict=True)
-        raw = _read_regular_file_pinned(out_dir, manifest_path.name, max_bytes=MAX_MANIFEST_BYTES, label="job-a-manifest")
+        raw = _read_regular_nofollow(out_dir, manifest_path.name, max_bytes=MAX_MANIFEST_BYTES)
     except (ReleaseJobAError, OSError, RuntimeError):
         inconclusive.append(TypedDiagnostic(gate="V4", code=mismatch))
         return failures, inconclusive, None
@@ -1343,6 +1504,16 @@ def _job_a_binding(
     artifacts = artifacts if isinstance(artifacts, Mapping) else {}
     for rel in sorted(set(artifacts) ^ set(expected)):
         failures.append(TypedDiagnostic(gate="V4", code=mismatch, digest=manifest_sha, entry_id=str(rel)))
+    # The confined on-disk inventory must equal BOTH the declared and the expected members, so an
+    # extra file under targets/ cannot ride along with an untouched manifest and handoff.
+    try:
+        disk = _disk_targets(out_dir)
+    except ReleaseJobAError:
+        failures.append(TypedDiagnostic(gate="V4", code=mismatch, digest=manifest_sha))
+        disk = None
+    if disk is not None:
+        for rel in sorted(disk ^ (set(artifacts) | set(expected))):
+            failures.append(TypedDiagnostic(gate="V4", code=mismatch, digest=manifest_sha, entry_id=rel))
     for rel, (length, sha, host) in sorted(expected.items()):
         art = artifacts.get(rel)
         if not isinstance(art, Mapping):
@@ -1410,6 +1581,7 @@ def verify_patch(
     approved_baseline_goal_sha256: Mapping[str, str],
     approved_coverage_changes: Iterable[ApprovedDomainCoverage] = (),
     approved_source_changes: Iterable[str] = (),
+    approved_baseline_head_tree: str | None = None,
     job_a_manifest_path: Path | None = None,
     job_b_handoff_manifest_sha256: str | None = None,
     expected_head_commit: str | None = None,
@@ -1424,8 +1596,10 @@ def verify_patch(
     """Run `V1`-`V4` and return a 3-valued verdict.  Never raises for an expected refusal.
 
     `expected_baseline_snapshot_sha256` is the caller's pre-authoring commitment to the baseline
-    snapshot; without it nothing is checked and the verdict is `INCONCLUSIVE`.  `VERIFIED` needs
-    both `job_a_manifest_path` and `job_b_handoff_manifest_sha256`.  `attempt` is the caller's
+    snapshot; without it nothing is checked and the verdict is `INCONCLUSIVE`.  Likewise
+    `approved_baseline_head_tree` is the previously approved release's source-tree commitment (its
+    git tree id): the staged base must equal it, or its source/identity comparison means nothing.
+    `VERIFIED` needs both `job_a_manifest_path` and `job_b_handoff_manifest_sha256`.  `attempt` is the caller's
     retry counter (0 = first try); more than `MAX_RETRIES` retries is `FAILED` before any work.
     """
     if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 0 or attempt > MAX_RETRIES:
@@ -1455,6 +1629,7 @@ def verify_patch(
                 approved_coordinates=tuple(approved_coordinates),
                 approved_coverage=tuple(approved_coverage_changes),
                 approved_sources=frozenset(approved_source_changes),
+                approved_baseline_head_tree=approved_baseline_head_tree,
                 approved_baseline_goal_sha256=approved_baseline_goal_sha256,
                 job_a_manifest_path=job_a_manifest_path,
                 job_b_handoff_manifest_sha256=job_b_handoff_manifest_sha256,
@@ -1497,6 +1672,7 @@ def _verify(
     approved_coordinates: tuple[ApprovedCoordinate, ...],
     approved_coverage: tuple[ApprovedDomainCoverage, ...],
     approved_sources: frozenset[str],
+    approved_baseline_head_tree: str | None,
     approved_baseline_goal_sha256: Mapping[str, str],
     job_a_manifest_path: Path | None,
     job_b_handoff_manifest_sha256: str | None,
@@ -1527,8 +1703,8 @@ def _verify(
         "input_cache": input_cache,
         "max_v11_total_bytes": max_v11_total_bytes,
     }
-    base_site = _compile_site(base_stage, baseline, **opts)
-    cand_site = _compile_site(cand_stage, baseline, **opts)
+    base_site = _compile_site(base_stage, baseline, records=base_records, **opts)
+    cand_site = _compile_site(cand_stage, baseline, records=cand_records, **opts)
     base, cand = base_site.hosts, cand_site.hosts
     digests["baseline_goal_sha256"] = {n: c.sha256 for n, c in base.items()}
     digests["candidate_goal_sha256"] = {n: c.sha256 for n, c in cand.items()}
@@ -1625,13 +1801,25 @@ def _verify(
             if (name, dom) not in coverage_grants:  # a dedicated grant, not any entry grant in the domain
                 v4_fail.append(TypedDiagnostic(gate="V4", code="E_V4_DIFF_OUT_OF_SCOPE", host=name, domain=dom))
 
-    # Source-level containment, independent of what the Goal-Files say.
+    # The base source tree must be the previously approved release's tree: two trees can compile to
+    # identical approved Goal-Files and still differ in source-only files or the release identity.
+    if approved_baseline_head_tree is None:
+        v4_inc.append(TypedDiagnostic(gate="V4", code="E_V4_BASELINE_DIGEST_MISMATCH", kind="source"))
+    elif not _HEX_TREE_RE.match(approved_baseline_head_tree) or approved_baseline_head_tree != _git_tree_id(
+        base_stage, len(approved_baseline_head_tree)
+    ):
+        v4_fail.append(TypedDiagnostic(gate="V4", code="E_V4_BASELINE_DIGEST_MISMATCH", kind="source"))
+
+    # Source-level containment, independent of what the Goal-Files say.  Any change to a record that
+    # is, or was, a file needs an approval; only pure directory records are exempt (git has no
+    # directories), so a file can neither be replaced by a directory nor hide behind one.
     for rel in sorted(set(base_records) | set(cand_records)):
         before, after = base_records.get(rel), cand_records.get(rel)
-        if before == after or "d" in (before or ("?",))[0] + (after or ("?",))[0]:
+        if before == after:
             continue
-        if rel not in approved_sources:
-            v4_fail.append(TypedDiagnostic(gate="V4", code="E_V4_DIFF_OUT_OF_SCOPE", kind="source", entry_id=rel))
+        if (before is not None and before[0] == "f") or (after is not None and after[0] == "f"):
+            if rel not in approved_sources:
+                v4_fail.append(TypedDiagnostic(gate="V4", code="E_V4_DIFF_OUT_OF_SCOPE", kind="source", entry_id=rel))
 
     jf, ji, manifest_sha = _job_a_binding(
         cand,
