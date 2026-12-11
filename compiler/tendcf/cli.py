@@ -65,7 +65,7 @@ from .input_cache import (
 from .lock_cli import register_lock_subparser
 from .attest_cli import register_attest_subparser
 from .darwin_target_cli import register_darwin_target_subparser
-from .release_job_a import register_release_subparser
+from .release_job_a import register_release_job_a_subparser, register_release_subparser
 from .recipe_cli import (
     add_step6d_verifier_args,
     build_step6d_verifiers,
@@ -1932,6 +1932,7 @@ def build_parser() -> argparse.ArgumentParser:
     register_darwin_target_subparser(sub)
     register_plugin_subparser(sub)
     register_release_subparser(sub)
+    register_release_job_a_subparser(sub)
     return parser
 
 

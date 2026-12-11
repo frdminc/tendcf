@@ -35,7 +35,7 @@ from .compile import SUPERVISORS, CompileError, HostSpec, compile_host
 from .input_cache import InputCacheError, assert_isolated_input_cache_path
 from .lockfile import LockfileError, load_site_lock, open_trusted_dir_fd, read_regular_file_from_dir_fd
 from .plugins import PluginError, in_tree_tendcf_for_file, load_plugin
-from .sitemodel import Schemas, SiteModel, SiteModelError, validate_site_model
+from .sitemodel import SITE_FILES, Document, Schemas, SiteModel, SiteModelError, validate_site_model
 from .user_scope import (
     MAX_RELEASE_V11_TOTAL_BYTES,
     HostUser,
@@ -50,6 +50,7 @@ GIT_HASH_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}\Z")
 TARGET_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 ED25519_KEY_RE = re.compile(r"^ed25519:[0-9a-f]{64}\Z")
+DEFAULT_NIX_ENTRY = "site.nix"
 
 
 class ReleaseJobAError(ValueError):
@@ -283,6 +284,77 @@ def load_fleet_manifest(path: Path) -> tuple[FleetHostEntry, ...]:
     return tuple(entries)
 
 
+def _load_yaml_site_model(site_resolved: Path, site_fd: int, tendcf_root: Path) -> SiteModel:
+    yaml_plugin = load_plugin("frontend", "yaml", tendcf_root=tendcf_root)
+    us_doc = None
+    site_entries = os.listdir(site_fd)
+    if "user-scope.yml" in site_entries:
+        us_path = site_resolved / "user-scope.yml"
+        us_raw = read_regular_file_from_dir_fd(
+            site_fd,
+            "user-scope.yml",
+            display_path=us_path,
+            label="Site Model user-scope.yml",
+            max_bytes=None,
+        )
+        us_doc = yaml_plugin.load_document_bytes(us_path, us_raw)
+    else:
+        for dent in site_entries:
+            if dent.lower() == "user-scope.yml":
+                raise ReleaseJobAError(
+                    f"REFUSED: user-scope file under {site_resolved} has wrong casing: "
+                    f"found {dent!r}, expected exact 'user-scope.yml'"
+                )
+    return SiteModel(
+        services=yaml_plugin.load_document(site_resolved / "services.yml"),
+        roles=yaml_plugin.load_document(site_resolved / "roles.yml"),
+        launchd_writers=yaml_plugin.load_document(site_resolved / "launchd-writers.yml"),
+        user_scope=us_doc,
+        user_scope_root=site_resolved,
+        user_scope_dir_fd=site_fd,
+    )
+
+
+def _load_nix_site_model(
+    site_dir: Path,
+    site_fd: int,
+    tendcf_root: Path,
+    nix_entry: str | Path,
+    nix_instantiate: str | Path,
+) -> SiteModel:
+    try:
+        relpath = _validate_confined_relpath(
+            str(nix_entry) if isinstance(nix_entry, Path) else nix_entry, label="--nix-entry"
+        )
+    except ReleaseJobAError:
+        raise ReleaseJobAError("REFUSED: nix_entry_invalid") from None
+    entry = site_dir / relpath
+    plugin = load_plugin("frontend", "nix", tendcf_root=tendcf_root)
+    try:
+        value = plugin.eval_nix_file(entry, recipe_dir=site_dir, nix_instantiate=nix_instantiate)
+    except plugin.NixEvalError as exc:
+        # L6: evaluator diagnostics can contain private paths or input bytes.
+        status = f" (exit {exc.returncode})" if exc.returncode is not None else ""
+        raise ReleaseJobAError(f"REFUSED: {exc.code}{status}") from None
+
+    # Evaluator stdout can also contain private input bytes, including in keys.
+    if not isinstance(value, dict):
+        raise ReleaseJobAError("REFUSED: nix_site_model_invalid (expected_object)")
+    if SITE_FILES.keys() - value.keys():
+        raise ReleaseJobAError("REFUSED: nix_site_model_invalid (missing_sections)")
+    if value.keys() - (SITE_FILES.keys() | {"user_scope"}):
+        raise ReleaseJobAError("REFUSED: nix_site_model_invalid (unknown_sections)")
+
+    documents = {}
+    for section, data in value.items():
+        if not isinstance(data, dict):
+            raise ReleaseJobAError("REFUSED: nix_site_model_invalid (expected_section_object)")
+        # Evaluation supplies no source positions. Use a relative section label
+        # for diagnostics and the explicit user_scope_root for content reads.
+        documents[section] = Document(path=Path(f"{relpath}#{section}"), data=data)
+    return SiteModel(**documents, user_scope_root=site_dir, user_scope_dir_fd=site_fd)
+
+
 def compile_fleet_job_a(
     *,
     site_dir: Path,
@@ -295,13 +367,22 @@ def compile_fleet_job_a(
     job_a_run_id: str,
     input_cache_dir: Path | None = None,
     max_v11_total_bytes: int = MAX_RELEASE_V11_TOTAL_BYTES,
+    frontend: str = "yaml",
+    nix_entry: str | Path = DEFAULT_NIX_ENTRY,
+    nix_instantiate: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run release-mode Job A fleet compilation and emit `targets/*` + canonical `job-a-manifest.json`."""
     try:
         v11_budget = ReleaseV11Budget(max_v11_total_bytes)
     except UserScopeError as exc:
         raise ReleaseJobAError(f"REFUSED: {exc}") from exc
-    if os.environ.get("TENDCF_DIR"):
+    if frontend not in ("yaml", "nix"):
+        raise ReleaseJobAError(f"REFUSED: unsupported Job A frontend {frontend!r}")
+    if frontend == "nix" and nix_instantiate is None:
+        raise ReleaseJobAError("REFUSED: --frontend nix requires an explicit --nix-instantiate")
+    if frontend == "yaml" and (nix_instantiate is not None or str(nix_entry) != DEFAULT_NIX_ENTRY):
+        raise ReleaseJobAError("REFUSED: --nix-instantiate and custom --nix-entry require --frontend nix")
+    if "TENDCF_DIR" in os.environ:
         raise ReleaseJobAError(
             "REFUSED: Job A release compilation forbids $TENDCF_DIR override (D46 Activation step 7 / F9)"
         )
@@ -338,45 +419,21 @@ def compile_fleet_job_a(
 
     site_fd: int | None = None
     try:
-        site_fd, site_resolved = open_trusted_dir_fd(site_dir, label="Job A site_dir", nofollow=False)
-        yaml_plugin = load_plugin("frontend", "yaml", tendcf_root=tendcf_root)
-        us_doc = None
-        site_entries = os.listdir(site_fd)
-        if "user-scope.yml" in site_entries:
-            us_path = site_resolved / "user-scope.yml"
-            us_raw = read_regular_file_from_dir_fd(
-                site_fd,
-                "user-scope.yml",
-                display_path=us_path,
-                label="Site Model user-scope.yml",
-                max_bytes=None,
+        try:
+            site_fd, site_resolved = open_trusted_dir_fd(
+                site_dir, label="Job A site_dir", nofollow=(frontend == "nix")
             )
-            us_doc = yaml_plugin.load_document_bytes(us_path, us_raw)
-        else:
-            for dent in site_entries:
-                if dent.lower() == "user-scope.yml":
-                    raise ReleaseJobAError(
-                        f"REFUSED: user-scope file under {site_resolved} has wrong casing: "
-                        f"found {dent!r}, expected exact 'user-scope.yml'"
-                    )
-        model = SiteModel(
-            services=yaml_plugin.load_document(site_resolved / "services.yml"),
-            roles=yaml_plugin.load_document(site_resolved / "roles.yml"),
-            launchd_writers=yaml_plugin.load_document(site_resolved / "launchd-writers.yml"),
-            user_scope=us_doc,
-            user_scope_root=site_resolved,
-            user_scope_dir_fd=site_fd,
-        )
-    except ReleaseJobAError:
-        if site_fd is not None:
-            os.close(site_fd)
-        raise
-    except (PluginError, SiteModelError, LockfileError, OSError) as exc:
-        if site_fd is not None:
-            os.close(site_fd)
-        raise ReleaseJobAError(f"REFUSED: cannot load Site Model from {site_dir}: {exc}") from exc
+            if frontend == "nix":
+                model = _load_nix_site_model(
+                    site_resolved, site_fd, tendcf_root, nix_entry, nix_instantiate
+                )
+            else:
+                model = _load_yaml_site_model(site_resolved, site_fd, tendcf_root)
+        except (PluginError, SiteModelError, LockfileError, OSError) as exc:
+            if frontend == "nix":
+                raise ReleaseJobAError("REFUSED: nix_site_model_load_failed") from None
+            raise ReleaseJobAError(f"REFUSED: cannot load Site Model from {site_dir}: {exc}") from exc
 
-    try:
         problems = validate_site_model(model, schemas)
         if problems:
             raise ReleaseJobAError(f"REFUSED: Site Model schema validation failed: {'; '.join(problems[:5])}")
@@ -513,6 +570,9 @@ def cmd_release_compile_fleet(args: argparse.Namespace) -> int:
             head_tree=args.head_tree,
             job_a_run_id=args.job_a_run_id,
             input_cache_dir=Path(args.input_cache) if args.input_cache else None,
+            frontend=args.frontend,
+            nix_entry=args.nix_entry,
+            nix_instantiate=args.nix_instantiate,
         )
     except ReleaseJobAError as exc:
         sys.stderr.write(f"{exc}\n")
@@ -538,7 +598,19 @@ def register_release_subparser(subparsers: argparse._SubParsersAction[argparse.A
         "compile-fleet",
         help="Compile all fleet hosts in strict release mode and emit targets/* + job-a-manifest.json",
     )
-    cf.add_argument("--site", required=True, help="Site-private directory holding services.yml/roles.yml/etc.")
+    _configure_compile_fleet_parser(cf)
+
+
+def register_release_job_a_subparser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    parser = subparsers.add_parser("release-job-a", help="Compile all fleet hosts in strict release mode")
+    _configure_compile_fleet_parser(parser)
+
+
+def _configure_compile_fleet_parser(cf: argparse.ArgumentParser) -> None:
+    cf.add_argument("--site", required=True, help="Site-private directory holding the Site Model inputs")
+    cf.add_argument("--frontend", choices=("yaml", "nix"), default="yaml", help="Site Model frontend (default: yaml)")
+    cf.add_argument("--nix-entry", default=DEFAULT_NIX_ENTRY, help="Nix entry path relative to --site (default: site.nix)")
+    cf.add_argument("--nix-instantiate", help="Absolute path to the pinned executable (required for --frontend nix)")
     cf.add_argument("--fleet", required=True, help="Fleet manifest YAML/JSON listing hosts to compile")
     cf.add_argument("--site-lock", dest="site_lock", required=True, help="Canonical site.lock path")
     cf.add_argument("--output-dir", dest="output_dir", required=True, help="Output directory for targets/ and job-a-manifest.json")
