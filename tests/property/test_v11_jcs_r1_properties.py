@@ -439,7 +439,13 @@ HOME_SEGMENTS = [
     ".paseo",
     "config.json",
     ".zshrc",
+    ".zprofile",
+    ".zshenv",
+    ".zlogin",
+    ".zlogout",
     ".bashrc",
+    ".bash_profile",
+    ".bash_login",
     ".profile",
     ".ssh",
     ".gitconfig",
@@ -740,7 +746,12 @@ FLOOR_PATHS = [
     ".paseo/config.json",
     ".zshrc",
     ".zprofile",
+    ".zshenv",
+    ".zlogin",
+    ".zlogout",
     ".bashrc",
+    ".bash_profile",
+    ".bash_login",
     ".profile",
     ".config/fish/config.fish",
     ".ssh/config",
@@ -788,6 +799,30 @@ def test_privileged_floor_paths_are_never_ordinary(path: str, kind: str, rname: 
     cls = V11C.derive_v11_hunk_class("user-files", kind, path, old, new, {}, {}, pw_dir_resolver=resolver)
     assert cls == "privileged", path
     assert V11C.is_v11_r1_carved_out("user-files", kind, path, old, new, {}, {}, pw_dir_resolver=resolver)
+
+
+# Every independently specified home-floor entry, checked directly (not by sampling): dropping any
+# single one from production must fail here, whatever the generators happen to draw.
+HOME_FLOOR_RELS = sorted("/".join(segs) for segs in ORACLE.HOME_FLOOR)
+
+
+@pytest.mark.parametrize("rel", HOME_FLOOR_RELS)
+@pytest.mark.parametrize("kind", ["file", "symlink"])
+def test_every_home_floor_entry_is_privileged_and_r1_carved_out(rel: str, kind: str) -> None:
+    path = f"/Users/alice/{rel}"
+    # Matching non-root owner, non-overwrite policy: nothing but the floor itself can elevate this.
+    new = {"state": "present", "owner": "alice", "conflict_policy": "refuse"}
+    args = ("user-files", kind, path, None, new, {}, {})
+    assert ORACLE.hunk_class(*args, resolver=_fake_users) == "privileged", rel
+    assert ORACLE.r1_carved_out(*args, resolver=_fake_users) is True, rel
+    assert V11C.derive_v11_hunk_class(*args, pw_dir_resolver=_fake_users) == "privileged", rel
+    assert V11C.is_v11_r1_carved_out(*args, pw_dir_resolver=_fake_users) is True, rel
+
+
+def test_home_floor_oracle_lists_the_shell_startup_files() -> None:
+    # Guard the oracle's own data: the five startup files the generators once omitted.
+    for name in (".zshenv", ".zlogin", ".zlogout", ".bash_profile", ".bash_login"):
+        assert name in HOME_FLOOR_RELS
 
 
 @settings(derandomize=True, database=None, deadline=None, max_examples=100)
