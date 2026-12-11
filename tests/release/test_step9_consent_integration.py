@@ -17229,7 +17229,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         with (
             mock.patch.dict(os.environ, {"TMPDIR": os.fspath(fake_tmp)}, clear=False),
             mock.patch.object(_DV, "_PRIVILEGED_RUN_STAGING_PARENTS", (fake_run,)),
-            mock.patch.object(_DV.tempfile, "gettempdir", return_value=os.fspath(fake_tmp)),
+            mock.patch.object(_DV, "_inspect_tempdir_candidates", return_value=[fake_tmp]),
             mock.patch.object(_DV.os, "geteuid", return_value=0),
             mock.patch.object(_DV.os, "fstat", side_effect=lambda fd: _root_st(orig_fstat(fd))),
             mock.patch.object(_DV.os, "lstat", side_effect=lambda *a, **kw: _root_st(orig_lstat(*a, **kw))),
@@ -17259,7 +17259,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         bad_out = fake_tmp / "bad_proj.json"
         with (
             mock.patch.object(_DV, "_PRIVILEGED_RUN_STAGING_PARENTS", (fake_tmp,)),
-            mock.patch.object(_DV.tempfile, "gettempdir", return_value=os.fspath(fake_tmp)),
+            mock.patch.object(_DV, "_inspect_tempdir_candidates", return_value=[fake_tmp]),
             mock.patch.object(_DV.os, "geteuid", return_value=0),
             mock.patch.object(_DV.os, "fstat", side_effect=lambda fd: _root_st(orig_fstat(fd))),
             mock.patch.object(_DV.os, "lstat", side_effect=lambda *a, **kw: _root_st(orig_lstat(*a, **kw))),
@@ -18207,7 +18207,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
 
         with (
             mock.patch.object(_DV, "_PRIVILEGED_RUN_STAGING_PARENTS", (fake_run,)),
-            mock.patch.object(_DV.tempfile, "gettempdir", return_value=os.fspath(fake_tmp)),
+            mock.patch.object(_DV, "_inspect_tempdir_candidates", return_value=[fake_tmp]),
             mock.patch.object(_DV.os, "geteuid", return_value=0),
             mock.patch.object(_DV.os, "fstat", side_effect=lambda fd: _root_st(orig_fstat(fd))),
             mock.patch.object(_DV.os, "lstat", side_effect=lambda *a, **kw: _root_st(orig_lstat(*a, **kw))),
@@ -27065,6 +27065,35 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         self.assertEqual(self._i169_fix_state_snapshot(env), snap_before)
         self.assertFalse(env.marker.exists(), "cf-agent must never launch")
 
+        # Astra R3 P1: the staging root chosen WITHOUT `TENDCF_RUN_STAGING_ROOT` comes from the one shared inspection-only
+        # candidate sequence, so an as-yet-absent namespace leaf under (a) an implicit RELATIVE `TMPDIR` or (b) a
+        # BYTES-valued `tempfile.tempdir` is reserved before the store opens just like an explicit root.
+        from unittest import mock
+
+        rel_tmp = os.path.relpath(os.fspath(env.staging_root), os.getcwd())
+        self.assertFalse(os.path.isabs(rel_tmp))
+        for label, tmpdir_env, tempdir_attr in (
+            ("relative TMPDIR", rel_tmp, None),
+            ("bytes tempfile.tempdir", "", os.fsencode(os.fspath(env.staging_root))),
+        ):
+            with (
+                mock.patch.object(_DV.tempfile, "tempdir", tempdir_attr),
+                mock.patch.dict(os.environ, {"TMPDIR": tmpdir_env, "TEMP": "", "TMP": ""}, clear=False),
+                self.assertRaises(_DV.DeviceValidateError, msg=label) as cm_imp,
+            ):
+                self._i169_fix_run(
+                    env,
+                    self._i169_fix_cmd(env, env.staging_root / env.ns_dir.name),
+                    extra_env={"TENDCF_RUN_STAGING_ROOT": ""},
+                )
+            self.assertEqual(cm_imp.exception.code, "unsafe_simulate_json_path", label)
+            self.assertIn("planned run staging location", str(cm_imp.exception), label)
+            self.assertFalse(env.ns_dir.exists(), f"{label}: namespace must stay absent")
+            self.assertFalse((env.st / "approval" / "replay-store").exists(), f"{label}: store open must not have run")
+            self.assertEqual(env.anc.read_bytes(), anc_before, f"{label}: rollback witness bytes must be unchanged")
+            self.assertFalse(env.marker.exists(), f"{label}: cf-agent must never launch")
+        self.assertEqual(self._i169_fix_state_snapshot(env), snap_before)
+
         env.ns_dir.mkdir(mode=0o700, exist_ok=True)
         os.chmod(env.ns_dir, 0o700)
         nested = env.ns_dir / "nested0700"
@@ -27078,6 +27107,80 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             self.assertFalse((env.st / "approval" / "replay-store").exists(), "store open must not have run")
         self.assertEqual(self._i169_fix_state_snapshot(env), snap_before)
         self.assertFalse(env.marker.exists(), "cf-agent must never launch")
+
+    def test_issue169_fix_r3_shared_tempdir_candidates_and_launch_binding(self) -> None:
+        """Astra R3 P1: one inspection-only candidate sequence feeds planning AND launch; launch is bound to the plan."""
+        from unittest import mock
+
+        cwd = os.getcwd()
+        rel = "i169_rel_tmp"
+        with (
+            mock.patch.object(_DV.tempfile, "tempdir", b"/i169/bytes/tmp"),
+            mock.patch.object(_DV.tempfile, "gettempdir", side_effect=AssertionError("gettempdir must not be called")),
+            mock.patch.dict(os.environ, {"TMPDIR": rel, "TEMP": "/i169/temp", "TMP": ""}, clear=False),
+        ):
+            got = [os.fspath(p) for p in _DV._inspect_tempdir_candidates()]
+        self.assertEqual(
+            got,
+            [
+                "/i169/bytes/tmp",
+                os.path.abspath(rel),
+                "/i169/temp",
+                "/tmp",
+                "/var/tmp",
+                "/usr/tmp",
+                os.path.abspath(cwd),
+            ],
+        )
+        # Deduplicated in order; str `tempfile.tempdir` and unset variables are handled the same way.
+        with (
+            mock.patch.object(_DV.tempfile, "tempdir", "/tmp"),
+            mock.patch.dict(os.environ, {"TMPDIR": "/tmp/../tmp", "TEMP": "", "TMP": "/var/tmp"}, clear=False),
+        ):
+            got2 = [os.fspath(p) for p in _DV._inspect_tempdir_candidates()]
+        self.assertEqual(got2, ["/tmp", "/var/tmp", "/usr/tmp", os.path.abspath(cwd)])
+
+        # Planning and launch selection consume the SAME sequence (the helper is the only temp-root source).
+        env = self._i169_fix_env("shared")
+        calls: list[str] = []
+
+        def _spy() -> Any:
+            calls.append("inspect")
+            return [env.staging_root]
+
+        with (
+            mock.patch.object(_DV, "_inspect_tempdir_candidates", side_effect=_spy),
+            mock.patch.object(_DV.tempfile, "gettempdir", side_effect=AssertionError("gettempdir must not be called")),
+            mock.patch.dict(os.environ, {"TENDCF_RUN_STAGING_ROOT": ""}, clear=False),
+        ):
+            launch_pick = _DV._pick_private_run_temp_root(
+                env.st, abs_proj=env.proj, abs_pol=env.pol_link, create=True, rename_stable=True
+            )
+            plan_pick = _DV._pick_private_run_temp_root(
+                env.st, abs_proj=env.proj, abs_pol=env.pol_link, create=False, rename_stable=True
+            )
+            planned_ns = _DV._plan_run_staging_ns_paths(
+                env.st, abs_proj=env.proj, abs_pol=env.pol_link, rename_stable=True
+            )
+        self.assertGreaterEqual(len(calls), 3)
+        self.assertEqual(Path(launch_pick), Path(plan_pick))
+        self.assertIn(Path(launch_pick) / env.ns_dir.name, planned_ns)
+
+        # Launch is bound to the plan: a staging root the preflight did not reserve is refused before any
+        # namespace is created and before cf-agent can start.
+        bogus_ns = self.td / "i169_r3_bogus" / env.ns_dir.name
+        with (
+            mock.patch.object(_DV, "_plan_run_staging_ns_paths", return_value=[bogus_ns]),
+            self.assertRaises(_DV.DeviceValidateError) as cm,
+        ):
+            self._i169_fix_run(env, self._i169_fix_cmd(env, env.dest_dir / "r.json"))
+        self.assertEqual(cm.exception.code, "unsafe_simulate_json_path")
+        self.assertIn("not reserved by the --simulate-json preflight plan", str(cm.exception))
+        self.assertFalse(env.ns_dir.exists(), "no namespace may be created under an unreserved root")
+        self.assertFalse(env.marker.exists(), "cf-agent must never launch")
+        # With the real plan the same run succeeds.
+        self._i169_fix_run(env, self._i169_fix_cmd(env, env.dest_dir / "r.json"))
+        self.assertTrue(env.marker.exists())
 
     def test_issue169_fix_child_path_ancestry_rename_protection(self) -> None:
         """Astra P1 #3: unrenameable ancestry is required; non-sticky writable/foreign ancestors are refused, sticky /tmp is not."""
@@ -27144,7 +27247,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         ww.mkdir()
         os.chmod(ww, 0o777)
         try:
-            with mock.patch.object(_DV.tempfile, "gettempdir", return_value=os.fspath(ww)):
+            with mock.patch.object(_DV, "_inspect_tempdir_candidates", return_value=[ww]):
                 with mock.patch.dict(os.environ, {"TENDCF_RUN_STAGING_ROOT": ""}, clear=False):
                     loose = _DV._pick_private_run_temp_root(env.st, abs_proj=env.proj, abs_pol=env.pol_link)
                     stable = _DV._pick_private_run_temp_root(
@@ -27442,11 +27545,12 @@ class TestStep9ConsentIntegration(unittest.TestCase):
     # ------------------------------------------------------------------
 
     def test_issue169_fix_r2_darwin_acl_checks_along_child_path_ancestry(self) -> None:
-        """Astra R2 P1: Darwin extended ACLs (any `allow`, malformed text, probe failure) invalidate the stability proof."""
+        """Astra R2/R3 P1: Darwin ACLs are enumerated by tag (never `acl_to_text`); only `deny` entries are tolerated."""
         import ctypes
         import types
         from unittest import mock
 
+        ALLOW, DENY = 1, 2
         base = self.td / "i169_acl"
         mid = base / "mid"
         priv = mid / "priv"
@@ -27454,47 +27558,35 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         for d in (base, mid, priv):
             os.chmod(d, 0o700)
         mid_ino = os.stat(mid).st_ino
-        deny_only = "!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:deny:delete\n"
 
         def _chk(probe: Any, *, platform: str = "darwin") -> None:
             fd = os.open(os.fspath(priv), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
             try:
                 with (
                     mock.patch.object(_DV.sys, "platform", platform),
-                    mock.patch.object(_DV, "_probe_darwin_fd_acl_text", side_effect=probe),
+                    mock.patch.object(_DV, "_probe_darwin_fd_acl_tags", side_effect=probe),
                 ):
                     _DV._assert_dir_ancestry_rename_protected(fd, label="t")
             finally:
                 os.close(fd)
 
-        def _on_mid(text: str | None) -> Any:
-            return lambda fd: text if os.fstat(fd).st_ino == mid_ino else None
+        def _on_mid(tags: Any) -> Any:
+            return lambda fd: tags if os.fstat(fd).st_ino == mid_ino else None
 
         _chk(lambda fd: None)  # no extended ACL anywhere (NULL + ENOENT) -> accepted
-        _chk(_on_mid(deny_only))  # deny-only protection ACL tolerated on an ancestor
-        _chk(lambda fd: deny_only)  # ... and on every directory, including the private dir itself
-        for bad in (
-            "!#acl 1\nuser:FFFFEEEE-DDDD-CCCC-BBBB-AAAA000000C9:mallory:501:allow:delete_child,add_file\n",
-            "!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:allow:file_inherit,directory_inherit,read\n",
-            deny_only + "user:FFFFEEEE-DDDD-CCCC-BBBB-AAAA000000C9:mallory:501:allow:read\n",
-            "!#acl 1\nuser:G:n:1:deny:delete\ngroup:G:n:2:allow:read\n",  # allow after a deny entry
-            "garbage\n",
-            "!#acl 2\ngroup:G:n:2:deny:delete\n",
-            "!#acl 1\nthis is not an entry\n",
-            "!#acl 1\nstranger:G:n:2:deny:delete\n",
-            "!#acl 1\nuser:G:n:2:maybe:delete\n",
-            "!#acl 1\nuser:G:n:2:deny:\n",
-            "",
-        ):
+        for ok in ([], [DENY], [DENY, DENY, DENY]):
+            _chk(_on_mid(ok))  # empty / deny-only protection ACL tolerated on an ancestor
+            _chk(lambda fd, t=ok: t)  # ... and on every directory, including the private dir itself
+        for bad in ([ALLOW], [DENY, ALLOW], [ALLOW, DENY], [DENY, DENY, ALLOW], [0], [3], [99], [DENY, 0], [-1]):
             with self.assertRaises(_DV.DeviceValidateError, msg=repr(bad)) as cm:
                 _chk(_on_mid(bad))
             self.assertEqual(cm.exception.code, "unsafe_simulate_json_path")
             with self.assertRaises(_DV.DeviceValidateError, msg=repr(bad)):
                 _chk(lambda fd, b=bad: b)  # also on the private directory itself (inherited grants)
-        # A probe failure (non-ENOENT errno, missing symbol, acl_to_text failure) propagates fail-closed.
+        # A probe failure (non-ENOENT errno, missing symbol, enumeration failure) propagates fail-closed.
         with self.assertRaises(_DV.DeviceValidateError):
             _chk(lambda fd: (_ for _ in ()).throw(_DV.DeviceValidateError("probe failed", code="unsafe_simulate_json_path")))
-        _chk(lambda fd: "!#acl 1\nuser:G:n:1:allow:read\n", platform="linux")  # no-op off Darwin
+        _chk(lambda fd: [ALLOW], platform="linux")  # no-op off Darwin
 
         # Safe sticky /tmp on Darwin: real /tmp (+t, no ACL) with our 0700 child stays accepted.
         tmp_st = os.stat("/tmp")
@@ -27506,7 +27598,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                 try:
                     with (
                         mock.patch.object(_DV.sys, "platform", "darwin"),
-                        mock.patch.object(_DV, "_probe_darwin_fd_acl_text", return_value=None),
+                        mock.patch.object(_DV, "_probe_darwin_fd_acl_tags", return_value=None),
                     ):
                         _DV._assert_dir_ancestry_rename_protected(fd, label="t")
                 finally:
@@ -27514,54 +27606,109 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             finally:
                 shutil.rmtree(tmp_child, ignore_errors=True)
 
-        # The libc probe itself: ENOENT -> no ACL; other errno / missing symbols / acl_to_text failure -> refuse;
-        # both the text buffer and the acl object are released with acl_free.
-        keep: list[Any] = []
+        # The libc probe itself, against a fake libc modelling acl_get_fd_np / acl_get_entry / acl_get_tag_type.
         freed: list[int] = []
+        ACL = 0x3000
 
-        def _libc(*, acl: int, err: int, text: str | None, with_symbols: bool = True) -> Any:
-            def _get(fd: int, typ: int) -> int:
+        def _libc(
+            *,
+            entries: list[int] | None = None,
+            acl: int = ACL,
+            err: int = 0,
+            entry_fail: tuple[int, int, int] | None = None,  # (call number, rc, errno) for FIRST/NEXT walking
+            stop_after: int | None = None,  # report end-of-list early although more entries exist
+            tag_fail: bool = False,
+            null_entry: bool = False,
+            symbols: tuple[str, ...] = ("acl_get_fd_np", "acl_get_entry", "acl_get_tag_type", "acl_free"),
+        ) -> Any:
+            tags = list(entries or [])
+            handles = [0x5000 + i for i in range(len(tags))]
+            st = {"idx": -1, "calls": 0}
+
+            def _get_fd(fd: int, typ: int) -> int:
                 self.assertEqual(typ, 0x00000100)
                 ctypes.set_errno(err)
                 return acl
 
-            def _to_text(a: int, n: Any) -> int:
-                if text is None:
+            def _get_entry(a: int, eid: int, ref: Any) -> int:
+                self.assertEqual(a, acl)
+                if eid == -2:  # ACL_LAST_ENTRY
+                    if not handles:
+                        ctypes.set_errno(errno.EINVAL)
+                        return -1
+                    ref._obj.value = handles[-1]
                     return 0
-                buf = ctypes.create_string_buffer(text.encode("utf-8"))
-                keep.append(buf)
-                return ctypes.addressof(buf)
+                self.assertIn(eid, (0, -1))
+                st["calls"] += 1
+                if entry_fail is not None and st["calls"] == entry_fail[0]:
+                    ctypes.set_errno(entry_fail[2])
+                    return entry_fail[1]
+                st["idx"] = 0 if eid == 0 else st["idx"] + 1
+                if st["idx"] >= len(handles) or (stop_after is not None and st["idx"] >= stop_after):
+                    ctypes.set_errno(errno.EINVAL)
+                    return -1
+                ref._obj.value = 0 if null_entry else handles[st["idx"]]
+                return 0
+
+            def _get_tag(entry: int, ref: Any) -> int:
+                if tag_fail:
+                    return -1
+                ref._obj.value = tags[handles.index(entry)]
+                return 0
 
             def _free(p: int) -> int:
                 freed.append(p)
                 return 0
 
-            if not with_symbols:
-                return types.SimpleNamespace(acl_get_fd_np=_get)
-            return types.SimpleNamespace(acl_get_fd_np=_get, acl_to_text=_to_text, acl_free=_free)
+            avail = {"acl_get_fd_np": _get_fd, "acl_get_entry": _get_entry, "acl_get_tag_type": _get_tag, "acl_free": _free}
+            return types.SimpleNamespace(**{k: v for k, v in avail.items() if k in symbols})
 
-        with mock.patch.object(ctypes, "CDLL", return_value=_libc(acl=0, err=errno.ENOENT, text=None)):
-            self.assertIsNone(_DV._probe_darwin_fd_acl_text(0))
-        for label, libc in (
-            ("EPERM", _libc(acl=0, err=errno.EPERM, text=None)),
-            ("ENOTSUP", _libc(acl=0, err=errno.ENOTSUP, text=None)),
-            ("no symbols", _libc(acl=0, err=errno.ENOENT, text=None, with_symbols=False)),
-            ("to_text NULL", _libc(acl=0x1000, err=0, text=None)),
-        ):
-            freed.clear()
-            with (
-                mock.patch.object(ctypes, "CDLL", return_value=libc),
-                self.assertRaises(_DV.DeviceValidateError, msg=label) as cm_p,
-            ):
-                _DV._probe_darwin_fd_acl_text(0)
-            self.assertEqual(cm_p.exception.code, "unsafe_simulate_json_path", label)
-            if label == "to_text NULL":
-                self.assertEqual(freed, [0x1000], "acl object must still be freed")
+        def _probe(libc: Any) -> Any:
+            with mock.patch.object(ctypes, "CDLL", return_value=libc):
+                return _DV._probe_darwin_fd_acl_tags(0)
+
+        # No ACL: NULL + ENOENT only.
         freed.clear()
-        with mock.patch.object(ctypes, "CDLL", return_value=_libc(acl=0x2000, err=0, text=deny_only)):
-            self.assertEqual(_DV._probe_darwin_fd_acl_text(0), deny_only)
-        self.assertEqual(len(freed), 2)
-        self.assertIn(0x2000, freed)  # acl object and the text buffer are both released
+        self.assertIsNone(_probe(_libc(acl=0, err=errno.ENOENT)))
+        self.assertEqual(freed, [])  # nothing to free for a NULL acl
+        # Empty ACL, deny-only, mixed: enumerated, completeness proven, acl always freed.
+        for entries in ([], [DENY], [DENY, DENY, DENY], [ALLOW], [DENY, ALLOW]):
+            freed.clear()
+            self.assertEqual(_probe(_libc(entries=entries)), entries)
+            self.assertEqual(freed, [ACL], entries)
+        # Exactly ACL_MAX_ENTRIES entries is still accepted ...
+        freed.clear()
+        self.assertEqual(len(_probe(_libc(entries=[DENY] * 128))), 128)
+        self.assertEqual(freed, [ACL])
+        # ... and every enumeration / lookup failure fails closed, freeing the acl object.
+        cases: list[tuple[str, dict[str, Any], bool]] = [
+            ("EPERM on acl_get_fd_np", {"acl": 0, "err": errno.EPERM}, False),
+            ("ENOTSUP on acl_get_fd_np", {"acl": 0, "err": errno.ENOTSUP}, False),
+            ("NULL acl with errno 0", {"acl": 0, "err": 0}, False),
+            ("EINVAL on acl_get_fd_np", {"acl": 0, "err": errno.EINVAL}, False),
+            ("ENOMEM mid-walk", {"entries": [DENY, DENY], "entry_fail": (2, -1, errno.ENOMEM)}, True),
+            ("EPERM first entry", {"entries": [DENY], "entry_fail": (1, -1, errno.EPERM)}, True),
+            ("unexpected rc 1", {"entries": [DENY], "entry_fail": (1, 1, 0)}, True),
+            ("rc -1 with errno 0", {"entries": [DENY], "entry_fail": (2, -1, 0)}, True),
+            ("tag lookup failure", {"entries": [DENY], "tag_fail": True}, True),
+            ("NULL entry", {"entries": [DENY], "null_entry": True}, True),
+            ("premature EINVAL", {"entries": [DENY, ALLOW], "stop_after": 1}, True),
+            ("premature EINVAL (empty view)", {"entries": [ALLOW], "stop_after": 0}, True),
+            ("more than ACL_MAX_ENTRIES", {"entries": [DENY] * 129}, True),
+        ]
+        for sym in ("acl_get_fd_np", "acl_get_entry", "acl_get_tag_type", "acl_free"):
+            cases.append(
+                (f"missing {sym}", {"acl": 0, "err": errno.ENOENT, "symbols": tuple(x for x in ("acl_get_fd_np", "acl_get_entry", "acl_get_tag_type", "acl_free") if x != sym)}, False)
+            )
+        for label, kw, has_acl in cases:
+            freed.clear()
+            with self.assertRaises(_DV.DeviceValidateError, msg=label) as cm_p:
+                _probe(_libc(**kw))
+            self.assertEqual(cm_p.exception.code, "unsafe_simulate_json_path", label)
+            self.assertEqual(freed, [ACL] if has_acl else [], label)
+        with mock.patch.object(ctypes, "CDLL", side_effect=OSError("no libc")):
+            with self.assertRaises(_DV.DeviceValidateError):
+                _DV._probe_darwin_fd_acl_tags(0)
 
     def test_issue169_fix_r2_planning_is_read_only_and_never_probes_tempdir(self) -> None:
         """Astra R2 P2: planning (`create=False`) never calls `gettempdir()` (cold-cache probe write) or `mkdir`."""

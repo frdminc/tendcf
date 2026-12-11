@@ -17179,28 +17179,45 @@ def _validate_staging_dir_candidate(
         return None
 
 
-def _planned_tmp_dirs() -> list[Path]:
-    """Temp-dir candidates discovered by INSPECTION ONLY (Astra #171 R2 P2).
+def _inspect_tempdir_candidates() -> list[Path]:
+    """The ONE ordered temp-dir candidate sequence for staging, by INSPECTION ONLY (Astra #171 R2 P2 + R3 P1).
 
     `tempfile.gettempdir()` on a cold cache opens, writes and unlinks a probe file in a candidate directory,
-    so planning must never call it. Order mirrors CPython's search: an already-cached value (no probe),
-    `TMPDIR`/`TEMP`/`TMP`, then `/tmp` and `/var/tmp`.
+    so neither the preflight plan NOR the launch selection may call it. Preflight reservation
+    (`_plan_run_staging_ns_paths`) and launch selection (`_pick_private_run_temp_root`) both consume this exact
+    sequence, so launch can never choose a root whose namespace leaf was not reserved before the approval store
+    opens. Order mirrors CPython's `_candidate_tempdir_list` without probing: an already-cached
+    `tempfile.tempdir` (str or bytes), `TMPDIR`/`TEMP`/`TMP` (nonempty; relative values resolved against the
+    current directory exactly as CPython does), then `/tmp`, `/var/tmp`, `/usr/tmp` and the current directory.
     """
-    out: list[Path] = []
+    raw: list[str] = []
     cached = getattr(tempfile, "tempdir", None)
-    if isinstance(cached, str) and cached:
-        out.append(Path(cached))
+    if isinstance(cached, (str, bytes, os.PathLike)):
+        try:
+            cached_s = os.fsdecode(cached)
+        except (TypeError, ValueError):
+            cached_s = ""
+        if cached_s:
+            raw.append(cached_s)
     for var in ("TMPDIR", "TEMP", "TMP"):
         val = os.environ.get(var)
-        if val and os.path.isabs(val):
-            out.append(Path(val))
-    out.extend((Path("/tmp"), Path("/var/tmp")))
+        if val:
+            raw.append(val)
+    raw.extend(("/tmp", "/var/tmp", "/usr/tmp"))
+    try:
+        raw.append(os.getcwd())
+    except OSError:
+        pass
     seen: set[str] = set()
     uniq: list[Path] = []
-    for pth in out:
-        if os.fspath(pth) not in seen:
-            seen.add(os.fspath(pth))
-            uniq.append(pth)
+    for item in raw:
+        try:
+            resolved = os.path.abspath(item)
+        except (OSError, ValueError):
+            continue
+        if resolved not in seen:
+            seen.add(resolved)
+            uniq.append(Path(resolved))
     return uniq
 
 
@@ -17208,16 +17225,16 @@ def _run_staging_candidates(
     *,
     abs_proj: Path | None,
     abs_pol: Path | None,
-    planning: bool,
 ) -> list[tuple[Path, bool]]:
-    """Ordered `(candidate, create_leaf)` staging roots; `planning=True` uses only read-only temp discovery."""
+    """Ordered `(candidate, create_leaf)` staging roots, shared by preflight planning AND launch selection.
+
+    Temp roots come only from `_inspect_tempdir_candidates()` (never `tempfile.gettempdir()`).
+    """
     euid = os.geteuid()
     candidates: list[tuple[Path, bool]] = []
 
     def _tmp_entries() -> list[tuple[Path, bool]]:
-        if planning:
-            return [(d, False) for d in _planned_tmp_dirs()]
-        return [(Path(tempfile.gettempdir()), False)]
+        return [(d, False) for d in _inspect_tempdir_candidates()]
 
     if euid == 0:
         # Privileged runs MUST prefer dedicated private staging children (NEVER 01777 /tmp, NEVER chmod existing /run/tendcf)!
@@ -17273,7 +17290,7 @@ def _pick_private_run_temp_root(
             )
         return validated
 
-    candidates = _run_staging_candidates(abs_proj=abs_proj, abs_pol=abs_pol, planning=not create)
+    candidates = _run_staging_candidates(abs_proj=abs_proj, abs_pol=abs_pol)
     for cand, create_leaf in candidates:
         validated = _validate_staging_dir_candidate(
             cand, state_res=state_res, create_leaf=create_leaf, create=create, rename_stable=rename_stable
@@ -19313,17 +19330,29 @@ def _assert_dir_fd_effectively_writable(dir_fd: int, st: os.stat_result, *, labe
         )
 
 
-# Darwin `<sys/acl.h>`: `ACL_TYPE_EXTENDED` selects the extended (NFSv4-style) ACL of a file object.
+# Darwin `<sys/acl.h>` (apple-oss-distributions/Libc): `ACL_TYPE_EXTENDED` selects the extended (NFSv4-style) ACL;
+# `acl_tag_t` values for entries are `ACL_EXTENDED_ALLOW` / `ACL_EXTENDED_DENY`; entry ids steer `acl_get_entry`.
 _DARWIN_ACL_TYPE_EXTENDED = 0x00000100
-_DARWIN_ACL_TEXT_HEADER = "!#acl 1"
+_DARWIN_ACL_EXTENDED_ALLOW = 1
+_DARWIN_ACL_EXTENDED_DENY = 2
+_DARWIN_ACL_FIRST_ENTRY = 0
+_DARWIN_ACL_NEXT_ENTRY = -1
+_DARWIN_ACL_LAST_ENTRY = -2
+_DARWIN_ACL_MAX_ENTRIES = 128
 
 
-def _probe_darwin_fd_acl_text(fd: int) -> str | None:
-    """Extended-ACL text of an opened directory fd on Darwin, or `None` when it has no extended ACL.
+def _probe_darwin_fd_acl_tags(fd: int) -> list[int] | None:
+    """Entry tags of the extended ACL of an opened directory fd on Darwin, or `None` when it has no ACL.
 
-    `acl_get_fd_np(fd, ACL_TYPE_EXTENDED)` returning NULL with `ENOENT` means "no ACL". Any other failure, a
-    missing libc symbol or an `acl_to_text` failure raises `DeviceValidateError` (fail closed); the ACL object
-    and the text buffer are always released with `acl_free`. Seam for deterministic tests.
+    Astra #171 R3 P1: Apple's `acl_to_text` silently skips an entry when its qualifier lookup or allocation
+    fails, so text can omit an `allow`. This enumerates entries directly (`acl_get_entry` +
+    `acl_get_tag_type`), bounded by `ACL_MAX_ENTRIES`, and then PROVES the enumeration was complete by
+    re-reading `ACL_LAST_ENTRY` (it must equal the last entry seen, or fail with `EINVAL` for an empty ACL).
+
+    `acl_get_fd_np` returning NULL is accepted as "no ACL" ONLY with `errno == ENOENT`. Any other errno, a
+    missing libc symbol, an unexpected return code, a NULL entry, a tag lookup failure, more than
+    `ACL_MAX_ENTRIES` entries or an enumeration that cannot be proven complete raises `DeviceValidateError`
+    (fail closed). A non-NULL `acl_t` is always released with `acl_free`. Seam for deterministic tests.
     """
     import ctypes
 
@@ -19336,16 +19365,19 @@ def _probe_darwin_fd_acl_text(fd: int) -> str | None:
     try:
         libc = ctypes.CDLL(None, use_errno=True)
         get_fd = getattr(libc, "acl_get_fd_np", None)
-        to_text = getattr(libc, "acl_to_text", None)
+        get_entry = getattr(libc, "acl_get_entry", None)
+        get_tag = getattr(libc, "acl_get_tag_type", None)
         free = getattr(libc, "acl_free", None)
     except (OSError, ImportError) as exc:
         raise _closed(f"libc unavailable ({exc})") from exc
-    if get_fd is None or to_text is None or free is None:
+    if get_fd is None or get_entry is None or get_tag is None or free is None:
         raise _closed("ACL libc symbols are unavailable")
     get_fd.argtypes = [ctypes.c_int, ctypes.c_int]
     get_fd.restype = ctypes.c_void_p
-    to_text.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-    to_text.restype = ctypes.c_void_p
+    get_entry.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
+    get_entry.restype = ctypes.c_int
+    get_tag.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+    get_tag.restype = ctypes.c_int
     free.argtypes = [ctypes.c_void_p]
     free.restype = ctypes.c_int
     ctypes.set_errno(0)
@@ -19356,15 +19388,40 @@ def _probe_darwin_fd_acl_text(fd: int) -> str | None:
             return None
         raise _closed(f"acl_get_fd_np failed (errno {err})")
     try:
-        text_ptr = to_text(acl, None)
-        if not text_ptr:
-            raise _closed("acl_to_text failed")
-        try:
-            return ctypes.string_at(text_ptr).decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise _closed("ACL text is not valid UTF-8") from exc
-        finally:
-            free(text_ptr)
+        tags: list[int] = []
+        last_seen: int | None = None
+        entry_id = _DARWIN_ACL_FIRST_ENTRY
+        while True:
+            entry = ctypes.c_void_p()
+            ctypes.set_errno(0)
+            rc = get_entry(acl, entry_id, ctypes.byref(entry))
+            if rc == 0:
+                if not entry.value:
+                    raise _closed("acl_get_entry returned a NULL entry")
+                if len(tags) >= _DARWIN_ACL_MAX_ENTRIES:
+                    raise _closed(f"ACL has more than {_DARWIN_ACL_MAX_ENTRIES} entries")
+                tag = ctypes.c_int(-1)
+                if get_tag(entry.value, ctypes.byref(tag)) != 0:
+                    raise _closed("acl_get_tag_type failed")
+                tags.append(tag.value)
+                last_seen = entry.value
+                entry_id = _DARWIN_ACL_NEXT_ENTRY
+                continue
+            err = ctypes.get_errno()
+            if rc == -1 and err == errno.EINVAL:
+                break
+            raise _closed(f"acl_get_entry failed (rc {rc}, errno {err})")
+        # Prove the walk did not stop early: ACL_LAST_ENTRY must be the entry seen last (or fail for an empty ACL).
+        last_entry = ctypes.c_void_p()
+        ctypes.set_errno(0)
+        last_rc = get_entry(acl, _DARWIN_ACL_LAST_ENTRY, ctypes.byref(last_entry))
+        last_err = ctypes.get_errno()
+        if not tags:
+            if not (last_rc == -1 and last_err == errno.EINVAL):
+                raise _closed("empty ACL enumeration could not be confirmed")
+        elif not (last_rc == 0 and last_entry.value == last_seen):
+            raise _closed("ACL enumeration ended before the last entry")
+        return tags
     finally:
         free(acl)
 
@@ -19372,50 +19429,25 @@ def _probe_darwin_fd_acl_text(fd: int) -> str | None:
 def _assert_dir_fd_no_third_party_acl(fd: int, *, label: str) -> None:
     """On Darwin refuse a directory whose extended ACL could grant anyone rename/create/delete rights.
 
-    Astra #171 R2 P1: mode bits and ownership do not bound ACL grants (`delete_child`, `add_file`, inherited
+    Astra #171 R2/R3 P1: mode bits and ownership do not bound ACL grants (`delete_child`, `add_file`, inherited
     `file_inherit` entries, ...), so the unrenameable-ancestry proof must also exclude ACL `allow` entries. Only
     explicit `deny` entries are tolerated (standard protection ACLs such as `everyone deny delete` on home
-    directories only RESTRICT access). Any `allow` entry, malformed text or probe failure refuses. No-op off
+    directories only RESTRICT access). Any `allow` entry, any unknown tag or a probe failure refuses. No-op off
     Darwin.
     """
     if sys.platform != "darwin":
         return
-    text = _probe_darwin_fd_acl_text(fd)
-    if text is None:
+    tags = _probe_darwin_fd_acl_tags(fd)
+    if tags is None:
         return
-
-    def _bad(why: str) -> DeviceValidateError:
-        return DeviceValidateError(
-            f"REFUSED: ancestor directory of {label} has an extended ACL that is not deny-only ({why}); "
-            "the report path could be renamed or replaced while the child runs",
-            code="unsafe_simulate_json_path",
-        )
-
-    lines = text.splitlines()
-    if not lines or lines[0].strip() != _DARWIN_ACL_TEXT_HEADER:
-        raise _bad("unrecognized ACL text header")
-    for raw in lines[1:]:
-        line = raw.strip()
-        if not line:
-            continue
-        head_perms = line.rsplit(":", 1)
-        if len(head_perms) != 2:
-            raise _bad(f"malformed ACL entry {line!r}")
-        head, perms = head_perms
-        ident_action = head.rsplit(":", 1)
-        if len(ident_action) != 2:
-            raise _bad(f"malformed ACL entry {line!r}")
-        ident, action = ident_action
-        kind = ident.split(":", 1)[0]
-        tokens = perms.split(",")
-        if (
-            kind not in ("user", "group")
-            or action not in ("allow", "deny")
-            or not all(t and t.isascii() and t.replace("_", "").isalpha() and t == t.lower() for t in tokens)
-        ):
-            raise _bad(f"malformed ACL entry {line!r}")
-        if action == "allow":
-            raise _bad(f"allow entry {line!r}")
+    for tag in tags:
+        if tag != _DARWIN_ACL_EXTENDED_DENY:
+            kind = "allow entry" if tag == _DARWIN_ACL_EXTENDED_ALLOW else f"unknown entry tag {tag}"
+            raise DeviceValidateError(
+                f"REFUSED: ancestor directory of {label} has an extended ACL that is not deny-only ({kind}); "
+                "the report path could be renamed or replaced while the child runs",
+                code="unsafe_simulate_json_path",
+            )
 
 
 def _assert_dir_ancestry_rename_protected(dir_fd: int, *, label: str) -> None:
@@ -19520,7 +19552,7 @@ def _plan_run_staging_ns_paths(
         return [root / ns_name]
     state_res = Path(os.path.realpath(os.fspath(abs_state)))
     out: list[Path] = []
-    for cand, create_leaf in _run_staging_candidates(abs_proj=abs_proj, abs_pol=abs_pol, planning=True):
+    for cand, create_leaf in _run_staging_candidates(abs_proj=abs_proj, abs_pol=abs_pol):
         validated = _validate_staging_dir_candidate(
             cand, state_res=state_res, create_leaf=create_leaf, create=False, rename_stable=rename_stable
         )
@@ -20668,6 +20700,7 @@ def run_converge(
           staging_retained = False
           darwin_root_canonical_workdir = False
           simjson_dest_raw: str | None = None
+          planned_staging_ns_pre: list[Path] | None = None
           simjson_dest_dfd: int | None = None
           simjson_dest_st: os.stat_result | None = None
           simjson_dest_parent: Path | None = None
@@ -20916,6 +20949,20 @@ def run_converge(
                 tmp_root = _pick_private_run_temp_root(
                     abs_state, abs_proj=abs_proj, abs_pol=abs_pol, rename_stable=(simjson_dest_raw is not None)
                 )
+                if planned_staging_ns_pre is not None:
+                    # Astra #171 R3 P1: a `--simulate-json` launch may only stage under a namespace whose leaf was
+                    # reserved by the preflight plan, i.e. before `_open_approval_store`; refuse anything else
+                    # before `_ensure_versioned_run_staging_ns` creates anything.
+                    _approved_ns = {os.path.realpath(os.fspath(p)) for p in planned_staging_ns_pre}
+                    _chosen_ns = os.path.realpath(
+                        os.fspath(Path(tmp_root) / f"{_RUN_STAGING_NS_PREFIX}{os.geteuid()}")
+                    )
+                    if _chosen_ns not in _approved_ns:
+                        raise DeviceValidateError(
+                            f"REFUSED: run staging namespace {_chosen_ns} was not reserved by the --simulate-json "
+                            "preflight plan; refusing to stage under an unreviewed root",
+                            code="unsafe_simulate_json_path",
+                        )
                 # R32 H7 + R31 H6: Pin dedicated versioned namespace fd AND created `run_dfd` across ALL staging!
                 staging_ns = _ensure_versioned_run_staging_ns(tmp_root)
                 if simjson_dest_canonical is not None:
