@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from hypothesis import assume, event, example, given, settings
+from hypothesis import event, example, given, settings
 from hypothesis import strategies as st
 
 from tendcf import user_scope as US
@@ -121,23 +121,6 @@ def managed_paths(draw: Any, nfc_only: bool = False) -> str:
     if shape == 2:
         return base + "*"
     return base
-
-
-def issue_189_hit(lw_key: str, managed: str) -> bool:
-    """The exact input class of the tracked production bug frdminc/tendcf#189.
-
-    `tools/v11_contract.py:link_writer_intersects_ancestor` and
-    `compiler/tendcf/user_scope.py` strip one trailing `*` from the target before
-    listing ancestors, even when the target is a managed path. For a managed path whose
-    final component is exactly `*`, the following slash strip drops the immediate parent
-    directory from the ancestor search, so a link-writer that matches only that parent
-    is missed. The oracle (and the spec) keeps that level. Only this predicate is
-    excluded from the live parity properties; every other literal-`*` case stays live.
-    """
-    segs = ORACLE.key_segs(managed)
-    if len(segs) < 2 or segs[-1] != "*":
-        return False
-    return ORACLE.lw_matches(lw_key, "/" + "/".join(segs[:-1]))
 
 
 @st.composite
@@ -242,9 +225,6 @@ PASEO = "/Users/alice/.claude/skills/paseo*"
 @example("/Users/alice/.claude/skills/\u03aa\u0301*", "/Users/alice/.claude/skills/\u0390x")
 @example("/Users/alice/.claude/skills/\u0390*", "/Users/alice/.claude/skills/\u03aa\u0301x")
 def test_link_writer_vs_managed_path_agrees_across_tools_compiler_and_oracle(lw: str, managed: str) -> None:
-    # Tracked production bug frdminc/tendcf#189 (literal `*` leaf vs its immediate parent): see
-    # `issue_189_hit`. Pinned by the strict-xfail test below, so only that exact class is excluded here.
-    assume(not issue_189_hit(lw, managed))
     expected = ORACLE.lw_conflicts_with_managed(lw, managed)
     assert V11C.link_writer_conflicts_with_managed_path(lw, managed) is expected
     assert US.link_writer_conflicts_with_managed_path(lw, managed) is expected
@@ -283,7 +263,6 @@ def test_link_writer_collision_is_invariant_under_apfs_respelling(
     lw_pair: tuple[str, str], managed_pair: tuple[str, str]
 ) -> None:
     (lw, lw2), (managed, managed2) = lw_pair, managed_pair
-    assume(not issue_189_hit(lw, managed))  # frdminc/tendcf#189, see `issue_189_hit`
     want = V11C.link_writer_conflicts_with_managed_path(lw, managed)
     assert V11C.link_writer_conflicts_with_managed_path(lw2, managed2) is want
     assert US.link_writer_conflicts_with_managed_path(lw2, managed2) is want
@@ -452,8 +431,6 @@ def _as_goal(files: list[str], lws: list[str]) -> dict[str, Any]:
 def test_compile_user_scope_rejects_exactly_the_colliding_link_writers_deterministically(
     files: list[str], lws: list[str]
 ) -> None:
-    # frdminc/tendcf#189 (see `issue_189_hit`) is pinned by its own strict-xfail test below.
-    assume(not any(issue_189_hit(k, f) for k in lws for f in files))
     # `unique_by` keeps folded spellings distinct: duplicate destinations are a separate finding.
     want_collision = any(ORACLE.lw_conflicts_with_managed(k, f) for k in lws for f in files)
     want_overlap = any(ORACLE.lw_conflict(a, b) for i, a in enumerate(lws) for b in lws[i + 1 :])
@@ -504,7 +481,6 @@ def test_compile_user_scope_collision_verdict_is_invariant_under_nfc_stable_resp
     file_pair: tuple[list[str], list[str]], lw_pair: tuple[list[str], list[str]]
 ) -> None:
     (files, files2), (lws, lws2) = file_pair, lw_pair
-    assume(not any(issue_189_hit(k, f) for k in lws for f in files))  # frdminc/tendcf#189
     assert all(unicodedata.is_normalized("NFC", spelled) for spelled in (*files2, *lws2))
     _, errors = _compile(files, lws)
     _, errors2 = _compile(files2, lws2)
@@ -518,7 +494,7 @@ def test_compile_user_scope_refuses_non_nfc_link_writer_spellings() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Tracked production bug frdminc/tendcf#189: literal `*` leaf vs its immediate parent
+# Regression: frdminc/tendcf#189, literal `*` leaf vs its immediate parent (fixed)
 # ---------------------------------------------------------------------------
 
 ISSUE_189_MANAGED = "/Users/alice/dir/*"
@@ -528,59 +504,31 @@ ISSUE_189_LW_KEYS = ["/Users/alice/dir", "/Users/alice/di*"]
 @pytest.mark.parametrize("lw_key", ISSUE_189_LW_KEYS)
 def test_issue_189_oracle_keeps_the_immediate_parent_of_a_literal_star_leaf(lw_key: str) -> None:
     """The spec verdict, never weakened: a link-writer matching the immediate parent collides."""
-    assert issue_189_hit(lw_key, ISSUE_189_MANAGED)
     assert ORACLE.lw_matches(lw_key, "/Users/alice/dir")
     assert ORACLE.lw_conflicts_with_managed(lw_key, ISSUE_189_MANAGED) is True
     assert ORACLE.lw_ancestor_hit(lw_key, ISSUE_189_MANAGED) is True
 
 
-class _Issue189MissingCollision(AssertionError):
-    """Raised only for the known #189 result: production reports no collision where the oracle does."""
-
-
-_ISSUE_189_XFAIL_REASON = (
-    "Tracked production bug frdminc/tendcf#189: tools/v11_contract.py:679 & "
-    "compiler/tendcf/user_scope.py:415 strip trailing '*' from managed paths, dropping immediate parent"
-)
-
-
-def _require_issue_189_collision(reported: bool, where: str) -> None:
-    if not reported:
-        raise _Issue189MissingCollision(f"#189: {where} reports no link-writer collision")
-
-
-@pytest.mark.xfail(strict=True, raises=_Issue189MissingCollision, reason=_ISSUE_189_XFAIL_REASON)
 @pytest.mark.parametrize("lw_key", ISSUE_189_LW_KEYS)
 @pytest.mark.parametrize("impl", [V11C, US], ids=["tools", "compiler"])
 def test_issue_189_production_matches_the_oracle_on_a_literal_star_leaf(impl: Any, lw_key: str) -> None:
-    # Strict: this XPASSes (and so fails CI) the moment #189 is fixed; then drop the xfail
-    # and the `issue_189_hit` filters above so the whole input space runs live.
-    got = impl.link_writer_conflicts_with_managed_path(lw_key, ISSUE_189_MANAGED)
-    assert isinstance(got, bool), got  # a TypeError or non-bool is a different bug: fails CI
-    _require_issue_189_collision(got, impl.__name__)
+    assert impl.link_writer_conflicts_with_managed_path(lw_key, ISSUE_189_MANAGED) is True
 
 
-@pytest.mark.xfail(strict=True, raises=_Issue189MissingCollision, reason=_ISSUE_189_XFAIL_REASON)
 @pytest.mark.parametrize("lw_key", ["/Users/admin/dir", "/Users/admin/di*"])
 def test_issue_189_end_to_end_compile_reports_the_collision(lw_key: str) -> None:
     files, lws = ["/Users/admin/dir/*"], [lw_key]
     assert ORACLE.lw_conflicts_with_managed(lw_key, files[0]) is True
     _, errors = _compile(files, lws)
-    # Plain assert (not the sentinel): any finding other than the collision itself is a different
-    # failure that must fail CI, never XFAIL as #189.
-    assert all("link-writer collision" in e for e in errors), errors
-    _require_issue_189_collision(bool(errors), f"compile_user_scope ({errors})")
+    assert errors and all("link-writer collision" in e for e in errors), errors
 
 
-@pytest.mark.xfail(strict=True, raises=_Issue189MissingCollision, reason=_ISSUE_189_XFAIL_REASON)
 @pytest.mark.parametrize("lw_key", ["/Users/admin/dir", "/Users/admin/di*"])
 def test_issue_189_end_to_end_goal_validation_reports_the_collision(lw_key: str) -> None:
     files, lws = ["/Users/admin/dir/*"], [lw_key]
     assert ORACLE.lw_conflicts_with_managed(lw_key, files[0]) is True
     codes = {code for code, _ in V11C.validate_v11_goal_structure(_as_goal(files, lws))}
-    # Plain assert (not the sentinel): an unrelated validation code is a different failure, not #189.
-    assert codes <= {"link_writer_collision"}, codes
-    _require_issue_189_collision("link_writer_collision" in codes, f"validate_v11_goal_structure ({sorted(codes)})")
+    assert codes == {"link_writer_collision"}, codes
 
 
 # ---------------------------------------------------------------------------
