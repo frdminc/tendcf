@@ -4,62 +4,79 @@ Decides whether a *candidate* Site Model patch may be handed from authoring to
 the release pipeline.  Every gate fails closed and returns one of three
 verdicts (`VERIFIED | FAILED | INCONCLUSIVE`); `INCONCLUSIVE` never passes.
 
-  V1  both site trees parse and validate against the *pinned baseline* schemas,
-      every declared fleet host compiles deterministically (twice, byte-identical
-      RFC 8785 Goal-File) and carries positive (non-vacuous) coverage.
+  V1  both site trees are staged privately (descriptor-relative, symlink-free
+      reads), parse and validate against the *pinned baseline* schemas, and every
+      declared fleet host compiles deterministically (twice, byte-identical
+      RFC 8785 Goal-File and identical v11 artifact inventory, with fleet-wide
+      v11 budgets as in Job A) with positive coverage and no compiler-skipped
+      service.
   V2  an independently supplied oracle affirmatively reproduces the target
-      defect on `base`, and the candidate resolves it while the target entry
-      still exists (deleting the entry is not a fix).
+      defect on `base` (exact key *and* a false expectation) and the candidate
+      resolves it while the target entry still exists.
   V3  the keyed finding multiset does not grow anywhere in the fleet, and the
       authoritative diff shows no coverage retreat, entry deletion, interlock
-      weakening, privilege-class escalation or unsupported version bump.
+      weakening, privilege-class or service-identity escalation, unrepresentable
+      diff or unsupported version bump.
   V4  the base compiles to the exact previously approved Goal-File digest of
-      every host, the baseline's own `verify_diff_matches_goals` accepts the
-      diff, every changed coordinate is inside the caller's approved scope, and
-      the candidate Goal-Files equal the Job A manifest (and, when supplied,
-      the Job B handoff digest).
+      every approved host, the baseline's own `verify_diff_matches_goals`
+      accepts the diff, every changed coordinate *and* source file is inside the
+      caller's approved scope, and the whole Job A output (Goal-Files, v11
+      blobs/trees, policy tar, source identity) plus the Job B handoff digest
+      match.  A `VERIFIED` verdict requires both the Job A manifest and the
+      Job B handoff commitment; without them the verdict is `INCONCLUSIVE`.
 
-Authority comes from a pinned *baseline snapshot* directory outside both site
-trees: its `schema/`, `plugins/` and `tools/{approval_enforce,v11_contract,
-projector}.py` are the only code and schemas consulted for the verdict, and
-they are loaded by file path without touching `sys.path`.
+Authority comes from a pinned *baseline snapshot*: its bytes are read once,
+checked against the caller's pre-authoring digest, copied into a private
+staging directory, and executed from verified bytes (no external bytecode, no
+`sys.path` change, no content-blind caches).
 
-Output discipline (`L6`): a `VerifyPatchResult` carries only bounded typed error
-codes, opaque SHA-256 digests and normalized coordinate identifiers.  Raw
-subprocess output, file bytes, exception messages and host filesystem paths
-never reach a diagnostic.
+Output discipline (`L6`): a serialized `VerifyPatchResult` carries only closed
+public enums (gate names, error codes, resource kinds), SHA-256 digests and
+`opaque:<sha256[:16]>` tokens for every untrusted identifier.  Raw subprocess
+output, file bytes, exception messages and host filesystem paths never reach a
+diagnostic.
 """
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import enum
 import hashlib
-import importlib.util
 import json
 import os
 import re
+import shutil
 import stat
+import struct
 import sys
+import tempfile
 import threading
+import types
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from types import ModuleType
 from typing import Any
 
 import rfc8785
 
+from . import plugins as _plugins
 from .compile import HostSpec, compile_host
 from .lockfile import LockfileError, load_site_lock, open_trusted_dir_fd, read_regular_file_from_dir_fd
 from .plugins import PluginError, load_plugin
-from .release_job_a import ReleaseJobAError, _read_regular_file_pinned, load_fleet_manifest
+from .release_job_a import (
+    ReleaseJobAError,
+    _build_deterministic_policy_tar_bytes,
+    _read_regular_file_pinned,
+    load_fleet_manifest,
+)
 from .sitemodel import Schemas, SiteModel, SiteModelError, validate_site_model
 from .user_scope import MAX_RELEASE_V11_TOTAL_BYTES, ReleaseV11Budget
 
 __all__ = [
     "ApprovedCoordinate",
+    "ApprovedDomainCoverage",
     "ERROR_CODES",
     "FindingKey",
     "GateResult",
@@ -76,10 +93,12 @@ MAX_RETRIES = 2
 
 MAX_MANIFEST_BYTES = 8 * 1024 * 1024
 MAX_GOAL_BYTES = 64 * 1024 * 1024
+MAX_ARTIFACT_BYTES = 1024 * 1024 * 1024
 MAX_TREE_FILES = 20_000
-MAX_TREE_BYTES = 128 * 1024 * 1024
+MAX_TREE_BYTES = 512 * 1024 * 1024
 MAX_SNAPSHOT_BYTES = 128 * 1024 * 1024
 MAX_FINDINGS = 100_000
+MAX_FIELD_CHARS = 4096
 
 ERROR_CODES = frozenset(
     {
@@ -115,10 +134,30 @@ ERROR_CODES = frozenset(
 GATES = ("V1", "V2", "V3", "V4")
 _GATE_LABELS = frozenset({"PRE", *GATES})
 
+# Resource kinds that may appear verbatim in serialized output (closed public enum).
+PUBLIC_KINDS = frozenset(
+    {
+        "service",
+        "interlock",
+        "unit-writer",
+        "unit-package",
+        "artifact-tree",
+        "file",
+        "symlink",
+        "link-writer",
+        "supervisor",
+        "advisor-key",
+        "agent",
+        "policy-tree",
+        "trust-policy",
+        "source",
+    }
+)
+
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")
-_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@*+=,-]{0,127}\Z")
 _RULE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _FIELD_RE = re.compile(r"^[A-Za-z0-9_.\[\]/-]{1,128}\Z")
+_HEX_TREE_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 
 # Coverage strength, strongest first.  Any transition to a lower rank (including
 # a domain disappearing, i.e. becoming `undeclared`) is a retreat.
@@ -126,9 +165,13 @@ _COVERAGE_RANK = {"comprehensive": 3, "not-yet-migrated": 2, "deliberately-unman
 
 TRUST_DOMAIN = "device-trust"
 INTERLOCK_KIND = "interlock"
+_ROOT_IDENTITIES = frozenset({"root", "0"})
 
 _LOAD_LOCK = threading.Lock()
 _SHARED_MODULE_NAMES = ("_tendcf_projector_jcs", "_tendcf_v11_contract")
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+_FILE_FLAGS = os.O_RDONLY | _NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
 
 
 class Verdict(enum.StrEnum):
@@ -137,19 +180,20 @@ class Verdict(enum.StrEnum):
     INCONCLUSIVE = "INCONCLUSIVE"
 
 
-def _coord(value: object) -> str | None:
-    """Normalize a coordinate for output: schema-safe ids pass, anything else becomes opaque."""
-    if value is None:
-        return None
-    if isinstance(value, str) and _SAFE_ID_RE.match(value):
-        return value
+def opaque(value: object) -> str:
+    """`L6` token for an untrusted identifier: stable, short, and not reversible by reading it."""
     raw = value if isinstance(value, str) else repr(value)
     return "opaque:" + hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()[:16]
 
 
+def _opaque_or_none(value: str | None) -> str | None:
+    return None if value is None else opaque(value)
+
+
 @dataclass(frozen=True)
 class TypedDiagnostic:
-    """One `L6`-safe diagnostic: a bounded code plus normalized coordinates and an opaque digest."""
+    """One diagnostic.  In-process attributes keep the raw coordinates for callers;
+    `to_dict()` never emits them (only closed enums, digests and opaque tokens)."""
 
     gate: str
     code: str
@@ -165,19 +209,23 @@ class TypedDiagnostic:
             raise ValueError("diagnostic gate outside the closed set")
         if self.code not in ERROR_CODES:
             raise ValueError("diagnostic code outside the closed L6 set")
-        for name in ("host", "domain", "kind", "entry_id"):
-            object.__setattr__(self, name, _coord(getattr(self, name)))
-        if self.rule_id is not None and not _RULE_ID_RE.match(self.rule_id):
-            object.__setattr__(self, "rule_id", _coord(self.rule_id))
+        for name in ("host", "domain", "kind", "entry_id", "rule_id"):
+            value = getattr(self, name)
+            if value is not None and (not isinstance(value, str) or len(value) > MAX_FIELD_CHARS):
+                raise ValueError("diagnostic coordinate must be a bounded string")
         if self.digest is not None and not _SHA256_RE.match(self.digest):
             raise ValueError("diagnostic digest must be sha256:<64 hex>")
 
     def to_dict(self) -> dict[str, str]:
         out = {"gate": self.gate, "code": self.code}
-        for name in ("host", "domain", "kind", "entry_id", "rule_id", "digest"):
-            value = getattr(self, name)
-            if value is not None:
-                out[name] = value
+        for name in ("host", "domain", "entry_id", "rule_id"):
+            token = _opaque_or_none(getattr(self, name))
+            if token is not None:
+                out[name] = token
+        if self.kind is not None:
+            out["kind"] = self.kind if self.kind in PUBLIC_KINDS else opaque(self.kind)
+        if self.digest is not None:
+            out["digest"] = self.digest
         return out
 
 
@@ -224,7 +272,9 @@ class TargetDefectSpec:
 
 @dataclass(frozen=True)
 class ApprovedCoordinate:
-    """A coordinate the caller authorizes the patch to change; flags widen what may happen there."""
+    """A coordinate the caller authorizes the patch to change; flags widen what may happen there.
+
+    `allow_absent` never excuses the *target* defect entry: dropping it is not a repair."""
 
     host: str
     domain: str
@@ -236,6 +286,15 @@ class ApprovedCoordinate:
 
     def coordinate(self) -> tuple[str, str, str, str]:
         return (self.host, self.domain, self.kind, self.entry_id)
+
+
+@dataclass(frozen=True)
+class ApprovedDomainCoverage:
+    """A dedicated grant to change one domain's coverage on one host (entry grants never imply it)."""
+
+    host: str
+    domain: str
+    allow_privileged: bool = False
 
 
 @dataclass(frozen=True)
@@ -265,17 +324,16 @@ class VerifyPatchResult:
     attempt: int = 0
 
     def __post_init__(self) -> None:
-        for name, value in self._flat_digests():
-            if not _SHA256_RE.match(value):
-                raise ValueError(f"digest {name} must be sha256:<64 hex>")
+        for value in self._flat_digests():
+            if not isinstance(value, str) or not _SHA256_RE.match(value):
+                raise ValueError("digest must be sha256:<64 hex>")
 
-    def _flat_digests(self) -> Iterable[tuple[str, str]]:
-        for name, value in self.digests.items():
+    def _flat_digests(self) -> Iterable[str]:
+        for value in self.digests.values():
             if isinstance(value, Mapping):
-                for sub, digest in value.items():
-                    yield f"{name}.{_coord(sub)}", digest
+                yield from value.values()
             else:
-                yield name, value
+                yield value
 
     @property
     def diagnostics(self) -> tuple[TypedDiagnostic, ...]:
@@ -286,7 +344,7 @@ class VerifyPatchResult:
         for name in sorted(self.digests):
             value = self.digests[name]
             if isinstance(value, Mapping):
-                digests[name] = {_coord(k): value[k] for k in sorted(value)}
+                digests[name] = {opaque(k): value[k] for k in sorted(value)}
             else:
                 digests[name] = value
         return {
@@ -317,48 +375,291 @@ def _sha(data: bytes) -> str:
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
+def _stop(gate: str, verdict: Verdict, code: str, **coords: str | None) -> _GateStop:
+    return _GateStop(verdict, TypedDiagnostic(gate=gate, code=code, **coords))
+
+
+# --------------------------------------------------------------------------- filesystem helpers
+
+
+def _rmtree_force(path: Path) -> None:
+    """Remove a staging tree that was made read-only."""
+    for dirpath, dirnames, _files in os.walk(path):
+        with contextlib.suppress(OSError):
+            os.chmod(dirpath, 0o700)
+        for d in dirnames:
+            with contextlib.suppress(OSError):
+                os.chmod(os.path.join(dirpath, d), 0o700)
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def _seal(path: Path) -> None:
+    """Make a staged tree read-only (files 0400/0500, directories 0500)."""
+    for dirpath, _dirnames, files in os.walk(path, topdown=False):
+        for name in files:
+            p = os.path.join(dirpath, name)
+            os.chmod(p, 0o500 if os.stat(p).st_mode & 0o100 else 0o400)
+        os.chmod(dirpath, 0o500)
+
+
+def _hash_regular_file_pinned(root_dir: Path, relpath: str, *, max_bytes: int) -> tuple[int, str]:
+    """Stream-hash a regular, non-symlink file strictly under `root_dir` via descriptor-relative opens."""
+    parts = relpath.split("/")
+    if not parts or any(p in ("", ".", "..") for p in parts):
+        raise ReleaseJobAError("path outside root")
+    try:
+        cur = os.open(os.fspath(root_dir), _DIR_FLAGS)
+    except OSError as exc:
+        raise ReleaseJobAError("cannot open root") from exc
+    try:
+        for part in parts[:-1]:
+            nxt = os.open(part, _DIR_FLAGS, dir_fd=cur)
+            os.close(cur)
+            cur = nxt
+        fd = os.open(parts[-1], _FILE_FLAGS, dir_fd=cur)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ReleaseJobAError("not a regular file")
+            h = hashlib.sha256()
+            total = 0
+            while True:
+                buf = os.read(fd, 1 << 20)
+                if not buf:
+                    break
+                total += len(buf)
+                if total > max_bytes:
+                    raise ReleaseJobAError("artifact too large")
+                h.update(buf)
+            return total, "sha256:" + h.hexdigest()
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise ReleaseJobAError("cannot read file") from exc
+    finally:
+        os.close(cur)
+
+
+# --------------------------------------------------------------------------- staged source trees
+
+# rel posix path -> (type 'f' | 'd', executable 0/1, sha256 hex for files)
+_Records = dict[str, tuple[str, int, str]]
+
+
+def _records_digest(records: Mapping[str, tuple[str, int, str]]) -> str:
+    """Length-prefixed framing: newline, NUL and any byte are legal in names."""
+    h = hashlib.sha256()
+    for rel in sorted(records, key=os.fsencode):
+        typ, exe, sha = records[rel]
+        name = os.fsencode(rel)
+        h.update(struct.pack(">Q", len(name)) + name + typ.encode() + bytes([exe]) + bytes.fromhex(sha or "00" * 32))
+    return "sha256:" + h.hexdigest()
+
+
+def _stage_tree(src: Path, dest: Path) -> _Records:
+    """Copy `src` into the private directory `dest` and return its content records.
+
+    Every read is descriptor-relative and `O_NOFOLLOW`; a symlink, special file, or
+    oversize tree is refused.  A top-level `.git` is skipped (VCS metadata, not source).
+    """
+    records: _Records = {}
+    counters = {"files": 0, "bytes": 0}
+
+    def walk(dir_fd: int, rel: str, dest_dir: Path) -> None:
+        with os.scandir(dir_fd) as it:
+            ents = sorted(it, key=lambda e: os.fsencode(e.name))
+        for ent in ents:
+            if not rel and ent.name == ".git":
+                continue
+            relpath = f"{rel}/{ent.name}" if rel else ent.name
+            counters["files"] += 1
+            if counters["files"] > MAX_TREE_FILES:
+                raise _stop("PRE", Verdict.INCONCLUSIVE, "E_V4_TREE_DIGEST_FAILED")
+            if ent.is_symlink():
+                raise _stop("PRE", Verdict.INCONCLUSIVE, "E_V4_TREE_DIGEST_FAILED")
+            if ent.is_dir(follow_symlinks=False):
+                child = os.open(ent.name, _DIR_FLAGS, dir_fd=dir_fd)
+                try:
+                    (dest_dir / ent.name).mkdir(mode=0o700)
+                    records[relpath] = ("d", 0, "")
+                    walk(child, relpath, dest_dir / ent.name)
+                finally:
+                    os.close(child)
+            elif ent.is_file(follow_symlinks=False):
+                fd = os.open(ent.name, _FILE_FLAGS, dir_fd=dir_fd)
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode):
+                        raise _stop("PRE", Verdict.INCONCLUSIVE, "E_V4_TREE_DIGEST_FAILED")
+                    exe = 1 if st.st_mode & 0o111 else 0
+                    h = hashlib.sha256()
+                    out = os.open(dest_dir / ent.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    try:
+                        while True:
+                            buf = os.read(fd, 1 << 20)
+                            if not buf:
+                                break
+                            counters["bytes"] += len(buf)
+                            if counters["bytes"] > MAX_TREE_BYTES:
+                                raise _stop("PRE", Verdict.INCONCLUSIVE, "E_V4_TREE_DIGEST_FAILED")
+                            h.update(buf)
+                            os.write(out, buf)
+                    finally:
+                        os.close(out)
+                    if exe:
+                        os.chmod(dest_dir / ent.name, 0o700)
+                    records[relpath] = ("f", exe, h.hexdigest())
+                finally:
+                    os.close(fd)
+            else:
+                raise _stop("PRE", Verdict.INCONCLUSIVE, "E_V4_TREE_DIGEST_FAILED")
+
+    try:
+        root_fd = os.open(os.fspath(src), _DIR_FLAGS)
+    except OSError as exc:
+        raise _stop("PRE", Verdict.INCONCLUSIVE, "E_V4_TREE_DIGEST_FAILED") from exc
+    try:
+        walk(root_fd, "", dest)
+    except OSError as exc:
+        raise _stop("PRE", Verdict.INCONCLUSIVE, "E_V4_TREE_DIGEST_FAILED") from exc
+    finally:
+        os.close(root_fd)
+    _seal(dest)
+    return records
+
+
+def _rescan_records(root: Path) -> _Records:
+    """Recompute content records of an already staged (sealed) tree."""
+    records: _Records = {}
+    for dirpath, dirnames, files in os.walk(root, followlinks=False):
+        rel_dir = os.path.relpath(dirpath, root)
+        for d in dirnames:
+            rel = d if rel_dir == "." else f"{rel_dir}/{d}"
+            records[rel] = ("l", 0, "") if os.path.islink(os.path.join(dirpath, d)) else ("d", 0, "")
+        for name in files:
+            p = os.path.join(dirpath, name)
+            rel = name if rel_dir == "." else f"{rel_dir}/{name}"
+            st = os.lstat(p)
+            if not stat.S_ISREG(st.st_mode):
+                records[rel] = ("l", 0, "")
+                continue
+            records[rel] = ("f", 1 if st.st_mode & 0o100 else 0, hashlib.sha256(Path(p).read_bytes()).hexdigest())
+    return records
+
+
+def _git_tree_id(root: Path, hex_len: int) -> str:
+    """Git tree object id of a staged source tree (empty directories do not exist in git)."""
+    algo = hashlib.sha1 if hex_len == 40 else hashlib.sha256
+
+    def tree(path: Path) -> bytes | None:
+        entries: list[tuple[bytes, bytes, bytes]] = []
+        for ent in sorted(os.scandir(path), key=lambda e: os.fsencode(e.name)):
+            name = os.fsencode(ent.name)
+            if ent.is_dir(follow_symlinks=False):
+                oid = tree(Path(ent.path))
+                if oid is not None:
+                    entries.append((name + b"/", b"40000", oid))
+            else:
+                data = Path(ent.path).read_bytes()
+                oid = algo(b"blob %d\0" % len(data) + data).digest()
+                mode = b"100755" if os.lstat(ent.path).st_mode & 0o100 else b"100644"
+                entries.append((name, mode, oid))
+        if not entries:
+            return None
+        entries.sort(key=lambda e: e[0])
+        body = b"".join(mode + b" " + name.rstrip(b"/") + b"\0" + oid for name, mode, oid in entries)
+        return algo(b"tree %d\0" % len(body) + body).digest()
+
+    oid = tree(root)
+    return (oid if oid is not None else algo(b"tree 0\0").digest()).hex()
+
+
 # --------------------------------------------------------------------------- baseline snapshot
 
 
 @dataclass(frozen=True)
 class _Baseline:
-    root: Path
+    root: Path  # private staged copy of the verified snapshot bytes
     sha256: str
     schemas: Schemas
-    enforce: ModuleType
-    v11: ModuleType
+    enforce: types.ModuleType
+    v11: types.ModuleType
+    projector: types.ModuleType
+    policy_tar_len: int
+    policy_tar_sha256: str
 
-
-_BASELINE_CACHE: dict[tuple[str, str], _Baseline] = {}
 
 _REQUIRED_TOOLS = ("approval_enforce.py", "v11_contract.py", "projector.py")
+_SNAPSHOT_DIRS = ("schema", "plugins", "policy")
+_REQUIRED_API = (
+    "compute_authoritative_diff",
+    "analyze_diff_classes",
+    "verify_diff_matches_goals",
+    "canonical_sha256",
+    "EnforcementError",
+)
 
 
-def _lstat_chain(root: Path, rel: str) -> os.stat_result:
-    """lstat each component under `root`; a symlink anywhere on the chain is refused."""
-    cur = root
-    st: os.stat_result | None = None
-    for part in rel.split("/"):
+def _refuse_symlink_ancestors(path: Path) -> Path:
+    """Absolute path of `path` with every component lstat-checked; any symlink is refused."""
+    absolute = Path(os.path.abspath(path))
+    cur = Path(absolute.anchor)
+    for part in absolute.parts[1:]:
         cur = cur / part
         try:
             st = os.lstat(cur)
         except OSError as exc:
-            raise _BaselineSnapshotError("missing snapshot member") from exc
+            raise _BaselineSnapshotError("snapshot path component missing") from exc
         if stat.S_ISLNK(st.st_mode):
-            raise _BaselineSnapshotError("symlink in snapshot")
-    assert st is not None
-    return st
+            raise _BaselineSnapshotError("symlink on snapshot path")
+    return absolute
 
 
-def _snapshot_files(root: Path) -> list[str]:
-    files: list[str] = []
-    for rel in (f"tools/{n}" for n in _REQUIRED_TOOLS):
-        if not stat.S_ISREG(_lstat_chain(root, rel).st_mode):
-            raise _BaselineSnapshotError("snapshot tool is not a regular file")
-        files.append(rel)
-    for top in ("schema", "plugins"):
-        if not stat.S_ISDIR(_lstat_chain(root, top).st_mode):
-            raise _BaselineSnapshotError("snapshot directory missing")
+def _read_snapshot(root: Path) -> dict[str, bytes]:
+    """Read every member exactly once (no symlinks, bounded size); the returned bytes are what is verified AND executed."""
+    members: dict[str, bytes] = {}
+    total = 0
+
+    def read_file(rel: str) -> None:
+        nonlocal total
+        parts = rel.split("/")
+        try:
+            cur = os.open(os.fspath(root), _DIR_FLAGS)
+        except OSError as exc:
+            raise _BaselineSnapshotError("snapshot unreadable") from exc
+        try:
+            for part in parts[:-1]:
+                nxt = os.open(part, _DIR_FLAGS, dir_fd=cur)
+                os.close(cur)
+                cur = nxt
+            fd = os.open(parts[-1], _FILE_FLAGS, dir_fd=cur)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise _BaselineSnapshotError("snapshot member is not a regular file")
+                chunks = []
+                while True:
+                    buf = os.read(fd, 1 << 20)
+                    if not buf:
+                        break
+                    total += len(buf)
+                    if total > MAX_SNAPSHOT_BYTES:
+                        raise _BaselineSnapshotError("snapshot too large")
+                    chunks.append(buf)
+                members[rel] = b"".join(chunks)
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            raise _BaselineSnapshotError("snapshot member unreadable") from exc
+        finally:
+            os.close(cur)
+
+    for name in _REQUIRED_TOOLS:
+        read_file(f"tools/{name}")
+    for top in _SNAPSHOT_DIRS:
+        try:
+            if not stat.S_ISDIR(os.lstat(root / top).st_mode):
+                raise _BaselineSnapshotError("snapshot directory missing")
+        except OSError as exc:
+            raise _BaselineSnapshotError("snapshot directory missing") from exc
         stack = [top]
         while stack:
             rel_dir = stack.pop()
@@ -367,7 +668,7 @@ def _snapshot_files(root: Path) -> list[str]:
             except OSError as exc:
                 raise _BaselineSnapshotError("unreadable snapshot directory") from exc
             for name in names:
-                if name == "__pycache__":
+                if name == "__pycache__" or name.endswith(".pyc"):
                     continue
                 rel = f"{rel_dir}/{name}"
                 st = os.lstat(root / rel)
@@ -376,54 +677,61 @@ def _snapshot_files(root: Path) -> list[str]:
                 if stat.S_ISDIR(st.st_mode):
                     stack.append(rel)
                 elif stat.S_ISREG(st.st_mode):
-                    files.append(rel)
+                    read_file(rel)
                 else:
                     raise _BaselineSnapshotError("special file in snapshot")
-    return sorted(set(files))
+    return members
+
+
+def _members_digest(members: Mapping[str, bytes]) -> str:
+    h = hashlib.sha256()
+    for rel in sorted(members):
+        h.update(rel.encode("utf-8") + b"\0" + hashlib.sha256(members[rel]).digest())
+    return "sha256:" + h.hexdigest()
 
 
 def _snapshot_digest(root: Path) -> str:
-    h = hashlib.sha256()
-    total = 0
-    for rel in _snapshot_files(root):
-        try:
-            data = (root / rel).read_bytes()
-        except OSError as exc:
-            raise _BaselineSnapshotError("unreadable snapshot member") from exc
-        total += len(data)
-        if total > MAX_SNAPSHOT_BYTES:
-            raise _BaselineSnapshotError("snapshot too large")
-        h.update(rel.encode("utf-8") + b"\0" + hashlib.sha256(data).digest())
-    return "sha256:" + h.hexdigest()
+    """The commitment a caller pins before authoring starts."""
+    return _members_digest(_read_snapshot(Path(root).resolve(strict=True)))
 
 
 def _inside(child: Path, parent: Path) -> bool:
     return child == parent or parent in child.parents
 
 
-def _load_module_from(path: Path, name: str) -> ModuleType:
-    spec = importlib.util.spec_from_file_location(name, path)
-    if spec is None or spec.loader is None:
-        raise _BaselineSnapshotError("cannot load snapshot module")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
+def _exec_verified_module(name: str, path: Path, source: bytes) -> types.ModuleType:
+    """Execute checked source bytes directly (never an external `.pyc`)."""
+    module = types.ModuleType(name)
+    module.__file__ = os.fspath(path)
+    sys.modules[name] = module
     try:
-        spec.loader.exec_module(mod)
+        exec(compile(source, os.fspath(path), "exec", dont_inherit=True), module.__dict__)  # noqa: S102 - verified bytes
     except BaseException:
         sys.modules.pop(name, None)
         raise
-    return mod
+    return module
 
 
-def _load_baseline(
+def _purge_plugin_caches(stage_root: Path) -> None:
+    prefix = os.fspath(stage_root)
+    for key in list(_plugins._LOADED_MODULES):
+        if key[2].startswith(prefix):
+            mod = _plugins._LOADED_MODULES.pop(key)
+            sys.modules.pop(getattr(mod, "__name__", ""), None)
+
+
+@contextlib.contextmanager
+def _baseline_session(
     snapshot: Path, site_dirs: Iterable[Path], expected_sha256: str | None
-) -> _Baseline:
+) -> Iterator[_Baseline]:
+    """Verify the snapshot against the pinned commitment, stage and load it; always clean up."""
+    if expected_sha256 is None or not _SHA256_RE.match(expected_sha256):
+        raise _BaselineSnapshotError("snapshot commitment missing or malformed")
+    root = _refuse_symlink_ancestors(Path(snapshot))
     try:
-        root = Path(snapshot).resolve(strict=True)
+        root = root.resolve(strict=True)
     except (OSError, RuntimeError) as exc:
         raise _BaselineSnapshotError("snapshot unresolvable") from exc
-    if not root.is_dir():
-        raise _BaselineSnapshotError("snapshot is not a directory")
     for site in site_dirs:
         try:
             resolved = Path(site).resolve(strict=True)
@@ -431,42 +739,68 @@ def _load_baseline(
             raise _BaselineSnapshotError("site tree unresolvable") from exc
         if _inside(resolved, root) or _inside(root, resolved):
             raise _BaselineSnapshotError("site tree overlaps baseline snapshot")
-    digest = _snapshot_digest(root)
-    if expected_sha256 is not None and expected_sha256 != digest:
-        raise _BaselineSnapshotError("snapshot digest differs from pin")
+    members = _read_snapshot(root)
+    digest = _members_digest(members)
+    if digest != expected_sha256:
+        raise _BaselineSnapshotError("snapshot digest differs from the pinned commitment")
 
-    with _LOAD_LOCK:
-        cached = _BASELINE_CACHE.get((str(root), digest))
-        if cached is not None:
-            return cached
-        saved = {n: sys.modules.pop(n, None) for n in _SHARED_MODULE_NAMES}
-        unique = f"_tendcf_verify_patch_baseline_{digest[7:23]}_{len(_BASELINE_CACHE)}"
+    stage = Path(tempfile.mkdtemp(prefix=f"tendcf-vp-baseline-{digest[7:19]}-"))
+    unique = f"_tendcf_verify_patch_baseline_{digest[7:23]}_{os.urandom(4).hex()}"
+    saved_flag = sys.dont_write_bytecode
+    try:
+        for rel, data in members.items():
+            dest = stage / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+        _seal(stage)
+        with _LOAD_LOCK:
+            saved = {n: sys.modules.pop(n, None) for n in _SHARED_MODULE_NAMES}
+            sys.dont_write_bytecode = True
+            try:
+                try:
+                    enforce = _exec_verified_module(
+                        unique, stage / "tools" / "approval_enforce.py", members["tools/approval_enforce.py"]
+                    )
+                    v11 = enforce._get_v11_contract()
+                    projector = enforce._PROJECTOR
+                    tools_dir = (stage / "tools").resolve()
+                    for mod in (enforce, v11, projector):
+                        if not _inside(Path(mod.__file__).resolve(), tools_dir):
+                            raise _BaselineSnapshotError("module loaded from outside the staged snapshot")
+                    for needed in _REQUIRED_API:
+                        if not hasattr(enforce, needed):
+                            raise _BaselineSnapshotError("snapshot tool lacks required API")
+                    if (stage / "tools" / "__pycache__").exists():
+                        raise _BaselineSnapshotError("bytecode produced while loading snapshot")
+                except _BaselineSnapshotError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - snapshot code may raise anything; never leak it
+                    raise _BaselineSnapshotError("snapshot tools failed to load") from exc
+            finally:
+                sys.dont_write_bytecode = saved_flag
+                for name, prior in saved.items():
+                    sys.modules.pop(name, None)
+                    if prior is not None:
+                        sys.modules[name] = prior
         try:
-            enforce = _load_module_from(root / "tools" / "approval_enforce.py", unique)
-            v11 = enforce._get_v11_contract()
-            projector = enforce._PROJECTOR
-            for mod in (enforce, v11, projector):
-                if not _inside(Path(mod.__file__).resolve(), root / "tools"):
-                    raise _BaselineSnapshotError("module loaded from outside the snapshot")
-            for needed in ("compute_authoritative_diff", "analyze_diff_classes", "verify_diff_matches_goals", "canonical_sha256", "EnforcementError"):
-                if not hasattr(enforce, needed):
-                    raise _BaselineSnapshotError("snapshot tool lacks required API")
-        except _BaselineSnapshotError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - snapshot code may raise anything; never leak it
-            raise _BaselineSnapshotError("snapshot tools failed to load") from exc
-        finally:
-            for name, prior in saved.items():
-                sys.modules.pop(name, None)
-                if prior is not None:
-                    sys.modules[name] = prior
-        try:
-            schemas = Schemas(root / "schema")
-        except SiteModelError as exc:
-            raise _BaselineSnapshotError("snapshot schemas invalid") from exc
-        baseline = _Baseline(root=root, sha256=digest, schemas=schemas, enforce=enforce, v11=v11)
-        _BASELINE_CACHE[(str(root), digest)] = baseline
-        return baseline
+            schemas = Schemas(stage / "schema")
+            tar_bytes = _build_deterministic_policy_tar_bytes(stage / "policy")
+        except (SiteModelError, ReleaseJobAError) as exc:
+            raise _BaselineSnapshotError("snapshot schemas or policy invalid") from exc
+        yield _Baseline(
+            root=stage,
+            sha256=digest,
+            schemas=schemas,
+            enforce=enforce,
+            v11=v11,
+            projector=projector,
+            policy_tar_len=len(tar_bytes),
+            policy_tar_sha256=_sha(tar_bytes),
+        )
+    finally:
+        sys.modules.pop(unique, None)
+        _purge_plugin_caches(stage)
+        _rmtree_force(stage)
 
 
 # --------------------------------------------------------------------------- V1: compile
@@ -477,13 +811,48 @@ class _CompiledHost:
     name: str
     slug: str
     key: str
+    platform: str
+    supervisor: str
     goal: dict[str, Any]
     canonical: bytes
     sha256: str
+    inventory: Mapping[str, tuple[int, str]] = field(default_factory=dict)  # v11 blob/tree artifacts
+    expected_services: int = 0
+    skipped_services: frozenset[str] = frozenset()
 
 
-def _stop(gate: str, verdict: Verdict, code: str, **coords: str | None) -> _GateStop:
-    return _GateStop(verdict, TypedDiagnostic(gate=gate, code=code, **coords))
+@dataclass(frozen=True)
+class _CompiledSite:
+    hosts: dict[str, _CompiledHost]
+    lock_sha256: str | None
+
+
+def _bound_services(model: SiteModel, host_name: str) -> tuple[list[str], list[str]]:
+    """(rendered-expected, bound-but-skipped) service names for one host, derived from the Site Model."""
+    roles = model.roles.data.get("roles", {}) or {}
+    rendered: list[str] = []
+    skipped: list[str] = []
+    for record in model.services.data.get("services", []) or []:
+        if not isinstance(record, dict):
+            continue
+        name = str(record.get("name", "<unnamed>"))
+        raw_hosts = record.get("hosts")
+        bound = isinstance(raw_hosts, list) and host_name in raw_hosts
+        role = record.get("role")
+        if isinstance(role, str) and isinstance(roles.get(role), dict) and roles[role].get("main") == host_name:
+            bound = True
+        if not bound:
+            continue
+        (rendered if record.get("managed_by") == "cfengine" else skipped).append(name)
+    return rendered, skipped
+
+
+def _service_entry_count(goal: Mapping[str, Any]) -> int:
+    count = 0
+    for dom in (goal.get("domains") or {}).values():
+        bucket = ((dom or {}).get("entries") or {}).get("service") or {}
+        count += sum(1 for e in bucket.values() if isinstance(e, Mapping) and e.get("state") == "present")
+    return count
 
 
 def _compile_site(
@@ -493,8 +862,9 @@ def _compile_site(
     fleet_relpath: str,
     site_lock_relpath: str,
     input_cache: Path | None,
-) -> dict[str, _CompiledHost]:
-    """Parse, validate and compile every declared host twice; return name -> compiled host."""
+    max_v11_total_bytes: int,
+) -> _CompiledSite:
+    """Parse, validate and compile every declared host in two fleet-wide passes (as Job A does)."""
     schemas = baseline.schemas
     site_fd: int | None = None
     try:
@@ -521,7 +891,11 @@ def _compile_site(
             )
             fleet = load_fleet_manifest(site_resolved / fleet_relpath)
             lock_path = site_resolved / site_lock_relpath
-            site_lock = load_site_lock(lock_path, schemas=schemas) if lock_path.exists() else None
+            lock_sha: str | None = None
+            site_lock = None
+            if lock_path.exists():
+                lock_sha = _sha(lock_path.read_bytes())
+                site_lock = load_site_lock(lock_path, schemas=schemas)
         except _GateStop:
             raise
         except (PluginError, SiteModelError, LockfileError, ReleaseJobAError, OSError, ValueError) as exc:
@@ -529,7 +903,7 @@ def _compile_site(
         if validate_site_model(model, schemas):
             raise _stop("V1", Verdict.FAILED, "E_V1_SCHEMA_INVALID")
 
-        out: dict[str, _CompiledHost] = {}
+        specs: dict[str, HostSpec] = {}
         for entry in fleet:
             try:
                 trust_doc = json.loads(
@@ -539,7 +913,7 @@ def _compile_site(
                 )
             except (ReleaseJobAError, ValueError) as exc:
                 raise _stop("V1", Verdict.FAILED, "E_V1_PARSE_FAILED", host=entry.host) from exc
-            host_spec = HostSpec(
+            specs[entry.host] = HostSpec(
                 name=entry.host,
                 platform=entry.platform,
                 supervisor=entry.supervisor,
@@ -547,45 +921,63 @@ def _compile_site(
                 device_trust=trust_doc,
                 users=entry.users,
             )
-            blobs: list[bytes] = []
-            for _ in range(2):
+
+        passes: list[dict[str, Any]] = []
+        for _ in range(2):  # two independent compiles, each with ONE fleet-wide v11 budget (as Job A)
+            budget = ReleaseV11Budget(max_v11_total_bytes)
+            results: dict[str, Any] = {}
+            for entry in fleet:
                 try:
                     result = compile_host(
                         model,
-                        host_spec,
+                        specs[entry.host],
                         schemas,
                         overrides=None,
                         tendcf_root=baseline.root,
                         site_lock=site_lock,
                         input_cache=input_cache,
                         nofollow_input_cache=True,
-                        v11_budget=ReleaseV11Budget(MAX_RELEASE_V11_TOTAL_BYTES),
+                        v11_budget=budget,
                     )
                     result.assert_releasable()
                 except Exception as exc:  # noqa: BLE001 - any compiler failure is one typed code, never its text
                     raise _stop("V1", Verdict.FAILED, "E_V1_COMPILE_FAILED", host=entry.host) from exc
-                blobs.append(result.canonical)
-            if blobs[0] != blobs[1]:
+                results[entry.host] = result
+            passes.append(results)
+
+        out: dict[str, _CompiledHost] = {}
+        for entry in fleet:
+            first, second = passes[0][entry.host], passes[1][entry.host]
+            if first.canonical != second.canonical or first.blobs != second.blobs or first.trees != second.trees:
                 raise _stop("V1", Verdict.FAILED, "E_V1_NONDETERMINISTIC", host=entry.host)
-            goal = json.loads(blobs[0].decode("utf-8"))
-            if rfc8785.dumps(goal) != blobs[0] or len(blobs[0]) > MAX_GOAL_BYTES:
+            goal = json.loads(first.canonical.decode("utf-8"))
+            if rfc8785.dumps(goal) != first.canonical or len(first.canonical) > MAX_GOAL_BYTES:
                 raise _stop("V1", Verdict.FAILED, "E_V1_NONDETERMINISTIC", host=entry.host)
+            rendered, skipped = _bound_services(model, entry.host)
+            inventory = {
+                rel: (len(data), _sha(data)) for rel, data in sorted((*first.blobs.items(), *first.trees.items()))
+            }
             out[entry.host] = _CompiledHost(
                 name=entry.host,
                 slug=entry.target_slug,
                 key=entry.host_key,
+                platform=entry.platform,
+                supervisor=entry.supervisor,
                 goal=goal,
-                canonical=blobs[0],
-                sha256=_sha(blobs[0]),
+                canonical=first.canonical,
+                sha256=_sha(first.canonical),
+                inventory=inventory,
+                expected_services=len(rendered),
+                skipped_services=frozenset(skipped),
             )
-        return out
+        return _CompiledSite(hosts=out, lock_sha256=lock_sha)
     finally:
         if site_fd is not None:
             os.close(site_fd)
 
 
 def _positive_coverage(compiled: Mapping[str, _CompiledHost]) -> list[TypedDiagnostic]:
-    """Each host needs at least one managed entry outside the device-trust domain."""
+    """Each host needs managed entries outside `device-trust`, and every expected service must have rendered."""
     bad: list[TypedDiagnostic] = []
     for name, ch in sorted(compiled.items()):
         domains = ch.goal.get("domains")
@@ -598,9 +990,21 @@ def _positive_coverage(compiled: Mapping[str, _CompiledHost]) -> list[TypedDiagn
                     continue
                 for bucket in (dom.get("entries") or {}).values():
                     managed += len(bucket) if isinstance(bucket, dict) else 0
-        if managed == 0:
+        if managed == 0 or _service_entry_count(ch.goal) < ch.expected_services:
             bad.append(TypedDiagnostic(gate="V1", code="E_V1_EMPTY_COVERAGE", host=name))
     return bad
+
+
+def _skipped_service_gaps(
+    base: Mapping[str, _CompiledHost], cand: Mapping[str, _CompiledHost]
+) -> list[TypedDiagnostic]:
+    """Services bound to a host that the compiler skipped (e.g. not `cfengine`-managed) and the base did not."""
+    gaps: list[TypedDiagnostic] = []
+    for name, ch in sorted(cand.items()):
+        before = base[name].skipped_services if name in base else frozenset()
+        for svc in sorted(ch.skipped_services - before):
+            gaps.append(TypedDiagnostic(gate="V1", code="E_V1_EMPTY_COVERAGE", host=name, kind="service", entry_id=svc))
+    return gaps
 
 
 # --------------------------------------------------------------------------- V2: oracle
@@ -626,9 +1030,7 @@ def _valid_key(key: object, hosts: set[str]) -> bool:
     return key.field is None or (isinstance(key.field, str) and bool(_FIELD_RE.match(key.field)))
 
 
-def _run_oracle(
-    oracle: OracleFn, side: str, compiled: Mapping[str, _CompiledHost]
-) -> OracleRunResult:
+def _run_oracle(oracle: OracleFn, side: str, compiled: Mapping[str, _CompiledHost]) -> OracleRunResult:
     """Run the oracle and classify its answer; anything but a well-formed `ok` stops V2."""
     goals = {name: copy.deepcopy(ch.goal) for name, ch in compiled.items()}
     try:
@@ -645,7 +1047,11 @@ def _run_oracle(
         raise _stop("V2", Verdict.INCONCLUSIVE, "E_V2_ORACLE_TIMEOUT")
     if res.status != "ok":
         raise _stop("V2", Verdict.INCONCLUSIVE, "E_V2_ORACLE_INVALID")
-    if not isinstance(res.expected_satisfied, bool) or not isinstance(res.covered_hosts, (set, frozenset)) or not res.covered_hosts:
+    if (
+        not isinstance(res.expected_satisfied, bool)
+        or not isinstance(res.covered_hosts, (set, frozenset))
+        or not res.covered_hosts
+    ):
         raise _stop("V2", Verdict.INCONCLUSIVE, "E_V2_ORACLE_EMPTY")
     hosts = set(compiled)
     if set(res.covered_hosts) != hosts:
@@ -669,13 +1075,15 @@ def _key_diag(gate: str, code: str, key: FindingKey) -> TypedDiagnostic:
 @dataclass(frozen=True)
 class _HostDiff:
     host: str
-    diff: dict[str, Any] | None  # None: identical goal files
+    diff: dict[str, Any] | None  # None: identical goal files (or an error)
     error: bool = False
 
 
 def _compute_diffs(
     baseline: _Baseline, base: Mapping[str, _CompiledHost], cand: Mapping[str, _CompiledHost]
 ) -> dict[str, _HostDiff]:
+    """Authoritative diffs.  Only byte-identical Goal-Files mean "no diff"; any refusal on
+    unequal Goal-Files (including `empty_diff`: unequal hashes with no representable hunk) is an error."""
     enforce = baseline.enforce
     out: dict[str, _HostDiff] = {}
     for name in sorted(set(base) & set(cand)):
@@ -685,10 +1093,7 @@ def _compute_diffs(
             continue
         try:
             diff = enforce.compute_authoritative_diff(copy.deepcopy(b.goal), copy.deepcopy(c.goal), c.goal["host"])
-        except enforce.EnforcementError as exc:
-            out[name] = _HostDiff(name, None, error=getattr(exc, "code", "") != "empty_diff")
-            continue
-        except Exception:  # noqa: BLE001 - baseline tool failure: typed, not narrated
+        except Exception:  # noqa: BLE001 - baseline tool refusal or failure: typed, not narrated
             out[name] = _HostDiff(name, None, error=True)
             continue
         out[name] = _HostDiff(name, diff)
@@ -732,6 +1137,16 @@ def _approved_index(approved: Iterable[ApprovedCoordinate]) -> dict[tuple[str, s
     return index
 
 
+def _coverage_index(grants: Iterable[ApprovedDomainCoverage]) -> dict[tuple[str, str], ApprovedDomainCoverage]:
+    index: dict[tuple[str, str], ApprovedDomainCoverage] = {}
+    for g in grants:
+        prior = index.get((g.host, g.domain))
+        index[(g.host, g.domain)] = ApprovedDomainCoverage(
+            g.host, g.domain, allow_privileged=g.allow_privileged or (prior is not None and prior.allow_privileged)
+        )
+    return index
+
+
 def _interlock_bundles(goal: Mapping[str, Any]) -> set[Any]:
     """Bundles guarded by at least one present interlock in `goal`."""
     bundles: set[Any] = set()
@@ -748,12 +1163,34 @@ def _single_hunk_diff(diff: Mapping[str, Any], dom: str, kind: str, eid: str, hu
     return sub
 
 
+def _service_identity(entry: Any) -> tuple[Any, Any, bool] | None:
+    """(run_as, launchd domain, is_root) of a present service entry, else None."""
+    if not isinstance(entry, Mapping) or entry.get("state") == "absent":
+        return None
+    run_as = entry.get("run_as")
+    unit = entry.get("unit") if isinstance(entry.get("unit"), Mapping) else {}
+    launchd = unit.get("launchd") if isinstance(unit.get("launchd"), Mapping) else {}
+    return run_as, launchd.get("domain"), str(run_as).lower() in _ROOT_IDENTITIES
+
+
+def _service_privilege_change(old: Any, new: Any) -> bool:
+    """True when a service starts running as root, or its execution identity / launchd domain changes."""
+    new_id = _service_identity(new)
+    if new_id is None:
+        return False
+    old_id = _service_identity(old)
+    if old_id is None:
+        return new_id[2]  # a brand-new service that runs as root
+    return (new_id[2] and not old_id[2]) or (old_id[0], old_id[1]) != (new_id[0], new_id[1])
+
+
 def _structural_checks(
     baseline: _Baseline,
     base: Mapping[str, _CompiledHost],
     cand: Mapping[str, _CompiledHost],
     diffs: Mapping[str, _HostDiff],
     approved: Mapping[tuple[str, str, str, str], ApprovedCoordinate],
+    coverage_grants: Mapping[tuple[str, str], ApprovedDomainCoverage],
     pw_dir_resolver: Callable[[str], str | None] | None,
 ) -> tuple[list[TypedDiagnostic], list[TypedDiagnostic]]:
     """V3 structural non-weakening: returns (failures, inconclusives)."""
@@ -779,27 +1216,33 @@ def _structural_checks(
             new_rank = _COVERAGE_RANK.get(change["new"], -1)
             if new_rank < old_rank:
                 failures.append(TypedDiagnostic(gate="V3", code="E_V3_COVERAGE_RETREAT", host=name, domain=dom))
-            else:
-                try:
-                    sub = {k: v for k, v in diff.items() if k not in ("hunks", "coverage_changes")}
-                    sub["coverage_changes"] = {dom: dict(change)}
-                    cls, _ = enforce.analyze_diff_classes(sub, baseline_goal=base_goal, proposed_goal=cand_goal, pw_dir_resolver=pw_dir_resolver)
-                except Exception:  # noqa: BLE001
-                    inconclusive.append(TypedDiagnostic(gate="V3", code="E_V4_DIFF_MISMATCH", host=name, domain=dom))
-                    continue
-                grants = [a for (h, d, _k, _e), a in approved.items() if h == name and d == dom]
-                if cls == "privileged" and not any(a.allow_privileged for a in grants):
-                    failures.append(TypedDiagnostic(gate="V3", code="E_V3_PRIVILEGE_ESCALATION", host=name, domain=dom))
+                continue
+            try:
+                sub = {k: v for k, v in diff.items() if k not in ("hunks", "coverage_changes")}
+                sub["coverage_changes"] = {dom: dict(change)}
+                cls, _ = enforce.analyze_diff_classes(
+                    sub, baseline_goal=base_goal, proposed_goal=cand_goal, pw_dir_resolver=pw_dir_resolver
+                )
+            except Exception:  # noqa: BLE001
+                inconclusive.append(TypedDiagnostic(gate="V3", code="E_V4_DIFF_MISMATCH", host=name, domain=dom))
+                continue
+            grant = coverage_grants.get((name, dom))
+            if cls == "privileged" and (grant is None or not grant.allow_privileged):
+                failures.append(TypedDiagnostic(gate="V3", code="E_V3_PRIVILEGE_ESCALATION", host=name, domain=dom))
 
         for dom, kind, eid, hunk in _hunks(diff):
             grant = approved.get((name, dom, kind, eid))
             removal = _is_removal(hunk)
-            if kind == INTERLOCK_KIND and (removal or (hunk.get("old") is not None and hunk.get("new") is not None)):
-                if grant is None or not grant.allow_interlock_change or (removal and not grant.allow_absent):
-                    failures.append(TypedDiagnostic(gate="V3", code="E_V3_INTERLOCK_WEAKENED", host=name, domain=dom, kind=kind, entry_id=eid))
-            elif removal and (grant is None or not grant.allow_absent):
-                failures.append(TypedDiagnostic(gate="V3", code="E_V3_ENTRY_DELETED", host=name, domain=dom, kind=kind, entry_id=eid))
             old, new = hunk.get("old"), hunk.get("new")
+            if kind == INTERLOCK_KIND and (removal or (old is not None and new is not None)):
+                if grant is None or not grant.allow_interlock_change or (removal and not grant.allow_absent):
+                    failures.append(
+                        TypedDiagnostic(gate="V3", code="E_V3_INTERLOCK_WEAKENED", host=name, domain=dom, kind=kind, entry_id=eid)
+                    )
+            elif removal and (grant is None or not grant.allow_absent):
+                failures.append(
+                    TypedDiagnostic(gate="V3", code="E_V3_ENTRY_DELETED", host=name, domain=dom, kind=kind, entry_id=eid)
+                )
             if (
                 kind == "service"
                 and isinstance(old, Mapping)
@@ -808,7 +1251,10 @@ def _structural_checks(
                 and old.get("bundle") != new.get("bundle")
                 and (grant is None or not grant.allow_interlock_change)
             ):
-                failures.append(TypedDiagnostic(gate="V3", code="E_V3_INTERLOCK_WEAKENED", host=name, domain=dom, kind=kind, entry_id=eid))
+                failures.append(
+                    TypedDiagnostic(gate="V3", code="E_V3_INTERLOCK_WEAKENED", host=name, domain=dom, kind=kind, entry_id=eid)
+                )
+            privileged = dom == TRUST_DOMAIN or (kind == "service" and _service_privilege_change(old, new))
             try:
                 cls, _ = enforce.analyze_diff_classes(
                     _single_hunk_diff(diff, dom, kind, eid, hunk),
@@ -817,116 +1263,101 @@ def _structural_checks(
                     pw_dir_resolver=pw_dir_resolver,
                 )
             except Exception:  # noqa: BLE001
-                inconclusive.append(TypedDiagnostic(gate="V3", code="E_V4_DIFF_MISMATCH", host=name, domain=dom, kind=kind, entry_id=eid))
+                inconclusive.append(
+                    TypedDiagnostic(gate="V3", code="E_V4_DIFF_MISMATCH", host=name, domain=dom, kind=kind, entry_id=eid)
+                )
                 continue
-            if (cls == "privileged" or dom == TRUST_DOMAIN) and (grant is None or not grant.allow_privileged):
-                failures.append(TypedDiagnostic(gate="V3", code="E_V3_PRIVILEGE_ESCALATION", host=name, domain=dom, kind=kind, entry_id=eid))
+            if (cls == "privileged" or privileged) and (grant is None or not grant.allow_privileged):
+                failures.append(
+                    TypedDiagnostic(gate="V3", code="E_V3_PRIVILEGE_ESCALATION", host=name, domain=dom, kind=kind, entry_id=eid)
+                )
     return failures, inconclusive
 
 
 # --------------------------------------------------------------------------- V4 helpers
 
 
-def _tree_digest(root: Path) -> str:
-    """Deterministic digest of a source tree; symlinks are recorded, never followed."""
-    rows: list[bytes] = []
-    files = 0
-    total = 0
-
-    def walk(abs_dir: Path, rel: str) -> None:
-        nonlocal files, total
-        with os.scandir(abs_dir) as it:
-            ents = sorted(it, key=lambda e: e.name)
-        for ent in ents:
-            if rel == "" and ent.name == ".git":
-                continue
-            relpath = f"{rel}/{ent.name}" if rel else ent.name
-            st = ent.stat(follow_symlinks=False)
-            files += 1
-            if files > MAX_TREE_FILES:
-                raise _stop("V4", Verdict.INCONCLUSIVE, "E_V4_TREE_DIGEST_FAILED")
-            if stat.S_ISLNK(st.st_mode):
-                rows.append(f"{relpath}\0l\0{os.readlink(ent.path)}\n".encode("utf-8", "surrogateescape"))
-            elif stat.S_ISDIR(st.st_mode):
-                rows.append(f"{relpath}\0d\n".encode("utf-8", "surrogateescape"))
-                walk(Path(ent.path), relpath)
-            elif stat.S_ISREG(st.st_mode):
-                total += st.st_size
-                if total > MAX_TREE_BYTES:
-                    raise _stop("V4", Verdict.INCONCLUSIVE, "E_V4_TREE_DIGEST_FAILED")
-                data = Path(ent.path).read_bytes()
-                exe = "x" if st.st_mode & 0o111 else "-"
-                rows.append(f"{relpath}\0f{exe}\0{hashlib.sha256(data).hexdigest()}\n".encode("utf-8", "surrogateescape"))
-            else:
-                raise _stop("V4", Verdict.INCONCLUSIVE, "E_V4_TREE_DIGEST_FAILED")
-
-    try:
-        walk(root, "")
-    except OSError as exc:
-        raise _stop("V4", Verdict.INCONCLUSIVE, "E_V4_TREE_DIGEST_FAILED") from exc
-    return _sha(b"".join(rows))
-
-
 def _job_a_binding(
     cand: Mapping[str, _CompiledHost],
     *,
-    schemas: Schemas,
+    baseline: _Baseline,
     manifest_path: Path | None,
-    require: bool,
     handoff_sha256: str | None,
+    lock_sha256: str | None,
+    head_tree_id: Callable[[int], str],
     expected_head_commit: str | None,
-    expected_head_tree: str | None,
 ) -> tuple[list[TypedDiagnostic], list[TypedDiagnostic], str | None]:
-    """Returns (failures, inconclusives, manifest_sha256)."""
+    """Returns (failures, inconclusives, manifest_sha256).  Missing evidence is INCONCLUSIVE, never a pass."""
     mismatch = "E_V4_JOB_A_MANIFEST_MISMATCH"
+    handoff = "E_V4_JOB_B_HANDOFF_MISMATCH"
+    failures: list[TypedDiagnostic] = []
+    inconclusive: list[TypedDiagnostic] = []
+    if handoff_sha256 is None:
+        inconclusive.append(TypedDiagnostic(gate="V4", code=handoff))
+    elif not _SHA256_RE.match(handoff_sha256):
+        failures.append(TypedDiagnostic(gate="V4", code=handoff))
     if manifest_path is None:
-        if require:
-            return [], [TypedDiagnostic(gate="V4", code=mismatch)], None
-        return [], [], None
+        inconclusive.append(TypedDiagnostic(gate="V4", code=mismatch))
+        return failures, inconclusive, None
     try:
         manifest_path = Path(manifest_path)
-        raw = _read_regular_file_pinned(
-            manifest_path.parent.resolve(strict=True), manifest_path.name, max_bytes=MAX_MANIFEST_BYTES, label="job-a-manifest"
-        )
+        out_dir = manifest_path.parent.resolve(strict=True)
+        raw = _read_regular_file_pinned(out_dir, manifest_path.name, max_bytes=MAX_MANIFEST_BYTES, label="job-a-manifest")
     except (ReleaseJobAError, OSError, RuntimeError):
-        return [], [TypedDiagnostic(gate="V4", code=mismatch)], None
+        inconclusive.append(TypedDiagnostic(gate="V4", code=mismatch))
+        return failures, inconclusive, None
     manifest_sha = _sha(raw)
-    failures: list[TypedDiagnostic] = []
     try:
         doc = json.loads(raw.decode("utf-8"))
         canonical_ok = rfc8785.dumps(doc) == raw
-        schema_ok = not schemas.errors("job-a-manifest.schema.json", doc)
+        schema_ok = not baseline.schemas.errors("job-a-manifest.schema.json", doc)
     except (ValueError, SiteModelError):
-        return [TypedDiagnostic(gate="V4", code=mismatch, digest=manifest_sha)], [], manifest_sha
+        failures.append(TypedDiagnostic(gate="V4", code=mismatch, digest=manifest_sha))
+        return failures, inconclusive, manifest_sha
     if not canonical_ok or not schema_ok or doc.get("artifact_kind") != "job-a-manifest":
         failures.append(TypedDiagnostic(gate="V4", code=mismatch, digest=manifest_sha))
-        return failures, [], manifest_sha
-    artifacts = doc.get("artifacts") or {}
-    out_dir = manifest_path.parent.resolve(strict=True)
-    expected_paths = set()
+        return failures, inconclusive, manifest_sha
+
+    if handoff_sha256 is not None and _SHA256_RE.match(handoff_sha256) and handoff_sha256 != manifest_sha:
+        failures.append(TypedDiagnostic(gate="V4", code=handoff, digest=manifest_sha))
+
+    # Source identity: the manifest must describe the bytes that were actually compiled.
+    head_tree = doc.get("head_tree")
+    if not isinstance(head_tree, str) or not _HEX_TREE_RE.match(head_tree) or head_tree != head_tree_id(len(head_tree)):
+        failures.append(TypedDiagnostic(gate="V4", code=mismatch, digest=manifest_sha))
+    if lock_sha256 is None:
+        inconclusive.append(TypedDiagnostic(gate="V4", code=mismatch, digest=manifest_sha))
+    elif doc.get("site_lock_sha256") != lock_sha256:
+        failures.append(TypedDiagnostic(gate="V4", code=mismatch, digest=manifest_sha))
+    if expected_head_commit is not None and doc.get("head_commit") != expected_head_commit:
+        failures.append(TypedDiagnostic(gate="V4", code=mismatch, digest=manifest_sha))
+
+    # Exact artifact inventory: Goal-Files, v11 blobs/trees, policy tar.  Nothing missing, nothing extra.
+    expected: dict[str, tuple[int, str, str | None]] = {}  # rel -> (length, sha, host)
     for name, ch in sorted(cand.items()):
-        rel = f"targets/{ch.slug}.goal.json"
-        expected_paths.add(rel)
+        expected[f"targets/{ch.slug}.goal.json"] = (len(ch.canonical), ch.sha256, name)
+        for rel, (length, sha) in ch.inventory.items():
+            expected[rel] = (length, sha, name)
+    expected["targets/policy-tree.tar"] = (baseline.policy_tar_len, baseline.policy_tar_sha256, None)
+    artifacts = doc.get("artifacts")
+    artifacts = artifacts if isinstance(artifacts, Mapping) else {}
+    for rel in sorted(set(artifacts) ^ set(expected)):
+        failures.append(TypedDiagnostic(gate="V4", code=mismatch, digest=manifest_sha, entry_id=str(rel)))
+    for rel, (length, sha, host) in sorted(expected.items()):
         art = artifacts.get(rel)
-        if not isinstance(art, Mapping) or art.get("sha256") != ch.sha256 or art.get("length") != len(ch.canonical):
-            failures.append(TypedDiagnostic(gate="V4", code=mismatch, host=name, digest=manifest_sha))
+        if not isinstance(art, Mapping):
+            continue  # already reported as membership mismatch
+        if art.get("sha256") != sha or art.get("length") != length:
+            failures.append(TypedDiagnostic(gate="V4", code=mismatch, host=host, digest=manifest_sha, entry_id=rel))
             continue
         try:
-            on_disk = _read_regular_file_pinned(out_dir, rel, max_bytes=MAX_GOAL_BYTES, label="job-a goal")
+            on_disk_len, on_disk_sha = _hash_regular_file_pinned(out_dir, rel, max_bytes=MAX_ARTIFACT_BYTES)
         except ReleaseJobAError:
-            failures.append(TypedDiagnostic(gate="V4", code=mismatch, host=name, digest=manifest_sha))
+            failures.append(TypedDiagnostic(gate="V4", code=mismatch, host=host, digest=manifest_sha, entry_id=rel))
             continue
-        if on_disk != ch.canonical:
-            failures.append(TypedDiagnostic(gate="V4", code=mismatch, host=name, digest=manifest_sha))
-    stray = {p for p in artifacts if isinstance(p, str) and p.startswith("targets/") and p.endswith(".goal.json")} - expected_paths
-    if stray:
-        failures.append(TypedDiagnostic(gate="V4", code=mismatch, digest=manifest_sha))
-    for want, got in ((expected_head_commit, doc.get("head_commit")), (expected_head_tree, doc.get("head_tree"))):
-        if want is not None and want != got:
-            failures.append(TypedDiagnostic(gate="V4", code=mismatch, digest=manifest_sha))
-    if handoff_sha256 is not None and (not _SHA256_RE.match(handoff_sha256) or handoff_sha256 != manifest_sha):
-        failures.append(TypedDiagnostic(gate="V4", code="E_V4_JOB_B_HANDOFF_MISMATCH", digest=manifest_sha))
-    return failures, [], manifest_sha
+        if on_disk_len != length or on_disk_sha != sha:
+            failures.append(TypedDiagnostic(gate="V4", code=mismatch, host=host, digest=manifest_sha, entry_id=rel))
+    return failures, inconclusive, manifest_sha
 
 
 # --------------------------------------------------------------------------- entry point
@@ -956,7 +1387,9 @@ def _overall(gates: Iterable[GateResult]) -> Verdict:
     return Verdict.VERIFIED
 
 
-def _early(attempt: int, gate: str, verdict: Verdict, code: str, digests: Mapping[str, Any] | None = None) -> VerifyPatchResult:
+def _early(
+    attempt: int, gate: str, verdict: Verdict, code: str, digests: Mapping[str, Any] | None = None
+) -> VerifyPatchResult:
     return VerifyPatchResult(
         verdict=verdict,
         gates=(GateResult(gate, verdict, (TypedDiagnostic(gate=gate, code=code),)),),
@@ -968,63 +1401,72 @@ def _early(attempt: int, gate: str, verdict: Verdict, code: str, digests: Mappin
 def verify_patch(
     *,
     baseline_tendcf_snapshot: Path,
+    expected_baseline_snapshot_sha256: str | None,
     base_site_dir: Path,
     candidate_site_dir: Path,
     target: TargetDefectSpec,
     oracle: OracleFn,
     approved_coordinates: Iterable[ApprovedCoordinate],
     approved_baseline_goal_sha256: Mapping[str, str],
+    approved_coverage_changes: Iterable[ApprovedDomainCoverage] = (),
+    approved_source_changes: Iterable[str] = (),
     job_a_manifest_path: Path | None = None,
-    require_job_a: bool = True,
     job_b_handoff_manifest_sha256: str | None = None,
     expected_head_commit: str | None = None,
-    expected_head_tree: str | None = None,
-    expected_baseline_snapshot_sha256: str | None = None,
     expected_candidate_tree_sha256: str | None = None,
     fleet_manifest_relpath: str = "fleet.yml",
     site_lock_relpath: str = "site.lock",
     input_cache: Path | None = None,
+    max_v11_total_bytes: int = MAX_RELEASE_V11_TOTAL_BYTES,
     pw_dir_resolver: Callable[[str], str | None] | None = None,
     attempt: int = 0,
 ) -> VerifyPatchResult:
     """Run `V1`-`V4` and return a 3-valued verdict.  Never raises for an expected refusal.
 
-    `attempt` is the caller's retry counter (0 = first try); more than `MAX_RETRIES`
-    retries is refused as `FAILED` before any work.
+    `expected_baseline_snapshot_sha256` is the caller's pre-authoring commitment to the baseline
+    snapshot; without it nothing is checked and the verdict is `INCONCLUSIVE`.  `VERIFIED` needs
+    both `job_a_manifest_path` and `job_b_handoff_manifest_sha256`.  `attempt` is the caller's
+    retry counter (0 = first try); more than `MAX_RETRIES` retries is `FAILED` before any work.
     """
     if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 0 or attempt > MAX_RETRIES:
         return _early(0, "PRE", Verdict.FAILED, "E_RETRY_BUDGET_EXCEEDED")
+    digests: dict[str, Any] = {}
     try:
-        baseline = _load_baseline(
-            baseline_tendcf_snapshot, (base_site_dir, candidate_site_dir), expected_baseline_snapshot_sha256
-        )
-    except _BaselineSnapshotError:
-        return _early(attempt, "PRE", Verdict.INCONCLUSIVE, "E_BASELINE_SNAPSHOT_INVALID")
-    except Exception:  # noqa: BLE001
-        return _early(attempt, "PRE", Verdict.INCONCLUSIVE, "E_BASELINE_SNAPSHOT_INVALID")
-    digests: dict[str, Any] = {"baseline_snapshot_sha256": baseline.sha256}
-    try:
-        return _verify(
-            baseline=baseline,
-            digests=digests,
-            base_site_dir=Path(base_site_dir),
-            candidate_site_dir=Path(candidate_site_dir),
-            target=target,
-            oracle=oracle,
-            approved_coordinates=tuple(approved_coordinates),
-            approved_baseline_goal_sha256=approved_baseline_goal_sha256,
-            job_a_manifest_path=job_a_manifest_path,
-            require_job_a=require_job_a,
-            job_b_handoff_manifest_sha256=job_b_handoff_manifest_sha256,
-            expected_head_commit=expected_head_commit,
-            expected_head_tree=expected_head_tree,
-            expected_candidate_tree_sha256=expected_candidate_tree_sha256,
-            fleet_manifest_relpath=fleet_manifest_relpath,
-            site_lock_relpath=site_lock_relpath,
-            input_cache=input_cache,
-            pw_dir_resolver=pw_dir_resolver,
-            attempt=attempt,
-        )
+        with contextlib.ExitStack() as stack:
+            try:
+                baseline = stack.enter_context(
+                    _baseline_session(
+                        baseline_tendcf_snapshot, (base_site_dir, candidate_site_dir), expected_baseline_snapshot_sha256
+                    )
+                )
+            except _BaselineSnapshotError:
+                return _early(attempt, "PRE", Verdict.INCONCLUSIVE, "E_BASELINE_SNAPSHOT_INVALID")
+            digests["baseline_snapshot_sha256"] = baseline.sha256
+            work = Path(tempfile.mkdtemp(prefix="tendcf-vp-work-"))
+            stack.callback(_rmtree_force, work)
+            return _verify(
+                baseline=baseline,
+                work=work,
+                digests=digests,
+                base_site_dir=Path(base_site_dir),
+                candidate_site_dir=Path(candidate_site_dir),
+                target=target,
+                oracle=oracle,
+                approved_coordinates=tuple(approved_coordinates),
+                approved_coverage=tuple(approved_coverage_changes),
+                approved_sources=frozenset(approved_source_changes),
+                approved_baseline_goal_sha256=approved_baseline_goal_sha256,
+                job_a_manifest_path=job_a_manifest_path,
+                job_b_handoff_manifest_sha256=job_b_handoff_manifest_sha256,
+                expected_head_commit=expected_head_commit,
+                expected_candidate_tree_sha256=expected_candidate_tree_sha256,
+                fleet_manifest_relpath=fleet_manifest_relpath,
+                site_lock_relpath=site_lock_relpath,
+                input_cache=input_cache,
+                max_v11_total_bytes=max_v11_total_bytes,
+                pw_dir_resolver=pw_dir_resolver,
+                attempt=attempt,
+            )
     except _GateStop as stop:
         gate = stop.diagnostic.gate
         return VerifyPatchResult(
@@ -1033,42 +1475,64 @@ def verify_patch(
             digests=digests,
             attempt=attempt,
         )
+    except _BaselineSnapshotError:
+        return _early(attempt, "PRE", Verdict.INCONCLUSIVE, "E_BASELINE_SNAPSHOT_INVALID", digests)
     except Exception:  # noqa: BLE001 - an unexpected fault is INCONCLUSIVE, never VERIFIED and never narrated
         return _early(attempt, "PRE", Verdict.INCONCLUSIVE, "E_INTERNAL_ERROR", digests)
+
+
+def _fleet_identity(ch: _CompiledHost) -> tuple[str, str, str, str]:
+    return (ch.platform, ch.supervisor, ch.key, ch.slug)
 
 
 def _verify(
     *,
     baseline: _Baseline,
+    work: Path,
     digests: dict[str, Any],
     base_site_dir: Path,
     candidate_site_dir: Path,
     target: TargetDefectSpec,
     oracle: OracleFn,
     approved_coordinates: tuple[ApprovedCoordinate, ...],
+    approved_coverage: tuple[ApprovedDomainCoverage, ...],
+    approved_sources: frozenset[str],
     approved_baseline_goal_sha256: Mapping[str, str],
     job_a_manifest_path: Path | None,
-    require_job_a: bool,
     job_b_handoff_manifest_sha256: str | None,
     expected_head_commit: str | None,
-    expected_head_tree: str | None,
     expected_candidate_tree_sha256: str | None,
     fleet_manifest_relpath: str,
     site_lock_relpath: str,
     input_cache: Path | None,
+    max_v11_total_bytes: int,
     pw_dir_resolver: Callable[[str], str | None] | None,
     attempt: int,
 ) -> VerifyPatchResult:
-    tree_before = _tree_digest(candidate_site_dir)
-    digests["candidate_tree_sha256"] = tree_before
+    # ---- stage: every later step reads these immutable private copies, never the live trees
+    base_stage, cand_stage = work / "base", work / "candidate"
+    base_stage.mkdir(mode=0o700)
+    cand_stage.mkdir(mode=0o700)
+    base_records = _stage_tree(base_site_dir, base_stage)
+    cand_records = _stage_tree(candidate_site_dir, cand_stage)
+    tree_sha = _records_digest(cand_records)
+    base_tree_sha = _records_digest(base_records)
+    digests["candidate_tree_sha256"] = tree_sha
+    digests["baseline_tree_sha256"] = base_tree_sha
 
     # ---- V1
-    opts = {"fleet_relpath": fleet_manifest_relpath, "site_lock_relpath": site_lock_relpath, "input_cache": input_cache}
-    base = _compile_site(base_site_dir, baseline, **opts)
-    cand = _compile_site(candidate_site_dir, baseline, **opts)
+    opts = {
+        "fleet_relpath": fleet_manifest_relpath,
+        "site_lock_relpath": site_lock_relpath,
+        "input_cache": input_cache,
+        "max_v11_total_bytes": max_v11_total_bytes,
+    }
+    base_site = _compile_site(base_stage, baseline, **opts)
+    cand_site = _compile_site(cand_stage, baseline, **opts)
+    base, cand = base_site.hosts, cand_site.hosts
     digests["baseline_goal_sha256"] = {n: c.sha256 for n, c in base.items()}
     digests["candidate_goal_sha256"] = {n: c.sha256 for n, c in cand.items()}
-    v1_bad = _positive_coverage(base) + _positive_coverage(cand)
+    v1_bad = _positive_coverage(base) + _positive_coverage(cand) + _skipped_service_gaps(base, cand)
     if not base or not cand:
         v1_bad.append(TypedDiagnostic(gate="V1", code="E_V1_EMPTY_COVERAGE"))
     v1 = _combine("V1", [], v1_bad)
@@ -1078,6 +1542,7 @@ def _verify(
     base_c = {h: base[h] for h in hosts}
     cand_c = {h: cand[h] for h in hosts}
     approved = _approved_index(approved_coordinates)
+    coverage_grants = _coverage_index(approved_coverage)
     gates: list[GateResult] = [v1]
 
     # ---- V2
@@ -1090,19 +1555,21 @@ def _verify(
     except _GateStop as stop:
         v2_inc.append(stop.diagnostic)
     tkey = target.key()
-    tgrant = approved.get((target.host, target.domain, target.kind, target.entry_id))
     if target.host not in cand_c or target.host not in base_c:
         v2_inc.append(_key_diag("V2", "E_V2_BASE_NOT_REPRODUCED", tkey))
     elif base_res is not None and cand_res is not None:
-        if tkey not in base_res.findings and base_res.expected_satisfied is not False:
+        keyed = tkey in base_res.findings
+        unsatisfied = base_res.expected_satisfied is False
+        if keyed != unsatisfied:  # contradictory evidence: neither a reproduction nor a clean base
+            v2_inc.append(_key_diag("V2", "E_V2_ORACLE_INVALID", tkey))
+        elif not keyed:
             v2_inc.append(_key_diag("V2", "E_V2_BASE_NOT_REPRODUCED", tkey))
         else:
             if tkey in cand_res.findings or cand_res.expected_satisfied is not True:
                 v2_fail.append(_key_diag("V2", "E_V2_DEFECT_UNRESOLVED", tkey))
             present = _entry(cand_c[target.host].goal, target.domain, target.kind, target.entry_id)
-            gone = present is None or (isinstance(present, Mapping) and present.get("state") == "absent")
-            if gone and not (tgrant is not None and tgrant.allow_absent):
-                v2_fail.append(_key_diag("V2", "E_V2_TARGET_DROPPED", tkey))
+            if present is None or (isinstance(present, Mapping) and present.get("state") == "absent"):
+                v2_fail.append(_key_diag("V2", "E_V2_TARGET_DROPPED", tkey))  # no grant excuses this
     gates.append(_combine("V2", v2_fail, v2_inc))
 
     # ---- V3
@@ -1116,7 +1583,7 @@ def _verify(
     else:
         v3_inc.append(TypedDiagnostic(gate="V3", code="E_V2_ORACLE_EMPTY"))
     diffs = _compute_diffs(baseline, base_c, cand_c)
-    sf, si = _structural_checks(baseline, base_c, cand_c, diffs, approved, pw_dir_resolver)
+    sf, si = _structural_checks(baseline, base_c, cand_c, diffs, approved, coverage_grants, pw_dir_resolver)
     v3_fail += sf
     v3_inc += si
     gates.append(_combine("V3", v3_fail, v3_inc))
@@ -1126,11 +1593,14 @@ def _verify(
     v4_inc: list[TypedDiagnostic] = []
     for name in sorted(set(base) ^ set(cand)):
         v4_fail.append(TypedDiagnostic(gate="V4", code="E_V4_DIFF_OUT_OF_SCOPE", host=name))
+    for name in sorted(set(approved_baseline_goal_sha256) ^ set(base)):  # exact approved host membership
+        v4_fail.append(TypedDiagnostic(gate="V4", code="E_V4_BASELINE_DIGEST_MISMATCH", host=name))
     for name, bch in sorted(base.items()):
-        pinned = approved_baseline_goal_sha256.get(name)
-        if pinned != bch.sha256:
+        if name in approved_baseline_goal_sha256 and approved_baseline_goal_sha256[name] != bch.sha256:
             v4_fail.append(TypedDiagnostic(gate="V4", code="E_V4_BASELINE_DIGEST_MISMATCH", host=name, digest=bch.sha256))
     for name in hosts:
+        if _fleet_identity(base_c[name]) != _fleet_identity(cand_c[name]):  # includes target_slug
+            v4_fail.append(TypedDiagnostic(gate="V4", code="E_V4_DIFF_OUT_OF_SCOPE", host=name))
         hd = diffs[name]
         if hd.error:
             v4_fail.append(TypedDiagnostic(gate="V4", code="E_V4_DIFF_MISMATCH", host=name))
@@ -1148,30 +1618,43 @@ def _verify(
             v4_fail.append(TypedDiagnostic(gate="V4", code="E_V4_DIFF_OUT_OF_SCOPE", host=name))
         for dom, kind, eid, _hunk in _hunks(hd.diff):
             if (name, dom, kind, eid) not in approved:
-                v4_fail.append(TypedDiagnostic(gate="V4", code="E_V4_DIFF_OUT_OF_SCOPE", host=name, domain=dom, kind=kind, entry_id=eid))
+                v4_fail.append(
+                    TypedDiagnostic(gate="V4", code="E_V4_DIFF_OUT_OF_SCOPE", host=name, domain=dom, kind=kind, entry_id=eid)
+                )
         for dom in sorted(hd.diff.get("coverage_changes") or {}):
-            if not any(h == name and d == dom for (h, d, _k, _e) in approved):
+            if (name, dom) not in coverage_grants:  # a dedicated grant, not any entry grant in the domain
                 v4_fail.append(TypedDiagnostic(gate="V4", code="E_V4_DIFF_OUT_OF_SCOPE", host=name, domain=dom))
+
+    # Source-level containment, independent of what the Goal-Files say.
+    for rel in sorted(set(base_records) | set(cand_records)):
+        before, after = base_records.get(rel), cand_records.get(rel)
+        if before == after or "d" in (before or ("?",))[0] + (after or ("?",))[0]:
+            continue
+        if rel not in approved_sources:
+            v4_fail.append(TypedDiagnostic(gate="V4", code="E_V4_DIFF_OUT_OF_SCOPE", kind="source", entry_id=rel))
+
     jf, ji, manifest_sha = _job_a_binding(
         cand,
-        schemas=baseline.schemas,
+        baseline=baseline,
         manifest_path=job_a_manifest_path,
-        require=require_job_a,
         handoff_sha256=job_b_handoff_manifest_sha256,
+        lock_sha256=cand_site.lock_sha256,
+        head_tree_id=lambda n: _git_tree_id(cand_stage, n),
         expected_head_commit=expected_head_commit,
-        expected_head_tree=expected_head_tree,
     )
     v4_fail += jf
     v4_inc += ji
     if manifest_sha is not None:
         digests["job_a_manifest_sha256"] = manifest_sha
-    if expected_candidate_tree_sha256 is not None and expected_candidate_tree_sha256 != tree_before:
-        v4_fail.append(TypedDiagnostic(gate="V4", code="E_V4_JOB_A_MANIFEST_MISMATCH", digest=tree_before))
+    if expected_candidate_tree_sha256 is not None and expected_candidate_tree_sha256 != tree_sha:
+        v4_fail.append(TypedDiagnostic(gate="V4", code="E_V4_JOB_A_MANIFEST_MISMATCH", digest=tree_sha))
     gates.append(_combine("V4", v4_fail, v4_inc))
 
-    # The candidate must be the same bytes at the end as at the start (TOCTOU between stages).
-    if _tree_digest(candidate_site_dir) != tree_before:
-        gates.append(GateResult("V4", Verdict.INCONCLUSIVE, (TypedDiagnostic(gate="V4", code="E_V4_TREE_DIGEST_FAILED", digest=tree_before),)))
+    # The staged inputs that were compiled must still be byte-for-byte what was hashed at staging.
+    if _records_digest(_rescan_records(cand_stage)) != tree_sha or _records_digest(_rescan_records(base_stage)) != base_tree_sha:
+        gates.append(
+            GateResult("V4", Verdict.INCONCLUSIVE, (TypedDiagnostic(gate="V4", code="E_V4_TREE_DIGEST_FAILED", digest=tree_sha),))
+        )
 
     digests["candidate_binding_sha256"] = _sha(
         rfc8785.dumps(
@@ -1179,8 +1662,9 @@ def _verify(
                 "baseline_snapshot": baseline.sha256,
                 "baseline_goals": digests["baseline_goal_sha256"],
                 "candidate_goals": digests["candidate_goal_sha256"],
-                "candidate_tree": tree_before,
+                "candidate_tree": tree_sha,
                 "job_a_manifest": manifest_sha,
+                "job_b_handoff": job_b_handoff_manifest_sha256,
             }
         )
     )

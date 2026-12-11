@@ -1,19 +1,26 @@
 """Adversarial suite for `tendcf.verify_patch` (Phase 1 `U1`, gates `V1`-`V4`).
 
-Nothing here is mocked around the verifier: the fixture is a real two-host site
-(`host-a`, `host-b`) compiled by the real compiler, the baseline snapshot is a
-real copy of this repository's `schema/`, `plugins/` and `tools/` members, the
-Job A manifest is real `compile_fleet_job_a` output, and the finding oracle is a
-small independent rule over the compiled Goal-Files.
+Nothing here is mocked around the verifier: the fixtures are real two-host sites
+(`host-a`, `host-b`; one variant carries v11 user-scope blobs, trees, files and
+symlinks) compiled by the real compiler, the baseline snapshot is a real copy of
+this repository's `schema/`, `plugins/`, `policy/` and `tools/` members pinned by
+digest, the Job A manifest and artifacts are real `compile_fleet_job_a` output
+bound to a real git tree hash of the candidate, and the finding oracle is a small
+independent rule over the compiled Goal-Files.
 """
 
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
+import os
 import re
 import shutil
+import subprocess
 import sys
+import textwrap
+import types
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,10 +29,12 @@ from typing import Any
 import pytest
 import rfc8785
 
+from tendcf import plugins as tendcf_plugins
 from tendcf import verify_patch as vp
 from tendcf.release_job_a import compile_fleet_job_a
 from tendcf.verify_patch import (
     ApprovedCoordinate,
+    ApprovedDomainCoverage,
     FindingKey,
     OracleRunResult,
     TargetDefectSpec,
@@ -38,24 +47,35 @@ EXAMPLE_SITE = REPO / "compiler" / "examples" / "site"
 SITE_REPO = "https://github.com/example/tendcf-private-home"
 KEY_A = "ed25519:" + "c7" * 32
 KEY_B = "ed25519:" + "d8" * 32
+HEAD_COMMIT = "a" * 40
 
 SENTINEL = "SECRET_TOKEN_987654"
+ALPHA_SECRET = "AlphaSecret1234"
 PRIVATE_PATH = "/Users/secretuser/private/key.pem"
 STDERR_LINE = "Traceback: boom in /opt/secret/helper.py line 42"
 
 ALPHA = "com.djbclark.alpha"
 GAMMA = "com.djbclark.gamma"
 BETA = "com.djbclark.beta"
+BETA2 = "com.djbclark.beta2"
 VPN = "com.djbclark.vpn"
 
 TARGET = TargetDefectSpec("R-KEEPALIVE", "host-a", "supervision", "service", ALPHA)
 FIX_ALPHA = ApprovedCoordinate("host-a", "supervision", "service", ALPHA)
+HOME_A = "/Users/djbclark"
+
+
+def resolver(user: str) -> str | None:
+    """Deterministic target-home resolver (never touches the real passwd database)."""
+    return {"djbclark": HOME_A}.get(user)
 
 
 # --------------------------------------------------------------------------- site fixture
 
 
-def _service(name: str, label: str, host: str, bundle: str, keep_alive: bool, runs_as: str = "djbclark") -> str:
+def _service(
+    name: str, label: str, host: str, bundle: str, keep_alive: bool, runs_as: str = "djbclark", managed_by: str = "cfengine"
+) -> str:
     return (
         f"  - name: {name}\n"
         f"    description: \"fixture service {name}\"\n"
@@ -65,7 +85,7 @@ def _service(name: str, label: str, host: str, bundle: str, keep_alive: bool, ru
         f"    hosts: [{host}]\n"
         f"    runs_as: {runs_as}\n"
         f"    command: [\"/usr/bin/true\", \"{name}\"]\n"
-        f"    managed_by: cfengine\n"
+        f"    managed_by: {managed_by}\n"
         f"    launchd:\n"
         f"      label: {label}\n"
         f"      keep_alive: {'true' if keep_alive else 'false'}\n"
@@ -78,7 +98,11 @@ def services_yml(
     gamma_keep: bool = True,
     beta_keep: bool = True,
     include_alpha: bool = True,
+    include_gamma: bool = True,
+    alpha_runs_as: str = "djbclark",
+    beta2_managed_by: str = "cfengine",
     interlock: str | None = "default",
+    domain_extra: str = "",
     extra: str = "",
 ) -> str:
     if interlock == "default":
@@ -97,7 +121,8 @@ def services_yml(
         "contract_version: 4\n\n"
         "domains:\n"
         "  macos-launchd-services:\n"
-        "    description: \"fixture launchd jobs\"\n\n"
+        "    description: \"fixture launchd jobs\"\n"
+        f"{domain_extra}\n"
         "bundles:\n"
         "  edge-http:\n"
         "    description: \"edge\"\n"
@@ -110,21 +135,104 @@ def services_yml(
         head += "    interlocks:\n" + interlock
     body = "\nservices:\n"
     if include_alpha:
-        body += _service("alpha", ALPHA, "host-a", "edge-http", alpha_keep)
-    body += _service("gamma", GAMMA, "host-a", "edge-http", gamma_keep)
+        body += _service("alpha", ALPHA, "host-a", "edge-http", alpha_keep, runs_as=alpha_runs_as)
+    if include_gamma:
+        body += _service("gamma", GAMMA, "host-a", "edge-http", gamma_keep)
     body += _service("beta", BETA, "host-b", "edge-http", beta_keep)
+    body += _service("beta2", BETA2, "host-b", "edge-http", True, managed_by=beta2_managed_by)
     body += _service("vpn", VPN, "host-a", "fleet-vpn", True, runs_as="root")
     return head + body + extra
 
 
-FLEET = (
-    "hosts:\n"
-    f"  - host: host-a\n    platform: macos\n    supervisor: launchd\n    host_key: {KEY_A}\n    device_trust: host-a-trust.json\n"
-    f"  - host: host-b\n    platform: macos\n    supervisor: launchd\n    host_key: {KEY_B}\n    device_trust: host-b-trust.json\n"
-)
+def fleet_yml(*, slug_a: str | None = None, with_users: bool = False) -> str:
+    users = (
+        f"    users:\n      primary: {{owner: djbclark, group: staff, home: {HOME_A}}}\n"
+        if with_users
+        else ""
+    )
+    slug = f"    target_slug: {slug_a}\n" if slug_a else ""
+    return (
+        "hosts:\n"
+        f"  - host: host-a\n    platform: macos\n    supervisor: launchd\n    host_key: {KEY_A}\n"
+        f"    device_trust: host-a-trust.json\n{slug}{users}"
+        f"  - host: host-b\n    platform: macos\n    supervisor: launchd\n    host_key: {KEY_B}\n"
+        f"    device_trust: host-b-trust.json\n{users}"
+    )
 
 
-def write_site(site: Path, services: str, *, trust_a: dict[str, Any] | None = None) -> None:
+@dataclass(frozen=True)
+class V11Spec:
+    """v11 user-scope content of the fixture (one blob per host, one skills tree on host-a)."""
+
+    file_policy: str = "refuse"
+    link_policy: str = "refuse"
+    blob_a: bytes = b"#!/bin/sh\necho helper-a\n"
+    blob_b: bytes = b"#!/bin/sh\necho helper-b-" + b"x" * 200 + b"\n"
+    tree_text: str = "# steps skill\n"
+
+
+def _user_scope_yml(spec: V11Spec) -> str:
+    return textwrap.dedent(
+        f"""\
+        contract_version: 1
+        domains:
+          user-files:
+            description: User-scope files
+        bundles:
+          capsule:
+            description: capsule
+            domain: user-files
+        artifact_trees:
+          - name: skills
+            domain: user-files
+            platforms: [macos]
+            hosts: [host-a]
+            source_dir: trees/skills
+        files:
+          - state: present
+            domain: user-files
+            bundle: capsule
+            platforms: [macos]
+            hosts: [host-a]
+            user: primary
+            home_path: .local/libexec/helper-a
+            mode: "0755"
+            source: blobs/helper-a
+            conflict_policy: {spec.file_policy}
+          - state: present
+            domain: user-files
+            bundle: capsule
+            platforms: [macos]
+            hosts: [host-b]
+            user: primary
+            home_path: .local/libexec/helper-b
+            mode: "0755"
+            source: blobs/helper-b
+            conflict_policy: refuse
+        symlinks:
+          - state: present
+            domain: user-files
+            bundle: capsule
+            platforms: [macos]
+            hosts: [host-a]
+            user: primary
+            home_path: .claude/skills/steps
+            target:
+              tree: skills
+              relpath: steps
+            conflict_policy: {spec.link_policy}
+        """
+    )
+
+
+def write_site(
+    site: Path,
+    services: str,
+    *,
+    trust_a: dict[str, Any] | None = None,
+    v11: V11Spec | None = None,
+    slug_a: str | None = None,
+) -> None:
     site.mkdir(parents=True, exist_ok=True)
     for name in ("roles.yml", "launchd-writers.yml"):
         shutil.copy2(EXAMPLE_SITE / name, site / name)
@@ -132,7 +240,7 @@ def write_site(site: Path, services: str, *, trust_a: dict[str, Any] | None = No
     trust = json.loads((EXAMPLE_SITE / "device-trust.json").read_text(encoding="utf-8"))
     (site / "host-a-trust.json").write_text(json.dumps(trust_a if trust_a is not None else trust), encoding="utf-8")
     (site / "host-b-trust.json").write_text(json.dumps(trust), encoding="utf-8")
-    (site / "fleet.yml").write_text(FLEET, encoding="utf-8")
+    (site / "fleet.yml").write_text(fleet_yml(slug_a=slug_a, with_users=v11 is not None), encoding="utf-8")
     (site / "site.lock").write_bytes(
         rfc8785.dumps(
             {
@@ -149,19 +257,53 @@ def write_site(site: Path, services: str, *, trust_a: dict[str, Any] | None = No
             }
         )
     )
+    if v11 is not None:
+        (site / "blobs").mkdir(exist_ok=True)
+        (site / "blobs" / "helper-a").write_bytes(v11.blob_a)
+        (site / "blobs" / "helper-b").write_bytes(v11.blob_b)
+        (site / "trees" / "skills" / "steps").mkdir(parents=True, exist_ok=True)
+        (site / "trees" / "skills" / "steps" / "SKILL.md").write_text(v11.tree_text, encoding="utf-8")
+        (site / "user-scope.yml").write_text(_user_scope_yml(v11), encoding="utf-8")
 
 
-def run_job_a(site: Path, out: Path, *, run_id: str = "gha-1-1") -> dict[str, Any]:
-    return compile_fleet_job_a(
-        site_dir=site,
-        fleet_manifest_path=site / "fleet.yml",
-        site_lock_path=site / "site.lock",
-        output_dir=out,
-        site_repo=SITE_REPO,
-        head_commit="a" * 40,
-        head_tree="b" * 40,
-        job_a_run_id=run_id,
-    )
+def git_tree(site: Path, scratch: Path) -> str:
+    """Real git tree object id of `site` (separate git dir; isolated from every user/system config)."""
+    gd = scratch / "gitdir"
+    shutil.rmtree(gd, ignore_errors=True)
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(scratch),
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", f"--git-dir={gd}", f"--work-tree={site}", *args], env=env, check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    git("init", "-q")
+    git("-c", "core.autocrlf=false", "add", "-A", "-f")
+    return git("write-tree")
+
+
+def run_job_a(site: Path, out: Path, head_tree: str, *, run_id: str = "gha-1-1") -> dict[str, Any]:
+    saved = os.environ.pop("TENDCF_DIR", None)
+    try:
+        return compile_fleet_job_a(
+            site_dir=site,
+            fleet_manifest_path=site / "fleet.yml",
+            site_lock_path=site / "site.lock",
+            output_dir=out,
+            site_repo=SITE_REPO,
+            head_commit=HEAD_COMMIT,
+            head_tree=head_tree,
+            job_a_run_id=run_id,
+        )
+    finally:
+        if saved is not None:
+            os.environ["TENDCF_DIR"] = saved
 
 
 # --------------------------------------------------------------------------- oracle
@@ -170,7 +312,6 @@ def run_job_a(site: Path, out: Path, *, run_id: str = "gha-1-1") -> dict[str, An
 def keepalive_oracle(side: str, goals: Mapping[str, dict[str, Any]]) -> OracleRunResult:
     """Independent rule: every launchd service must keep_alive.  Target: ALPHA on host-a."""
     findings: list[FindingKey] = []
-    target_ok = True
     for host, goal in sorted(goals.items()):
         services = goal["domains"].get("supervision", {}).get("entries", {}).get("service", {})
         for label, entry in sorted(services.items()):
@@ -190,11 +331,20 @@ def keepalive_oracle(side: str, goals: Mapping[str, dict[str, Any]]) -> OracleRu
 
 
 @dataclass
+class Cand:
+    site: Path
+    manifest: Path | None
+    handoff: str | None  # Job B handoff commitment captured at release time, independent of later edits
+
+
+@dataclass
 class Env:
     root: Path
     snapshot: Path
+    snapshot_sha: str
     base: Path
     base_digests: dict[str, str]
+    v11: V11Spec | None
     counter: int = 0
 
     def candidate(
@@ -204,66 +354,99 @@ class Env:
         trust_a: dict[str, Any] | None = None,
         edit: Callable[[Path], None] | None = None,
         job_a: bool = True,
-    ) -> tuple[Path, Path | None]:
+        v11: V11Spec | None = None,
+        slug_a: str | None = None,
+    ) -> Cand:
         self.counter += 1
-        site = self.root / f"cand-{self.counter}" / "site"
-        write_site(site, services if services is not None else services_yml(alpha_keep=True), trust_a=trust_a)
+        work = self.root / f"cand-{self.counter}"
+        site = work / "site"
+        write_site(
+            site,
+            services if services is not None else services_yml(alpha_keep=True),
+            trust_a=trust_a,
+            v11=v11 if v11 is not None else self.v11,
+            slug_a=slug_a,
+        )
         if edit is not None:
             edit(site)
-        manifest = None
-        if job_a:
-            out = self.root / f"cand-{self.counter}" / "job-a"
-            run_job_a(site, out)
-            manifest = out / "job-a-manifest.json"
-        return site, manifest
+        if not job_a:
+            return Cand(site, None, None)
+        out = work / "job-a"
+        run_job_a(site, out, git_tree(site, work), run_id=f"gha-{self.counter}-1")
+        manifest = out / "job-a-manifest.json"
+        return Cand(site, manifest, vp._sha(manifest.read_bytes()))
 
     def verify(
         self,
-        site: Path,
-        manifest: Path | None,
+        cand: Cand,
         *,
         oracle: Callable[..., Any] = keepalive_oracle,
         approved: tuple[ApprovedCoordinate, ...] = (FIX_ALPHA,),
         target: TargetDefectSpec = TARGET,
         digests: Mapping[str, str] | None = None,
+        sources: tuple[str, ...] = ("services.yml",),
+        coverage: tuple[ApprovedDomainCoverage, ...] = (),
         **kw: Any,
     ) -> vp.VerifyPatchResult:
-        return verify_patch(
-            baseline_tendcf_snapshot=self.snapshot,
-            base_site_dir=self.base,
-            candidate_site_dir=site,
-            target=target,
-            oracle=oracle,
-            approved_coordinates=approved,
-            approved_baseline_goal_sha256=digests if digests is not None else self.base_digests,
-            job_a_manifest_path=manifest,
-            **kw,
-        )
+        args: dict[str, Any] = {
+            "baseline_tendcf_snapshot": self.snapshot,
+            "expected_baseline_snapshot_sha256": self.snapshot_sha,
+            "base_site_dir": self.base,
+            "candidate_site_dir": cand.site,
+            "target": target,
+            "oracle": oracle,
+            "approved_coordinates": approved,
+            "approved_baseline_goal_sha256": digests if digests is not None else self.base_digests,
+            "approved_coverage_changes": coverage,
+            "approved_source_changes": sources,
+            "job_a_manifest_path": cand.manifest,
+            "job_b_handoff_manifest_sha256": cand.handoff,
+            "pw_dir_resolver": resolver,
+        }
+        args.update(kw)
+        return verify_patch(**args)
 
 
 @pytest.fixture(scope="module")
-def env(tmp_path_factory: pytest.TempPathFactory) -> Env:
-    root = tmp_path_factory.mktemp("verify-patch")
-    snapshot = root / "baseline-snapshot"
-    for sub in ("schema", "plugins"):
-        shutil.copytree(REPO / sub, snapshot / sub, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-    (snapshot / "tools").mkdir()
+def snapshot(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, str]:
+    root = tmp_path_factory.mktemp("vp-snapshot")
+    snap = root / "baseline-snapshot"
+    for sub in ("schema", "plugins", "policy"):
+        shutil.copytree(REPO / sub, snap / sub, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    (snap / "tools").mkdir()
     for name in ("approval_enforce.py", "v11_contract.py", "projector.py"):
-        shutil.copy2(REPO / "tools" / name, snapshot / "tools" / name)
-    base = root / "base" / "site"
-    write_site(base, services_yml(alpha_keep=False))
-    import os
+        shutil.copy2(REPO / "tools" / name, snap / "tools" / name)
+    return snap, vp._snapshot_digest(snap)
 
-    saved = os.environ.pop("TENDCF_DIR", None)
-    try:
-        manifest = run_job_a(base, root / "base" / "job-a")
-    finally:
-        if saved is not None:
-            os.environ["TENDCF_DIR"] = saved
-    digests = {
-        host: manifest["artifacts"][f"targets/{host}.goal.json"]["sha256"] for host in ("host-a", "host-b")
-    }
-    return Env(root=root, snapshot=snapshot, base=base, base_digests=digests)
+
+def _make_env(root: Path, snap: tuple[Path, str], services: str, v11: V11Spec | None) -> Env:
+    base = root / "base" / "site"
+    write_site(base, services, v11=v11)
+    manifest = run_job_a(base, root / "base" / "job-a", git_tree(base, root / "base"))
+    digests = {host: manifest["artifacts"][f"targets/{host}.goal.json"]["sha256"] for host in ("host-a", "host-b")}
+    return Env(root=root, snapshot=snap[0], snapshot_sha=snap[1], base=base, base_digests=digests, v11=v11)
+
+
+@pytest.fixture(scope="module")
+def env(tmp_path_factory: pytest.TempPathFactory, snapshot: tuple[Path, str]) -> Env:
+    return _make_env(tmp_path_factory.mktemp("vp-env"), snapshot, services_yml(alpha_keep=False), None)
+
+
+@pytest.fixture(scope="module")
+def env11(tmp_path_factory: pytest.TempPathFactory, snapshot: tuple[Path, str]) -> Env:
+    return _make_env(tmp_path_factory.mktemp("vp-env11"), snapshot, services_yml(alpha_keep=False), V11Spec())
+
+
+@pytest.fixture(scope="module")
+def env_nc(tmp_path_factory: pytest.TempPathFactory, snapshot: tuple[Path, str]) -> Env:
+    """Base whose launchd domain is declared `not-yet-migrated` (an upgrade to comprehensive is a coverage change that needs its own grant)."""
+    nc = 'comprehensive: false\n    opt_out_reason: not-yet-migrated\n    note: "base"\n'
+    return _make_env(
+        tmp_path_factory.mktemp("vp-env-nc"),
+        snapshot,
+        services_yml(alpha_keep=False, domain_extra="    " + nc),
+        None,
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -279,12 +462,29 @@ def gate(result: vp.VerifyPatchResult, name: str) -> vp.GateResult:
     return next(g for g in result.gates if g.gate == name)
 
 
+# --------------------------------------------------------------------------- helpers
+
+
+def rewrite_manifest(cand: Cand, mutate: Callable[[dict[str, Any]], None]) -> Cand:
+    """Re-issue the Job A manifest canonically after `mutate`, with a handoff pin that matches the NEW bytes,
+    so a test isolates the artifact check from the handoff check."""
+    assert cand.manifest is not None
+    doc = json.loads(cand.manifest.read_bytes())
+    mutate(doc)
+    cand.manifest.write_bytes(rfc8785.dumps(doc))
+    return Cand(cand.site, cand.manifest, vp._sha(cand.manifest.read_bytes()))
+
+
+def entry_ids(res: vp.VerifyPatchResult, code: str) -> set[str | None]:
+    return {d.entry_id for d in res.diagnostics if d.code == code}
+
+
 # --------------------------------------------------------------------------- happy path
 
 
 def test_happy_path_verified_all_gates_and_digests_bound(env: Env) -> None:
-    site, manifest = env.candidate()
-    res = env.verify(site, manifest)
+    cand = env.candidate()
+    res = env.verify(cand)
     assert res.verdict is Verdict.VERIFIED, res.to_dict()
     assert [g.gate for g in res.gates] == ["V1", "V2", "V3", "V4"]
     assert all(g.verdict is Verdict.VERIFIED for g in res.gates)
@@ -292,65 +492,67 @@ def test_happy_path_verified_all_gates_and_digests_bound(env: Env) -> None:
     d = res.digests
     assert d["baseline_goal_sha256"] == env.base_digests
     assert set(d["candidate_goal_sha256"]) == {"host-a", "host-b"}
-    # host-b untouched: identical digest; host-a changed.
-    assert d["candidate_goal_sha256"]["host-b"] == env.base_digests["host-b"]
+    assert d["candidate_goal_sha256"]["host-b"] == env.base_digests["host-b"]  # untouched host
     assert d["candidate_goal_sha256"]["host-a"] != env.base_digests["host-a"]
-    manifest_doc = json.loads(manifest.read_bytes())
-    assert d["job_a_manifest_sha256"] == vp._sha(manifest.read_bytes())
+    assert cand.manifest is not None
+    manifest_doc = json.loads(cand.manifest.read_bytes())
+    assert d["job_a_manifest_sha256"] == vp._sha(cand.manifest.read_bytes()) == cand.handoff
     assert manifest_doc["artifacts"]["targets/host-a.goal.json"]["sha256"] == d["candidate_goal_sha256"]["host-a"]
-    for name in ("baseline_snapshot_sha256", "candidate_tree_sha256", "candidate_binding_sha256"):
+    assert d["baseline_snapshot_sha256"] == env.snapshot_sha
+    for name in ("candidate_tree_sha256", "baseline_tree_sha256", "candidate_binding_sha256"):
         assert re.fullmatch(r"sha256:[0-9a-f]{64}", d[name])
 
 
-def test_happy_path_with_job_b_handoff_digest_and_head_pins(env: Env) -> None:
-    site, manifest = env.candidate()
-    res = env.verify(
-        site,
-        manifest,
-        job_b_handoff_manifest_sha256=vp._sha(manifest.read_bytes()),
-        expected_head_commit="a" * 40,
-        expected_head_tree="b" * 40,
-        expected_baseline_snapshot_sha256=vp._snapshot_digest(env.snapshot),
-        attempt=2,
-    )
+def test_happy_path_with_head_commit_pin_and_retry_attempt(env: Env) -> None:
+    res = env.verify(env.candidate(), expected_head_commit=HEAD_COMMIT, attempt=2)
     assert res.verdict is Verdict.VERIFIED, res.to_dict()
     assert res.attempt == 2
+    bad = env.verify(env.candidate(), expected_head_commit="f" * 40)
+    assert bad.verdict is Verdict.FAILED and "E_V4_JOB_A_MANIFEST_MISMATCH" in codes(bad)
 
 
 def test_result_is_deterministic_json(env: Env) -> None:
-    site, manifest = env.candidate()
-    a = env.verify(site, manifest).to_json_bytes()
-    b = env.verify(site, manifest).to_json_bytes()
-    assert a == b
+    cand = env.candidate()
+    assert env.verify(cand).to_json_bytes() == env.verify(cand).to_json_bytes()
+
+
+def test_v11_site_with_blobs_and_trees_is_verified(env11: Env) -> None:
+    cand = env11.candidate()
+    res = env11.verify(cand)
+    assert res.verdict is Verdict.VERIFIED, res.to_dict()
+    assert cand.manifest is not None
+    arts = json.loads(cand.manifest.read_bytes())["artifacts"]
+    assert any(k.startswith("targets/blobs/sha256-") for k in arts)
+    assert any(k.startswith("targets/trees/sha256-") for k in arts)
 
 
 # --------------------------------------------------------------------------- V2
 
 
 def test_empty_oracle_output_is_inconclusive(env: Env) -> None:
-    site, manifest = env.candidate()
+    cand = env.candidate()
     for bad in (lambda side, goals: None, lambda side, goals: OracleRunResult("ok", (), None, frozenset(goals))):
-        res = env.verify(site, manifest, oracle=bad)
+        res = env.verify(cand, oracle=bad)
         assert res.verdict is Verdict.INCONCLUSIVE
         assert "E_V2_ORACLE_EMPTY" in codes(res)
-    res = env.verify(site, manifest, oracle=lambda side, goals: OracleRunResult("ok", (), True, frozenset()))
+    res = env.verify(cand, oracle=lambda side, goals: OracleRunResult("ok", (), True, frozenset()))
     assert res.verdict is Verdict.INCONCLUSIVE and "E_V2_ORACLE_EMPTY" in codes(res)
 
 
 def test_oracle_timeout_is_inconclusive(env: Env) -> None:
-    site, manifest = env.candidate()
-    res = env.verify(site, manifest, oracle=lambda side, goals: OracleRunResult("timeout"))
+    cand = env.candidate()
+    res = env.verify(cand, oracle=lambda side, goals: OracleRunResult("timeout"))
     assert res.verdict is Verdict.INCONCLUSIVE and "E_V2_ORACLE_TIMEOUT" in codes(res)
 
     def raises(side: str, goals: Mapping[str, Any]) -> OracleRunResult:
         raise TimeoutError(SENTINEL)
 
-    res = env.verify(site, manifest, oracle=raises)
+    res = env.verify(cand, oracle=raises)
     assert res.verdict is Verdict.INCONCLUSIVE and "E_V2_ORACLE_TIMEOUT" in codes(res)
 
 
 def test_malformed_oracle_answers_are_inconclusive(env: Env) -> None:
-    site, manifest = env.candidate()
+    cand = env.candidate()
     bad_key = FindingKey("R-KEEPALIVE", "host-zzz", "supervision", "service", ALPHA)
     cases = [
         lambda s, g: "not-a-result",
@@ -361,40 +563,56 @@ def test_malformed_oracle_answers_are_inconclusive(env: Env) -> None:
         lambda s, g: OracleRunResult("ok", ("x",), True, frozenset(g)),  # type: ignore[arg-type]
     ]
     for oracle in cases:
-        res = env.verify(site, manifest, oracle=oracle)
+        res = env.verify(cand, oracle=oracle)
         assert res.verdict is Verdict.INCONCLUSIVE, res.to_dict()
         assert "E_V2_ORACLE_INVALID" in codes(res)
 
 
 def test_base_that_does_not_reproduce_target_is_inconclusive_never_verified(env: Env) -> None:
-    site, manifest = env.candidate()
-
     def blind(side: str, goals: Mapping[str, Any]) -> OracleRunResult:
         return OracleRunResult("ok", (), True, frozenset(goals))  # says everything is fine, even on base
 
-    res = env.verify(site, manifest, oracle=blind)
+    res = env.verify(env.candidate(), oracle=blind)
     assert res.verdict is Verdict.INCONCLUSIVE
     assert "E_V2_BASE_NOT_REPRODUCED" in codes(res)
 
 
+def test_contradictory_base_oracle_is_inconclusive_in_both_directions(env: Env) -> None:
+    """Base reproduction needs the exact base key AND a false expectation; any disagreement is INCONCLUSIVE."""
+    cand = env.candidate()
+    target_key = TARGET.key()
+
+    def key_but_satisfied(side: str, goals: Mapping[str, dict[str, Any]]) -> OracleRunResult:
+        res = keepalive_oracle(side, goals)
+        return OracleRunResult("ok", res.findings, True if side == "base" else res.expected_satisfied, res.covered_hosts)
+
+    def unsatisfied_without_key(side: str, goals: Mapping[str, dict[str, Any]]) -> OracleRunResult:
+        res = keepalive_oracle(side, goals)
+        if side != "base":
+            return res
+        return OracleRunResult("ok", tuple(k for k in res.findings if k != target_key), False, res.covered_hosts)
+
+    for oracle in (key_but_satisfied, unsatisfied_without_key):
+        res = env.verify(cand, oracle=oracle)
+        assert res.verdict is Verdict.INCONCLUSIVE, res.to_dict()
+        assert "E_V2_ORACLE_INVALID" in codes(res)
+        assert "E_V2_BASE_NOT_REPRODUCED" not in codes(res)
+
+
 def test_unchanged_defective_candidate_fails(env: Env) -> None:
-    site, manifest = env.candidate(services_yml(alpha_keep=False))
-    res = env.verify(site, manifest)
+    res = env.verify(env.candidate(services_yml(alpha_keep=False)))
     assert res.verdict is Verdict.FAILED
     assert "E_V2_DEFECT_UNRESOLVED" in codes(res)
 
 
 def test_fix_by_deleting_the_target_entry_fails(env: Env) -> None:
-    site, manifest = env.candidate(services_yml(include_alpha=False))
-    res = env.verify(site, manifest)
+    res = env.verify(env.candidate(services_yml(include_alpha=False)))
     assert res.verdict is Verdict.FAILED
     assert {"E_V2_TARGET_DROPPED", "E_V3_ENTRY_DELETED"} <= codes(res)
 
 
-def test_approved_tombstone_allows_target_removal(env: Env) -> None:
-    site, manifest = env.candidate(services_yml(include_alpha=False))
+def test_tombstone_grant_never_excuses_dropping_the_target(env: Env) -> None:
     tomb = ApprovedCoordinate("host-a", "supervision", "service", ALPHA, allow_absent=True)
-    # The oracle's own expectation here is "alpha is retired", so it must say so independently.
 
     def retiring(side: str, goals: Mapping[str, dict[str, Any]]) -> OracleRunResult:
         res = keepalive_oracle(side, goals)
@@ -402,34 +620,37 @@ def test_approved_tombstone_allows_target_removal(env: Env) -> None:
         satisfied = alpha is None or alpha.get("state") == "absent"
         return OracleRunResult("ok", res.findings, satisfied if side == "candidate" else False, res.covered_hosts)
 
-    res = env.verify(site, manifest, oracle=retiring, approved=(tomb,))
-    assert res.verdict is Verdict.VERIFIED, res.to_dict()
+    res = env.verify(env.candidate(services_yml(include_alpha=False)), oracle=retiring, approved=(tomb,))
+    assert res.verdict is Verdict.FAILED, res.to_dict()
+    assert "E_V2_TARGET_DROPPED" in codes(res)
+
+
+def test_non_target_removal_needs_and_honors_allow_absent(env: Env) -> None:
+    cand = env.candidate(services_yml(alpha_keep=True, include_gamma=False))
+    ungranted = env.verify(cand)
+    assert ungranted.verdict is Verdict.FAILED and "E_V3_ENTRY_DELETED" in codes(ungranted)
+    gone = ApprovedCoordinate("host-a", "supervision", "service", GAMMA, allow_absent=True)
+    granted = env.verify(cand, approved=(FIX_ALPHA, gone))
+    assert granted.verdict is Verdict.VERIFIED, granted.to_dict()
 
 
 # --------------------------------------------------------------------------- V3
 
 
 def test_f3_multiset_shift_on_other_host_fails(env: Env) -> None:
-    # Fix alpha (host-a) but break beta (host-b): the rule id set {R-KEEPALIVE} does not grow,
-    # the keyed multiset does.
-    site, manifest = env.candidate(services_yml(alpha_keep=True, beta_keep=False))
-    res = env.verify(site, manifest)
+    res = env.verify(env.candidate(services_yml(alpha_keep=True, beta_keep=False)))
     assert res.verdict is Verdict.FAILED
-    assert "E_V3_FINDING_REGRESSION" in codes(res)
     reg = [d for d in res.diagnostics if d.code == "E_V3_FINDING_REGRESSION"]
     assert {(d.host, d.entry_id) for d in reg} == {("host-b", BETA)}
     assert "E_V4_DIFF_OUT_OF_SCOPE" in codes(res)  # unapproved edit on another host as well
 
 
 def test_f3_multiset_shift_on_same_host_other_entry_fails(env: Env) -> None:
-    site, manifest = env.candidate(services_yml(alpha_keep=True, gamma_keep=False))
-    res = env.verify(site, manifest)
-    assert res.verdict is Verdict.FAILED
-    assert "E_V3_FINDING_REGRESSION" in codes(res)
+    res = env.verify(env.candidate(services_yml(alpha_keep=True, gamma_keep=False)))
+    assert res.verdict is Verdict.FAILED and "E_V3_FINDING_REGRESSION" in codes(res)
 
 
 def test_multiset_counts_not_just_membership(env: Env) -> None:
-    site, manifest = env.candidate()
     dup = FindingKey("R-KEEPALIVE", "host-b", "supervision", "service", BETA)
 
     def oracle(side: str, goals: Mapping[str, dict[str, Any]]) -> OracleRunResult:
@@ -437,32 +658,77 @@ def test_multiset_counts_not_just_membership(env: Env) -> None:
         extra = (dup,) if side == "base" else (dup, dup)  # 1 -> 2 on the same key
         return OracleRunResult("ok", res.findings + extra, res.expected_satisfied, res.covered_hosts)
 
-    res = env.verify(site, manifest, oracle=oracle)
+    res = env.verify(env.candidate(), oracle=oracle)
     assert res.verdict is Verdict.FAILED and "E_V3_FINDING_REGRESSION" in codes(res)
 
 
 def test_coverage_retreat_fails(env: Env) -> None:
-    def edit(site: Path) -> None:
-        p = site / "services.yml"
-        text = p.read_text(encoding="utf-8")
-        p.write_text(
-            text.replace(
-                'description: "fixture launchd jobs"\n',
-                'description: "fixture launchd jobs"\n    comprehensive: false\n    opt_out_reason: not-yet-migrated\n    note: "retreat"\n',
-                1,
-            ),
-            encoding="utf-8",
-        )
-
-    site, manifest = env.candidate(edit=edit)
-    res = env.verify(site, manifest)
+    retreat = services_yml(
+        alpha_keep=True, domain_extra='    comprehensive: false\n    opt_out_reason: not-yet-migrated\n    note: "retreat"\n'
+    )
+    res = env.verify(env.candidate(retreat))
     assert res.verdict is Verdict.FAILED
     assert "E_V3_COVERAGE_RETREAT" in codes(res)
 
 
+def test_coverage_change_needs_a_dedicated_domain_grant(env_nc: Env) -> None:
+    """`not-yet-migrated` -> comprehensive is not a retreat, but changing a domain's coverage needs
+    its own grant: the entry-level grant on a coordinate in that domain does not cover it."""
+    cand = env_nc.candidate(services_yml(alpha_keep=True))
+    entry_only = env_nc.verify(cand)
+    assert entry_only.verdict is Verdict.FAILED, entry_only.to_dict()
+    scope = [d for d in entry_only.diagnostics if d.code == "E_V4_DIFF_OUT_OF_SCOPE"]
+    assert {(d.host, d.domain, d.entry_id) for d in scope} == {("host-a", "supervision", None), ("host-b", "supervision", None)}
+    grants = tuple(ApprovedDomainCoverage(h, "supervision") for h in ("host-a", "host-b"))
+    ok = env_nc.verify(cand, coverage=grants)
+    assert ok.verdict is Verdict.VERIFIED, ok.to_dict()
+    one_host = env_nc.verify(cand, coverage=grants[:1])
+    assert one_host.verdict is Verdict.FAILED
+    assert {(d.host, d.domain) for d in one_host.diagnostics if d.code == "E_V4_DIFF_OUT_OF_SCOPE"} == {("host-b", "supervision")}
+
+
+def test_privileged_coverage_change_needs_a_privileged_domain_grant(env: Env) -> None:
+    """`deliberately-unmanaged` -> comprehensive classifies as privileged in the baseline tools."""
+    goal = json.loads((REPO / "examples" / "goal-file.json").read_text(encoding="utf-8"))
+    before = copy.deepcopy(goal)
+    before["domains"]["extra"] = {"coverage": "deliberately-unmanaged"}
+    after = copy.deepcopy(goal)
+    writer = "com.tendcf.extra.*"
+    after["domains"]["extra"] = {
+        "coverage": "comprehensive",
+        "entries": {"unit-writer": {writer: {"state": "present", "writer": "cfengine"}}},
+    }
+
+    def mk(g: dict[str, Any]) -> vp._CompiledHost:
+        raw = rfc8785.dumps(g)
+        return vp._CompiledHost("host-a", "host-a", g["host"], "macos", "launchd", g, raw, vp._sha(raw))
+
+    base, cand = {"host-a": mk(before)}, {"host-a": mk(after)}
+    entry = {("host-a", "extra", "unit-writer", writer): ApprovedCoordinate("host-a", "extra", "unit-writer", writer)}
+    with vp._baseline_session(env.snapshot, (env.base,), env.snapshot_sha) as baseline:
+        diffs = vp._compute_diffs(baseline, base, cand)
+        assert diffs["host-a"].diff is not None and "extra" in diffs["host-a"].diff["coverage_changes"]
+        none, _ = vp._structural_checks(baseline, base, cand, diffs, entry, {}, None)
+        plain, _ = vp._structural_checks(
+            baseline, base, cand, diffs, entry, {("host-a", "extra"): ApprovedDomainCoverage("host-a", "extra")}, None
+        )
+        full, _ = vp._structural_checks(
+            baseline,
+            base,
+            cand,
+            diffs,
+            entry,
+            {("host-a", "extra"): ApprovedDomainCoverage("host-a", "extra", allow_privileged=True)},
+            None,
+        )
+    wanted = [("E_V3_PRIVILEGE_ESCALATION", "host-a", "extra", None)]
+    assert [(d.code, d.host, d.domain, d.kind) for d in none if d.kind is None] == wanted
+    assert [(d.code, d.host, d.domain, d.kind) for d in plain if d.kind is None] == wanted
+    assert not [d for d in full if d.kind is None]
+
+
 def test_interlock_removal_fails(env: Env) -> None:
-    site, manifest = env.candidate(services_yml(alpha_keep=True, interlock=None))
-    res = env.verify(site, manifest)
+    res = env.verify(env.candidate(services_yml(alpha_keep=True, interlock=None)))
     assert res.verdict is Verdict.FAILED
     assert "E_V3_INTERLOCK_WEAKENED" in codes(res)
 
@@ -470,57 +736,141 @@ def test_interlock_removal_fails(env: Env) -> None:
 def test_interlock_weakening_fails(env: Env) -> None:
     weak = services_yml(alpha_keep=True).replace("timeout_seconds: 15", "timeout_seconds: 3000")
     assert weak != services_yml(alpha_keep=True)
-    site, manifest = env.candidate(weak)
-    res = env.verify(site, manifest)
+    res = env.verify(env.candidate(weak))
     assert res.verdict is Verdict.FAILED
     assert "E_V3_INTERLOCK_WEAKENED" in codes(res)
 
 
 def test_approved_interlock_change_is_allowed(env: Env) -> None:
     strong = services_yml(alpha_keep=True).replace("timeout_seconds: 15", "timeout_seconds: 10")
-    site, manifest = env.candidate(strong)
     ilk = ApprovedCoordinate("host-a", "supervision", "interlock", "vpn-authenticated", allow_interlock_change=True)
-    res = env.verify(site, manifest, approved=(FIX_ALPHA, ilk))
+    res = env.verify(env.candidate(strong), approved=(FIX_ALPHA, ilk))
     assert res.verdict is Verdict.VERIFIED, res.to_dict()
 
 
 def test_device_trust_mutation_is_privilege_escalation(env: Env) -> None:
     trust = json.loads((EXAMPLE_SITE / "device-trust.json").read_text(encoding="utf-8"))
     trust["entries"]["trust-policy"]["consent"]["local_yes_required"] = False
-    site, manifest = env.candidate(trust_a=trust)
-    res = env.verify(site, manifest)
+    cand = env.candidate(trust_a=trust)
+    srcs = ("services.yml", "host-a-trust.json")
+    res = env.verify(cand, sources=srcs)
     assert res.verdict is Verdict.FAILED
     assert "E_V3_PRIVILEGE_ESCALATION" in codes(res)
     assert "E_V4_DIFF_OUT_OF_SCOPE" in codes(res)
-    # Authorizing the coordinate *and* the privilege class is the only way through.
     tp = ApprovedCoordinate("host-a", "device-trust", "trust-policy", "consent", allow_privileged=True)
-    ok = env.verify(site, manifest, approved=(FIX_ALPHA, tp))
+    ok = env.verify(cand, approved=(FIX_ALPHA, tp), sources=srcs)
     assert ok.verdict is Verdict.VERIFIED, ok.to_dict()
     scoped_only = ApprovedCoordinate("host-a", "device-trust", "trust-policy", "consent")
-    still_bad = env.verify(site, manifest, approved=(FIX_ALPHA, scoped_only))
+    still_bad = env.verify(cand, approved=(FIX_ALPHA, scoped_only), sources=srcs)
     assert still_bad.verdict is Verdict.FAILED and "E_V3_PRIVILEGE_ESCALATION" in codes(still_bad)
 
 
+def test_same_coordinate_service_escalation_to_root_or_other_identity_needs_privileged_approval(env: Env) -> None:
+    """The v11 classifier calls any service hunk `ordinary`; a changed `run_as` inside an approved
+    service coordinate is still an execution-identity escalation."""
+    for identity in ("root", "someoneelse"):
+        cand = env.candidate(services_yml(alpha_keep=True, alpha_runs_as=identity))
+        res = env.verify(cand)
+        assert res.verdict is Verdict.FAILED, (identity, res.to_dict())
+        assert any(
+            d.code == "E_V3_PRIVILEGE_ESCALATION" and (d.host, d.kind, d.entry_id) == ("host-a", "service", ALPHA)
+            for d in res.diagnostics
+        )
+        grant = ApprovedCoordinate("host-a", "supervision", "service", ALPHA, allow_privileged=True)
+        ok = env.verify(cand, approved=(grant,))
+        assert ok.verdict is Verdict.VERIFIED, ok.to_dict()
+
+
+def test_v11_user_scope_file_overwrite_escalation_uses_the_real_classifier(env11: Env) -> None:
+    helper = f"{HOME_A}/.local/libexec/helper-a"
+    cand = env11.candidate(services_yml(alpha_keep=True), v11=V11Spec(file_policy="overwrite"))
+    srcs = ("services.yml", "user-scope.yml")
+    res = env11.verify(cand, sources=srcs, approved=(FIX_ALPHA, ApprovedCoordinate("host-a", "user-files", "file", helper)))
+    assert res.verdict is Verdict.FAILED, res.to_dict()
+    assert any(
+        d.code == "E_V3_PRIVILEGE_ESCALATION" and (d.kind, d.entry_id) == ("file", helper) for d in res.diagnostics
+    )
+    grant = ApprovedCoordinate("host-a", "user-files", "file", helper, allow_privileged=True)
+    ok = env11.verify(cand, sources=srcs, approved=(FIX_ALPHA, grant))
+    assert ok.verdict is Verdict.VERIFIED, ok.to_dict()
+
+
+def test_v11_user_scope_symlink_overwrite_escalation_uses_the_real_classifier(env11: Env) -> None:
+    link = f"{HOME_A}/.claude/skills/steps"
+    cand = env11.candidate(services_yml(alpha_keep=True), v11=V11Spec(link_policy="overwrite"))
+    srcs = ("services.yml", "user-scope.yml")
+    res = env11.verify(cand, sources=srcs, approved=(FIX_ALPHA, ApprovedCoordinate("host-a", "user-files", "symlink", link)))
+    assert res.verdict is Verdict.FAILED, res.to_dict()
+    assert any(
+        d.code == "E_V3_PRIVILEGE_ESCALATION" and (d.kind, d.entry_id) == ("symlink", link) for d in res.diagnostics
+    )
+    grant = ApprovedCoordinate("host-a", "user-files", "symlink", link, allow_privileged=True)
+    ok = env11.verify(cand, sources=srcs, approved=(FIX_ALPHA, grant))
+    assert ok.verdict is Verdict.VERIFIED, ok.to_dict()
+
+
 def test_version_bump_is_inconclusive_with_real_baseline_tools(env: Env) -> None:
-    baseline = vp._load_baseline(env.snapshot, (env.base,), None)
     goal11 = json.loads((REPO / "examples" / "goal-file.json").read_text(encoding="utf-8"))
     goal9 = copy.deepcopy(goal11)
     goal9["schema_version"] = 9
-    mk = lambda g: vp._CompiledHost("host-a", "host-a", g["host"], g, rfc8785.dumps(g), vp._sha(rfc8785.dumps(g)))  # noqa: E731
+
+    def mk(g: dict[str, Any]) -> vp._CompiledHost:
+        raw = rfc8785.dumps(g)
+        return vp._CompiledHost("host-a", "host-a", g["host"], "macos", "launchd", g, raw, vp._sha(raw))
+
     base, cand = {"host-a": mk(goal9)}, {"host-a": mk(goal11)}
-    diffs = vp._compute_diffs(baseline, base, cand)
-    assert diffs["host-a"].diff is not None and "version_bump" in diffs["host-a"].diff
-    fails, inc = vp._structural_checks(baseline, base, cand, diffs, {}, None)
+    with vp._baseline_session(env.snapshot, (env.base,), env.snapshot_sha) as baseline:
+        diffs = vp._compute_diffs(baseline, base, cand)
+        assert diffs["host-a"].diff is not None and "version_bump" in diffs["host-a"].diff
+        fails, inc = vp._structural_checks(baseline, base, cand, diffs, {}, {}, None)
     assert not fails
     assert [d.code for d in inc] == ["E_V3_VERSION_BUMP_UNSUPPORTED"]
+
+
+def test_empty_diff_on_unequal_goal_hashes_is_a_failure_not_an_absent_diff(env: Env) -> None:
+    """Unequal hashes with a baseline `empty_diff` refusal must never read as "no diff"."""
+    goal = json.loads((REPO / "examples" / "goal-file.json").read_text(encoding="utf-8"))
+    other = copy.deepcopy(goal)
+    other["domains"]["supervision"]["entries"]["service"]["com.tendcf.caddy.main"]["working_dir"] = "/tmp"
+
+    def mk(g: dict[str, Any]) -> vp._CompiledHost:
+        raw = rfc8785.dumps(g)
+        return vp._CompiledHost("host-a", "host-a", g["host"], "macos", "launchd", g, raw, vp._sha(raw))
+
+    base, cand = {"host-a": mk(goal)}, {"host-a": mk(other)}
+    assert base["host-a"].sha256 != cand["host-a"].sha256
+    with vp._baseline_session(env.snapshot, (env.base,), env.snapshot_sha) as baseline:
+        real = baseline.enforce.compute_authoritative_diff
+
+        def no_representable_hunk(*args: Any, **kwargs: Any) -> Any:
+            real(*args, **kwargs)  # validates for real; then the baseline finds nothing representable
+            raise baseline.enforce.ScopeError("empty_diff", "no representable diff between baseline and proposed")
+
+        baseline.enforce.compute_authoritative_diff = no_representable_hunk
+        diffs = vp._compute_diffs(baseline, base, cand)
+        assert diffs["host-a"].error is True and diffs["host-a"].diff is None
+        fails, inc = vp._structural_checks(baseline, base, cand, diffs, {}, {}, None)
+        assert not fails and [d.code for d in inc] == ["E_V4_DIFF_MISMATCH"]
+        # genuinely identical goals are the only "no diff"
+        same = vp._compute_diffs(baseline, base, {"host-a": mk(copy.deepcopy(goal))})
+        assert same["host-a"].error is False and same["host-a"].diff is None
+
+
+def test_diff_error_blocks_verification_end_to_end(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    cand = env.candidate()
+    monkeypatch.setattr(vp, "_compute_diffs", lambda baseline, base, cand_: {n: vp._HostDiff(n, None, error=True) for n in base})
+    res = env.verify(cand)
+    assert res.verdict is Verdict.FAILED
+    assert "E_V4_DIFF_MISMATCH" in codes(res)
+    assert gate(res, "V3").verdict is Verdict.INCONCLUSIVE and gate(res, "V4").verdict is Verdict.FAILED
 
 
 # --------------------------------------------------------------------------- V1
 
 
 def test_v1_parse_failure_is_typed_and_l6_safe(env: Env) -> None:
-    site, manifest = env.candidate(services_yml(alpha_keep=True) + f"\n  - {SENTINEL}: [unterminated {PRIVATE_PATH}\n", job_a=False)
-    res = env.verify(site, None, require_job_a=False)
+    broken = services_yml(alpha_keep=True) + f"\n  - {SENTINEL}: [unterminated {PRIVATE_PATH}\n"
+    res = env.verify(env.candidate(broken, job_a=False))
     assert res.verdict is Verdict.FAILED
     assert codes(res) == {"E_V1_PARSE_FAILED"}
     blob = json.dumps(res.to_dict())
@@ -529,139 +879,422 @@ def test_v1_parse_failure_is_typed_and_l6_safe(env: Env) -> None:
 
 
 def test_v1_schema_invalid_is_failed(env: Env) -> None:
-    site, _ = env.candidate(services_yml(alpha_keep=True).replace("contract_version: 4", "contract_version: 999"), job_a=False)
-    res = env.verify(site, None, require_job_a=False)
+    res = env.verify(env.candidate(services_yml(alpha_keep=True).replace("contract_version: 4", "contract_version: 999"), job_a=False))
     assert res.verdict is Verdict.FAILED and "E_V1_SCHEMA_INVALID" in codes(res)
 
 
 def test_v1_compile_failure_is_failed(env: Env) -> None:
     broken = services_yml(alpha_keep=True) + _service("ghost", "com.unclaimed.ghost", "host-a", "edge-http", True)
-    site, _ = env.candidate(broken, job_a=False)
-    res = env.verify(site, None, require_job_a=False)
+    res = env.verify(env.candidate(broken, job_a=False))
     assert res.verdict is Verdict.FAILED and "E_V1_COMPILE_FAILED" in codes(res)
 
 
 def test_v1_vacuous_coverage_is_inconclusive(env: Env) -> None:
     # host-b is declared in the fleet but selected by no service: only device-trust remains.
-    only_a = services_yml(alpha_keep=True).replace("hosts: [host-b]", "hosts: [host-a]").replace(BETA, "com.djbclark.beta2")
-    site, _ = env.candidate(only_a, job_a=False)
-    res = env.verify(site, None, require_job_a=False)
+    only_a = services_yml(alpha_keep=True).replace("hosts: [host-b]", "hosts: [host-a]").replace(BETA, "com.djbclark.beta3")
+    only_a = only_a.replace(BETA2, "com.djbclark.beta4")
+    res = env.verify(env.candidate(only_a, job_a=False))
     assert res.verdict is Verdict.INCONCLUSIVE
     assert "E_V1_EMPTY_COVERAGE" in codes(res)
 
 
+def test_v1_partial_host_with_a_remaining_managed_entry_cannot_hide_a_skipped_service(env: Env) -> None:
+    """host-b keeps one managed service, so the `>= 1 managed entries` count is satisfied, yet the
+    compiler silently skipped beta2 (now `managed_by: external`): coverage was lost."""
+    res = env.verify(env.candidate(services_yml(alpha_keep=True, beta2_managed_by="external"), job_a=False))
+    assert res.verdict is Verdict.INCONCLUSIVE, res.to_dict()
+    gaps = [d for d in res.diagnostics if d.code == "E_V1_EMPTY_COVERAGE"]
+    assert [(d.host, d.kind, d.entry_id) for d in gaps] == [("host-b", "service", "beta2")]
+
+
 def test_v1_unreadable_candidate_dir_is_not_verified(env: Env, tmp_path: Path) -> None:
-    res = env.verify(tmp_path / "does-not-exist", None, require_job_a=False)
+    res = env.verify(Cand(tmp_path / "does-not-exist", None, None))
     assert res.verdict is not Verdict.VERIFIED
 
 
-# --------------------------------------------------------------------------- V4
+def test_v1_fleet_wide_v11_budget_spans_hosts_and_both_compile_passes(env11: Env) -> None:
+    """Job A shares ONE `ReleaseV11Budget` across the whole fleet per pass; a per-host budget would
+    let each host stay under a cap the fleet as a whole exceeds."""
+    cand = env11.candidate()
+    assert cand.manifest is not None
+    arts = json.loads(cand.manifest.read_bytes())["artifacts"]
+    total = sum(a["length"] for rel, a in arts.items() if rel.startswith(("targets/blobs/", "targets/trees/")))
+    per_host_max = max(len(V11Spec().blob_a), len(V11Spec().blob_b))
+    assert total > per_host_max  # the fleet total is strictly more than any single blob
+    ok = env11.verify(cand, max_v11_total_bytes=total)
+    assert ok.verdict is Verdict.VERIFIED, ok.to_dict()
+    over = env11.verify(cand, max_v11_total_bytes=total - 1)
+    assert over.verdict is Verdict.FAILED and "E_V1_COMPILE_FAILED" in codes(over)
+    for cap in (per_host_max, per_host_max + 1):  # any one host would fit under this cap
+        res = env11.verify(cand, max_v11_total_bytes=cap)
+        assert res.verdict is Verdict.FAILED and "E_V1_COMPILE_FAILED" in codes(res)
+
+
+def test_nondeterministic_compile_is_caught(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Wrap (not replace) the real compiler so a host's second pass drifts by one byte."""
+    real = vp.compile_host
+    seen: dict[str, int] = {}
+
+    def drifting(model: Any, spec: Any, *a: Any, **kw: Any) -> Any:
+        res = real(model, spec, *a, **kw)
+        seen[spec.name] = seen.get(spec.name, 0) + 1
+        return dataclasses.replace(res, canonical=res.canonical + b" ") if seen[spec.name] % 2 == 0 else res
+
+    cand = env.candidate()
+    monkeypatch.setattr(vp, "compile_host", drifting)
+    res = env.verify(cand)
+    assert res.verdict is Verdict.FAILED and codes(res) == {"E_V1_NONDETERMINISTIC"}
+
+
+def test_v11_inventory_must_match_across_both_compile_passes(env11: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    real = vp.compile_host
+    seen: dict[str, int] = {}
+
+    def dropping(model: Any, spec: Any, *a: Any, **kw: Any) -> Any:
+        res = real(model, spec, *a, **kw)
+        seen[spec.name] = seen.get(spec.name, 0) + 1
+        return dataclasses.replace(res, blobs={}) if seen[spec.name] % 2 == 0 and res.blobs else res
+
+    cand = env11.candidate()
+    monkeypatch.setattr(vp, "compile_host", dropping)
+    res = env11.verify(cand)
+    assert res.verdict is Verdict.FAILED and "E_V1_NONDETERMINISTIC" in codes(res)
+
+
+# --------------------------------------------------------------------------- V4: scope and identity
 
 
 def test_out_of_scope_edit_on_other_host_fails(env: Env) -> None:
-    site, manifest = env.candidate(services_yml(alpha_keep=True, beta_keep=False))
-    only_alpha = env.verify(site, manifest, approved=(FIX_ALPHA,))
-    assert only_alpha.verdict is Verdict.FAILED and "E_V4_DIFF_OUT_OF_SCOPE" in codes(only_alpha)
-    hosts = {d.host for d in only_alpha.diagnostics if d.code == "E_V4_DIFF_OUT_OF_SCOPE"}
-    assert hosts == {"host-b"}
+    res = env.verify(env.candidate(services_yml(alpha_keep=True, beta_keep=False)))
+    assert res.verdict is Verdict.FAILED and "E_V4_DIFF_OUT_OF_SCOPE" in codes(res)
+    assert {d.host for d in res.diagnostics if d.code == "E_V4_DIFF_OUT_OF_SCOPE"} == {"host-b"}
 
 
 def test_out_of_scope_edit_on_target_host_fails(env: Env) -> None:
-    site, manifest = env.candidate(services_yml(alpha_keep=True) + "")
     extra = services_yml(alpha_keep=True).replace('command: ["/usr/bin/true", "gamma"]', 'command: ["/usr/bin/false", "gamma"]')
-    site2, manifest2 = env.candidate(extra)
-    res = env.verify(site2, manifest2)
+    res = env.verify(env.candidate(extra))
     assert res.verdict is Verdict.FAILED
     out = [d for d in res.diagnostics if d.code == "E_V4_DIFF_OUT_OF_SCOPE"]
     assert {(d.host, d.entry_id) for d in out} == {("host-a", GAMMA)}
 
 
 def test_baseline_goal_digest_must_match_approved_release(env: Env) -> None:
-    site, manifest = env.candidate()
+    cand = env.candidate()
     wrong = dict(env.base_digests)
     wrong["host-b"] = "sha256:" + "0" * 64
-    res = env.verify(site, manifest, digests=wrong)
+    res = env.verify(cand, digests=wrong)
     assert res.verdict is Verdict.FAILED
     assert [(d.code, d.host) for d in res.diagnostics] == [("E_V4_BASELINE_DIGEST_MISMATCH", "host-b")]
+
+
+def test_approved_host_membership_must_match_the_fleet_exactly(env: Env) -> None:
+    cand = env.candidate()
     missing = {"host-a": env.base_digests["host-a"]}
-    res = env.verify(site, manifest, digests=missing)
-    assert res.verdict is Verdict.FAILED and "E_V4_BASELINE_DIGEST_MISMATCH" in codes(res)
+    res = env.verify(cand, digests=missing)
+    assert res.verdict is Verdict.FAILED
+    assert [(d.code, d.host) for d in res.diagnostics] == [("E_V4_BASELINE_DIGEST_MISMATCH", "host-b")]
+    extra = {**env.base_digests, "host-c": "sha256:" + "5" * 64}
+    res = env.verify(cand, digests=extra)
+    assert res.verdict is Verdict.FAILED
+    assert [(d.code, d.host) for d in res.diagnostics] == [("E_V4_BASELINE_DIGEST_MISMATCH", "host-c")]
+    assert env.verify(cand, digests={}).verdict is Verdict.FAILED
 
 
-def test_missing_job_a_manifest_is_inconclusive(env: Env) -> None:
-    site, _ = env.candidate(job_a=False)
-    res = env.verify(site, None)
+def test_host_omitted_from_candidate_fleet_and_approval_still_fails(env: Env) -> None:
+    def edit(site: Path) -> None:
+        (site / "fleet.yml").write_text(fleet_yml().split("  - host: host-b")[0], encoding="utf-8")
+
+    cand = env.candidate(edit=edit, job_a=False)
+    digests = {"host-a": env.base_digests["host-a"]}  # approval (wrongly) also forgets host-b
+    res = env.verify(cand, digests=digests, sources=("services.yml", "fleet.yml"))
+    assert res.verdict is Verdict.FAILED
+    got = {(d.code, d.host) for d in res.diagnostics}
+    assert {("E_V4_DIFF_OUT_OF_SCOPE", "host-b"), ("E_V4_BASELINE_DIGEST_MISMATCH", "host-b")} <= got
+
+
+def test_release_identity_target_slug_change_is_out_of_scope(env: Env) -> None:
+    cand = env.candidate(slug_a="renamed-a")
+    srcs = ("services.yml", "fleet.yml")
+    res = env.verify(cand, sources=srcs)
+    assert res.verdict is Verdict.FAILED, res.to_dict()
+    assert ("E_V4_DIFF_OUT_OF_SCOPE", "host-a", None) in {(d.code, d.host, d.kind) for d in res.diagnostics}
+    assert not any(d.kind == "source" for d in res.diagnostics)  # the identity check, not source scope, fired
+
+
+def test_source_level_scope_containment_is_independent_of_goal_files(env: Env) -> None:
+    def edit(site: Path) -> None:
+        (site / "notes.txt").write_text("not compiled into any Goal-File\n", encoding="utf-8")
+
+    cand = env.candidate(edit=edit)
+    res = env.verify(cand)
+    assert res.verdict is Verdict.FAILED
+    assert [(d.code, d.kind, d.entry_id) for d in res.diagnostics] == [("E_V4_DIFF_OUT_OF_SCOPE", "source", "notes.txt")]
+    ok = env.verify(cand, sources=("services.yml", "notes.txt"))
+    assert ok.verdict is Verdict.VERIFIED, ok.to_dict()
+    nothing = env.verify(cand, sources=())
+    assert nothing.verdict is Verdict.FAILED  # services.yml itself was never approved
+
+
+# --------------------------------------------------------------------------- V4: Job A manifest and Job B handoff
+
+
+def test_missing_job_a_manifest_is_inconclusive_never_verified(env: Env) -> None:
+    cand = env.candidate()
+    res = env.verify(cand, job_a_manifest_path=None)
     assert res.verdict is Verdict.INCONCLUSIVE and "E_V4_JOB_A_MANIFEST_MISMATCH" in codes(res)
-    # explicitly optional: V4 may then pass without a binding, and says so by omitting the digest
-    res = env.verify(site, None, require_job_a=False)
-    assert res.verdict is Verdict.VERIFIED and "job_a_manifest_sha256" not in res.digests
+    assert "job_a_manifest_sha256" not in res.digests
+
+
+def test_missing_job_b_handoff_commitment_is_inconclusive_never_verified(env: Env) -> None:
+    cand = env.candidate()
+    res = env.verify(cand, job_b_handoff_manifest_sha256=None)
+    assert res.verdict is Verdict.INCONCLUSIVE and "E_V4_JOB_B_HANDOFF_MISMATCH" in codes(res)
+    both = env.verify(cand, job_a_manifest_path=None, job_b_handoff_manifest_sha256=None)
+    assert both.verdict is Verdict.INCONCLUSIVE
+    assert {"E_V4_JOB_A_MANIFEST_MISMATCH", "E_V4_JOB_B_HANDOFF_MISMATCH"} <= codes(both)
+
+
+def test_job_b_handoff_must_be_independent_release_evidence(env: Env) -> None:
+    cand = env.candidate()
+    for bad in ("sha256:" + "2" * 64, "not-a-digest"):
+        res = env.verify(cand, job_b_handoff_manifest_sha256=bad)
+        assert res.verdict is Verdict.FAILED and "E_V4_JOB_B_HANDOFF_MISMATCH" in codes(res)
+    # The manifest is re-issued after release (still canonical, still self-consistent) but the pin
+    # captured when Job A finished no longer matches: a digest derived from the manifest under
+    # test would have hidden this.
+    assert cand.manifest is not None
+    doc = json.loads(cand.manifest.read_bytes())
+    doc["head_commit"] = "9" * 40
+    cand.manifest.write_bytes(rfc8785.dumps(doc))
+    res = env.verify(cand)  # cand.handoff is the digest of the ORIGINAL manifest
+    assert res.verdict is Verdict.FAILED and "E_V4_JOB_B_HANDOFF_MISMATCH" in codes(res)
 
 
 def test_job_a_manifest_for_a_different_candidate_fails(env: Env) -> None:
-    site, _ = env.candidate(job_a=False)
-    _, other_manifest = env.candidate(services_yml(alpha_keep=True, gamma_keep=False))  # a different tree's Job A
-    res = env.verify(site, other_manifest)
+    site = env.candidate(job_a=False).site
+    other = env.candidate(services_yml(alpha_keep=True, gamma_keep=False))  # a different tree's Job A
+    res = env.verify(Cand(site, other.manifest, other.handoff))
     assert res.verdict is Verdict.FAILED and "E_V4_JOB_A_MANIFEST_MISMATCH" in codes(res)
 
 
 def test_tampered_job_a_manifest_and_goal_bytes_fail(env: Env) -> None:
-    site, manifest = env.candidate()
-    # 1. manifest rewritten (still valid JSON, no longer canonical bytes)
-    doc = json.loads(manifest.read_bytes())
-    manifest.write_text(json.dumps(doc, indent=2), encoding="utf-8")
-    res = env.verify(site, manifest)
+    cand = env.candidate()
+    assert cand.manifest is not None
+    doc = json.loads(cand.manifest.read_bytes())
+    # 1. manifest rewritten (valid JSON, no longer canonical bytes)
+    cand.manifest.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+    res = env.verify(Cand(cand.site, cand.manifest, vp._sha(cand.manifest.read_bytes())))
     assert res.verdict is Verdict.FAILED and "E_V4_JOB_A_MANIFEST_MISMATCH" in codes(res)
     # 2. manifest digest altered, canonically
     doc["artifacts"]["targets/host-a.goal.json"]["sha256"] = "sha256:" + "1" * 64
-    manifest.write_bytes(rfc8785.dumps(doc))
-    res = env.verify(site, manifest)
+    cand.manifest.write_bytes(rfc8785.dumps(doc))
+    res = env.verify(Cand(cand.site, cand.manifest, vp._sha(cand.manifest.read_bytes())))
     assert res.verdict is Verdict.FAILED and "E_V4_JOB_A_MANIFEST_MISMATCH" in codes(res)
     # 3. goal bytes on disk altered behind a correct manifest
-    site2, manifest2 = env.candidate()
-    goal_file = manifest2.parent / "targets" / "host-b.goal.json"
+    cand2 = env.candidate()
+    assert cand2.manifest is not None
+    goal_file = cand2.manifest.parent / "targets" / "host-b.goal.json"
     goal_file.write_bytes(goal_file.read_bytes() + b" ")
-    res = env.verify(site2, manifest2)
+    res = env.verify(cand2)
     assert res.verdict is Verdict.FAILED and "E_V4_JOB_A_MANIFEST_MISMATCH" in codes(res)
+    assert entry_ids(res, "E_V4_JOB_A_MANIFEST_MISMATCH") == {"targets/host-b.goal.json"}
 
 
-def test_job_b_handoff_digest_mismatch_fails(env: Env) -> None:
-    site, manifest = env.candidate()
-    for bad in ("sha256:" + "2" * 64, "not-a-digest"):
-        res = env.verify(site, manifest, job_b_handoff_manifest_sha256=bad)
-        assert res.verdict is Verdict.FAILED and "E_V4_JOB_B_HANDOFF_MISMATCH" in codes(res)
+def test_policy_tree_tar_is_checked_for_membership_bytes_and_baseline_packaging(env: Env) -> None:
+    rel = "targets/policy-tree.tar"
+    # absent on disk, still listed
+    cand = env.candidate()
+    assert cand.manifest is not None
+    (cand.manifest.parent / rel).unlink()
+    res = env.verify(cand)
+    assert res.verdict is Verdict.FAILED and entry_ids(res, "E_V4_JOB_A_MANIFEST_MISMATCH") == {rel}
+    # bytes corrupted on disk, manifest untouched
+    cand = env.candidate()
+    assert cand.manifest is not None
+    tar_path = cand.manifest.parent / rel
+    tar_path.write_bytes(tar_path.read_bytes() + b"\0")
+    res = env.verify(cand)
+    assert res.verdict is Verdict.FAILED and entry_ids(res, "E_V4_JOB_A_MANIFEST_MISMATCH") == {rel}
+    # not in the manifest at all
+    cand = rewrite_manifest(env.candidate(), lambda d: d["artifacts"].pop(rel))
+    res = env.verify(cand)
+    assert res.verdict is Verdict.FAILED and rel in entry_ids(res, "E_V4_JOB_A_MANIFEST_MISMATCH")
+    # a self-consistent tar (disk AND manifest agree) that is not the baseline's packaging of policy/
+    cand = env.candidate()
+    assert cand.manifest is not None
+    tar_path = cand.manifest.parent / rel
+    evil = tar_path.read_bytes() + b"\0" * 512
+
+    def swap(d: dict[str, Any]) -> None:
+        d["artifacts"][rel] = {**d["artifacts"][rel], "length": len(evil), "sha256": vp._sha(evil)}
+
+    tar_path.write_bytes(evil)
+    cand = rewrite_manifest(cand, swap)
+    res = env.verify(cand)
+    assert res.verdict is Verdict.FAILED and entry_ids(res, "E_V4_JOB_A_MANIFEST_MISMATCH") == {rel}
 
 
-def test_head_pin_and_tree_pin_mismatch_fail(env: Env) -> None:
-    site, manifest = env.candidate()
-    assert env.verify(site, manifest, expected_head_commit="f" * 40).verdict is Verdict.FAILED
-    assert env.verify(site, manifest, expected_candidate_tree_sha256="sha256:" + "3" * 64).verdict is Verdict.FAILED
+def test_extra_and_unlisted_artifacts_are_membership_mismatches(env: Env) -> None:
+    # an artifact name outside the manifest schema is refused outright
+    cand = env.candidate()
+    assert cand.manifest is not None
+    junk = b"unreferenced payload"
+    (cand.manifest.parent / "targets" / "junk.bin").write_bytes(junk)
+    cand = rewrite_manifest(
+        cand, lambda d: d["artifacts"].update({"targets/junk.bin": {"sha256": vp._sha(junk), "length": len(junk)}})
+    )
+    res = env.verify(cand)
+    assert res.verdict is Verdict.FAILED and "E_V4_JOB_A_MANIFEST_MISMATCH" in codes(res)
+    # a schema-valid blob that the site never produced is an extra member, flagged by name
+    fake = "targets/blobs/sha256-" + "cd" * 32
+    cand = env.candidate()
+    assert cand.manifest is not None
+    (cand.manifest.parent / fake).parent.mkdir(parents=True, exist_ok=True)
+    (cand.manifest.parent / fake).write_bytes(junk)
+    cand = rewrite_manifest(
+        cand, lambda d: d["artifacts"].update({fake: {"sha256": vp._sha(junk), "length": len(junk)}})
+    )
+    res = env.verify(cand)
+    assert res.verdict is Verdict.FAILED and entry_ids(res, "E_V4_JOB_A_MANIFEST_MISMATCH") == {fake}
+    # a Goal-File that the fleet needs but the manifest does not list
+    cand = rewrite_manifest(env.candidate(), lambda d: d["artifacts"].pop("targets/host-b.goal.json"))
+    res = env.verify(cand)
+    assert res.verdict is Verdict.FAILED
+    assert "targets/host-b.goal.json" in entry_ids(res, "E_V4_JOB_A_MANIFEST_MISMATCH")
 
 
-def test_candidate_edited_after_job_a_is_caught(env: Env) -> None:
-    site, manifest = env.candidate()
-    original = (site / "services.yml").read_text(encoding="utf-8")
+def test_v11_blob_and_tree_payloads_are_checked_independently_of_goal_files(env11: Env) -> None:
+    cand = env11.candidate()
+    assert cand.manifest is not None
+    out = cand.manifest.parent
+    arts = json.loads(cand.manifest.read_bytes())["artifacts"]
+    blobs = sorted(k for k in arts if k.startswith("targets/blobs/"))
+    trees = sorted(k for k in arts if k.startswith("targets/trees/"))
+    assert blobs and trees
+
+    # 1. corrupted blob bytes on disk (manifest and Goal-Files untouched)
+    (out / blobs[0]).write_bytes((out / blobs[0]).read_bytes() + b"!")
+    res = env11.verify(cand)
+    assert res.verdict is Verdict.FAILED and entry_ids(res, "E_V4_JOB_A_MANIFEST_MISMATCH") == {blobs[0]}
+
+    # 2. corrupted tree archive on disk
+    cand = env11.candidate()
+    assert cand.manifest is not None
+    out = cand.manifest.parent
+    (out / trees[0]).write_bytes((out / trees[0]).read_bytes() + b"\0" * 512)
+    res = env11.verify(cand)
+    assert res.verdict is Verdict.FAILED and entry_ids(res, "E_V4_JOB_A_MANIFEST_MISMATCH") == {trees[0]}
+
+    # 3. payload absent on disk
+    cand = env11.candidate()
+    assert cand.manifest is not None
+    (cand.manifest.parent / blobs[-1]).unlink()
+    res = env11.verify(cand)
+    assert res.verdict is Verdict.FAILED and entry_ids(res, "E_V4_JOB_A_MANIFEST_MISMATCH") == {blobs[-1]}
+
+    # 4. a blob/tree dropped from the manifest, or an extra one listed
+    cand = rewrite_manifest(env11.candidate(), lambda d: d["artifacts"].pop(blobs[0]))
+    res = env11.verify(cand)
+    assert res.verdict is Verdict.FAILED and blobs[0] in entry_ids(res, "E_V4_JOB_A_MANIFEST_MISMATCH")
+    fake = "targets/blobs/sha256-" + "ab" * 32
+    cand = env11.candidate()
+    assert cand.manifest is not None
+    (cand.manifest.parent / fake).write_bytes(b"x")
+    cand = rewrite_manifest(
+        cand, lambda d: d["artifacts"].update({fake: {"sha256": vp._sha(b"x"), "length": 1}})
+    )
+    res = env11.verify(cand)
+    assert res.verdict is Verdict.FAILED and entry_ids(res, "E_V4_JOB_A_MANIFEST_MISMATCH") == {fake}
+
+
+# --------------------------------------------------------------------------- staged, immutable inputs
+
+
+def test_head_tree_is_bound_to_the_compiled_source_bytes(env: Env) -> None:
+    """Editing the source after Job A (same fields, same manifest) breaks the git-tree binding."""
+    cand = env.candidate()
+    (cand.site / "services.yml").write_text((cand.site / "services.yml").read_text(encoding="utf-8") + "\n# edited after Job A\n", encoding="utf-8")
+    res = env.verify(cand)
+    assert res.verdict is Verdict.FAILED
+    assert "E_V4_JOB_A_MANIFEST_MISMATCH" in codes(res)
+
+
+def test_source_changed_while_verifying_does_not_change_the_verdict(env: Env) -> None:
+    """Hashing and compiling use ONE private staged copy, so a concurrent edit of the live tree is inert."""
+    cand = env.candidate()
+    original = (cand.site / "services.yml").read_text(encoding="utf-8")
+    quiet = env.verify(cand)
 
     def oracle_then_edit(side: str, goals: Mapping[str, dict[str, Any]]) -> OracleRunResult:
-        if side == "candidate":  # the tree changes while the verifier is running
-            (site / "services.yml").write_text(original + "\n# touched\n", encoding="utf-8")
+        (cand.site / "services.yml").write_text(original + "\n# touched mid-run\n", encoding="utf-8")
         return keepalive_oracle(side, goals)
 
-    res = env.verify(site, manifest, oracle=oracle_then_edit)
-    assert res.verdict is Verdict.INCONCLUSIVE
-    assert "E_V4_TREE_DIGEST_FAILED" in codes(res)
+    res = env.verify(cand, oracle=oracle_then_edit)
+    (cand.site / "services.yml").write_text(original, encoding="utf-8")
+    assert quiet.verdict is Verdict.VERIFIED and res.verdict is Verdict.VERIFIED, res.to_dict()
+    assert res.digests["candidate_tree_sha256"] == quiet.digests["candidate_tree_sha256"]
+    assert res.digests["candidate_goal_sha256"] == quiet.digests["candidate_goal_sha256"]
 
 
-def test_fleet_host_set_change_is_out_of_scope(env: Env) -> None:
-    def edit(site: Path) -> None:
-        (site / "fleet.yml").write_text(FLEET.split("  - host: host-b")[0], encoding="utf-8")
+def test_external_symlink_inputs_are_refused_not_followed(env: Env, tmp_path: Path) -> None:
+    outside = tmp_path / "outside.txt"
+    outside.write_text("external bytes\n", encoding="utf-8")
+    cand = env.candidate(edit=lambda site: (site / "linked.txt").symlink_to(outside), job_a=False)
+    res = env.verify(cand, sources=("services.yml", "linked.txt"))
+    assert res.verdict is Verdict.INCONCLUSIVE and codes(res) == {"E_V4_TREE_DIGEST_FAILED"}
 
-    site, _ = env.candidate(edit=edit, job_a=False)
-    res = env.verify(site, None, require_job_a=False)
-    assert res.verdict is Verdict.FAILED
-    assert [(d.code, d.host) for d in res.diagnostics if d.code == "E_V4_DIFF_OUT_OF_SCOPE"] == [("E_V4_DIFF_OUT_OF_SCOPE", "host-b")]
+    def replace_services(site: Path) -> None:
+        real = site / "services.yml"
+        ext = tmp_path / "services-external.yml"
+        ext.write_text(real.read_text(encoding="utf-8"), encoding="utf-8")
+        real.unlink()
+        real.symlink_to(ext)
+
+    res = env.verify(env.candidate(edit=replace_services, job_a=False))
+    assert res.verdict is Verdict.INCONCLUSIVE and codes(res) == {"E_V4_TREE_DIGEST_FAILED"}
+
+
+def test_tree_digest_framing_is_unambiguous() -> None:
+    """Length-prefixed records: names that would collide under newline/NUL joining stay distinct."""
+    sha = "00" * 32
+    a = {"a\nb": ("f", 0, sha)}
+    b = {"a": ("f", 0, sha), "b": ("f", 0, sha)}
+    c = {"a": ("f", 0, sha), "b": ("f", 1, sha)}
+    assert len({vp._records_digest(x) for x in (a, b, c)}) == 3
+    nested = {"d": ("d", 0, ""), "d/x": ("f", 0, sha)}
+    assert vp._records_digest(nested) != vp._records_digest({"d": ("f", 0, sha), "d/x": ("f", 0, sha)})
+
+
+def test_git_tree_id_matches_real_git(tmp_path: Path) -> None:
+    site = tmp_path / "t"
+    (site / "sub" / "deep").mkdir(parents=True)
+    (site / "a.txt").write_text("a\n", encoding="utf-8")
+    (site / "sub" / "b").write_bytes(b"\0\1\2")
+    tool = site / "sub" / "deep" / "run.sh"
+    tool.write_text("#!/bin/sh\n", encoding="utf-8")
+    tool.chmod(0o755)
+    (site / "empty-dir").mkdir()
+    assert vp._git_tree_id(site, 40) == git_tree(site, tmp_path)
 
 
 # --------------------------------------------------------------------------- baseline snapshot
+
+
+def _verify_with_snapshot(env: Env, snap: Path, pin: str | None, **kw: Any) -> vp.VerifyPatchResult:
+    return env.verify(env.candidate(job_a=False), baseline_tendcf_snapshot=snap, expected_baseline_snapshot_sha256=pin, **kw)
+
+
+def test_unpinned_or_wrongly_pinned_snapshot_is_inconclusive(env: Env) -> None:
+    for pin in (None, "sha256:" + "4" * 64, "not-a-digest"):
+        res = _verify_with_snapshot(env, env.snapshot, pin)
+        assert res.verdict is Verdict.INCONCLUSIVE and codes(res) == {"E_BASELINE_SNAPSHOT_INVALID"}, pin
+    mutated = env.snapshot.parent / "mutated"
+    shutil.copytree(env.snapshot, mutated)
+    (mutated / "tools" / "approval_enforce.py").write_bytes(
+        (mutated / "tools" / "approval_enforce.py").read_bytes() + b"\n# one more byte\n"
+    )
+    res = _verify_with_snapshot(env, mutated, env.snapshot_sha)  # pin predates the mutation
+    assert res.verdict is Verdict.INCONCLUSIVE and codes(res) == {"E_BASELINE_SNAPSHOT_INVALID"}
 
 
 def test_site_tree_overlapping_snapshot_is_refused(env: Env, tmp_path: Path) -> None:
@@ -669,69 +1302,63 @@ def test_site_tree_overlapping_snapshot_is_refused(env: Env, tmp_path: Path) -> 
     shutil.copytree(env.snapshot, snap)
     inside = snap / "cand"
     write_site(inside, services_yml(alpha_keep=True))
-    res = verify_patch(
-        baseline_tendcf_snapshot=snap,
-        base_site_dir=env.base,
-        candidate_site_dir=inside,
-        target=TARGET,
-        oracle=keepalive_oracle,
-        approved_coordinates=(FIX_ALPHA,),
-        approved_baseline_goal_sha256=env.base_digests,
-        require_job_a=False,
-    )
+    pin = vp._snapshot_digest(snap)
+    res = env.verify(Cand(inside, None, None), baseline_tendcf_snapshot=snap, expected_baseline_snapshot_sha256=pin)
     assert res.verdict is Verdict.INCONCLUSIVE and codes(res) == {"E_BASELINE_SNAPSHOT_INVALID"}
 
     outer = tmp_path / "outer"
     write_site(outer, services_yml(alpha_keep=True))
     shutil.copytree(env.snapshot, outer / "snap")
-    res = verify_patch(
-        baseline_tendcf_snapshot=outer / "snap",
-        base_site_dir=env.base,
-        candidate_site_dir=outer,
-        target=TARGET,
-        oracle=keepalive_oracle,
-        approved_coordinates=(FIX_ALPHA,),
-        approved_baseline_goal_sha256=env.base_digests,
-        require_job_a=False,
+    res = env.verify(
+        Cand(outer, None, None), baseline_tendcf_snapshot=outer / "snap", expected_baseline_snapshot_sha256=env.snapshot_sha
     )
     assert res.verdict is Verdict.INCONCLUSIVE and codes(res) == {"E_BASELINE_SNAPSHOT_INVALID"}
 
 
 def test_incomplete_missing_or_symlinked_snapshot_is_refused(env: Env, tmp_path: Path) -> None:
-    site, _ = env.candidate(job_a=False)
-
-    def run(snap: Path) -> vp.VerifyPatchResult:
-        return env.verify(site, None, require_job_a=False) if snap == env.snapshot else verify_patch(
-            baseline_tendcf_snapshot=snap,
-            base_site_dir=env.base,
-            candidate_site_dir=site,
-            target=TARGET,
-            oracle=keepalive_oracle,
-            approved_coordinates=(FIX_ALPHA,),
-            approved_baseline_goal_sha256=env.base_digests,
-            require_job_a=False,
-        )
-
-    assert codes(run(tmp_path / "nowhere")) == {"E_BASELINE_SNAPSHOT_INVALID"}
+    assert codes(_verify_with_snapshot(env, tmp_path / "nowhere", env.snapshot_sha)) == {"E_BASELINE_SNAPSHOT_INVALID"}
 
     no_v11 = tmp_path / "no-v11"
     shutil.copytree(env.snapshot, no_v11)
     (no_v11 / "tools" / "v11_contract.py").unlink()
-    assert run(no_v11).verdict is Verdict.INCONCLUSIVE and codes(run(no_v11)) == {"E_BASELINE_SNAPSHOT_INVALID"}
+    res = _verify_with_snapshot(env, no_v11, env.snapshot_sha)
+    assert res.verdict is Verdict.INCONCLUSIVE and codes(res) == {"E_BASELINE_SNAPSHOT_INVALID"}
 
+    no_policy = tmp_path / "no-policy"
+    shutil.copytree(env.snapshot, no_policy)
+    shutil.rmtree(no_policy / "policy")
+    res = _verify_with_snapshot(env, no_policy, env.snapshot_sha)
+    assert res.verdict is Verdict.INCONCLUSIVE and codes(res) == {"E_BASELINE_SNAPSHOT_INVALID"}
+
+    # a symlinked member, even with identical bytes, is refused before it can be trusted
     linked = tmp_path / "linked"
     shutil.copytree(env.snapshot, linked)
     real = tmp_path / "elsewhere.py"
     shutil.copy2(env.snapshot / "tools" / "approval_enforce.py", real)
     (linked / "tools" / "approval_enforce.py").unlink()
     (linked / "tools" / "approval_enforce.py").symlink_to(real)
-    assert codes(run(linked)) == {"E_BASELINE_SNAPSHOT_INVALID"}
-
-    pinned = env.verify(site, None, require_job_a=False, expected_baseline_snapshot_sha256="sha256:" + "4" * 64)
-    assert pinned.verdict is Verdict.INCONCLUSIVE and codes(pinned) == {"E_BASELINE_SNAPSHOT_INVALID"}
+    res = _verify_with_snapshot(env, linked, env.snapshot_sha)
+    assert res.verdict is Verdict.INCONCLUSIVE and codes(res) == {"E_BASELINE_SNAPSHOT_INVALID"}
 
 
-def test_baseline_tools_load_from_snapshot_not_from_decoys(
+def test_snapshot_reached_through_a_symlinked_ancestor_is_refused(env: Env, tmp_path: Path) -> None:
+    real_parent = tmp_path / "real-parent"
+    real_parent.mkdir()
+    shutil.copytree(env.snapshot, real_parent / "snap")
+    alias = tmp_path / "alias"
+    alias.symlink_to(real_parent, target_is_directory=True)
+    direct = _verify_with_snapshot(env, real_parent / "snap", env.snapshot_sha)
+    assert direct.verdict is Verdict.VERIFIED or direct.verdict is Verdict.INCONCLUSIVE  # sanity: path itself is fine
+    assert "E_BASELINE_SNAPSHOT_INVALID" not in codes(direct)
+    via_ancestor = _verify_with_snapshot(env, alias / "snap", env.snapshot_sha)
+    assert via_ancestor.verdict is Verdict.INCONCLUSIVE and codes(via_ancestor) == {"E_BASELINE_SNAPSHOT_INVALID"}
+    final = tmp_path / "final-link"
+    final.symlink_to(real_parent / "snap", target_is_directory=True)
+    res = _verify_with_snapshot(env, final, env.snapshot_sha)
+    assert res.verdict is Verdict.INCONCLUSIVE and codes(res) == {"E_BASELINE_SNAPSHOT_INVALID"}
+
+
+def test_baseline_tools_execute_verified_bytes_from_a_private_stage_not_decoys(
     env: Env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     decoy_src = "raise RuntimeError('DECOY MODULE EXECUTED')\n"
@@ -745,50 +1372,100 @@ def test_baseline_tools_load_from_snapshot_not_from_decoys(
         for name in ("approval_enforce.py", "v11_contract.py", "projector.py"):
             (site / "tools" / name).write_text(decoy_src, encoding="utf-8")
 
-    site, manifest = env.candidate(edit=edit)
+    cand = env.candidate(edit=edit)
     monkeypatch.chdir(cwd)
-    monkeypatch.syspath_prepend(str(site / "tools"))
+    monkeypatch.syspath_prepend(str(cand.site / "tools"))
     monkeypatch.syspath_prepend(str(cwd))
     path_before = list(sys.path)
     shared_before = {n: sys.modules.get(n) for n in ("_tendcf_projector_jcs", "_tendcf_v11_contract")}
-    res = env.verify(site, manifest)
+    plugins_before = set(tendcf_plugins._LOADED_MODULES)
+    res = env.verify(cand, sources=("services.yml", "tools/approval_enforce.py", "tools/v11_contract.py", "tools/projector.py"))
     assert res.verdict is Verdict.VERIFIED, res.to_dict()
     assert sys.path == path_before
     assert {n: sys.modules.get(n) for n in shared_before} == shared_before
-    baseline = vp._load_baseline(env.snapshot, (env.base, site), None)
-    for mod in (baseline.enforce, baseline.v11, baseline.enforce._PROJECTOR):
-        assert Path(mod.__file__).resolve().is_relative_to((env.snapshot / "tools").resolve())
+    assert set(tendcf_plugins._LOADED_MODULES) == plugins_before
+    assert not [k for k in sys.modules if k.startswith("_tendcf_verify_patch_baseline_")]
+
+    with vp._baseline_session(env.snapshot, (env.base, cand.site), env.snapshot_sha) as baseline:
+        stage_tools = (baseline.root / "tools").resolve()
+        assert not Path(baseline.root).resolve().is_relative_to(env.snapshot.resolve())
+        for mod, name in ((baseline.enforce, "approval_enforce.py"), (baseline.v11, "v11_contract.py"), (baseline.projector, "projector.py")):
+            assert Path(mod.__file__).resolve().is_relative_to(stage_tools)
+            assert Path(mod.__file__).read_bytes() == (env.snapshot / "tools" / name).read_bytes()
+        assert not (stage_tools / "__pycache__").exists()
+        assert not (env.snapshot / "tools" / "__pycache__").exists()
+        staged = baseline.root
+    assert not staged.exists()  # the private stage is removed afterwards
 
 
 def test_poisoned_shared_module_names_do_not_reach_the_verifier(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
-    import types
-
     fake = types.ModuleType("_tendcf_v11_contract")
     fake.__file__ = "/nowhere/decoy.py"
     monkeypatch.setitem(sys.modules, "_tendcf_v11_contract", fake)
-    monkeypatch.setattr(vp, "_BASELINE_CACHE", {})
-    baseline = vp._load_baseline(env.snapshot, (env.base,), None)
-    assert baseline.v11 is not fake
-    assert Path(baseline.v11.__file__).resolve().is_relative_to((env.snapshot / "tools").resolve())
+    with vp._baseline_session(env.snapshot, (env.base,), env.snapshot_sha) as baseline:
+        assert baseline.v11 is not fake
+        assert Path(baseline.v11.__file__).resolve().is_relative_to((baseline.root / "tools").resolve())
     assert sys.modules["_tendcf_v11_contract"] is fake  # the process-wide entry is restored untouched
+
+
+def test_cold_load_failure_cleans_up_every_registration(env: Env, tmp_path: Path) -> None:
+    broken = tmp_path / "broken-snapshot"
+    shutil.copytree(env.snapshot, broken)
+    (broken / "tools" / "v11_contract.py").write_text(f"raise RuntimeError({SENTINEL!r} + {PRIVATE_PATH!r})\n", encoding="utf-8")
+    pin = vp._snapshot_digest(broken)  # matches the (broken) bytes, so the failure is the cold load itself
+    shared_before = {n: sys.modules.get(n) for n in ("_tendcf_projector_jcs", "_tendcf_v11_contract")}
+    plugins_before = set(tendcf_plugins._LOADED_MODULES)
+    res = _verify_with_snapshot(env, broken, pin)
+    assert res.verdict is Verdict.INCONCLUSIVE and codes(res) == {"E_BASELINE_SNAPSHOT_INVALID"}
+    blob = json.dumps(res.to_dict())
+    assert SENTINEL not in blob and PRIVATE_PATH not in blob
+    assert not [k for k in sys.modules if k.startswith("_tendcf_verify_patch_baseline_")]
+    assert {n: sys.modules.get(n) for n in shared_before} == shared_before
+    assert set(tendcf_plugins._LOADED_MODULES) == plugins_before
+
+
+def test_same_path_snapshot_replacement_never_reuses_cached_plugin_code(env: Env, tmp_path: Path) -> None:
+    """A different snapshot written at the SAME path must be judged on its own bytes, warm or cold."""
+    path = tmp_path / "swap" / "snap"
+    path.parent.mkdir()
+
+    def install(variant: str) -> str:
+        shutil.rmtree(path, ignore_errors=True)
+        shutil.copytree(env.snapshot, path)
+        if variant == "decoy-plugin":
+            loader = path / "plugins" / "frontends" / "yaml" / "loader.py"
+            text = loader.read_text(encoding="utf-8")
+            assert 'PLUGIN_NAME = "yaml"' in text
+            loader.write_text(text.replace('PLUGIN_NAME = "yaml"', 'PLUGIN_NAME = "decoy"'), encoding="utf-8")
+        return vp._snapshot_digest(path)
+
+    plugins_before = set(tendcf_plugins._LOADED_MODULES)
+    cand = env.candidate()
+    cold_bad = env.verify(cand, baseline_tendcf_snapshot=path, expected_baseline_snapshot_sha256=install("decoy-plugin"))
+    assert cold_bad.verdict is Verdict.FAILED and "E_V1_PARSE_FAILED" in codes(cold_bad)
+    good = env.verify(cand, baseline_tendcf_snapshot=path, expected_baseline_snapshot_sha256=install("good"))
+    assert good.verdict is Verdict.VERIFIED, good.to_dict()
+    warm_bad = env.verify(cand, baseline_tendcf_snapshot=path, expected_baseline_snapshot_sha256=install("decoy-plugin"))
+    assert warm_bad.verdict is Verdict.FAILED and "E_V1_PARSE_FAILED" in codes(warm_bad)
+    assert set(tendcf_plugins._LOADED_MODULES) == plugins_before
 
 
 # --------------------------------------------------------------------------- retries, L6
 
 
 def test_retry_budget(env: Env) -> None:
-    site, manifest = env.candidate()
+    cand = env.candidate()
     assert vp.MAX_RETRIES == 2
     for attempt in (0, 1, 2):
-        assert env.verify(site, manifest, attempt=attempt).verdict is Verdict.VERIFIED
+        assert env.verify(cand, attempt=attempt).verdict is Verdict.VERIFIED
     for attempt in (3, -1, True, "1", 2.0):
-        res = env.verify(site, manifest, attempt=attempt)  # type: ignore[arg-type]
+        res = env.verify(cand, attempt=attempt)
         assert res.verdict is Verdict.FAILED
         assert codes(res) == {"E_RETRY_BUDGET_EXCEEDED"}
         assert res.digests == {}
 
 
-def test_every_diagnostic_code_is_in_the_closed_l6_set(env: Env) -> None:
+def test_every_diagnostic_code_is_in_the_closed_l6_set() -> None:
     for bad in ("E_SOMETHING_ELSE", "boom: /Users/x"):
         with pytest.raises(ValueError):
             vp.TypedDiagnostic(gate="V1", code=bad)
@@ -798,19 +1475,71 @@ def test_every_diagnostic_code_is_in_the_closed_l6_set(env: Env) -> None:
         vp.TypedDiagnostic(gate="V1", code="E_V1_PARSE_FAILED", digest="deadbeef")
     with pytest.raises(ValueError):
         vp.VerifyPatchResult(Verdict.FAILED, (), {"x": "not-a-digest"})
+    with pytest.raises(ValueError):
+        vp.VerifyPatchResult(Verdict.FAILED, (), {"x": {"k": "not-a-digest"}})
+
+
+def test_l6_every_untrusted_identifier_is_opaque_in_both_serializers() -> None:
+    """A syntactically ordinary secret (alphanumeric, rule-id shaped) must not survive in ANY position."""
+    s = ALPHA_SECRET
+    sha = "sha256:" + "6" * 64
+    hostile = vp.TypedDiagnostic(
+        gate="V3", code="E_V3_FINDING_REGRESSION", host=s, domain=s, kind=s, entry_id=s, rule_id=s, digest=sha
+    )
+    public = vp.TypedDiagnostic(
+        gate="V3", code="E_V3_ENTRY_DELETED", host="host-a", domain="supervision", kind="service", entry_id=ALPHA
+    )
+    res = vp.VerifyPatchResult(
+        Verdict.FAILED,
+        (vp.GateResult("V3", Verdict.FAILED, (hostile, public)),),
+        {"baseline_goal_sha256": {s: sha, "host-a": sha}, "candidate_tree_sha256": sha},
+    )
+    d = res.to_dict()
+    for blob in (json.dumps(d), res.to_json_bytes().decode(), json.dumps(hostile.to_dict()), json.dumps(public.to_dict())):
+        assert s not in blob and s.lower() not in blob.lower()
+        assert "host-a" not in blob and "supervision" not in blob and ALPHA not in blob
+    out = hostile.to_dict()
+    assert out["gate"] == "V3" and out["code"] == "E_V3_FINDING_REGRESSION" and out["digest"] == sha
+    assert {out[k] for k in ("host", "domain", "kind", "entry_id", "rule_id")} == {vp.opaque(s)}
+    pub = public.to_dict()
+    assert pub["kind"] == "service" and pub["code"] == "E_V3_ENTRY_DELETED"  # closed public enums stay readable
+    assert all(pub[k].startswith("opaque:") for k in ("host", "domain", "entry_id"))
+    assert vp.opaque(s) in d["digests"]["baseline_goal_sha256"]
+    assert json.loads(res.to_json_bytes()) == d
+
+
+def test_l6_secret_identifiers_end_to_end(env: Env) -> None:
+    cand = env.candidate()
+    secret_key = FindingKey(ALPHA_SECRET, "host-b", ALPHA_SECRET, ALPHA_SECRET, ALPHA_SECRET, None)
+
+    def leaky(side: str, goals: Mapping[str, dict[str, Any]]) -> OracleRunResult:
+        res = keepalive_oracle(side, goals)
+        extra = (secret_key,) if side == "candidate" else ()
+        return OracleRunResult("ok", res.findings + extra, res.expected_satisfied, res.covered_hosts)
+
+    secret_target = TargetDefectSpec(ALPHA_SECRET, "host-a", ALPHA_SECRET, ALPHA_SECRET, ALPHA_SECRET)
+    results = [
+        env.verify(cand, oracle=leaky),
+        env.verify(cand, target=secret_target),
+        env.verify(cand, approved=(ApprovedCoordinate("host-a", ALPHA_SECRET, ALPHA_SECRET, ALPHA_SECRET),)),
+    ]
+    assert results[0].verdict is Verdict.FAILED
+    assert any(d.entry_id == ALPHA_SECRET for r in results for d in r.diagnostics)  # in-process raw access still works
+    for res in results:
+        for blob in (json.dumps(res.to_dict()), res.to_json_bytes().decode()):
+            assert ALPHA_SECRET not in blob
+            assert "host-b" not in blob and "supervision" not in blob and ALPHA not in blob
 
 
 def test_l6_redaction_of_errors_paths_and_secrets(env: Env) -> None:
-    site, manifest = env.candidate()
+    cand = env.candidate()
 
     def hostile_oracle(side: str, goals: Mapping[str, Any]) -> OracleRunResult:
         raise RuntimeError(f"{SENTINEL} {STDERR_LINE} {PRIVATE_PATH}")
 
-    results = [env.verify(site, manifest, oracle=hostile_oracle)]
-
+    results = [env.verify(cand, oracle=hostile_oracle)]
     path_target = TargetDefectSpec("R-KEEPALIVE", "host-a", "supervision", "service", PRIVATE_PATH)
-    results.append(env.verify(site, manifest, target=path_target, approved=(FIX_ALPHA,)))
-
+    results.append(env.verify(cand, target=path_target))
     path_key = FindingKey("R-KEEPALIVE", "host-b", "supervision", "service", PRIVATE_PATH)
 
     def leaky(side: str, goals: Mapping[str, dict[str, Any]]) -> OracleRunResult:
@@ -818,13 +1547,10 @@ def test_l6_redaction_of_errors_paths_and_secrets(env: Env) -> None:
         extra = (path_key,) if side == "candidate" else ()
         return OracleRunResult("ok", res.findings + extra, res.expected_satisfied, res.covered_hosts)
 
-    results.append(env.verify(site, manifest, oracle=leaky))
+    results.append(env.verify(cand, oracle=leaky))
+    results.append(env.verify(env.candidate(services_yml(alpha_keep=True) + f"\n{SENTINEL}: {{[{PRIVATE_PATH}\n", job_a=False)))
 
-    bad_site, _ = env.candidate(services_yml(alpha_keep=True) + f"\n{SENTINEL}: {{[{PRIVATE_PATH}\n", job_a=False)
-    results.append(env.verify(bad_site, None, require_job_a=False))
-
-    outcomes = {r.verdict for r in results}
-    assert Verdict.VERIFIED not in outcomes
+    assert Verdict.VERIFIED not in {r.verdict for r in results}
     for res in results:
         blob = json.dumps(res.to_dict()) + res.to_json_bytes().decode()
         for forbidden in (SENTINEL, STDERR_LINE, PRIVATE_PATH, "/Users/", "Traceback", "/opt/secret", str(env.root)):
@@ -832,23 +1558,3 @@ def test_l6_redaction_of_errors_paths_and_secrets(env: Env) -> None:
         for d in res.diagnostics:
             assert d.code in vp.ERROR_CODES
     assert any("opaque:" in json.dumps(r.to_dict()) for r in results)
-
-
-def test_nondeterministic_compile_is_caught(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Wrap (not replace) the real compiler so its second pass drifts by one byte."""
-    import dataclasses
-
-    real = vp.compile_host
-    calls = {"n": 0}
-
-    def drifting(*a: Any, **kw: Any) -> Any:
-        res = real(*a, **kw)
-        calls["n"] += 1
-        if calls["n"] % 2 == 0:
-            return dataclasses.replace(res, canonical=res.canonical + b" ")
-        return res
-
-    site, manifest = env.candidate()
-    monkeypatch.setattr(vp, "compile_host", drifting)
-    res = env.verify(site, manifest)
-    assert res.verdict is Verdict.FAILED and codes(res) == {"E_V1_NONDETERMINISTIC"}
