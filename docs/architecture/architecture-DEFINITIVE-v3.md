@@ -924,7 +924,7 @@ ruled; the schema design review (two frontier reviews) decides" (operator ruling
 standing-modes record are one version, and which number each takes, is
 that review's call.
 
-**Erratum (2026-11-20, PR 75; updated 2026-12-02, issue #156; 2026-12-10 note):** the schema design review decided it. v7 is the standing-modes record (§9.1: `record_kind`, the two standing kinds, and `signer`/`sig_alg` on every record, X-trust-06) plus the `role` on the goal file's `advisor-key` entries (operator ruling R5, 2026-11-20, PR 75 review, "1. Role in goal file now (Recommended)"). The goal-file family moved to v7 together (later updated to v8 for launchd `unit.launchd.domain` and exact `unit-writer` labels, v9 for `user-gui` / `user-background` launchd domains, and now live at **v11**; `schema/goal-file.schema.json` `const: 11`). Per operator ruling D1 (2026-12-01, [frdminc/tendcf#156](https://github.com/frdminc/tendcf/issues/156)), **v10** was held reserved for Android `profile` + `agent` id with monotonic `new > old` (`approval_enforce.py:2419–2422`) moving Android to `v12` once `v11` is adopted first (exercised in the `2026-12-03` Tart canary and planned for daily-driver `U2`), and the user-scope `artifact-tree`/`file`/`symlink`/`link-writer` contract is live at **Schema v11** in `schema/`. Under [`master-implementation-plan-2026-12-10.md`](master-implementation-plan-2026-12-10.md) `Ruling A`, Android takes `v12` (updating `schema/goal-file.schema.json`'s `v10` comment in that schema PR) and Darwin Slice 4 takes `v13+` if `v11` Ed25519 custody holds, or shift to `v13+`/`v14+` if `Ruling A` adds a `v12` P-256 `sig_alg` bump first. Current wording: [`docs/agents/android-shizukutendcf.md`](../agents/android-shizukutendcf.md), `schema/goal-file.schema.json`, and `schema/approval-record.schema.json`.
+**Erratum (2026-11-20, PR 75; updated 2026-12-02, issue #156; 2026-12-10 note):** the schema design review decided it. v7 is the standing-modes record (§9.1: `record_kind`, the two standing kinds, and `signer`/`sig_alg` on every record, X-trust-06) plus the `role` on the goal file's `advisor-key` entries (operator ruling R5, 2026-11-20, PR 75 review, "1. Role in goal file now (Recommended)"). The goal-file family moved to v7 together (later updated to v8 for launchd `unit.launchd.domain` and exact `unit-writer` labels, v9 for `user-gui` / `user-background` launchd domains, and now live at **v11**; `schema/goal-file.schema.json` `const: 11`). Per operator ruling D1 (2026-12-01, [frdminc/tendcf#156](https://github.com/frdminc/tendcf/issues/156)), **v10** was held reserved for Android `profile` + `agent` id with monotonic `new > old` (`approval_enforce.py:2419–2422`) moving Android to `v12` once `v11` is adopted first (exercised in the `2026-12-03` Tart canary and planned for daily-driver `U2`), and the user-scope `artifact-tree`/`file`/`symlink`/`link-writer` contract is live at **Schema v11** in `schema/`. Under [`master-implementation-plan-2026-12-10.md`](master-implementation-plan-2026-12-10.md) `Ruling A`, Android takes `v12` (updating `schema/goal-file.schema.json`'s `v10` comment in that schema PR) and Darwin Slice 4 takes `v13+`. *(2026-12-11 erratum: `Ruling A` is locked as conditional Branch A1, keeping `v11` Ed25519 custody (`§12` erratum 2026-12-11); the P-256 `sig_alg` Branch A2 is deferred to the Stage 6 Android schema design review. Android moves to `v13+` and Darwin Slice 4 to `v14+` only if a standalone A2 bump actually lands before Stage 6 and consumes `v12`; revisiting A1 alone shifts nothing. Allocation rule: `§12` erratum 2026-12-11 item 4.)* Current wording: [`docs/agents/android-shizukutendcf.md`](../agents/android-shizukutendcf.md), `schema/goal-file.schema.json`, and `schema/approval-record.schema.json`.
 
 **Amended 2026-11-13 (D46).** There is no device outside the operator's
 own hosts to strand yet, so the
@@ -1322,6 +1322,122 @@ CFEngine + `tendcf-validate` (D45, below).
      independent rollback anchor (no `TENDCF_ALLOW_SIMULATED_ANCHOR=1`).
   Dry-run (`propose`) and read-only `doctor` audit remain available at any
   time.
+- **Erratum (2026-12-11, operator rulings, `/steps` 2026-12-10 and
+  2026-12-11): Ruling A (owner key custody), Ruling B (independent anchor)
+  and absent-owner mode.** This refines the two prerequisites above; it
+  widens no scope (root `launchd` stays VM-only) and adds no `State 1.5`.
+  Spike evidence: [`docs/spikes/2026-12-10-ruling-a-b-custody-anchor.md`](../spikes/2026-12-10-ruling-a-b-custody-anchor.md);
+  execution gates `N1`/`N3`/`N4`/`E4`/`E5` in
+  [`master-implementation-plan-2026-12-10.md`](master-implementation-plan-2026-12-10.md).
+  1. **Ruling B = Option B1 (locked 2026-12-10).** The independent anchor
+     is a dedicated second APFS volume on the internal SSD: one-time admin
+     bootstrap (`diskutil apfs addVolume`, `tmutil addexclusion`,
+     `.metadata_never_index`), then unprivileged owner runtime writes,
+     verified by the existing `_StrictFileRollbackAnchor`. No new backend.
+     **Simulated-anchor status:** today `tools/tendcf_validate.py:4225`
+     still honors `TENDCF_ALLOW_SIMULATED_ANCHOR` with no real-host check
+     (spike note §3.1). The device-pinned production entry point **must**
+     refuse it (`N1`); that is required behavior, not yet shown. Evidence
+     pending: a test that a missing B1 volume combined with that
+     environment variable yields `integrity` before any write. A missing,
+     unmounted or stale volume halts the affected actuation as `integrity`
+     and never falls back to a local anchor. The spike's
+     snapshot, offline and reboot properties are still a hypothesis; the
+     `N4` drills must pass before `U2`. An external peer witness is
+     deferred to Stage 9 (additive only).
+  2. **Ruling A = Branch A1, conditional, Schema `v11` kept (locked
+     2026-12-11).** Owner approval on `bigmac` is a hardened one-shot Swift
+     helper, `tendcf-owner-sign` (about 250–300 LOC, two frontier
+     reviews). It unwraps a per-host `v11` Ed25519 seed that
+     `CryptoKit` `SecureEnclave.P256.KeyAgreement` (`dataRepresentation`,
+     `[.privateKeyUsage, .biometryCurrentSet]`) wrapped (AEAD, with
+     domain-separated HKDF-SHA256 bound to format version, purpose,
+     `key_id`, host id and the SE public key), then signs one record and
+     exits. Hard invariants:
+     - a fresh `LAContext` per ceremony, with
+       `touchIDAuthenticationAllowableReuseDuration = 0`,
+       `localizedFallbackTitle = ""` and strict biometric-only policy: no
+       passcode, Apple Watch or `userPresence` fallback;
+     - strict JCS parse, canonical byte-equality and `briefing_sha256`
+       verified over the actual briefing bytes (`N2`) before the prompt;
+       `standing-*` records refused (`E4`);
+     - **binding to the frozen transaction:** a digest over
+       caller-supplied bytes is not enough. The helper checks the pinned
+       host and the pinned signer, shows the trusted, complete,
+       non-truncated change display (`N6`/`E10`), puts transaction-specific
+       context (host, release, nonce) in the prompt, and signs exactly the
+       frozen canonical bytes it displayed. The device independently
+       recomputes the binding for every pilot accept. The helper and its
+       launch path stay outside proposer and agent control;
+     - **enrollment and seed bounds:** the Ed25519 seed is generated inside
+       the trusted enrollment path; plaintext export, backup and logging
+       are prohibited; before signing, the unwrapped public key is checked
+       against the independently enrolled pin; secret lifetimes are bounded
+       and helper-controlled buffers are wiped on every controllable exit
+       (errors, catchable signals); core dumps are disabled
+       (`RLIMIT_CORE = 0`) before the unwrap. Uncatchable termination
+       (`SIGKILL`) runs no cleanup and relies on process teardown, and
+       copies owned by system frameworks cannot be erased by the helper;
+       neither is claimed to be wiped;
+     - `RLIMIT_CORE = 0` (set before any unwrap, as above); `codesign -s - -o runtime` with no
+       `get-task-allow` and no DYLD or library-validation exceptions;
+     - one-shot exit; no daemon, socket, XPC or ADE integration (`N3`);
+     - the key boundary is per host and per user scope; never a
+       fleet-wide A1 key.
+     Any ceremony without actual local Touch ID needs its own explicit
+     `§12` amendment. **Honest threat statement:** this defends against
+     agent and tool overreach and accidental approval; it does not defend
+     against hostile code already running as the owner UID.
+  3. **Recovery.** For a finger-set change or SE loss, the recovery signer
+     is one offline hardware-token PIV Ed25519 key. Prerequisites, none
+     yet demonstrated (Ed25519 attestation on the physical token is
+     unverified): generate the key on the token (firmware 5.8.0+), verify
+     attestation of key origin and `--touch-policy always`, then enroll it.
+     `bigmac` would then accept it **only for rotation-only
+     `device-trust/advisor-key` hunks**. `E1` excludes `device-trust` from
+     normal pilot apply, so this is a separately reviewed recovery path
+     outside normal pilot apply: the entire diff must be the authorized
+     replacement, nothing else. Until both the attestation and that scope
+     enforcement are demonstrated and reviewed, recovery stays a
+     supervised re-bootstrap (fail closed). A changed biometric set, a
+     plaintext backup or a release key is never silently accepted.
+  4. **Branch A2 deferred; schema allocation rule.** Native SE P-256
+     `sig_alg` (Branch A2) goes to the Stage 6 Android schema design
+     review. Revisit earlier if A1 would gate root/system scope or another
+     root-enforcing host, or if the pre-`U2` probe fails. One rule for
+     every document: by default A1 keeps `v11`, Android takes `v12` and
+     Darwin Slice 4 takes `v13+`. If a standalone A2 bump lands before
+     Stage 6 it consumes `v12`, so Android takes `v13+` and Darwin Slice 4
+     `v14+`. Co-grouping P-256 with the Android identity bump at `v12`
+     (Android StrongBox/Keystore documents P-256) is an optional Stage 6
+     schema-review decision, distinct from a prior standalone A2 bump.
+  5. **Pre-`U2` physical gate, queued on `bigmac`.** A 5-second
+     interactive probe (spike note §5, **H1**) on a throwaway key must
+     show: no "Use Password" fallback, Apple Watch does not satisfy
+     `.biometryCurrentSet`, lockout fails closed, and a finger-set change
+     invalidates the blob. **H2:** `lldb -p` attach is refused and
+     `DYLD_INSERT_LIBRARIES` is ignored on the `-o runtime` build. Until
+     both pass, `U2` is held. A failure returns to the operator for the A2
+     decision.
+  6. **Operator-absent mode.** *Committed generation:* the user
+     LaunchAgent keeps re-converging the verified committed generation
+     while the Mac is awake, with no owner key and no Touch ID. It
+     re-verifies the baseline, anchor/store parity and transaction state;
+     halts as `integrity` on a missing or stale B1 anchor; never adopts
+     drift or uses the simulated anchor. If TUF metadata expires during a
+     long absence, it keeps converging that generation and surfaces
+     `needs-release`. *New release while absent (SSH, clamshell):* verify
+     and stage as permitted, render the non-persisting Step-9 preview
+     (`U0-2`), then halt at `needs-owner`: no nonce issued, no background
+     Touch ID prompt, no consent by SSH, timeout or reboot, and no standing
+     grants (`E4`).
+  7. **Headless or non-Touch-ID Macs (`mac`).** Out of scope for `U2`
+     (dry-run and `doctor` only). Enforcement there needs a separate
+     per-host `§12` ruling: a detached per-change accept signed on an
+     enrolled laptop or phone over a target-issued single-use challenge and
+     a recomputed briefing, or a local PIV Ed25519 token. Bounded
+     `hold-window` standing grants for `ordinary`, non-synthesized changes
+     only may follow later.
 
 **Android (adapter #2).** Same Site Model vocabulary. Runtime: Termux +
 tendcf-agent (Kotlin, D45) + Shizuku-class helper + CFEngine. Agent owns
@@ -1496,7 +1612,7 @@ nothing:
    state), so an id change cost the next unused schema version (v7
    or later) and a baseline ceremony per device. Ruled 2026-11-14 (B3 sub
    1, "1. Field on entries"): the schema bump for the Android `profile`
-   field rides this agent-id bump (M-§12-05 item 4). Ruled (operator ruling, 2026-11-14, PR 62 review Q4, "1. Decide at design review"): the next unused version (v7 or later); historical grouping not yet ruled at that date (whether the standing-modes record, §9.1, shared that version included) — the schema design review (two frontier reviews) decided `v7` for standing-modes (`§9.6` erratum). *(2026-12-10 erratum: Schema `v11` is now live in `schema/goal-file.schema.json`; per `D1` `#156` and [`master-implementation-plan-2026-12-10.md`](master-implementation-plan-2026-12-10.md) `Ruling A`, Android takes `v12` if `v11` Ed25519 custody holds, or `v13+` if `Ruling A` adds a `v12` P-256 `sig_alg` bump first, serialized one schema version per merged change ahead of Darwin Slice 4.)*
+   field rides this agent-id bump (M-§12-05 item 4). Ruled (operator ruling, 2026-11-14, PR 62 review Q4, "1. Decide at design review"): the next unused version (v7 or later); historical grouping not yet ruled at that date (whether the standing-modes record, §9.1, shared that version included) — the schema design review (two frontier reviews) decided `v7` for standing-modes (`§9.6` erratum). *(2026-12-10 erratum: Schema `v11` is now live in `schema/goal-file.schema.json`; per `D1` `#156` and [`master-implementation-plan-2026-12-10.md`](master-implementation-plan-2026-12-10.md) `Ruling A`, Android takes `v12`, serialized one schema version per merged change ahead of Darwin Slice 4 at `v13+`. 2026-12-11: `Ruling A` locked Branch A1, which keeps `v11`; the P-256 `sig_alg` Branch A2 stays deferred, and Android moves to `v13+` only if a standalone A2 bump lands first (allocation rule: `§12` erratum 2026-12-11 item 4).)*
 5. **The `rfc8785` dependency.** `tools/projector.py` declares the PyPI
    package `rfc8785` and runs under `uv run --script`; D45 names only
    `python3`. Vendor it, package it, or implement JCS in the command.
@@ -1571,7 +1687,7 @@ standing end-to-end proof ("1. Keep it", B4 rider); ordering inference
 
 | Stage | What | G8 |
 | --- | --- | --- |
-| 0 | Merge #42, then #41 (operator ruling, 2026-11-14, B11; historical: both merged 2026-11-14, `#42` at `acec5b5` and `#41` at `daa4530`); the D46 restructure (`tendcf compile`, in-tree `plugins/`). The ruled schema changes: C-policy-01 (schema v6 with `contract_version` const 2) is done, merged by PR 52 (`2c78680`); the Android `profile` field with the `agent` id (§12 item 4) and the standing-modes approval record (§9.1) were pending at that ruling and took the next unused schema version (v7 or later); grouping at that date (`§9.6`; operator ruling, 2026-11-14, PR 62 review Q4, "1. Decide at design review") went to the schema design review. *(2026-12-10 erratum: D46 restructure and Schema v6–v9 — PRs `#52`, `#75`, `#94`, `#99`, `#103` — are merged, `PR #150` Step 9 and `PRs #161`/`#163` closing milestone issue `#156` D1 landed Schema `v11` user-scope domains + the Tart `v11` canary, and `PRs #168`, `#173`, `#174`–`#177` are merged; pending schema bumps under `D1` + `Ruling A` take `v12`/`v13+`/`v14+` monotonically, serialized one bump per change.)* | 1 |
+| 0 | Merge #42, then #41 (operator ruling, 2026-11-14, B11; historical: both merged 2026-11-14, `#42` at `acec5b5` and `#41` at `daa4530`); the D46 restructure (`tendcf compile`, in-tree `plugins/`). The ruled schema changes: C-policy-01 (schema v6 with `contract_version` const 2) is done, merged by PR 52 (`2c78680`); the Android `profile` field with the `agent` id (§12 item 4) and the standing-modes approval record (§9.1) were pending at that ruling and took the next unused schema version (v7 or later); grouping at that date (`§9.6`; operator ruling, 2026-11-14, PR 62 review Q4, "1. Decide at design review") went to the schema design review. *(2026-12-10 erratum: D46 restructure and Schema v6–v9 — PRs `#52`, `#75`, `#94`, `#99`, `#103` — are merged, `PR #150` Step 9 and `PRs #161`/`#163` closing milestone issue `#156` D1 landed Schema `v11` user-scope domains + the Tart `v11` canary, and `PRs #168`, `#173`, `#174`–`#177` are merged; pending schema bumps under `D1` take Android `v12` then Darwin Slice 4 `v13+` monotonically, serialized one bump per change; `Ruling A` Branch A1 (locked 2026-12-11, `§12` erratum) keeps `v11`; both move up by one only if a standalone Branch A2 bump actually lands before Stage 6 (allocation rule: `§12` erratum 2026-12-11 item 4).)* | 1 |
 | 1 | **The fork on the Mac.** Build the pinned fork for macOS arm64 into `/opt/tendcf` in the state-1 macOS VM on bigmac (§12; minimised image); root LaunchDaemon `cf-execd`; one canary launchd service enforced; bigmac itself dry-run only, as a user LaunchAgent. Verify the root launchd render path. Ruled exception (operator ruling, 2026-11-14, PR 62 review Q1, "2. Exception for the VM"): this stage enforces a root `cf-execd` in the VM before `tendcf-validate` exists at stage 4 and the handshake at stage 5; D45 says the validator is built "before any further host is enforced", and the VM is an explicit, ruled exception like pastebin's canary: it may enforce early, canary only, operator-authored data. The order is not changed. | 1 |
 | 2 | **macOS CI (explicit step).** A CI job builds the pinned fork on macOS and runs `tests/policy/run.sh`; the VM image is one CI can run. The WarpBuild spike (`spike/macos-check8-warp`, `warp-macos-26-arm64-12x`) is the first run. Historical: PR 52's merge waited on it (operator ruling, 2026-11-14, PR 52 gate 2); the run ("macOS check 8 spike (WarpBuild)", [run 43602684071](https://github.com/frdminc/tendcf/actions/runs/43602684071)) completed with conclusion success and PR 52 merged 2026-11-14 (2c78680). | 1 |
 | 3 | **Nix authoring, minimal.** A module system with tendcf options for services, interlocks and roles, named after nix-darwin and NixOS where the meaning is the same (B7), evaluating to today's Site Model JSON; YAML twins stay as fixtures. | 1 |
