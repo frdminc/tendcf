@@ -1,4 +1,4 @@
-# Hash-locked CI dependencies for `reuse lint` (.github/workflows/lint.yml).
+# Hash-locked CI dependencies for `reuse lint` (.github/workflows/check.yml, job `check`).
 # Regenerate: printf "reuse[charset-normalizer]==X.Y.Z\n" > in.txt &&
 #   uv pip compile --generate-hashes --universal --python-version 3.12 in.txt
 attrs==26.1.0 \

@@ -1,0 +1,7 @@
+Additional permission granted by the cfengine/core LICENSE (pinned:
+https://github.com/cfengine/core/blob/a0bca6aaf310515f69fef60e6c56b3e60bd337ac/LICENSE,
+lines 8-10), applied as an addition to GPL-3.0-only:
+
+CFEngine is provided under the terms of the GNU General Public License version 3
+(below), with explicit permission to link with the OpenSSL library, BerkeleyDB
+library and PCRE2 library.
