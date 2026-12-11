@@ -17229,7 +17229,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         with (
             mock.patch.dict(os.environ, {"TMPDIR": os.fspath(fake_tmp)}, clear=False),
             mock.patch.object(_DV, "_PRIVILEGED_RUN_STAGING_PARENTS", (fake_run,)),
-            mock.patch.object(_DV.tempfile, "gettempdir", return_value=os.fspath(fake_tmp)),
+            mock.patch.object(_DV, "_inspect_tempdir_candidates", return_value=[fake_tmp]),
             mock.patch.object(_DV.os, "geteuid", return_value=0),
             mock.patch.object(_DV.os, "fstat", side_effect=lambda fd: _root_st(orig_fstat(fd))),
             mock.patch.object(_DV.os, "lstat", side_effect=lambda *a, **kw: _root_st(orig_lstat(*a, **kw))),
@@ -17259,7 +17259,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         bad_out = fake_tmp / "bad_proj.json"
         with (
             mock.patch.object(_DV, "_PRIVILEGED_RUN_STAGING_PARENTS", (fake_tmp,)),
-            mock.patch.object(_DV.tempfile, "gettempdir", return_value=os.fspath(fake_tmp)),
+            mock.patch.object(_DV, "_inspect_tempdir_candidates", return_value=[fake_tmp]),
             mock.patch.object(_DV.os, "geteuid", return_value=0),
             mock.patch.object(_DV.os, "fstat", side_effect=lambda fd: _root_st(orig_fstat(fd))),
             mock.patch.object(_DV.os, "lstat", side_effect=lambda *a, **kw: _root_st(orig_lstat(*a, **kw))),
@@ -18207,7 +18207,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
 
         with (
             mock.patch.object(_DV, "_PRIVILEGED_RUN_STAGING_PARENTS", (fake_run,)),
-            mock.patch.object(_DV.tempfile, "gettempdir", return_value=os.fspath(fake_tmp)),
+            mock.patch.object(_DV, "_inspect_tempdir_candidates", return_value=[fake_tmp]),
             mock.patch.object(_DV.os, "geteuid", return_value=0),
             mock.patch.object(_DV.os, "fstat", side_effect=lambda fd: _root_st(orig_fstat(fd))),
             mock.patch.object(_DV.os, "lstat", side_effect=lambda *a, **kw: _root_st(orig_lstat(*a, **kw))),
@@ -26034,6 +26034,1840 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         self.assertEqual(leftovers, [], f"expected empty staging namespace after prep-dir publish failure, got {leftovers!r}")
         preserved = _DV._reclaim_abandoned_run_staging_dirs(ns_dir)
         self.assertEqual(preserved, [])
+
+    def test_issue169_simulate_json_private_per_run_dir_publish_and_cleanup(self) -> None:
+        """Issue #169: caller stages a 0700 private per-run report dir, publishes 0600 atomically, and cleans up."""
+        from unittest import mock
+
+        st, _ = self._init_consented_device("state_i169_ok")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "i169_ok_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        orig_wd = self.td / "i169_ok_wd"
+        (orig_wd / "data").mkdir(parents=True, mode=0o700, exist_ok=True)
+        (orig_wd / "ppkeys").mkdir(parents=True, mode=0o700, exist_ok=True)
+        (orig_wd / "ppkeys" / "localhost.priv").write_bytes(b"priv")
+        os.chmod(orig_wd / "ppkeys" / "localhost.priv", 0o600)
+        (orig_wd / "ppkeys" / "localhost.pub").write_bytes(b"pub")
+        os.chmod(orig_wd / "ppkeys" / "localhost.pub", 0o600)
+        proj = orig_wd / "data" / "host_specific.json"
+        pol_link = orig_wd / "inputs"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj, pol_link=pol_link)
+
+        staging_root = self.td / "i169_ok_staging"
+        staging_root.mkdir(mode=0o700)
+        os.chmod(staging_root, 0o700)
+        ns_dir = staging_root / f"tendcf-run-v2-uid{os.geteuid()}"
+
+        dest_dir = self.td / "i169_ok_reports"
+        dest_dir.mkdir(mode=0o700)
+        os.chmod(dest_dir, 0o700)
+        dest_eq = dest_dir / "sim-eq.json"
+        dest_sp = dest_dir / "sim-sp.json"
+        obs_path = self.td / "i169_ok_obs.json"
+
+        fake_bin = self.td / "i169_ok_bin"
+        fake_bin.mkdir(mode=0o755)
+        os.chmod(fake_bin, 0o755)
+        (fake_bin / "cf-promises").write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+        os.chmod(fake_bin / "cf-promises", 0o755)
+
+        fake_cfa = fake_bin / "cf-agent"
+        fake_cfa.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, stat, sys\n"
+            "sj = None\n"
+            "for i, a in enumerate(sys.argv[1:], 1):\n"
+            "    if a.startswith('--simulate-json='):\n"
+            "        sj = a.split('=', 1)[1]\n"
+            "    elif a == '--simulate-json' and i + 1 < len(sys.argv):\n"
+            "        sj = sys.argv[i + 1]\n"
+            "assert sj is not None, f'missing --simulate-json in {sys.argv}'\n"
+            "pdir = os.path.dirname(sj)\n"
+            "pst = os.lstat(pdir)\n"
+            "doc = {'format_version': 1, 'files': [{'path': '/etc/demo.conf', 'change': 'modified', 'type': 'regular file'}]}\n"
+            "payload = (json.dumps(doc, sort_keys=True) + '\\n').encode('utf-8')\n"
+            "tmp = sj + '.cf-simjson.tmp.cfnew'\n"
+            "fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)\n"
+            "os.write(fd, payload)\n"
+            "os.close(fd)\n"
+            "os.replace(tmp, sj)\n"
+            "# Also drop a stray temp file inside the private per-run dir to prove full cleanup.\n"
+            "with open(os.path.join(pdir, '.stray.cfnew'), 'wb') as sf:\n"
+            "    sf.write(b'stray')\n"
+            f"with open({os.fspath(obs_path)!r}, 'w', encoding='utf-8') as of:\n"
+            "    json.dump({'sj': sj, 'pdir': pdir, 'mode': stat.S_IMODE(pst.st_mode), 'uid': pst.st_uid}, of)\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_cfa, 0o755)
+
+        for cmd, dest_file in (
+            (
+                [
+                    os.fspath(fake_cfa),
+                    "--workdir",
+                    str(orig_wd),
+                    "-K",
+                    "--simulate=manifest",
+                    f"--simulate-json={dest_file_s}" if (dest_file_s := str(dest_eq)) else "",
+                    "-f",
+                    str(pol_link / "tendcf_services.cf"),
+                ],
+                dest_eq,
+            ),
+            (
+                [
+                    os.fspath(fake_cfa),
+                    "--workdir",
+                    str(orig_wd),
+                    "-K",
+                    "--simulate",
+                    "diff",
+                    "--simulate-json",
+                    str(dest_sp),
+                    "-f",
+                    str(pol_link / "tendcf_services.cf"),
+                ],
+                dest_sp,
+            ),
+        ):
+            with mock.patch.dict(
+                os.environ,
+                {"TENDCF_CFENGINE_BINDIR": os.fspath(fake_bin), "TENDCF_RUN_STAGING_ROOT": os.fspath(staging_root)},
+                clear=False,
+            ):
+                rc, rep = _DV.run_converge(
+                    st,
+                    projection_out=proj,
+                    policy_symlink=pol_link,
+                    command=cmd,
+                    allow_same_fs_anchor=True,
+                    timeout_seconds=15.0,
+                )
+            self.assertEqual(rc, 0)
+            self.assertTrue(rep.get("simulate_json_published"))
+            self.assertTrue(rep.get("simulate_json_private_dir_cleaned"))
+            self.assertEqual(rep.get("simulate_json_destination"), os.path.realpath(os.fspath(dest_file)))
+
+            obs = json.loads(obs_path.read_text(encoding="utf-8"))
+            self.assertNotEqual(os.path.realpath(obs["sj"]), os.path.realpath(os.fspath(dest_file)))
+            self.assertEqual(obs["mode"], 0o700)
+            self.assertEqual(obs["uid"], os.geteuid())
+            self.assertFalse(os.path.lexists(obs["sj"]), "private report file must be removed after run")
+            self.assertFalse(os.path.lexists(obs["pdir"]), "private per-run report dir must be removed after run")
+
+            dest_st = os.lstat(dest_file)
+            self.assertTrue(stat.S_ISREG(dest_st.st_mode))
+            self.assertEqual(stat.S_IMODE(dest_st.st_mode), 0o600)
+            published_bytes = dest_file.read_bytes()
+            self.assertEqual(rep.get("simulate_json_sha256"), _TUF.sha256_hex(published_bytes))
+            self.assertEqual(json.loads(published_bytes.decode("utf-8"))["format_version"], 1)
+
+            leftovers = [p.name for p in ns_dir.iterdir()] if ns_dir.is_dir() else []
+            self.assertEqual(leftovers, [], f"expected empty staging namespace after run, got {leftovers!r}")
+
+    def test_issue169_simulate_json_rejects_untrusted_destinations_without_weakening_accepted_run(self) -> None:
+        """Issue #169: untrusted destinations and failed runs never weaken prior accepted state or reports."""
+        from unittest import mock
+
+        st, anc = self._init_consented_device("state_i169_refuse")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "i169_ref_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        orig_wd = self.td / "i169_ref_wd"
+        (orig_wd / "data").mkdir(parents=True, mode=0o700, exist_ok=True)
+        (orig_wd / "ppkeys").mkdir(parents=True, mode=0o700, exist_ok=True)
+        (orig_wd / "ppkeys" / "localhost.priv").write_bytes(b"priv")
+        os.chmod(orig_wd / "ppkeys" / "localhost.priv", 0o600)
+        (orig_wd / "ppkeys" / "localhost.pub").write_bytes(b"pub")
+        os.chmod(orig_wd / "ppkeys" / "localhost.pub", 0o600)
+        proj = orig_wd / "data" / "host_specific.json"
+        pol_link = orig_wd / "inputs"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj, pol_link=pol_link)
+
+        staging_root = self.td / "i169_ref_staging"
+        staging_root.mkdir(mode=0o700)
+        os.chmod(staging_root, 0o700)
+        ns_dir = staging_root / f"tendcf-run-v2-uid{os.geteuid()}"
+
+        good_dir = self.td / "i169_ref_good"
+        good_dir.mkdir(mode=0o700)
+        os.chmod(good_dir, 0o700)
+        good_dest = good_dir / "accepted.json"
+        prior_report_bytes = b'{"format_version":1,"files":[{"change":"created","path":"/etc/prior"}]}\n'
+        good_dest.write_bytes(prior_report_bytes)
+        os.chmod(good_dest, 0o600)
+        prior_proj_bytes = proj.read_bytes()
+        prior_anchor_bytes = anc.read_bytes()
+        ns_dir.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(ns_dir, 0o700)
+
+        # Untrusted destination fixtures
+        wide_dir = self.td / "i169_ref_wide"
+        wide_dir.mkdir(mode=0o755)
+        os.chmod(wide_dir, 0o755)
+
+        sym_parent = self.td / "i169_ref_sym_parent"
+        os.symlink(os.fspath(good_dir), os.fspath(sym_parent))
+
+        sym_leaf = good_dir / "sym_leaf.json"
+        os.symlink(os.fspath(self.td / "outside_target.json"), os.fspath(sym_leaf))
+
+        dir_leaf = good_dir / "dir_leaf.json"
+        dir_leaf.mkdir(mode=0o700)
+
+        wide_leaf = good_dir / "wide_leaf.json"
+        wide_leaf.write_bytes(b"{}\n")
+        os.chmod(wide_leaf, 0o644)
+
+        invoked_marker = self.td / "i169_ref_invoked"
+        fake_bin = self.td / "i169_ref_bin"
+        fake_bin.mkdir(mode=0o755)
+        os.chmod(fake_bin, 0o755)
+        (fake_bin / "cf-promises").write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+        os.chmod(fake_bin / "cf-promises", 0o755)
+        fake_cfa = fake_bin / "cf-agent"
+        fake_cfa.write_text(
+            f"#!{sys.executable}\n"
+            f"open({os.fspath(invoked_marker)!r}, 'w').write('ran')\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_cfa, 0o755)
+
+        base_prefix = [os.fspath(fake_cfa), "--workdir", str(orig_wd), "-f", str(pol_link / "tendcf_services.cf")]
+        bad_commands = [
+            # Missing --simulate pairing & later --dry-run/-n override
+            [*base_prefix, f"--simulate-json={good_dest}"],
+            [*base_prefix, "--simulate=manifest", "--dry-run", f"--simulate-json={good_dest}"],
+            [*base_prefix, "--simulate=manifest", "-n", f"--simulate-json={good_dest}"],
+            [*base_prefix, "--simulate=manifest", "-Kn", f"--simulate-json={good_dest}"],
+            # Invalid --simulate mode
+            [*base_prefix, "--simulate=bogus", f"--simulate-json={good_dest}"],
+            # Duplicate --simulate-json
+            [*base_prefix, "--simulate=manifest", f"--simulate-json={good_dest}", f"--simulate-json={good_dir / 'other.json'}"],
+            # Syntax errors (relative, trailing slash, quote, dot/dotdot, >255 bytes, NUL)
+            [*base_prefix, "--simulate=manifest", "--simulate-json=relative.json"],
+            [*base_prefix, "--simulate=manifest", f"--simulate-json={good_dir}/"],
+            [*base_prefix, "--simulate=manifest", f'--simulate-json="{good_dest}"'],
+            [*base_prefix, "--simulate=manifest", f"--simulate-json={good_dir}/../escape.json"],
+            [*base_prefix, "--simulate=manifest", f"--simulate-json={good_dir}/./dot.json"],
+            [*base_prefix, "--simulate=manifest", f"--simulate-json={good_dir}/" + ("a" * 256)],
+            [*base_prefix, "--simulate=manifest", f"--simulate-json={good_dir}/bad\x00.json"],
+            # World-writable /tmp root directly (unowned/01777)
+            [*base_prefix, "--simulate=manifest", "--simulate-json=/tmp/tendcf-i169-untrusted.json"],
+            # Group/world readable destination parent (0755)
+            [*base_prefix, "--simulate=manifest", f"--simulate-json={wide_dir / 'rep.json'}"],
+            # Final parent directory is a symlink
+            [*base_prefix, "--simulate=manifest", f"--simulate-json={sym_parent / 'rep.json'}"],
+            # Unsafe existing destination leaves (symlink, directory, 0644 file)
+            [*base_prefix, "--simulate=manifest", f"--simulate-json={sym_leaf}"],
+            [*base_prefix, "--simulate=manifest", f"--simulate-json={dir_leaf}"],
+            [*base_prefix, "--simulate=manifest", f"--simulate-json={wide_leaf}"],
+            # State/output/rollback-anchor/sidecar/staging-namespace collisions (Codex P1 regression)
+            [*base_prefix, "--simulate=manifest", f"--simulate-json={st / 'evil.json'}"],
+            [*base_prefix, "--simulate=manifest", f"--simulate-json={proj}"],
+            [*base_prefix, "--simulate=manifest", f"--simulate-json={proj.parent / f'.{proj.name}{_DV._RESERVED_OUTPUT_LOCK_SUFFIX}'}"],
+            [*base_prefix, "--simulate=manifest", f"--simulate-json={pol_link}"],
+            [*base_prefix, "--simulate=manifest", f"--simulate-json={anc}"],
+            [*base_prefix, "--simulate=manifest", f"--simulate-json={anc.parent / anc.name.upper()}"],
+            [*base_prefix, "--simulate=manifest", f"--simulate-json={good_dir / ('.other.json' + _DV._RESERVED_OUTPUT_LOCK_SUFFIX)}"],
+            [*base_prefix, "--simulate=manifest", f"--simulate-json={anc.parent / (anc.name + '.consumed-nonces')}"],
+            [*base_prefix, "--simulate=manifest", f"--simulate-json={anc.parent / (anc.name + '.pending-ledger')}"],
+            [*base_prefix, "--simulate=manifest", f"--simulate-json={anc.parent / (anc.name + '.lock')}"],
+            [*base_prefix, "--simulate=manifest", f"--simulate-json={anc.parent / (anc.name + '.reestablish-challenge')}"],
+            [*base_prefix, "--simulate=manifest", f"--simulate-json={anc.parent / (anc.name + '.reestablish-tx')}"],
+            [*base_prefix, "--simulate=manifest", f"--simulate-json={anc.parent / ('.' + anc.name + '.tmp-collision')}"],
+            [*base_prefix, "--simulate=manifest", f"--simulate-json={ns_dir / 'inside-staging.json'}"],
+        ]
+
+        for bad_cmd in bad_commands:
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"TENDCF_CFENGINE_BINDIR": os.fspath(fake_bin), "TENDCF_RUN_STAGING_ROOT": os.fspath(staging_root)},
+                    clear=False,
+                ),
+                self.assertRaises(_DV.DeviceValidateError, msg=f"expected refusal for {bad_cmd!r}") as cm,
+            ):
+                _DV.run_converge(
+                    st,
+                    projection_out=proj,
+                    policy_symlink=pol_link,
+                    command=bad_cmd,
+                    allow_same_fs_anchor=True,
+                    timeout_seconds=10.0,
+                )
+            self.assertEqual(cm.exception.code, "unsafe_simulate_json_path", f"unexpected code for {bad_cmd!r}")
+        self.assertFalse(invoked_marker.exists(), "cf-agent must never launch when destination validation fails")
+        self.assertEqual(good_dest.read_bytes(), prior_report_bytes)
+        self.assertEqual(proj.read_bytes(), prior_proj_bytes)
+        self.assertEqual(anc.read_bytes(), prior_anchor_bytes)
+
+        # Child cf-agent exits non-zero after writing a partial report: prior report stays intact and private dir cleans up.
+        fake_cfa.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "sj = [a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--simulate-json=')][0]\n"
+            "open(sj, 'w').write('{\"format_version\":1,\"files\":[{\"path\":\"/bad\"}]}\\n')\n"
+            "sys.exit(7)\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_cfa, 0o755)
+        with mock.patch.dict(
+            os.environ,
+            {"TENDCF_CFENGINE_BINDIR": os.fspath(fake_bin), "TENDCF_RUN_STAGING_ROOT": os.fspath(staging_root)},
+            clear=False,
+        ):
+            rc_fail, rep_fail = _DV.run_converge(
+                st,
+                projection_out=proj,
+                policy_symlink=pol_link,
+                command=[*base_prefix, "--simulate=manifest", f"--simulate-json={good_dest}"],
+                allow_same_fs_anchor=True,
+                timeout_seconds=10.0,
+            )
+        self.assertEqual(rc_fail, 7)
+        self.assertFalse(rep_fail.get("simulate_json_published"))
+        self.assertTrue(rep_fail.get("simulate_json_private_dir_cleaned"))
+        self.assertEqual(good_dest.read_bytes(), prior_report_bytes)
+        self.assertEqual([p.name for p in ns_dir.iterdir()] if ns_dir.is_dir() else [], [])
+
+        # Child cf-agent exits 0 but writes malformed JSON: refused without weakening prior report, private dir cleaned.
+        fake_cfa.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "sj = [a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--simulate-json=')][0]\n"
+            "open(sj, 'w').write('not-json')\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_cfa, 0o755)
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"TENDCF_CFENGINE_BINDIR": os.fspath(fake_bin), "TENDCF_RUN_STAGING_ROOT": os.fspath(staging_root)},
+                clear=False,
+            ),
+            self.assertRaises(_DV.DeviceValidateError) as cm_bad_json,
+        ):
+            _DV.run_converge(
+                st,
+                projection_out=proj,
+                policy_symlink=pol_link,
+                command=[*base_prefix, "--simulate=manifest", f"--simulate-json={good_dest}"],
+                allow_same_fs_anchor=True,
+                timeout_seconds=10.0,
+            )
+        self.assertEqual(cm_bad_json.exception.code, "integrity_error")
+        self.assertEqual(good_dest.read_bytes(), prior_report_bytes)
+        self.assertEqual([p.name for p in ns_dir.iterdir()] if ns_dir.is_dir() else [], [])
+
+        # Previously accepted device state remains completely healthy!
+        status_rep = _DV.get_device_status(st, allow_same_fs_anchor=True)
+        self.assertEqual(status_rep.get("status"), "ok")
+
+    def test_issue169_simulate_json_target_fs_policy_and_os_symlink_ancestors(self) -> None:
+        """Issue #169: target-grounded fs denylist allows overlayfs/tmpfs/f2fs/apfs, non-root /tmp, and OS symlink ancestors."""
+        import io
+        import types
+        from unittest import mock
+
+        # 1. Linux target filesystem policy: overlayfs/f2fs/ext4/tmpfs/btrfs/xfs/zfs ALLOWED; pseudo/network/FAT DENIED.
+        with mock.patch.object(_DV.sys, "platform", "linux"):
+            for allowed_fs in ("overlay", "ext4", "tmpfs", "xfs", "btrfs", "f2fs", "zfs", "bcachefs"):
+                with mock.patch.object(_DV, "_probe_dir_fd_fstype", return_value=allowed_fs):
+                    self.assertEqual(_DV._assert_simulate_json_fs_allowed(0, label="test"), allowed_fs)
+            for denied_fs in (
+                "proc",
+                "sysfs",
+                "devpts",
+                "vfat",
+                "msdos",
+                "exfat",
+                "nfs",
+                "nfs4",
+                "cifs",
+                "smb3",
+                "fuse",
+                "fuseblk",
+                "fusectl",
+                "fuse.sshfs",
+                "fuse.ntfs-3g",
+                "fuse.custom",
+                "sdcardfs",
+                None,
+            ):
+                with (
+                    mock.patch.object(_DV, "_probe_dir_fd_fstype", return_value=denied_fs),
+                    self.assertRaises(_DV.DeviceValidateError) as cm_l,
+                ):
+                    _DV._assert_simulate_json_fs_allowed(0, label="test")
+                self.assertEqual(cm_l.exception.code, "unsafe_simulate_json_path")
+
+        # 2. Darwin target filesystem policy: apfs/hfs/tmpfs ALLOWED; volfs/devfs/smbfs/msdos/exfat/nfs DENIED.
+        with mock.patch.object(_DV.sys, "platform", "darwin"):
+            for allowed_fs in ("apfs", "hfs", "tmpfs"):
+                with (
+                    mock.patch.object(_DV, "_probe_dir_fd_fstype", return_value=allowed_fs),
+                    mock.patch.object(_DV, "_probe_dir_fd_mount_flags", return_value=0),
+                ):
+                    self.assertEqual(_DV._assert_simulate_json_fs_allowed(0, label="test"), allowed_fs)
+            for denied_fs in (
+                "volfs",
+                "devfs",
+                "msdos",
+                "exfat",
+                "smbfs",
+                "nfs",
+                "autofs",
+                "osxfuse",
+                "macfuse",
+                "fusefs",
+                "macfuse_ntfs",
+                None,
+            ):
+                with (
+                    mock.patch.object(_DV, "_probe_dir_fd_fstype", return_value=denied_fs),
+                    mock.patch.object(_DV, "_probe_dir_fd_mount_flags", return_value=0),
+                    self.assertRaises(_DV.DeviceValidateError) as cm_d,
+                ):
+                    _DV._assert_simulate_json_fs_allowed(0, label="test")
+                self.assertEqual(cm_d.exception.code, "unsafe_simulate_json_path")
+
+        # 3. Opened private per-run directory verification rejects non-0700 mode or mismatched uid BEFORE cf-agent launch.
+        priv_check_dir = self.td / "i169_priv_check"
+        priv_check_dir.mkdir(mode=0o700)
+        os.chmod(priv_check_dir, 0o700)
+        child_dir = priv_check_dir / "simjson-child"
+        child_dir.mkdir(mode=0o750)
+        os.chmod(child_dir, 0o750)
+        pfd = os.open(os.fspath(priv_check_dir), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        cfd = os.open(os.fspath(child_dir), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            with self.assertRaises(_DV.DeviceValidateError) as cm_mode:
+                _DV._verify_private_simulate_json_dir_fd(pfd, cfd)
+            self.assertEqual(cm_mode.exception.code, "unsafe_simulate_json_path")
+            os.chmod(child_dir, 0o700)
+            fake_other_uid = os.stat_result(
+                (stat.S_IFDIR | 0o700, 1, 1, 1, os.geteuid() + 1, os.getegid(), 0, 0, 0, 0)
+            )
+            with (
+                mock.patch.object(_DV.os, "fstat", return_value=fake_other_uid),
+                self.assertRaises(_DV.DeviceValidateError) as cm_uid,
+            ):
+                _DV._verify_private_simulate_json_dir_fd(pfd, cfd)
+            self.assertEqual(cm_uid.exception.code, "unsafe_simulate_json_path")
+        finally:
+            os.close(cfd)
+            os.close(pfd)
+
+        # 4. Non-root `/tmp/<0700-dir>/report.json` AND intermediate OS-like symlink ancestor SUCCEED end-to-end.
+        st, anc = self._init_consented_device("state_i169_anc")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "i169_anc_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        orig_wd = self.td / "i169_anc_wd"
+        (orig_wd / "data").mkdir(parents=True, mode=0o700, exist_ok=True)
+        (orig_wd / "ppkeys").mkdir(parents=True, mode=0o700, exist_ok=True)
+        (orig_wd / "ppkeys" / "localhost.priv").write_bytes(b"priv")
+        os.chmod(orig_wd / "ppkeys" / "localhost.priv", 0o600)
+        (orig_wd / "ppkeys" / "localhost.pub").write_bytes(b"pub")
+        os.chmod(orig_wd / "ppkeys" / "localhost.pub", 0o600)
+        proj = orig_wd / "data" / "host_specific.json"
+        pol_link = orig_wd / "inputs"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj, pol_link=pol_link)
+
+        fake_bin = self.td / "i169_anc_bin"
+        fake_bin.mkdir(mode=0o755)
+        os.chmod(fake_bin, 0o755)
+        (fake_bin / "cf-promises").write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+        os.chmod(fake_bin / "cf-promises", 0o755)
+        fake_cfa = fake_bin / "cf-agent"
+        fake_cfa.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "sj = [a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--simulate-json=')][0]\n"
+            "open(sj, 'w').write('{\"format_version\":1,\"files\":[]}\\n')\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_cfa, 0o755)
+
+        # Intermediate symlink ancestor (like Darwin `/var -> /private/var`): real 0700 subdir under symlinked parent.
+        real_anc = self.td / "i169_real_anc"
+        real_anc.mkdir(mode=0o755)
+        priv_under_anc = real_anc / "priv0700"
+        priv_under_anc.mkdir(mode=0o700)
+        os.chmod(priv_under_anc, 0o700)
+        sym_anc = self.td / "i169_sym_anc"
+        os.symlink(os.fspath(real_anc), os.fspath(sym_anc))
+        sym_anc_dest = sym_anc / "priv0700" / "report.json"
+
+        tmp_priv_dir = Path(tempfile.mkdtemp(prefix="tendcf-i169-tmp-", dir="/tmp"))
+        os.chmod(tmp_priv_dir, 0o700)
+        try:
+            # Fail-closed guard: direct `_rewrite_run_command_args` refuses `--simulate-json` without private path or preflight flag.
+            _, _, _, cw_direct, _ = _DV._rewrite_run_command_args(
+                [
+                    os.fspath(fake_cfa),
+                    "--workdir",
+                    str(orig_wd),
+                    "--simulate=manifest",
+                    f"--simulate-json={tmp_priv_dir / 'report.json'}",
+                    "-f",
+                    str(pol_link / "tendcf_services.cf"),
+                ],
+                policy_symlink=pol_link,
+                abs_pol=pol_link,
+                run_policy_tree=Path("/priv/policy"),
+                projection_out=proj,
+                abs_proj=proj,
+                run_projection_file=Path("/priv/data/host_specific.json"),
+                run_workdir=Path("/priv"),
+                verified_policy_files=frozenset({"tendcf_services.cf"}),
+            )
+            self.assertTrue(cw_direct, "_rewrite_run_command_args must fail closed without private simulate-json path")
+
+            # Simulated root (`euid == 0`) refuses world-writable `/tmp` ancestor even for a 0700 child directory.
+            st_stat = os.stat(os.fspath(st))
+            with (
+                mock.patch.object(_DV.os, "geteuid", return_value=0),
+                self.assertRaises(_DV.DeviceValidateError) as cm_root_tmp,
+            ):
+                _DV._open_and_validate_simulate_json_dest(
+                    os.fspath(tmp_priv_dir / "report.json"),
+                    abs_state=st,
+                    run_state_st=st_stat,
+                    abs_proj=proj,
+                    abs_pol=pol_link,
+                )
+            self.assertEqual(cm_root_tmp.exception.code, "unsafe_simulate_json_path")
+
+            dest_candidates = [sym_anc_dest]
+            if os.geteuid() != 0:
+                dest_candidates.append(tmp_priv_dir / "report.json")
+            for dest_cand in dest_candidates:
+                with mock.patch.dict(os.environ, {"TENDCF_CFENGINE_BINDIR": os.fspath(fake_bin)}, clear=False):
+                    rc, rep = _DV.run_converge(
+                        st,
+                        projection_out=proj,
+                        policy_symlink=pol_link,
+                        command=[
+                            os.fspath(fake_cfa),
+                            "--workdir",
+                            str(orig_wd),
+                            "--dry-run",
+                            "--simulate=manifest",
+                            f"--simulate-json={dest_cand}",
+                            "-f",
+                            str(pol_link / "tendcf_services.cf"),
+                        ],
+                        allow_same_fs_anchor=True,
+                        timeout_seconds=15.0,
+                    )
+                self.assertEqual(rc, 0)
+                self.assertTrue(rep.get("simulate_json_published"))
+                self.assertTrue(rep.get("simulate_json_private_dir_cleaned"))
+                self.assertEqual(json.loads(dest_cand.read_text(encoding="utf-8")), {"format_version": 1, "files": []})
+
+            # End-to-end CLI (`tendcf-validate run ... -- cf-agent ... --simulate=manifest --simulate-json=...`).
+            cli_dir = self.td / "i169_cli_reports"
+            cli_dir.mkdir(mode=0o700)
+            os.chmod(cli_dir, 0o700)
+            cli_dest = cli_dir / "cli-report.json"
+            cli_err = io.StringIO()
+            iso_flags = types.SimpleNamespace(isolated=1, no_site=1)
+            sys_cli = types.SimpleNamespace(
+                flags=iso_flags,
+                stderr=cli_err,
+                stdout=sys.stdout,
+                platform=sys.platform,
+                executable=sys.executable,
+            )
+            orig_rc = _DV.run_converge
+
+            def _rc_same_fs(*args: Any, **kwargs: Any) -> tuple[int, dict[str, Any]]:
+                kwargs["allow_same_fs_anchor"] = True
+                return orig_rc(*args, **kwargs)
+
+            with (
+                mock.patch.dict(os.environ, {"TENDCF_CFENGINE_BINDIR": os.fspath(fake_bin)}, clear=False),
+                mock.patch.object(_DV, "sys", sys_cli),
+                mock.patch.object(_DV, "run_converge", side_effect=_rc_same_fs),
+            ):
+                cli_rc = _DV.main(
+                    [
+                        "run",
+                        "--state-dir",
+                        str(st),
+                        "--projection-out",
+                        str(proj),
+                        "--policy-symlink",
+                        str(pol_link),
+                        "--rollback-anchor",
+                        str(anc),
+                        "--",
+                        os.fspath(fake_cfa),
+                        "--workdir",
+                        str(orig_wd),
+                        "--simulate=manifest",
+                        f"--simulate-json={cli_dest}",
+                        "-f",
+                        str(pol_link / "tendcf_services.cf"),
+                    ]
+                )
+            self.assertEqual(cli_rc, 0, f"CLI run failed: {cli_err.getvalue()!r}")
+            cli_rep = json.loads(cli_err.getvalue().strip())
+            self.assertTrue(cli_rep.get("simulate_json_published"))
+            self.assertTrue(cli_rep.get("simulate_json_private_dir_cleaned"))
+            self.assertEqual(json.loads(cli_dest.read_text(encoding="utf-8")), {"format_version": 1, "files": []})
+
+            # CodeRabbit #5/#6/#7/#8/#9/#10 regressions:
+            # (a) 255-byte destination leaf succeeds using bounded temp name (no ENAMETOOLONG).
+            long_dest = cli_dir / ("r" * 250 + ".json")
+            with mock.patch.dict(os.environ, {"TENDCF_CFENGINE_BINDIR": os.fspath(fake_bin)}, clear=False):
+                rc_long, rep_long = _DV.run_converge(
+                    st,
+                    projection_out=proj,
+                    policy_symlink=pol_link,
+                    command=[
+                        os.fspath(fake_cfa),
+                        "--workdir",
+                        str(orig_wd),
+                        "-n",
+                        "--simulate=manifest",
+                        f"--simulate-json={long_dest}",
+                        "-f",
+                        str(pol_link / "tendcf_services.cf"),
+                    ],
+                    allow_same_fs_anchor=True,
+                    timeout_seconds=15.0,
+                )
+            self.assertEqual(rc_long, 0)
+            self.assertTrue(rep_long.get("simulate_json_published"))
+            self.assertEqual(json.loads(long_dest.read_text(encoding="utf-8")), {"format_version": 1, "files": []})
+
+            # (b) FIFO at private report.json is rejected promptly without hanging (O_NONBLOCK).
+            fake_cfa.write_text(
+                f"#!{sys.executable}\n"
+                "import os, sys\n"
+                "sj = [a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--simulate-json=')][0]\n"
+                "os.mkfifo(sj, 0o600)\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_cfa, 0o755)
+            with (
+                mock.patch.dict(os.environ, {"TENDCF_CFENGINE_BINDIR": os.fspath(fake_bin)}, clear=False),
+                self.assertRaises(_DV.DeviceValidateError) as cm_fifo,
+            ):
+                _DV.run_converge(
+                    st,
+                    projection_out=proj,
+                    policy_symlink=pol_link,
+                    command=[
+                        os.fspath(fake_cfa),
+                        "--workdir",
+                        str(orig_wd),
+                        "--simulate=manifest",
+                        f"--simulate-json={cli_dest}",
+                        "-f",
+                        str(pol_link / "tendcf_services.cf"),
+                    ],
+                    allow_same_fs_anchor=True,
+                    timeout_seconds=10.0,
+                )
+            self.assertEqual(cm_fifo.exception.code, "unsafe_simulate_json_path")
+
+            # (c) Non-RFC-8259 JSON constant (NaN) rejected without replacing prior accepted report.
+            fake_cfa.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                "sj = [a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--simulate-json=')][0]\n"
+                "open(sj, 'w').write('{\"format_version\":1,\"n\":NaN}\\n')\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_cfa, 0o755)
+            with (
+                mock.patch.dict(os.environ, {"TENDCF_CFENGINE_BINDIR": os.fspath(fake_bin)}, clear=False),
+                self.assertRaises(_DV.DeviceValidateError) as cm_nan,
+            ):
+                _DV.run_converge(
+                    st,
+                    projection_out=proj,
+                    policy_symlink=pol_link,
+                    command=[
+                        os.fspath(fake_cfa),
+                        "--workdir",
+                        str(orig_wd),
+                        "--simulate=manifest",
+                        f"--simulate-json={cli_dest}",
+                        "-f",
+                        str(pol_link / "tendcf_services.cf"),
+                    ],
+                    allow_same_fs_anchor=True,
+                    timeout_seconds=10.0,
+                )
+            self.assertEqual(cm_nan.exception.code, "integrity_error")
+            self.assertEqual(json.loads(cli_dest.read_text(encoding="utf-8")), {"format_version": 1, "files": []})
+
+            # (d) Moving/replacing destination parent directory during cf-agent run is refused before publish.
+            move_dir = self.td / "i169_move_dir"
+            move_dir.mkdir(mode=0o700)
+            os.chmod(move_dir, 0o700)
+            moved_away = self.td / "i169_move_dir_away"
+            move_dest = move_dir / "moved.json"
+            fake_cfa.write_text(
+                f"#!{sys.executable}\n"
+                "import os, sys\n"
+                "sj = [a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--simulate-json=')][0]\n"
+                "open(sj, 'w').write('{\"format_version\":1,\"files\":[]}\\n')\n"
+                f"os.rename({os.fspath(move_dir)!r}, {os.fspath(moved_away)!r})\n"
+                f"os.mkdir({os.fspath(move_dir)!r}, 0o700)\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_cfa, 0o755)
+            with (
+                mock.patch.dict(os.environ, {"TENDCF_CFENGINE_BINDIR": os.fspath(fake_bin)}, clear=False),
+                self.assertRaises(_DV.DeviceValidateError) as cm_moved,
+            ):
+                _DV.run_converge(
+                    st,
+                    projection_out=proj,
+                    policy_symlink=pol_link,
+                    command=[
+                        os.fspath(fake_cfa),
+                        "--workdir",
+                        str(orig_wd),
+                        "--simulate=manifest",
+                        f"--simulate-json={move_dest}",
+                        "-f",
+                        str(pol_link / "tendcf_services.cf"),
+                    ],
+                    allow_same_fs_anchor=True,
+                    timeout_seconds=10.0,
+                )
+            self.assertEqual(cm_moved.exception.code, "unsafe_simulate_json_path")
+            self.assertFalse((moved_away / "moved.json").exists())
+            self.assertFalse(move_dest.exists())
+
+            # (e) Post-replace directory fsync failure reports replaced outcome + digest in error details.
+            fake_cfa.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                "sj = [a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--simulate-json=')][0]\n"
+                "open(sj, 'w').write('{\"format_version\":1,\"files\":[{\"path\":\"/sync-test\"}]}\\n')\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_cfa, 0o755)
+            fsync_dest = cli_dir / "fsync-fail.json"
+            orig_fsync = _DV._fsync_fd_strict
+
+            def _fail_parent_fsync(fd: int, *, label: str) -> None:
+                if label.startswith("parent directory of simulate-json report "):
+                    raise _DV.DeviceValidateError(f"REFUSED: simulated fsync failure on {label}", code="io_error")
+                orig_fsync(fd, label=label)
+
+            with (
+                mock.patch.dict(os.environ, {"TENDCF_CFENGINE_BINDIR": os.fspath(fake_bin)}, clear=False),
+                mock.patch.object(_DV, "_fsync_fd_strict", side_effect=_fail_parent_fsync),
+                self.assertRaises(_DV.DeviceValidateError) as cm_fsync,
+            ):
+                _DV.run_converge(
+                    st,
+                    projection_out=proj,
+                    policy_symlink=pol_link,
+                    command=[
+                        os.fspath(fake_cfa),
+                        "--workdir",
+                        str(orig_wd),
+                        "--simulate=manifest",
+                        f"--simulate-json={fsync_dest}",
+                        "-f",
+                        str(pol_link / "tendcf_services.cf"),
+                    ],
+                    allow_same_fs_anchor=True,
+                    timeout_seconds=10.0,
+                )
+            self.assertEqual(cm_fsync.exception.code, "io_error")
+            self.assertIsNotNone(cm_fsync.exception.details)
+            assert cm_fsync.exception.details is not None
+            self.assertTrue(cm_fsync.exception.details.get("simulate_json_replaced"))
+            self.assertTrue(cm_fsync.exception.details.get("simulate_json_durability_unconfirmed"))
+            self.assertEqual(
+                cm_fsync.exception.details.get("simulate_json_sha256"),
+                _TUF.sha256_hex(fsync_dest.read_bytes()),
+            )
+
+            # (f) Invalid --simulate-json destination fails BEFORE _open_approval_store (no directory-loss anchor void).
+            shutil.rmtree(st / "approval" / "replay-store")
+            anc_before_bad = anc.read_bytes()
+            with (
+                mock.patch.dict(os.environ, {"TENDCF_CFENGINE_BINDIR": os.fspath(fake_bin)}, clear=False),
+                self.assertRaises(_DV.DeviceValidateError) as cm_pre_store,
+            ):
+                _DV.run_converge(
+                    st,
+                    projection_out=proj,
+                    policy_symlink=pol_link,
+                    command=[
+                        os.fspath(fake_cfa),
+                        "--workdir",
+                        str(orig_wd),
+                        "--simulate=manifest",
+                        "--simulate-json=relative-bad.json",
+                        "-f",
+                        str(pol_link / "tendcf_services.cf"),
+                    ],
+                    allow_same_fs_anchor=True,
+                    timeout_seconds=10.0,
+                )
+            self.assertEqual(cm_pre_store.exception.code, "unsafe_simulate_json_path")
+            self.assertEqual(anc.read_bytes(), anc_before_bad, "invalid --simulate-json must not void rollback anchor")
+        finally:
+            shutil.rmtree(tmp_priv_dir, ignore_errors=True)
+
+
+    # ------------------------------------------------------------------
+    # Astra review of PR #171 (7eea285): regression tests for findings 1-10.
+    # ------------------------------------------------------------------
+
+    def _i169_fix_env(self, tag: str) -> Any:
+        """Consented device + private workdir/staging + fake cf-agent bindir for the Astra #171 regressions."""
+        import types
+
+        st, anc = self._init_consented_device(f"state_i169_{tag}")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / f"i169_{tag}_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        orig_wd = self.td / f"i169_{tag}_wd"
+        (orig_wd / "data").mkdir(parents=True, mode=0o700, exist_ok=True)
+        (orig_wd / "ppkeys").mkdir(parents=True, mode=0o700, exist_ok=True)
+        for name, body in (("localhost.priv", b"priv"), ("localhost.pub", b"pub")):
+            (orig_wd / "ppkeys" / name).write_bytes(body)
+            os.chmod(orig_wd / "ppkeys" / name, 0o600)
+        proj = orig_wd / "data" / "host_specific.json"
+        pol_link = orig_wd / "inputs"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj, pol_link=pol_link)
+        staging_root = self.td / f"i169_{tag}_staging"
+        staging_root.mkdir(mode=0o700)
+        os.chmod(staging_root, 0o700)
+        fake_bin = self.td / f"i169_{tag}_bin"
+        fake_bin.mkdir(mode=0o755)
+        os.chmod(fake_bin, 0o755)
+        (fake_bin / "cf-promises").write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+        os.chmod(fake_bin / "cf-promises", 0o755)
+        marker = self.td / f"i169_{tag}_invoked"
+        fake_cfa = fake_bin / "cf-agent"
+        self._i169_fix_set_child(
+            fake_cfa,
+            f"open({os.fspath(marker)!r}, 'w').write('ran')\n"
+            "sj = [a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--simulate-json=')][0]\n"
+            "open(sj, 'w').write('{\"format_version\":1,\"files\":[]}\\n')\n",
+        )
+        dest_dir = self.td / f"i169_{tag}_reports"
+        dest_dir.mkdir(mode=0o700)
+        os.chmod(dest_dir, 0o700)
+        return types.SimpleNamespace(
+            st=st,
+            anc=anc,
+            proj=proj,
+            pol_link=pol_link,
+            orig_wd=orig_wd,
+            staging_root=staging_root,
+            ns_dir=staging_root / f"tendcf-run-v2-uid{os.geteuid()}",
+            fake_bin=fake_bin,
+            fake_cfa=fake_cfa,
+            marker=marker,
+            dest_dir=dest_dir,
+            env={"TENDCF_CFENGINE_BINDIR": os.fspath(fake_bin), "TENDCF_RUN_STAGING_ROOT": os.fspath(staging_root)},
+        )
+
+    @staticmethod
+    def _i169_fix_set_child(fake_cfa: Path, body: str) -> None:
+        fake_cfa.write_text(f"#!{sys.executable}\nimport json, os, subprocess, sys, time\n{body}", encoding="utf-8")
+        os.chmod(fake_cfa, 0o755)
+
+    def _i169_fix_cmd(self, env: Any, dest: Any, *extra: str) -> list[str]:
+        return [
+            os.fspath(env.fake_cfa),
+            "--workdir",
+            str(env.orig_wd),
+            "--simulate=manifest",
+            f"--simulate-json={dest}",
+            *extra,
+            "-f",
+            str(env.pol_link / "tendcf_services.cf"),
+        ]
+
+    def _i169_fix_run(self, env: Any, command: list[str], *, extra_env: dict[str, str] | None = None) -> tuple[int, dict]:
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, {**env.env, **(extra_env or {})}, clear=False):
+            return _DV.run_converge(
+                env.st,
+                projection_out=env.proj,
+                policy_symlink=env.pol_link,
+                command=command,
+                allow_same_fs_anchor=True,
+                timeout_seconds=30.0,
+            )
+
+    @staticmethod
+    def _i169_fix_state_snapshot(env: Any) -> dict[str, bytes]:
+        snap: dict[str, bytes] = {}
+        for root in (env.st, env.anc.parent, env.proj.parent):
+            for dp, _dn, fns in os.walk(root):
+                for fn in fns:
+                    fp = os.path.join(dp, fn)
+                    if fn == "lock" or fn.endswith(".lock"):
+                        continue
+                    try:
+                        snap[fp] = Path(fp).read_bytes() if not os.path.islink(fp) else os.readlink(fp).encode()
+                    except OSError:
+                        pass
+        snap["<policy_link>"] = os.readlink(env.pol_link).encode() if os.path.islink(env.pol_link) else b""
+        return snap
+
+    def test_issue169_fix_protected_descendants_refused_by_directory_identity(self) -> None:
+        """Astra P1 #1: nested private dirs below protected roots are refused by (dev, ino) ancestry, not spelling."""
+        from unittest import mock
+
+        env = self._i169_fix_env("ident")
+        real_realpath = os.path.realpath
+        unrelated_dir = self.td / "i169_ident_unrelated"
+        unrelated_dir.mkdir(mode=0o700)
+        unrelated = os.stat(os.fspath(unrelated_dir))  # `run_state_st` that matches no directory on any chain
+        gen_root = self.td / "i169_ident_gens"
+        (gen_root / "nested0700").mkdir(parents=True, mode=0o700)
+        os.chmod(gen_root / "nested0700", 0o700)
+        pol_target = self.td / "i169_ident_poltarget"
+        (pol_target / "nested0700").mkdir(parents=True, mode=0o700)
+        os.chmod(pol_target / "nested0700", 0o700)
+        pol_sym = self.td / "i169_ident_polsym"
+        os.symlink(os.fspath(pol_target), os.fspath(pol_sym))
+        st_nested = env.st / "nested0700"
+        st_nested.mkdir(mode=0o700)
+        os.chmod(st_nested, 0o700)
+        ns = self.td / "i169_ident_ns"
+        (ns / "nested0700").mkdir(parents=True, mode=0o700)
+        os.chmod(ns / "nested0700", 0o700)
+
+        # Simulate case-insensitive APFS: `realpath` keeps an alternate-case spelling of each protected root, so the
+        # lexical `is_relative_to` checks cannot match. Only directory identity can still refuse.
+        alt = {
+            os.fspath(env.st): os.fspath(env.st).replace("tendcf-step9-", "TENDCF-STEP9-"),
+            os.fspath(gen_root): os.fspath(gen_root).replace("tendcf-step9-", "TENDCF-STEP9-"),
+            os.fspath(pol_sym): os.fspath(pol_sym).replace("tendcf-step9-", "TENDCF-STEP9-"),
+            os.fspath(ns): os.fspath(ns).replace("tendcf-step9-", "TENDCF-STEP9-"),
+        }
+
+        def _fake_realpath(p: Any, *a: Any, **k: Any) -> str:
+            return alt.get(os.fspath(p)) or real_realpath(p, *a, **k)
+
+        cases = (
+            ("state_dir", st_nested, {}),
+            ("generations", gen_root / "nested0700", {"protected_roots": [gen_root]}),
+            ("policy", pol_target / "nested0700", {}),
+            ("staging", ns / "nested0700", {"protected_staging_ns": ns}),
+        )
+        for name, nested, extra in cases:
+            with (
+                mock.patch.object(_DV.os.path, "realpath", side_effect=_fake_realpath),
+                self.assertRaises(_DV.DeviceValidateError, msg=name) as cm,
+            ):
+                _DV._open_and_validate_simulate_json_dest(
+                    os.fspath(nested / "report.json"),
+                    abs_state=env.st,
+                    run_state_st=unrelated,
+                    abs_proj=env.proj,
+                    abs_pol=pol_sym,
+                    **extra,
+                )
+            self.assertEqual(cm.exception.code, "unsafe_simulate_json_path", name)
+            self.assertIn("directory identity match", str(cm.exception), name)
+
+        # Control: the same private directory outside every protected root is accepted.
+        ok_dfd, *_ = _DV._open_and_validate_simulate_json_dest(
+            os.fspath(env.dest_dir / "report.json"),
+            abs_state=env.st,
+            run_state_st=unrelated,
+            abs_proj=env.proj,
+            abs_pol=pol_sym,
+            protected_roots=[gen_root],
+            protected_staging_ns=ns,
+        )
+        os.close(ok_dfd)
+        anc_fd = os.open(env.dest_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            self.assertGreaterEqual(len(_DV._dir_fd_ancestry_identities(anc_fd, label="t")), 2)
+        finally:
+            os.close(anc_fd)
+
+        # Pinned state identity is compared against the WHOLE chain even when every path-based root misses:
+        # `abs_state` points at a nonexistent spelling, but the pinned `run_state_st` is the real state dir.
+        with (
+            mock.patch.object(_DV.os.path, "realpath", side_effect=_fake_realpath),
+            self.assertRaises(_DV.DeviceValidateError) as cm_pin,
+        ):
+            _DV._open_and_validate_simulate_json_dest(
+                os.fspath(st_nested / "report.json"),
+                abs_state=self.td / "i169_ident_no_such_state",
+                run_state_st=os.stat(os.fspath(env.st)),
+                abs_proj=env.proj,
+                abs_pol=None,
+            )
+        self.assertIn("pinned state_dir", str(cm_pin.exception))
+
+        # Only ENOENT/ENOTDIR mean "root absent"; indeterminate stat errors (EIO, EACCES, ...) refuse fail-closed.
+        real_stat = os.stat
+
+        def _eio_stat(path: Any, *a: Any, **k: Any) -> Any:
+            if os.fspath(path) == os.fspath(gen_root):
+                raise OSError(errno.EIO, "simulated I/O error")
+            return real_stat(path, *a, **k)
+
+        with (
+            mock.patch.object(_DV.os, "stat", side_effect=_eio_stat),
+            self.assertRaises(_DV.DeviceValidateError) as cm_eio,
+        ):
+            _DV._open_and_validate_simulate_json_dest(
+                os.fspath(env.dest_dir / "report.json"),
+                abs_state=env.st,
+                run_state_st=unrelated,
+                abs_proj=env.proj,
+                abs_pol=pol_sym,
+                protected_roots=[gen_root],
+            )
+        self.assertEqual(cm_eio.exception.code, "unsafe_simulate_json_path")
+        self.assertIn("cannot determine", str(cm_eio.exception))
+        missing_root_fd, *_ = _DV._open_and_validate_simulate_json_dest(
+            os.fspath(env.dest_dir / "report.json"),
+            abs_state=env.st,
+            run_state_st=unrelated,
+            abs_proj=env.proj,
+            abs_pol=None,
+            protected_roots=[self.td / "i169_ident_absent_gens"],  # ENOENT: absent root is skipped
+        )
+        os.close(missing_root_fd)
+
+    def test_issue169_fix_staging_destination_refused_before_store_open_keeps_witness(self) -> None:
+        """Astra P1 #2: a destination inside the staging namespace is refused before the replay-loss/witness handling."""
+        env = self._i169_fix_env("stgw")
+        shutil.rmtree(env.st / "approval" / "replay-store")  # replay-directory loss fixture (CodeRabbit 4847736712)
+        anc_before = env.anc.read_bytes()
+        snap_before = self._i169_fix_state_snapshot(env)
+
+        # Astra R2 P1: the destination IS the as-yet-absent namespace leaf itself (private staging root, no namespace
+        # inode yet). It must be reserved by parent identity + equivalent basename BEFORE the store is opened.
+        self.assertFalse(env.ns_dir.exists())
+        for spelled in (env.ns_dir.name, env.ns_dir.name.upper(), "TENDCF-RUN-V2-UID" + str(os.geteuid())):
+            with self.assertRaises(_DV.DeviceValidateError, msg=spelled) as cm_leaf:
+                self._i169_fix_run(env, self._i169_fix_cmd(env, env.staging_root / spelled))
+            self.assertEqual(cm_leaf.exception.code, "unsafe_simulate_json_path", spelled)
+            self.assertIn("planned run staging location", str(cm_leaf.exception), spelled)
+            self.assertFalse(env.ns_dir.exists(), "namespace must stay absent")
+            self.assertFalse((env.st / "approval" / "replay-store").exists(), "store open must not have run")
+            self.assertEqual(env.anc.read_bytes(), anc_before, "rollback witness bytes must be unchanged")
+        self.assertEqual(self._i169_fix_state_snapshot(env), snap_before)
+        self.assertFalse(env.marker.exists(), "cf-agent must never launch")
+
+        # Astra R3 P1: the staging root chosen WITHOUT `TENDCF_RUN_STAGING_ROOT` comes from the one shared inspection-only
+        # candidate sequence, so an as-yet-absent namespace leaf under (a) an implicit RELATIVE `TMPDIR` or (b) a
+        # BYTES-valued `tempfile.tempdir` is reserved before the store opens just like an explicit root.
+        from unittest import mock
+
+        rel_tmp = os.path.relpath(os.fspath(env.staging_root), os.getcwd())
+        self.assertFalse(os.path.isabs(rel_tmp))
+        for label, tmpdir_env, tempdir_attr in (
+            ("relative TMPDIR", rel_tmp, None),
+            ("bytes tempfile.tempdir", "", os.fsencode(os.fspath(env.staging_root))),
+        ):
+            with (
+                mock.patch.object(_DV.tempfile, "tempdir", tempdir_attr),
+                mock.patch.dict(os.environ, {"TMPDIR": tmpdir_env, "TEMP": "", "TMP": ""}, clear=False),
+                self.assertRaises(_DV.DeviceValidateError, msg=label) as cm_imp,
+            ):
+                self._i169_fix_run(
+                    env,
+                    self._i169_fix_cmd(env, env.staging_root / env.ns_dir.name),
+                    extra_env={"TENDCF_RUN_STAGING_ROOT": ""},
+                )
+            self.assertEqual(cm_imp.exception.code, "unsafe_simulate_json_path", label)
+            self.assertIn("planned run staging location", str(cm_imp.exception), label)
+            self.assertFalse(env.ns_dir.exists(), f"{label}: namespace must stay absent")
+            self.assertFalse((env.st / "approval" / "replay-store").exists(), f"{label}: store open must not have run")
+            self.assertEqual(env.anc.read_bytes(), anc_before, f"{label}: rollback witness bytes must be unchanged")
+            self.assertFalse(env.marker.exists(), f"{label}: cf-agent must never launch")
+        self.assertEqual(self._i169_fix_state_snapshot(env), snap_before)
+
+        env.ns_dir.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(env.ns_dir, 0o700)
+        nested = env.ns_dir / "nested0700"
+        nested.mkdir(mode=0o700)
+        os.chmod(nested, 0o700)
+        for dest in (env.ns_dir / "report.json", nested / "report.json"):
+            with self.assertRaises(_DV.DeviceValidateError, msg=str(dest)) as cm:
+                self._i169_fix_run(env, self._i169_fix_cmd(env, dest))
+            self.assertEqual(cm.exception.code, "unsafe_simulate_json_path", str(dest))
+            self.assertEqual(env.anc.read_bytes(), anc_before, "rollback witness bytes must be unchanged")
+            self.assertFalse((env.st / "approval" / "replay-store").exists(), "store open must not have run")
+        self.assertEqual(self._i169_fix_state_snapshot(env), snap_before)
+        self.assertFalse(env.marker.exists(), "cf-agent must never launch")
+
+    def test_issue169_fix_r3_shared_tempdir_candidates_and_launch_binding(self) -> None:
+        """Astra R3 P1: one inspection-only candidate sequence feeds planning AND launch; launch is bound to the plan."""
+        from unittest import mock
+
+        cwd = os.getcwd()
+        rel = "i169_rel_tmp"
+        with (
+            mock.patch.object(_DV.tempfile, "tempdir", b"/i169/bytes/tmp"),
+            mock.patch.object(_DV.tempfile, "gettempdir", side_effect=AssertionError("gettempdir must not be called")),
+            mock.patch.dict(os.environ, {"TMPDIR": rel, "TEMP": "/i169/temp", "TMP": ""}, clear=False),
+        ):
+            got = [os.fspath(p) for p in _DV._inspect_tempdir_candidates()]
+        self.assertEqual(
+            got,
+            [
+                "/i169/bytes/tmp",
+                os.path.abspath(rel),
+                "/i169/temp",
+                "/tmp",
+                "/var/tmp",
+                "/usr/tmp",
+                os.path.abspath(cwd),
+            ],
+        )
+        # Deduplicated in order; str `tempfile.tempdir` and unset variables are handled the same way.
+        with (
+            mock.patch.object(_DV.tempfile, "tempdir", "/tmp"),
+            mock.patch.dict(os.environ, {"TMPDIR": "/tmp/../tmp", "TEMP": "", "TMP": "/var/tmp"}, clear=False),
+        ):
+            got2 = [os.fspath(p) for p in _DV._inspect_tempdir_candidates()]
+        self.assertEqual(got2, ["/tmp", "/var/tmp", "/usr/tmp", os.path.abspath(cwd)])
+
+        # Planning and launch selection consume the SAME sequence (the helper is the only temp-root source).
+        env = self._i169_fix_env("shared")
+        calls: list[str] = []
+
+        def _spy() -> Any:
+            calls.append("inspect")
+            return [env.staging_root]
+
+        with (
+            mock.patch.object(_DV, "_inspect_tempdir_candidates", side_effect=_spy),
+            mock.patch.object(_DV.tempfile, "gettempdir", side_effect=AssertionError("gettempdir must not be called")),
+            mock.patch.dict(os.environ, {"TENDCF_RUN_STAGING_ROOT": ""}, clear=False),
+        ):
+            launch_pick = _DV._pick_private_run_temp_root(
+                env.st, abs_proj=env.proj, abs_pol=env.pol_link, create=True, rename_stable=True
+            )
+            plan_pick = _DV._pick_private_run_temp_root(
+                env.st, abs_proj=env.proj, abs_pol=env.pol_link, create=False, rename_stable=True
+            )
+            planned_ns = _DV._plan_run_staging_ns_paths(
+                env.st, abs_proj=env.proj, abs_pol=env.pol_link, rename_stable=True
+            )
+        self.assertGreaterEqual(len(calls), 3)
+        self.assertEqual(Path(launch_pick), Path(plan_pick))
+        self.assertIn(Path(launch_pick) / env.ns_dir.name, planned_ns)
+
+        # Launch is bound to the plan: a staging root the preflight did not reserve is refused before any
+        # namespace is created and before cf-agent can start.
+        bogus_ns = self.td / "i169_r3_bogus" / env.ns_dir.name
+        with (
+            mock.patch.object(_DV, "_plan_run_staging_ns_paths", return_value=[bogus_ns]),
+            self.assertRaises(_DV.DeviceValidateError) as cm,
+        ):
+            self._i169_fix_run(env, self._i169_fix_cmd(env, env.dest_dir / "r.json"))
+        self.assertEqual(cm.exception.code, "unsafe_simulate_json_path")
+        self.assertIn("not reserved by the --simulate-json preflight plan", str(cm.exception))
+        self.assertFalse(env.ns_dir.exists(), "no namespace may be created under an unreserved root")
+        self.assertFalse(env.marker.exists(), "cf-agent must never launch")
+        # Astra R4 P1: a planned namespace leaf that is a SYMLINK to the (unplanned) namespace the launch would pick
+        # must not compare equal. The leaf is compared literally under its canonical parent, never resolved.
+        alias_parent = self.td / "i169_r4_alias_parent"
+        alias_parent.mkdir(mode=0o700)
+        os.chmod(alias_parent, 0o700)
+        os.symlink(os.fspath(env.ns_dir), os.fspath(alias_parent / env.ns_dir.name))  # planned leaf -> unplanned ns
+        for target_exists in (False, True):
+            if target_exists:
+                env.ns_dir.mkdir(mode=0o700)
+                os.chmod(env.ns_dir, 0o700)
+            with (
+                mock.patch.object(_DV, "_plan_run_staging_ns_paths", return_value=[alias_parent / env.ns_dir.name]),
+                self.assertRaises(_DV.DeviceValidateError, msg=f"alias target_exists={target_exists}") as cm_alias,
+            ):
+                self._i169_fix_run(env, self._i169_fix_cmd(env, env.dest_dir / "r_alias.json"))
+            self.assertEqual(cm_alias.exception.code, "unsafe_simulate_json_path")
+            self.assertIn("not reserved by the --simulate-json preflight plan", str(cm_alias.exception))
+            self.assertFalse(env.marker.exists(), "cf-agent must never launch")
+            self.assertFalse((env.dest_dir / "r_alias.json").exists())
+            if not target_exists:
+                self.assertFalse(env.ns_dir.exists(), "no namespace may be created behind a planned-leaf alias")
+            else:
+                self.assertEqual(list(env.ns_dir.iterdir()), [], "nothing may be staged behind a planned-leaf alias")
+        os.rmdir(env.ns_dir)
+        # With the real plan the same run succeeds.
+        self._i169_fix_run(env, self._i169_fix_cmd(env, env.dest_dir / "r.json"))
+        self.assertTrue(env.marker.exists())
+
+    def test_issue169_fix_child_path_ancestry_rename_protection(self) -> None:
+        """Astra P1 #3: unrenameable ancestry is required; non-sticky writable/foreign ancestors are refused, sticky /tmp is not."""
+        from unittest import mock
+
+        if os.geteuid() == 0:
+            self.skipTest("non-root ancestry invariant")
+
+        def _chk(path: Path) -> None:
+            fd = os.open(os.fspath(path), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                _DV._assert_dir_ancestry_rename_protected(fd, label="t")
+            finally:
+                os.close(fd)
+
+        base = self.td / "i169_anc"
+        base.mkdir(mode=0o700)
+        os.chmod(base, 0o700)
+        _chk(base)  # ordinary private ancestry (also covers sticky /tmp when TMPDIR is /tmp)
+
+        for name, mode in (("ww", 0o777), ("gw", 0o770), ("gw2", 0o720)):
+            writable = base / name
+            writable.mkdir()
+            os.chmod(writable, mode)
+            child = writable / "priv"
+            child.mkdir(mode=0o700)
+            os.chmod(child, 0o700)
+            with self.assertRaises(_DV.DeviceValidateError, msg=name) as cm:
+                _chk(child)
+            self.assertEqual(cm.exception.code, "unsafe_simulate_json_path")
+            self.assertIn("without the sticky bit", str(cm.exception))
+            os.chmod(writable, 0o700)  # restore so the tree cleans up
+
+        sticky = base / "sticky"
+        sticky.mkdir()
+        os.chmod(sticky, 0o1777)
+        s_child = sticky / "priv"
+        s_child.mkdir(mode=0o700)
+        os.chmod(s_child, 0o700)
+        _chk(s_child)  # sticky + entry owned by us: only we (or root) may rename it
+        os.chmod(sticky, 0o700)
+
+        # Foreign-owned ancestor (simulated: this process "is" a different uid than the directory owner).
+        with (
+            mock.patch.object(_DV.os, "geteuid", return_value=os.geteuid() + 1),
+            self.assertRaises(_DV.DeviceValidateError) as cm_foreign,
+        ):
+            _chk(base)
+        self.assertIn("untrusted uid", str(cm_foreign.exception))
+
+        # Real sticky /tmp with our own 0700 child stays accepted for a non-root caller.
+        tmp_st = os.stat("/tmp")
+        if stat.S_ISDIR(tmp_st.st_mode) and (tmp_st.st_mode & stat.S_ISVTX) and tmp_st.st_uid in (0, os.geteuid()):
+            tmp_child = Path(tempfile.mkdtemp(prefix="tendcf-i169-anc-", dir="/tmp"))
+            try:
+                os.chmod(tmp_child, 0o700)
+                _chk(tmp_child)
+            finally:
+                shutil.rmtree(tmp_child, ignore_errors=True)
+
+        # Selection: an unstable (non-sticky world-writable) TMPDIR is skipped when rename-stable ancestry is required.
+        env = self._i169_fix_env("anc")
+        ww = self.td / "i169_anc_ww"
+        ww.mkdir()
+        os.chmod(ww, 0o777)
+        try:
+            with mock.patch.object(_DV, "_inspect_tempdir_candidates", return_value=[ww]):
+                with mock.patch.dict(os.environ, {"TENDCF_RUN_STAGING_ROOT": ""}, clear=False):
+                    loose = _DV._pick_private_run_temp_root(env.st, abs_proj=env.proj, abs_pol=env.pol_link)
+                    stable = _DV._pick_private_run_temp_root(
+                        env.st, abs_proj=env.proj, abs_pol=env.pol_link, rename_stable=True
+                    )
+            self.assertEqual(Path(loose), Path(os.path.realpath(ww)))
+            self.assertNotEqual(Path(stable), Path(os.path.realpath(ww)))
+            self.assertEqual(Path(stable).name, ".tendcf-run-staging")
+            # An explicit unstable TENDCF_RUN_STAGING_ROOT is refused BEFORE the approval store opens (witness intact).
+            bad_root = ww / "stg"
+            bad_root.mkdir(mode=0o700)
+            os.chmod(bad_root, 0o700)
+            shutil.rmtree(env.st / "approval" / "replay-store")
+            anc_before = env.anc.read_bytes()
+            with self.assertRaises(_DV.DeviceValidateError) as cm_sel:
+                self._i169_fix_run(
+                    env,
+                    self._i169_fix_cmd(env, env.dest_dir / "r.json"),
+                    extra_env={"TENDCF_RUN_STAGING_ROOT": os.fspath(bad_root)},
+                )
+            self.assertEqual(cm_sel.exception.code, "integrity_error")
+            self.assertEqual(env.anc.read_bytes(), anc_before)
+            self.assertFalse(env.marker.exists())
+        finally:
+            os.chmod(ww, 0o700)
+
+    def test_issue169_fix_darwin_mount_ownership_and_ceph_policy(self) -> None:
+        """Astra P2 #4/#5: MNT_IGNORE_OWNERSHIP volumes and kernel CephFS are refused; ownership-enforcing APFS passes."""
+        import ctypes
+        import types
+        from unittest import mock
+
+        ign = _DV._DARWIN_MNT_IGNORE_OWNERSHIP
+        self.assertEqual(ign, 0x00200000)
+        with mock.patch.object(_DV.sys, "platform", "darwin"):
+            for flags, ok in (
+                (0, True),
+                (0x00000001 | 0x00004000 | 0x00100000, True),  # RDONLY|LOCAL|JOURNALED style flags, ownership enforced
+                (ign, False),
+                (ign | 0x00004000, False),
+                (None, False),
+            ):
+                with (
+                    mock.patch.object(_DV, "_probe_dir_fd_fstype", return_value="apfs"),
+                    mock.patch.object(_DV, "_probe_dir_fd_mount_flags", return_value=flags),
+                ):
+                    if ok:
+                        self.assertEqual(_DV._assert_simulate_json_fs_allowed(0, label="t"), "apfs")
+                    else:
+                        with self.assertRaises(_DV.DeviceValidateError, msg=str(flags)) as cm:
+                            _DV._assert_simulate_json_fs_allowed(0, label="t")
+                        self.assertEqual(cm.exception.code, "unsafe_simulate_json_path")
+
+            # Parse `struct statfs` (64-bit inode ABI): f_flags @64 (uint32), f_fstypename @72.
+            def _fake_fstatfs(fd: int, buf: Any) -> int:
+                buf[64:68] = int(ign | 0x4000).to_bytes(4, sys.byteorder)
+                buf[72:76] = b"apfs"
+                return 0
+
+            fake_libc = types.SimpleNamespace(fstatfs=_fake_fstatfs)
+            with (
+                mock.patch.object(ctypes, "CDLL", return_value=fake_libc),
+                mock.patch("platform.machine", return_value="arm64"),
+            ):
+                self.assertEqual(_DV._read_darwin_fd_statfs(0), ("apfs", ign | 0x4000))
+                self.assertEqual(_DV._read_darwin_fd_fstype(0), "apfs")
+                self.assertEqual(_DV._read_darwin_fd_mount_flags(0), ign | 0x4000)
+            # End-to-end through the unmocked probe seams: an ownership-ignoring APFS fd is refused.
+            with (
+                mock.patch.object(ctypes, "CDLL", return_value=fake_libc),
+                mock.patch("platform.machine", return_value="arm64"),
+                self.assertRaises(_DV.DeviceValidateError) as cm_probe,
+            ):
+                _DV._assert_simulate_json_fs_allowed(0, label="t")
+            self.assertIn("MNT_IGNORE_OWNERSHIP", str(cm_probe.exception))
+        with mock.patch.object(_DV.sys, "platform", "linux"):
+            for denied in ("ceph", "CEPH", "fuse.ceph", "fuse.ceph-fuse"):
+                with (
+                    mock.patch.object(_DV, "_probe_dir_fd_fstype", return_value=denied),
+                    self.assertRaises(_DV.DeviceValidateError, msg=denied) as cm_l,
+                ):
+                    _DV._assert_simulate_json_fs_allowed(0, label="t")
+                self.assertEqual(cm_l.exception.code, "unsafe_simulate_json_path")
+            with mock.patch.object(_DV, "_probe_dir_fd_fstype", return_value="ext4"):
+                self.assertEqual(_DV._assert_simulate_json_fs_allowed(0, label="t"), "ext4")
+
+    def test_issue169_fix_configured_locator_with_trailing_whitespace_is_protected(self) -> None:
+        """Astra P2 #6: discovery and preflight use the exact same locator path (no `.strip()`)."""
+        from unittest import mock
+
+        env = self._i169_fix_env("loc")
+        loc_dir = self.td / "i169_loc_dir"
+        loc_dir.mkdir(mode=0o700)
+        os.chmod(loc_dir, 0o700)
+        locator = loc_dir / "locator.path "  # trailing space is part of the configured filename
+        locator.write_text(os.fspath(env.anc) + "\n", encoding="utf-8")
+        os.chmod(locator, 0o600)
+        with mock.patch.dict(os.environ, {"TENDCF_ANCHOR_LOCATOR_FILE": os.fspath(locator)}, clear=False):
+            self.assertEqual(_DV._configured_anchor_locator_path(), locator)
+            self.assertEqual(os.fspath(_DV._configured_anchor_locator_path()), os.fspath(locator))
+            self.assertEqual(_DV._configured_anchor_locator_path().name, "locator.path ")
+        with mock.patch.dict(os.environ, {"TENDCF_ANCHOR_LOCATOR_FILE": ""}, clear=False):
+            self.assertIsNone(_DV._configured_anchor_locator_path())
+        before = locator.read_bytes()
+        with self.assertRaises(_DV.DeviceValidateError) as cm:
+            self._i169_fix_run(
+                env,
+                self._i169_fix_cmd(env, locator),
+                extra_env={"TENDCF_ANCHOR_LOCATOR_FILE": os.fspath(locator)},
+            )
+        self.assertEqual(cm.exception.code, "unsafe_simulate_json_path")
+        self.assertIn("locator", str(cm.exception))
+        self.assertEqual(locator.read_bytes(), before)
+        self.assertFalse(env.marker.exists())
+
+    def test_issue169_fix_unwritable_private_destination_refused_without_mutation(self) -> None:
+        """Astra P2 #7: an owned 0500 destination directory is refused at preflight, before any durable mutation."""
+        if os.geteuid() == 0:
+            self.skipTest("root bypasses mode bits; the non-root 0500 case is the regression")
+        env = self._i169_fix_env("ro")
+        ro_dir = self.td / "i169_ro_dir"
+        ro_dir.mkdir(mode=0o700)
+        os.chmod(ro_dir, 0o500)
+        try:
+            snap_before = self._i169_fix_state_snapshot(env)
+            with self.assertRaises(_DV.DeviceValidateError) as cm:
+                self._i169_fix_run(env, self._i169_fix_cmd(env, ro_dir / "report.json"))
+            self.assertEqual(cm.exception.code, "unsafe_simulate_json_path")
+            self.assertIn("not writable", str(cm.exception))
+            self.assertEqual(self._i169_fix_state_snapshot(env), snap_before, "zero durable mutations")
+            self.assertFalse(env.marker.exists(), "cf-agent must never launch")
+            self.assertFalse((ro_dir / "report.json").exists())
+        finally:
+            os.chmod(ro_dir, 0o700)
+
+    def test_issue169_fix_surviving_process_group_terminated_confirmed_and_cleaned(self) -> None:
+        """Astra P2 #8: survivors are terminated + confirmed dead, nothing is published, staging/private dir are removed."""
+        from unittest import mock
+
+        if not os.path.isdir("/proc"):
+            self.skipTest("needs /proc to observe the grandchild")
+        env = self._i169_fix_env("grp")
+        pidfile = self.td / "i169_grp_pid"
+        spawn = (
+            "sj = [a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--simulate-json=')][0]\n"
+            "open(sj, 'w').write('{\"format_version\":1,\"files\":[{\"path\":\"/survivor\"}]}\\n')\n"
+            "p = subprocess.Popen([sys.executable, '-S', '-c', 'import time; time.sleep(300)'], stderr=subprocess.DEVNULL)\n"
+            f"open({os.fspath(pidfile)!r}, 'w').write(str(p.pid))\n"
+        )
+
+        def _running(pid: int) -> bool:
+            try:
+                state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+            except OSError:
+                return False
+            return state != "Z"
+
+        prior = b'{"format_version":1,"files":[{"path":"/prior"}]}\n'
+        dest = env.dest_dir / "accepted.json"
+        dest.write_bytes(prior)
+        os.chmod(dest, 0o600)
+
+        # (a) zero-exit leader + surviving descendant: refused, group terminated and confirmed dead, full cleanup.
+        self._i169_fix_set_child(env.fake_cfa, spawn)
+        with self.assertRaises(_DV.DeviceValidateError) as cm:
+            self._i169_fix_run(env, self._i169_fix_cmd(env, dest))
+        self.assertEqual(cm.exception.code, "integrity_error")
+        self.assertIn("surviving process-group members", str(cm.exception))
+        assert cm.exception.details is not None
+        self.assertTrue(cm.exception.details["simulate_json_surviving_group_terminated"])
+        self.assertFalse(cm.exception.details["simulate_json_published"])
+        self.assertFalse(_running(int(pidfile.read_text())), "surviving descendant must be dead")
+        self.assertEqual(dest.read_bytes(), prior, "prior report must not be replaced")
+        self.assertEqual([p.name for p in env.ns_dir.iterdir()] if env.ns_dir.is_dir() else [], [])
+
+        # (b) non-zero leader + surviving descendant: no publication, group terminated, cleanup is unconditional.
+        self._i169_fix_set_child(env.fake_cfa, spawn + "sys.exit(3)\n")
+        rc, rep = self._i169_fix_run(env, self._i169_fix_cmd(env, dest))
+        self.assertEqual(rc, 3)
+        self.assertFalse(rep["simulate_json_published"])
+        self.assertTrue(rep["simulate_json_surviving_group_terminated"])
+        self.assertTrue(rep["simulate_json_private_dir_cleaned"])
+        self.assertFalse(rep["staging_retained_for_surviving_pgroup"])
+        self.assertFalse(_running(int(pidfile.read_text())))
+        self.assertEqual(dest.read_bytes(), prior)
+        self.assertEqual([p.name for p in env.ns_dir.iterdir()] if env.ns_dir.is_dir() else [], [])
+
+        # (c) group death NOT confirmed: the existing group-safety rule holds (staging retained, nothing unlinked).
+        self._i169_fix_set_child(env.fake_cfa, spawn)
+        try:
+            with (
+                mock.patch.object(_DV, "_terminate_process_group", return_value=False),
+                self.assertRaises(_DV.DeviceValidateError) as cm_unc,
+            ):
+                self._i169_fix_run(env, self._i169_fix_cmd(env, dest))
+            self.assertIn("could NOT be confirmed", str(cm_unc.exception))
+            self.assertTrue(_running(int(pidfile.read_text())))
+            self.assertTrue(env.ns_dir.is_dir() and any(env.ns_dir.iterdir()), "staging must be retained")
+            self.assertEqual(dest.read_bytes(), prior)
+        finally:
+            try:
+                os.kill(int(pidfile.read_text()), signal.SIGKILL)
+            except (OSError, ValueError):
+                pass
+
+    def test_issue169_fix_duplicate_modes_surrogate_paths_and_deep_json_are_typed_refusals(self) -> None:
+        """Astra P3 #9/#10: identical duplicate modes, surrogate-escaped paths and deeply nested JSON are typed refusals."""
+        import types
+        from unittest import mock
+
+        ext = _DV._extract_cf_agent_simulate_json_arg
+        dest = "/tmp/x/report.json"
+        self.assertEqual(ext(["cf-agent", "--simulate=manifest", f"--simulate-json={dest}"]), ("manifest", dest))
+        for dup in (
+            ["--simulate=manifest", "--simulate=manifest"],
+            ["--simulate", "manifest", "--simulate=manifest"],
+            ["--simulate=diff", "--simulate", "diff"],
+            ["--simulate=manifest", "--simulate=diff"],
+        ):
+            with self.assertRaises(_DV.DeviceValidateError, msg=repr(dup)) as cm:
+                ext(["cf-agent", *dup, f"--simulate-json={dest}"])
+            self.assertEqual(cm.exception.code, "unsafe_simulate_json_path")
+
+        with self.assertRaises(_DV.DeviceValidateError) as cm_sur:
+            _DV._validate_simulate_json_path_syntax("/tmp/\udcff-bad.json")
+        self.assertEqual(cm_sur.exception.code, "unsafe_simulate_json_path")
+
+        env = self._i169_fix_env("typed")
+        prior = b'{"format_version":1,"files":[]}\n'
+        good = env.dest_dir / "accepted.json"
+        good.write_bytes(prior)
+        os.chmod(good, 0o600)
+        bad_cmd = self._i169_fix_cmd(env, os.fspath(env.dest_dir) + "/\udcff.json")
+        with self.assertRaises(_DV.DeviceValidateError) as cm_run:
+            self._i169_fix_run(env, bad_cmd)
+        self.assertEqual(cm_run.exception.code, "unsafe_simulate_json_path")
+        self.assertFalse(env.marker.exists())
+
+        # CLI: typed refusal JSON on stderr, never `internal_error`.
+        err = io.StringIO()
+        sys_cli = types.SimpleNamespace(
+            flags=types.SimpleNamespace(isolated=1, no_site=1),
+            stderr=err,
+            stdout=io.StringIO(),
+            platform=sys.platform,
+            executable=sys.executable,
+        )
+        orig_rc = _DV.run_converge
+
+        def _rc_same_fs(*a: Any, **k: Any) -> tuple[int, dict[str, Any]]:
+            k["allow_same_fs_anchor"] = True
+            return orig_rc(*a, **k)
+
+        with (
+            mock.patch.dict(os.environ, env.env, clear=False),
+            mock.patch.object(_DV, "sys", sys_cli),
+            mock.patch.object(_DV, "run_converge", side_effect=_rc_same_fs),
+        ):
+            cli_rc = _DV.main(
+                [
+                    "run",
+                    "--state-dir",
+                    str(env.st),
+                    "--projection-out",
+                    str(env.proj),
+                    "--policy-symlink",
+                    str(env.pol_link),
+                    "--rollback-anchor",
+                    str(env.anc),
+                    "--",
+                    *bad_cmd,
+                ]
+            )
+        self.assertNotEqual(cli_rc, 0)
+        self.assertNotIn("internal_error", err.getvalue())
+        self.assertIn("unsafe_simulate_json_path", err.getvalue())
+
+        # Deeply nested report: typed `integrity_error`, prior report preserved, private dir cleaned.
+        depth = 200000
+        self._i169_fix_set_child(
+            env.fake_cfa,
+            "sj = [a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--simulate-json=')][0]\n"
+            f"open(sj, 'w').write('{{\"a\":' * {depth} + '1' + '}}' * {depth})\n",
+        )
+        with self.assertRaises(_DV.DeviceValidateError) as cm_deep:
+            self._i169_fix_run(env, self._i169_fix_cmd(env, good))
+        self.assertEqual(cm_deep.exception.code, "integrity_error")
+        self.assertIn("RecursionError", str(cm_deep.exception))
+        self.assertEqual(good.read_bytes(), prior)
+        self.assertEqual([p.name for p in env.ns_dir.iterdir()] if env.ns_dir.is_dir() else [], [])
+
+
+    # ------------------------------------------------------------------
+    # Astra Round-2 review of PR #171 (950f888)
+    # ------------------------------------------------------------------
+
+    def test_issue169_fix_r2_darwin_acl_checks_along_child_path_ancestry(self) -> None:
+        """Astra R2/R3 P1: Darwin ACLs are enumerated by tag (never `acl_to_text`); only `deny` entries are tolerated."""
+        import ctypes
+        import types
+        from unittest import mock
+
+        ALLOW, DENY = 1, 2
+        base = self.td / "i169_acl"
+        mid = base / "mid"
+        priv = mid / "priv"
+        priv.mkdir(parents=True, mode=0o700)
+        for d in (base, mid, priv):
+            os.chmod(d, 0o700)
+        mid_ino = os.stat(mid).st_ino
+
+        def _chk(probe: Any, *, platform: str = "darwin") -> None:
+            fd = os.open(os.fspath(priv), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                with (
+                    mock.patch.object(_DV.sys, "platform", platform),
+                    mock.patch.object(_DV, "_probe_darwin_fd_acl_tags", side_effect=probe),
+                ):
+                    _DV._assert_dir_ancestry_rename_protected(fd, label="t")
+            finally:
+                os.close(fd)
+
+        def _on_mid(tags: Any) -> Any:
+            return lambda fd: tags if os.fstat(fd).st_ino == mid_ino else None
+
+        _chk(lambda fd: None)  # no extended ACL anywhere (NULL + ENOENT) -> accepted
+        for ok in ([], [DENY], [DENY, DENY, DENY]):
+            _chk(_on_mid(ok))  # empty / deny-only protection ACL tolerated on an ancestor
+            _chk(lambda fd, t=ok: t)  # ... and on every directory, including the private dir itself
+        for bad in ([ALLOW], [DENY, ALLOW], [ALLOW, DENY], [DENY, DENY, ALLOW], [0], [3], [99], [DENY, 0], [-1]):
+            with self.assertRaises(_DV.DeviceValidateError, msg=repr(bad)) as cm:
+                _chk(_on_mid(bad))
+            self.assertEqual(cm.exception.code, "unsafe_simulate_json_path")
+            with self.assertRaises(_DV.DeviceValidateError, msg=repr(bad)):
+                _chk(lambda fd, b=bad: b)  # also on the private directory itself (inherited grants)
+        # A probe failure (non-ENOENT errno, missing symbol, enumeration failure) propagates fail-closed.
+        with self.assertRaises(_DV.DeviceValidateError):
+            _chk(lambda fd: (_ for _ in ()).throw(_DV.DeviceValidateError("probe failed", code="unsafe_simulate_json_path")))
+        _chk(lambda fd: [ALLOW], platform="linux")  # no-op off Darwin
+
+        # Safe sticky /tmp on Darwin: real /tmp (+t, no ACL) with our 0700 child stays accepted.
+        tmp_st = os.stat("/tmp")
+        if os.geteuid() != 0 and stat.S_ISDIR(tmp_st.st_mode) and (tmp_st.st_mode & stat.S_ISVTX) and tmp_st.st_uid in (0, os.geteuid()):
+            tmp_child = Path(tempfile.mkdtemp(prefix="tendcf-i169-acl-", dir="/tmp"))
+            try:
+                os.chmod(tmp_child, 0o700)
+                fd = os.open(os.fspath(tmp_child), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+                try:
+                    with (
+                        mock.patch.object(_DV.sys, "platform", "darwin"),
+                        mock.patch.object(_DV, "_probe_darwin_fd_acl_tags", return_value=None),
+                    ):
+                        _DV._assert_dir_ancestry_rename_protected(fd, label="t")
+                finally:
+                    os.close(fd)
+            finally:
+                shutil.rmtree(tmp_child, ignore_errors=True)
+
+        # The libc probe itself, against a fake libc modelling acl_get_fd_np / acl_get_entry / acl_get_tag_type.
+        freed: list[int] = []
+        ACL = 0x3000
+
+        def _libc(
+            *,
+            entries: list[int] | None = None,
+            acl: int = ACL,
+            err: int = 0,
+            entry_fail: tuple[int, int, int] | None = None,  # (call number, rc, errno) for FIRST/NEXT walking
+            stop_after: int | None = None,  # report end-of-list early although more entries exist
+            tag_fail: bool = False,
+            null_entry: bool = False,
+            symbols: tuple[str, ...] = ("acl_get_fd_np", "acl_get_entry", "acl_get_tag_type", "acl_free"),
+        ) -> Any:
+            tags = list(entries or [])
+            handles = [0x5000 + i for i in range(len(tags))]
+            st = {"idx": -1, "calls": 0}
+
+            def _get_fd(fd: int, typ: int) -> int:
+                self.assertEqual(typ, 0x00000100)
+                ctypes.set_errno(err)
+                return acl
+
+            def _get_entry(a: int, eid: int, ref: Any) -> int:
+                self.assertEqual(a, acl)
+                if eid == -2:  # ACL_LAST_ENTRY
+                    if not handles:
+                        ctypes.set_errno(errno.EINVAL)
+                        return -1
+                    ref._obj.value = handles[-1]
+                    return 0
+                self.assertIn(eid, (0, -1))
+                st["calls"] += 1
+                if entry_fail is not None and st["calls"] == entry_fail[0]:
+                    ctypes.set_errno(entry_fail[2])
+                    return entry_fail[1]
+                st["idx"] = 0 if eid == 0 else st["idx"] + 1
+                if st["idx"] >= len(handles) or (stop_after is not None and st["idx"] >= stop_after):
+                    ctypes.set_errno(errno.EINVAL)
+                    return -1
+                ref._obj.value = 0 if null_entry else handles[st["idx"]]
+                return 0
+
+            def _get_tag(entry: int, ref: Any) -> int:
+                if tag_fail:
+                    return -1
+                ref._obj.value = tags[handles.index(entry)]
+                return 0
+
+            def _free(p: int) -> int:
+                freed.append(p)
+                return 0
+
+            avail = {"acl_get_fd_np": _get_fd, "acl_get_entry": _get_entry, "acl_get_tag_type": _get_tag, "acl_free": _free}
+            return types.SimpleNamespace(**{k: v for k, v in avail.items() if k in symbols})
+
+        def _probe(libc: Any) -> Any:
+            with mock.patch.object(ctypes, "CDLL", return_value=libc):
+                return _DV._probe_darwin_fd_acl_tags(0)
+
+        # No ACL: NULL + ENOENT only.
+        freed.clear()
+        self.assertIsNone(_probe(_libc(acl=0, err=errno.ENOENT)))
+        self.assertEqual(freed, [])  # nothing to free for a NULL acl
+        # Empty ACL, deny-only, mixed: enumerated, completeness proven, acl always freed.
+        for entries in ([], [DENY], [DENY, DENY, DENY], [ALLOW], [DENY, ALLOW]):
+            freed.clear()
+            self.assertEqual(_probe(_libc(entries=entries)), entries)
+            self.assertEqual(freed, [ACL], entries)
+        # Exactly ACL_MAX_ENTRIES entries is still accepted ...
+        freed.clear()
+        self.assertEqual(len(_probe(_libc(entries=[DENY] * 128))), 128)
+        self.assertEqual(freed, [ACL])
+        # ... and every enumeration / lookup failure fails closed, freeing the acl object.
+        cases: list[tuple[str, dict[str, Any], bool]] = [
+            ("EPERM on acl_get_fd_np", {"acl": 0, "err": errno.EPERM}, False),
+            ("ENOTSUP on acl_get_fd_np", {"acl": 0, "err": errno.ENOTSUP}, False),
+            ("NULL acl with errno 0", {"acl": 0, "err": 0}, False),
+            ("EINVAL on acl_get_fd_np", {"acl": 0, "err": errno.EINVAL}, False),
+            ("ENOMEM mid-walk", {"entries": [DENY, DENY], "entry_fail": (2, -1, errno.ENOMEM)}, True),
+            ("EPERM first entry", {"entries": [DENY], "entry_fail": (1, -1, errno.EPERM)}, True),
+            ("unexpected rc 1", {"entries": [DENY], "entry_fail": (1, 1, 0)}, True),
+            ("rc -1 with errno 0", {"entries": [DENY], "entry_fail": (2, -1, 0)}, True),
+            ("tag lookup failure", {"entries": [DENY], "tag_fail": True}, True),
+            ("NULL entry", {"entries": [DENY], "null_entry": True}, True),
+            ("premature EINVAL", {"entries": [DENY, ALLOW], "stop_after": 1}, True),
+            ("premature EINVAL (empty view)", {"entries": [ALLOW], "stop_after": 0}, True),
+            ("more than ACL_MAX_ENTRIES", {"entries": [DENY] * 129}, True),
+        ]
+        for sym in ("acl_get_fd_np", "acl_get_entry", "acl_get_tag_type", "acl_free"):
+            cases.append(
+                (f"missing {sym}", {"acl": 0, "err": errno.ENOENT, "symbols": tuple(x for x in ("acl_get_fd_np", "acl_get_entry", "acl_get_tag_type", "acl_free") if x != sym)}, False)
+            )
+        for label, kw, has_acl in cases:
+            freed.clear()
+            with self.assertRaises(_DV.DeviceValidateError, msg=label) as cm_p:
+                _probe(_libc(**kw))
+            self.assertEqual(cm_p.exception.code, "unsafe_simulate_json_path", label)
+            self.assertEqual(freed, [ACL] if has_acl else [], label)
+        with mock.patch.object(ctypes, "CDLL", side_effect=OSError("no libc")):
+            with self.assertRaises(_DV.DeviceValidateError):
+                _DV._probe_darwin_fd_acl_tags(0)
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS extended ACLs")
+    def test_issue169_fix_r4_darwin_native_acl_grant_refused_unmocked(self) -> None:
+        """Astra R4: a REAL macOS directory ACL grant (POSIX mode stays 0700) is refused by the unmocked validator."""
+        base = Path(tempfile.mkdtemp(prefix="tendcf-i169-nacl-"))
+        d = base / "priv"
+        try:
+            os.chmod(base, 0o700)
+            d.mkdir(mode=0o700)
+            os.chmod(d, 0o700)
+
+            def _chk() -> None:
+                fd = os.open(os.fspath(d), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+                try:
+                    _DV._assert_dir_ancestry_rename_protected(fd, label="native ACL test")
+                finally:
+                    os.close(fd)
+
+            _chk()  # no ACL: accepted
+            subprocess.run(["/bin/chmod", "+a", "everyone deny delete", os.fspath(d)], check=True)
+            try:
+                _chk()  # deny-only protection ACL tolerated
+            finally:
+                subprocess.run(["/bin/chmod", "-N", os.fspath(d)], check=True)
+            subprocess.run(["/bin/chmod", "+a", "everyone allow add_file", os.fspath(d)], check=True)
+            try:
+                self.assertEqual(stat.S_IMODE(d.stat().st_mode), 0o700)
+                with self.assertRaises(_DV.DeviceValidateError) as cm:
+                    _chk()
+                self.assertEqual(cm.exception.code, "unsafe_simulate_json_path")
+            finally:
+                subprocess.run(["/bin/chmod", "-N", os.fspath(d)], check=True)
+            _chk()  # accepted again once the ACL is removed
+        finally:
+            subprocess.run(["/bin/chmod", "-N", os.fspath(d)], check=False)
+            shutil.rmtree(base, ignore_errors=True)
+
+    def test_issue169_fix_r2_planning_is_read_only_and_never_probes_tempdir(self) -> None:
+        """Astra R2 P2: planning (`create=False`) never calls `gettempdir()` (cold-cache probe write) or `mkdir`."""
+        from unittest import mock
+
+        env = self._i169_fix_env("plan")
+        tmp_dir = self.td / "i169_plan_tmp"
+        tmp_dir.mkdir(mode=0o700)
+        os.chmod(tmp_dir, 0o700)
+        watched = (tmp_dir, env.proj.parent, env.orig_wd, env.staging_root, env.st)
+
+        def _snap() -> dict[str, Any]:
+            out: dict[str, Any] = {}
+            for d in watched:
+                for dp, dns, fns in os.walk(d):
+                    out[dp] = (sorted(dns), sorted(fns), os.stat(dp).st_mtime_ns)
+            return out
+
+        def _boom(*a: Any, **k: Any) -> Any:
+            raise AssertionError("planning must not mutate or probe the filesystem")
+
+        for existing_leaf in (False, True):
+            leaf = env.proj.parent / ".tendcf-run-staging"
+            if existing_leaf:
+                leaf.mkdir(mode=0o700)
+                os.chmod(leaf, 0o700)
+            before = _snap()
+            with (
+                mock.patch.object(_DV.tempfile, "tempdir", None),  # cold cache
+                mock.patch.object(_DV.tempfile, "gettempdir", side_effect=_boom),
+                mock.patch.object(_DV.os, "mkdir", side_effect=_boom),
+                mock.patch.dict(os.environ, {"TMPDIR": os.fspath(tmp_dir), "TENDCF_RUN_STAGING_ROOT": ""}, clear=False),
+            ):
+                planned = _DV._plan_run_staging_ns_paths(
+                    env.st, abs_proj=env.proj, abs_pol=env.pol_link, rename_stable=True
+                )
+                picked = _DV._pick_private_run_temp_root(
+                    env.st, abs_proj=env.proj, abs_pol=env.pol_link, create=False, rename_stable=True
+                )
+            ns_name = f"tendcf-run-v2-uid{os.geteuid()}"
+            self.assertIn(Path(os.path.realpath(tmp_dir)) / ns_name, planned)
+            self.assertIn(Path(os.path.realpath(leaf)) / ns_name, planned)  # absent or existing create-leaf root
+            self.assertEqual(Path(picked), Path(os.path.realpath(tmp_dir)))
+            self.assertEqual(_snap(), before, "planning must leave every watched directory byte-identical")
+            self.assertEqual(leaf.exists(), existing_leaf, "planning must not create the staging root leaf")
+
+        # With an explicit (existing) override, planning still creates nothing.
+        with (
+            mock.patch.object(_DV.os, "mkdir", side_effect=_boom),
+            mock.patch.dict(os.environ, {"TENDCF_RUN_STAGING_ROOT": os.fspath(env.staging_root)}, clear=False),
+        ):
+            self.assertEqual(
+                _DV._plan_run_staging_ns_paths(env.st, abs_proj=env.proj, abs_pol=env.pol_link, rename_stable=True),
+                [Path(os.path.realpath(env.staging_root)) / f"tendcf-run-v2-uid{os.geteuid()}"],
+            )
+        self.assertFalse(env.ns_dir.exists())
+
+    def test_issue169_fix_r2_darwin_x86_64_requires_inode64_fstatfs(self) -> None:
+        """Astra R2: x86_64 never falls back from `fstatfs$INODE64` to the legacy 32-bit-inode `fstatfs`; arm64 keeps `fstatfs`."""
+        import ctypes
+        import types
+        from unittest import mock
+
+        calls: list[str] = []
+
+        def _mk(name: str) -> Any:
+            def _fn(fd: int, buf: Any) -> int:
+                calls.append(name)
+                buf[64:68] = (0x4000).to_bytes(4, sys.byteorder)
+                buf[72:76] = b"apfs"
+                return 0
+
+            return _fn
+
+        legacy_only = types.SimpleNamespace(fstatfs=_mk("fstatfs"))
+        both = types.SimpleNamespace(**{"fstatfs": _mk("fstatfs"), "fstatfs$INODE64": _mk("fstatfs$INODE64")})
+        with mock.patch.object(_DV.sys, "platform", "darwin"):
+            for machine in ("x86_64", "amd64"):
+                with (
+                    mock.patch.object(ctypes, "CDLL", return_value=legacy_only),
+                    mock.patch("platform.machine", return_value=machine),
+                ):
+                    self.assertIsNone(_DV._read_darwin_fd_statfs(0), machine)
+                    with self.assertRaises(_DV.DeviceValidateError):
+                        _DV._assert_simulate_json_fs_allowed(0, label="t")
+                self.assertEqual(calls, [], "legacy fstatfs must not be called on x86_64")
+                with (
+                    mock.patch.object(ctypes, "CDLL", return_value=both),
+                    mock.patch("platform.machine", return_value=machine),
+                ):
+                    self.assertEqual(_DV._read_darwin_fd_statfs(0), ("apfs", 0x4000))
+                self.assertEqual(calls, ["fstatfs$INODE64"])
+                calls.clear()
+            with (
+                mock.patch.object(ctypes, "CDLL", return_value=legacy_only),
+                mock.patch("platform.machine", return_value="arm64"),
+            ):
+                self.assertEqual(_DV._read_darwin_fd_statfs(0), ("apfs", 0x4000))
+            self.assertEqual(calls, ["fstatfs"])
 
 
 if __name__ == "__main__":
