@@ -411,9 +411,9 @@ def _link_writers_overlap_same_dir(k1: str, k2: str) -> bool:
 
 
 def _link_writer_intersects_ancestor(lw_key: str, target_path_or_lw: str) -> bool:
-    n_target = darwin_norm_key(target_path_or_lw)
-    target_for_anc = n_target[:-1] if n_target.endswith("*") else n_target
-    for anc in proper_ancestors(target_for_anc):
+    # No trailing-`*` strip: ancestors are the directory prefixes above the final component
+    # (a managed leaf `*` is a literal filename character; see `tools/v11_contract.py`, #189).
+    for anc in proper_ancestors(darwin_norm_key(target_path_or_lw)):
         if link_writer_matches_path(lw_key, anc):
             return True
     return False
@@ -435,9 +435,9 @@ def link_writer_conflicts_with_managed_path(lw_key: str, managed_path: str) -> b
     if _link_writer_intersects_ancestor(lw_key, managed_path):
         return True
     n_m = darwin_norm_key(managed_path)
-    n_lw = darwin_norm_key(lw_key)
-    lw_for_anc = n_lw[:-1] if n_lw.endswith("*") else n_lw
-    return n_m in proper_ancestors(lw_for_anc)
+    # A managed path equal to a proper ancestor of the link-writer key (its glob children all
+    # sit under the key's parent directories): same no-strip rule as the helper above.
+    return n_m in proper_ancestors(darwin_norm_key(lw_key))
 
 
 def parse_user_home_flag(spec: str) -> tuple[str, HostUser]:

@@ -674,10 +674,15 @@ def link_writers_overlap_same_dir(k1: str, k2: str) -> bool:
 
 
 def link_writer_intersects_ancestor(lw_key: str, target_path_or_lw: str) -> bool:
-    """Return True iff `lw_key` matches any proper ancestor of `target_path_or_lw`."""
-    n_target = darwin_norm_key(target_path_or_lw)
-    target_for_anc = n_target[:-1] if n_target.endswith("*") else n_target
-    for anc in proper_ancestors(target_for_anc):
+    """Return True iff `lw_key` matches any proper ancestor of `target_path_or_lw`.
+
+    The ancestors are the directory prefixes above the target's final component, and the
+    final component never affects them, so no trailing `*` is stripped: for a managed
+    `file`/`symlink` it is a literal filename character, and for a link-writer glob
+    `dir/p*` (or `dir/*`) the matched children all sit under `dir`. Stripping it and then
+    re-splitting on `/` would drop the immediate parent of a `dir/*` leaf (#189).
+    """
+    for anc in proper_ancestors(darwin_norm_key(target_path_or_lw)):
         if link_writer_matches_path(lw_key, anc):
             return True
     return False
@@ -699,9 +704,9 @@ def link_writer_conflicts_with_managed_path(lw_key: str, managed_path: str) -> b
     if link_writer_intersects_ancestor(lw_key, managed_path):
         return True
     n_m = darwin_norm_key(managed_path)
-    n_lw = darwin_norm_key(lw_key)
-    lw_for_anc = n_lw[:-1] if n_lw.endswith("*") else n_lw
-    return n_m in proper_ancestors(lw_for_anc)
+    # A managed path equal to a proper ancestor of the link-writer key (its glob children all
+    # sit under the key's parent directories): same no-strip rule as the helper above.
+    return n_m in proper_ancestors(darwin_norm_key(lw_key))
 
 
 def tree_backs_privileged_path(
