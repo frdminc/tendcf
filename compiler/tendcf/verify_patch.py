@@ -402,11 +402,11 @@ def _rmtree_force(path: Path) -> None:
 
 
 def _seal(path: Path) -> None:
-    """Make a staged tree read-only (files 0400/0500, directories 0500)."""
+    """Make a staged tree read-only (files 0400 plus their execute bits, directories 0500)."""
     for dirpath, _dirnames, files in os.walk(path, topdown=False):
         for name in files:
             p = os.path.join(dirpath, name)
-            os.chmod(p, 0o500 if os.stat(p).st_mode & 0o100 else 0o400)
+            os.chmod(p, 0o400 | (os.stat(p).st_mode & 0o111))  # read-only; execute bits kept exactly
         os.chmod(dirpath, 0o500)
 
 
@@ -582,8 +582,10 @@ def _stage_tree(src: Path, dest: Path) -> _Records:
                             os.write(out, buf)
                     finally:
                         os.close(out)
-                    if exe:
-                        os.chmod(dest_dir / ent.name, 0o700)
+                    if st.st_mode & 0o111:
+                        # Keep every execute bit on the staged copy: git hashing reads the owner bit
+                        # while the artifact packager (Job A) treats ANY execute bit as 0755.
+                        os.chmod(dest_dir / ent.name, 0o600 | (st.st_mode & 0o111))
                     records[relpath] = ("f", exe, h.hexdigest())
                 finally:
                     os.close(fd)
@@ -943,19 +945,24 @@ _Expected = tuple[str, str, str, str]  # (domain, kind, entry_id, state)
 def _expected_user_scope(
     model: SiteModel, host_name: str, host_platform: str, host_users: Mapping[str, Any]
 ) -> set[_Expected]:
-    """Files, symlinks (incl. explicit `absent` tombstones) and link-writers the compiler must render."""
+    """Artifact trees, files, symlinks (incl. explicit `absent` tombstones) and link-writers the compiler must render."""
     doc = model.user_scope
     data = doc.data if doc is not None and isinstance(doc.data, dict) else {}
     roles = model.roles.data.get("roles", {}) or {}
     expected: set[_Expected] = set()
-    for key, kind in (("files", "file"), ("symlinks", "symlink"), ("link_writers", "link-writer")):
+    for key, kind in (
+        ("artifact_trees", "artifact-tree"),
+        ("files", "file"),
+        ("symlinks", "symlink"),
+        ("link_writers", "link-writer"),
+    ):
         for rec in data.get(key) or []:
             if not isinstance(rec, dict):
                 continue
             try:
                 ok, _ = _select_entry_for_host(  # the compiler's own selection rule, not a copy of it
                     rec,
-                    kind_label=kind,
+                    kind_label=kind.replace("-", "_"),
                     item_label="<entry>",
                     where="",
                     host_name=host_name,
@@ -965,7 +972,13 @@ def _expected_user_scope(
                     diagnostics=[],
                     errors=[],
                 )
-                state = "present" if kind == "link-writer" else rec.get("state")
+                state = rec.get("state") if kind in ("file", "symlink") else "present"
+                if kind == "artifact-tree":  # keyed by its declared name, no destination to resolve
+                    name = rec.get("name")
+                    domain = rec.get("domain")
+                    if ok and isinstance(name, str) and name and isinstance(domain, str):
+                        expected.add((domain, kind, name, "present"))
+                    continue
                 dest, _owner, _group, derr = _resolve_dest_and_owner(
                     rec,
                     kind_label=kind,
@@ -990,7 +1003,7 @@ def _expected_resources(
 
     Derived from the Site Model alone, so a compiler that silently skips a bound declaration is visible.
     Covers launchd services (entry id = `launchd.label`), the interlocks of their bundles, the site's
-    unit-writers, and the host's user-scope files, symlinks and link-writers with their expected state.
+    unit-writers, and the host's user-scope artifact trees, files, symlinks and link-writers with their expected state.
     """
     roles = model.roles.data.get("roles", {}) or {}
     bundles = model.services.data.get("bundles", {}) or {}

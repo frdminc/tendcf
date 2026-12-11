@@ -1767,6 +1767,8 @@ def _mutate_compiled_host(monkeypatch: pytest.MonkeyPatch, host: str, mutate: Ca
 
 TOMBSTONE_REL = ".local/libexec/old-helper"
 TOMBSTONE = f"{HOME_A}/{TOMBSTONE_REL}"
+LINK_WRITER_REL = ".claude/skills/paseo*"
+LINK_WRITER = f"{HOME_A}/{LINK_WRITER_REL}"
 
 
 def _add_tombstone(site: Path) -> None:
@@ -1780,13 +1782,25 @@ def _add_tombstone(site: Path) -> None:
         "    user: primary\n"
         f"    home_path: {TOMBSTONE_REL}\n"
     )
-    assert text.count("\nfiles:\n") == 1
-    (site / "user-scope.yml").write_text(text.replace("\nfiles:\n", "\n" + entry, 1), encoding="utf-8")
+    assert text.count("\nfiles:\n") == 1 and "link_writers:" not in text
+    link_writer = (
+        "link_writers:\n"
+        "  - domain: user-files\n"
+        "    platforms: [macos]\n"
+        "    hosts: [host-a]\n"
+        "    user: primary\n"
+        f"    home_path: {LINK_WRITER_REL}\n"
+        "    writer: paseo\n"
+    )
+    (site / "user-scope.yml").write_text(
+        text.replace("\nfiles:\n", "\n" + entry, 1).rstrip("\n") + "\n" + link_writer, encoding="utf-8"
+    )
 
 
 def _drop(domain: str, kind: str, entry_id: str) -> Callable[[dict[str, Any]], None]:
     def mutate(goal: dict[str, Any]) -> None:
-        goal["domains"][domain]["entries"][kind].pop(entry_id, None)  # the base site has no tombstone
+        # the base site lacks the tombstone and the link-writer, so tolerate absent buckets
+        goal["domains"][domain].get("entries", {}).get(kind, {}).pop(entry_id, None)
 
     return mutate
 
@@ -1802,6 +1816,16 @@ HELPER_A = f"{HOME_A}/.local/libexec/helper-a"
 STEPS_LINK = f"{HOME_A}/.claude/skills/steps"
 
 
+def _rename_tree_consistently(goal: dict[str, Any]) -> None:
+    """A renderer that renames the declared tree AND rewrites its symlink to the same wrong name:
+    reference and orphan checks still pass, only the declared name is gone."""
+    entries = goal["domains"]["user-files"]["entries"]
+    if "skills" not in entries.get("artifact-tree", {}):
+        return  # host-b style goal without the tree
+    entries["artifact-tree"]["skills-renamed"] = entries["artifact-tree"].pop("skills")
+    entries["symlink"][STEPS_LINK]["target"]["tree"] = "skills-renamed"
+
+
 @pytest.mark.parametrize(
     ("mutation", "gap"),
     [
@@ -1811,14 +1835,16 @@ STEPS_LINK = f"{HOME_A}/.claude/skills/steps"
         (_drop("supervision", "unit-writer", "com.djbclark.*"), ("supervision", "unit-writer", "com.djbclark.*")),
         (_drop("user-files", "file", TOMBSTONE), ("user-files", "file", TOMBSTONE)),
         (_flip_to_present("user-files", "file", TOMBSTONE), ("user-files", "file", TOMBSTONE)),
+        (_drop("user-files", "link-writer", LINK_WRITER), ("user-files", "link-writer", LINK_WRITER)),
+        (_rename_tree_consistently, ("user-files", "artifact-tree", "skills")),
     ],
-    ids=["file", "symlink", "interlock", "unit-writer", "tombstone-dropped", "tombstone-state"],
+    ids=["file", "symlink", "interlock", "unit-writer", "tombstone-dropped", "tombstone-state", "link-writer", "tree-renamed"],
 )
 def test_coverage_expects_every_rendered_resource_kind_not_only_services(
     env11: Env, monkeypatch: pytest.MonkeyPatch, mutation: Callable[[dict[str, Any]], None], gap: tuple[str, str, str]
 ) -> None:
     """A valid launchd service keeps host-a populated while the compiler silently omits (or mis-states) a
-    host-bound user-scope file, symlink, tombstone, interlock or unit-writer."""
+    host-bound user-scope artifact tree, file, symlink, tombstone, link-writer, interlock or unit-writer."""
     cand = env11.candidate(job_a=False, edit=_add_tombstone)
     clean = env11.verify(cand, sources=("services.yml", "user-scope.yml"))
     assert "E_V1_EMPTY_COVERAGE" not in codes(clean), clean.to_dict()  # the unmutated compile renders all of it
@@ -1853,6 +1879,30 @@ def test_site_source_modes_follow_gits_owner_execute_bit(env: Env) -> None:
     # a pin computed with a different owner bit does not match
     res = env.verify(env.candidate(edit=_tool_with_mode(0o654)), base_site_dir=odd, approved_baseline_head_tree=owner_pin)
     assert res.verdict is Verdict.FAILED and "E_V4_BASELINE_DIGEST_MISMATCH" in codes(res)
+
+
+def test_group_only_executable_inside_an_artifact_tree_matches_git_and_job_a(env11: Env) -> None:
+    """A 0654 member of an artifact tree is `100644` for git but ANY execute bit packages as 0755 in
+    Job A's tree tar: the staged copy must keep both facts so a genuine release still verifies."""
+    member = "trees/skills/steps/run.sh"
+
+    def add_member(site: Path) -> None:
+        f = site / member
+        f.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        f.chmod(0o654)
+
+    cand = env11.candidate(edit=add_member)  # real git tree id + real Job A artifacts
+    assert cand.manifest is not None
+    trees = sorted((cand.manifest.parent / "targets" / "trees").glob("sha256-*.tar"))
+    modes = {}
+    for tar_path in trees:
+        with tarfile.open(tar_path) as tf:
+            modes.update({m.name: m.mode for m in tf.getmembers() if m.name.endswith("run.sh")})
+    assert modes == {"steps/run.sh": 0o755}, modes  # Job A's packager: any execute bit is 0755
+
+    grant = ApprovedCoordinate("host-a", "user-files", "artifact-tree", "skills", allow_privileged=True)
+    res = env11.verify(cand, sources=("services.yml", member), approved=(FIX_ALPHA, grant))
+    assert res.verdict is Verdict.VERIFIED, [(d.gate, d.code, d.kind, d.entry_id) for d in res.diagnostics]
 
 
 def test_policy_executable_files_and_empty_directories_survive_staging_and_match_job_a(
