@@ -3,15 +3,15 @@
 #
 # REUSE 3.x licensing metadata for tendcf (https://reuse.software/spec-3.3/),
 # mirroring frdminc/fiefd (operator /steps 2026-12-10, frdminc/fiefd#2).
-# The default covers top-level files (`*` does not cross `/`) and the listed
-# first-party directories. Only a NEW top-level directory fails `reuse lint`
-# closed: a file added at the root or anywhere inside a listed directory
-# (for example compiler/vendor/x.py) silently inherits GPL-3.0-or-later, so
-# anyone vendoring or copying third-party material MUST add its SPDX header,
-# a `.license` sidecar, or an entry below. When several annotations match a
-# file, the last matching one applies; `closest` (the default precedence)
-# resolves copyright and license independently, `override` ignores in-file
-# notices entirely.
+# Any tracked path matched by no annotation below fails `reuse lint` (fail
+# closed), e.g. a new top-level directory or overlay/<new>/x (`*` does not
+# cross `/`). A file added at the root or anywhere inside a recursively listed
+# directory (for example compiler/vendor/x.py) silently inherits
+# GPL-3.0-or-later, so anyone vendoring or copying third-party material MUST
+# add its SPDX header, a `.license` sidecar, or an entry below. When several
+# annotations match a file, the last matching one applies; `closest` (the
+# default precedence) resolves copyright and license independently,
+# `override` ignores in-file notices entirely.
 
 version = 1
 
@@ -43,7 +43,7 @@ SPDX-FileCopyrightText = [
   "Northern.tech AS",
   "2026 Freedom Included / Daniel Joseph Barnhart Clark",
 ]
-SPDX-License-Identifier = "GPL-3.0-only WITH LicenseRef-CFEngine-core-linking-permission"
+SPDX-License-Identifier = "LicenseRef-CFEngine-core-GPL-3.0-only-linking"
 
 # Patches against upstream libntech (Apache-2.0).
 [[annotations]]
@@ -81,15 +81,18 @@ SPDX-License-Identifier = "GPL-3.0-or-later"
 
 # Pure-stdlib RFC 8785 fallbacks: `_jcs_write_float` and `_JCS_ESCAPE_MAP` are
 # adapted from trailofbits/rfc8785.py and cyberphone/json-canonicalization
-# (both Apache-2.0; see each file's Attribution comment).
+# (both Apache-2.0; see each file's Attribution comment); the escape table's
+# json-canonicalization source derives from CPython's json encoder (PSF-2.0).
 [[annotations]]
 path = ["tools/projector.py", "tools/audit_log.py"]
 SPDX-FileCopyrightText = [
   "2026 Freedom Included / Daniel Joseph Barnhart Clark",
   "Trail of Bits",
   "2018 Anders Rundgren",
+  "2006-2019 WebPKI.org",
+  "2001-2024 Python Software Foundation",
 ]
-SPDX-License-Identifier = "GPL-3.0-or-later AND Apache-2.0"
+SPDX-License-Identifier = "GPL-3.0-or-later AND Apache-2.0 AND PSF-2.0"
 
 # Review brief quoting a full cfengine/core patch (with upstream context) in §4.
 [[annotations]]
@@ -98,14 +101,4 @@ SPDX-FileCopyrightText = [
   "2026 Freedom Included / Daniel Joseph Barnhart Clark",
   "Northern.tech AS",
 ]
-SPDX-License-Identifier = "GPL-3.0-or-later AND GPL-3.0-only WITH LicenseRef-CFEngine-core-linking-permission"
-
-# Reproduces the RFC 8785 §3.2.3 sorting example, an IETF code component
-# (BCP 78 / IETF Trust Legal Provisions: Revised BSD License).
-[[annotations]]
-path = "tests/projector/test_projector_jcs.py"
-SPDX-FileCopyrightText = [
-  "2026 Freedom Included / Daniel Joseph Barnhart Clark",
-  "2020 IETF Trust and the persons identified as the document authors",
-]
-SPDX-License-Identifier = "GPL-3.0-or-later AND BSD-3-Clause"
+SPDX-License-Identifier = "GPL-3.0-or-later AND LicenseRef-CFEngine-core-GPL-3.0-only-linking"
