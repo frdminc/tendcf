@@ -8486,6 +8486,18 @@ def _read_anchor_locator_file(
     return Path(text)
 
 
+def _configured_anchor_locator_path() -> Path | None:
+    """Exact configured `TENDCF_ANCHOR_LOCATOR_FILE` path (no `.strip()`; unset or empty means none).
+
+    Shared by discovery and `--simulate-json` report preflight so both protect the SAME leaf (Astra #171 P2:
+    a valid absolute locator filename with trailing whitespace must not protect a different path).
+    """
+    loc_env = os.environ.get("TENDCF_ANCHOR_LOCATOR_FILE")
+    if loc_env is None or loc_env == "":
+        return None
+    return Path(loc_env)
+
+
 def _discover_pinned_anchor_paths(abs_state: Path, cfg: DeviceConfig) -> list[tuple[str, Path]]:
     """Collect ALL state-volume-external pinned anchor locators (`TENDCF_ROLLBACK_ANCHOR`, `TENDCF_ANCHOR_LOCATOR_FILE`, AND `/etc/tendcf/rollback-anchor.path`; R5 H3)."""
     out: list[tuple[str, Path]] = []
@@ -8497,10 +8509,10 @@ def _discover_pinned_anchor_paths(abs_state: Path, cfg: DeviceConfig) -> list[tu
                 code="rollback_anchor_invalid",
             )
         out.append(("TENDCF_ROLLBACK_ANCHOR", Path(env_anc)))
-    loc_env = os.environ.get("TENDCF_ANCHOR_LOCATOR_FILE")
+    loc_env_path = _configured_anchor_locator_path()
     loc_candidates: list[tuple[Path, bool]] = []
-    if loc_env is not None and loc_env != "":
-        loc_candidates.append((Path(loc_env), True))
+    if loc_env_path is not None:
+        loc_candidates.append((loc_env_path, True))
     # R5 H3: ALWAYS inspect DEFAULT_ANCHOR_LOCATOR_FILE if present (never silently replaced by env var!).
     if os.path.lexists(os.fspath(DEFAULT_ANCHOR_LOCATOR_FILE)):
         if not loc_candidates or _normalize_anchor_cmp_path(DEFAULT_ANCHOR_LOCATOR_FILE) != _normalize_anchor_cmp_path(loc_candidates[0][0]):
@@ -17080,8 +17092,15 @@ def _validate_staging_dir_candidate(
     *,
     state_res: Path,
     create_leaf: bool,
+    create: bool = True,
+    rename_stable: bool = False,
 ) -> Path | None:
-    """Validate candidate staging root (including full privileged ancestor walk) WITHOUT modifying existing dir modes (R28 M3 + R27 H1)."""
+    """Validate candidate staging root (including full privileged ancestor walk) WITHOUT modifying existing dir modes (R28 M3 + R27 H1).
+
+    `create=False` never creates the leaf (a not-yet-existing leaf is planned as `<realpath(parent)>/<leaf>`).
+    `rename_stable=True` additionally requires every ancestor to be unrenameable by third parties
+    (`_assert_dir_ancestry_rename_protected`, Astra #171 P1) so an unsuitable root is skipped, not used.
+    """
     try:
         raw_res = Path(os.path.realpath(os.fspath(cand)))
         if raw_res == state_res or raw_res.is_relative_to(state_res):
@@ -17101,9 +17120,15 @@ def _validate_staging_dir_candidate(
                 check_privileged_ancestors=True,
                 allow_final_symlink=False,
             )
-            os.close(pfd)
+            try:
+                if rename_stable:
+                    _assert_dir_ancestry_rename_protected(pfd, label="run staging parent")
+            finally:
+                os.close(pfd)
             if not os.access(os.fspath(parent), os.W_OK | os.X_OK):
                 return None
+            if not create and not os.path.lexists(os.fspath(cand)):
+                return parent_res / cand.name
             # R28 M3: Set 0o700 ONLY on creation; if `cand` already exists, validate it WITHOUT chmodding!
             try:
                 os.mkdir(os.fspath(cand), 0o700)
@@ -17117,7 +17142,11 @@ def _validate_staging_dir_candidate(
                 check_privileged_ancestors=True,
                 allow_final_symlink=False,
             )
-            os.close(cfd)
+            try:
+                if rename_stable:
+                    _assert_dir_ancestry_rename_protected(cfd, label="run staging root")
+            finally:
+                os.close(cfd)
             final_res = Path(os.path.realpath(os.fspath(cand)))
             if final_res == state_res or final_res.is_relative_to(state_res):
                 return None
@@ -17132,7 +17161,11 @@ def _validate_staging_dir_candidate(
             check_privileged_ancestors=True,
             allow_final_symlink=False,
         )
-        os.close(cfd)
+        try:
+            if rename_stable:
+                _assert_dir_ancestry_rename_protected(cfd, label="run staging root")
+        finally:
+            os.close(cfd)
         if not os.access(os.fspath(cand), os.W_OK | os.X_OK):
             return None
         final_res = Path(os.path.realpath(os.fspath(cand)))
@@ -17148,12 +17181,20 @@ def _pick_private_run_temp_root(
     *,
     abs_proj: Path | None = None,
     abs_pol: Path | None = None,
+    create: bool = True,
+    rename_stable: bool = False,
 ) -> Path:
-    """Choose a trusted private staging root strictly OUTSIDE `abs_state` without altering existing service dirs (R28 M3 + R27 H1)."""
+    """Choose a trusted private staging root strictly OUTSIDE `abs_state` without altering existing service dirs (R28 M3 + R27 H1).
+
+    `create=False` plans the choice without creating any directory; `rename_stable=True` also requires
+    third-party-unrenameable ancestry (see `_validate_staging_dir_candidate`).
+    """
     state_res = Path(os.path.realpath(os.fspath(abs_state)))
     env_override = os.environ.get("TENDCF_RUN_STAGING_ROOT", "").strip()
     if env_override:
-        validated = _validate_staging_dir_candidate(Path(env_override), state_res=state_res, create_leaf=False)
+        validated = _validate_staging_dir_candidate(
+            Path(env_override), state_res=state_res, create_leaf=False, create=create, rename_stable=rename_stable
+        )
         if validated is None:
             raise DeviceValidateError(
                 f"REFUSED: TENDCF_RUN_STAGING_ROOT={env_override!r} failed trusted staging ancestor/boundary validation",
@@ -17188,7 +17229,9 @@ def _pick_private_run_temp_root(
         if key in seen:
             continue
         seen.add(key)
-        validated = _validate_staging_dir_candidate(cand, state_res=state_res, create_leaf=create_leaf)
+        validated = _validate_staging_dir_candidate(
+            cand, state_res=state_res, create_leaf=create_leaf, create=create, rename_stable=rename_stable
+        )
         if validated is not None:
             return validated
     raise DeviceValidateError(
@@ -18653,6 +18696,7 @@ _LINUX_DENIED_SIMJSON_FSTYPES: frozenset[str] = frozenset(
         "ncpfs",
         "afs",
         "9p",
+        "ceph",
         "fuse",
         "fuseblk",
         "fusectl",
@@ -18713,8 +18757,16 @@ def _read_linux_fd_fstype(fd: int) -> str | None:
     return None
 
 
-def _read_darwin_fd_fstype(fd: int) -> str | None:
-    """Resolve Darwin filesystem type name (`f_fstypename`) for an opened fd via `fstatfs`."""
+# Darwin `<sys/mount.h>`: `MNT_IGNORE_OWNERSHIP` (formerly `MNT_UNKNOWNPERMISSIONS`) means the VFS ignores
+# on-disk uid/gid, so the current user is treated as the owner of every object and uid/mode checks cannot
+# establish per-user privacy on that volume ("Ignore ownership on this volume" in Finder > Get Info).
+_DARWIN_MNT_IGNORE_OWNERSHIP = 0x00200000
+_DARWIN_STATFS_F_FLAGS_OFFSET = 64  # `struct statfs` (64-bit inode ABI): uint32_t f_flags after f_owner/f_type.
+_DARWIN_STATFS_F_FSTYPENAME_OFFSET = 72
+
+
+def _read_darwin_fd_statfs(fd: int) -> tuple[str, int] | None:
+    """Return `(f_fstypename, f_flags)` for an opened fd via `fstatfs` on Darwin, else `None`."""
     if sys.platform != "darwin":
         return None
     try:
@@ -18731,12 +18783,27 @@ def _read_darwin_fd_fstype(fd: int) -> str | None:
         buf = ctypes.create_string_buffer(2168)
         if fn(fd, buf) != 0:
             return None
-        raw_name = buf.raw[72:88].split(b"\x00", 1)[0]
+        raw_name = buf.raw[_DARWIN_STATFS_F_FSTYPENAME_OFFSET : _DARWIN_STATFS_F_FSTYPENAME_OFFSET + 16].split(b"\x00", 1)[0]
         if not raw_name:
             return None
-        return raw_name.decode("ascii", errors="strict")
+        f_flags = int.from_bytes(
+            buf.raw[_DARWIN_STATFS_F_FLAGS_OFFSET : _DARWIN_STATFS_F_FLAGS_OFFSET + 4], sys.byteorder, signed=False
+        )
+        return raw_name.decode("ascii", errors="strict"), f_flags
     except (OSError, ValueError, UnicodeDecodeError, ImportError):
         return None
+
+
+def _read_darwin_fd_fstype(fd: int) -> str | None:
+    """Resolve Darwin filesystem type name (`f_fstypename`) for an opened fd via `fstatfs`."""
+    info = _read_darwin_fd_statfs(fd)
+    return None if info is None else info[0]
+
+
+def _read_darwin_fd_mount_flags(fd: int) -> int | None:
+    """Resolve Darwin mount flags (`f_flags`, e.g. `MNT_IGNORE_OWNERSHIP`) for an opened fd via `fstatfs`."""
+    info = _read_darwin_fd_statfs(fd)
+    return None if info is None else info[1]
 
 
 def _probe_dir_fd_fstype(fd: int) -> str | None:
@@ -18745,6 +18812,13 @@ def _probe_dir_fd_fstype(fd: int) -> str | None:
         return _read_linux_fd_fstype(fd)
     if sys.platform == "darwin":
         return _read_darwin_fd_fstype(fd)
+    return None
+
+
+def _probe_dir_fd_mount_flags(fd: int) -> int | None:
+    """Return the Darwin mount `f_flags` for `fd` (seam for target-policy tests); `None` where unavailable."""
+    if sys.platform == "darwin":
+        return _read_darwin_fd_mount_flags(fd)
     return None
 
 
@@ -18797,6 +18871,20 @@ def _assert_simulate_json_fs_allowed(dir_fd: int, *, label: str) -> str | None:
                 f"REFUSED: {label} resides on disallowed Darwin filesystem type {norm!r}",
                 code="unsafe_simulate_json_path",
             )
+        # Astra #171 P2: an ownership-ignoring volume (`MNT_IGNORE_OWNERSHIP`) treats every user as the owner of
+        # every file, so the uid/mode privacy checks prove nothing there. Read `f_flags` from the OPENED fd.
+        mnt_flags = _probe_dir_fd_mount_flags(dir_fd)
+        if not isinstance(mnt_flags, int) or isinstance(mnt_flags, bool):
+            raise DeviceValidateError(
+                f"REFUSED: cannot determine Darwin mount flags for {label}",
+                code="unsafe_simulate_json_path",
+            )
+        if mnt_flags & _DARWIN_MNT_IGNORE_OWNERSHIP:
+            raise DeviceValidateError(
+                f"REFUSED: {label} resides on a Darwin volume that ignores ownership (MNT_IGNORE_OWNERSHIP); "
+                "uid/mode checks cannot establish privacy there",
+                code="unsafe_simulate_json_path",
+            )
         return norm
     if isinstance(fstype, str) and fstype.strip():
         norm = fstype.strip().lower()
@@ -18838,7 +18926,16 @@ def _validate_simulate_json_path_syntax(raw_path: str) -> tuple[Path, str]:
                 f"REFUSED: --simulate-json path must not contain '.' or '..' components ({raw_path!r})",
                 code="unsafe_simulate_json_path",
             )
-        if len(seg.encode("utf-8")) > 255:
+        try:
+            seg_len = len(seg.encode("utf-8"))
+        except UnicodeEncodeError:
+            # Astra #171 P3: surrogate-escaped (non-UTF-8) argv bytes are refused with a typed error, never
+            # propagated as `UnicodeEncodeError` -> `internal_error`.
+            raise DeviceValidateError(
+                "REFUSED: --simulate-json path is not valid UTF-8 (surrogate-escaped bytes are not supported)",
+                code="unsafe_simulate_json_path",
+            ) from None
+        if seg_len > 255:
             raise DeviceValidateError(
                 f"REFUSED: --simulate-json path component exceeds NAME_MAX (255 bytes) in {raw_path!r}",
                 code="unsafe_simulate_json_path",
@@ -18948,9 +19045,10 @@ def _extract_cf_agent_simulate_json_arg(command: Sequence[str]) -> tuple[str | N
             "REFUSED: --simulate-json cannot be overridden by a later --dry-run/-n option",
             code="unsafe_simulate_json_path",
         )
-    if any(m not in _CF_AGENT_SIMULATE_MODES for m in simulate_modes) or len(set(simulate_modes)) > 1:
+    # Astra #171 P3: count occurrences directly; a `set()` would accept `--simulate=manifest --simulate=manifest`.
+    if len(simulate_modes) != 1 or simulate_modes[0] not in _CF_AGENT_SIMULATE_MODES:
         raise DeviceValidateError(
-            f"REFUSED: --simulate-json requires a single valid --simulate mode in {sorted(_CF_AGENT_SIMULATE_MODES)}",
+            f"REFUSED: --simulate-json requires exactly one valid --simulate mode in {sorted(_CF_AGENT_SIMULATE_MODES)}",
             code="unsafe_simulate_json_path",
         )
     dest = simulate_json_vals[0]
@@ -19013,6 +19111,200 @@ def _assert_simjson_dest_not_protected_anchor(
                 pass
 
 
+_SIMJSON_ANCESTRY_MAX_DEPTH = 4096
+
+
+def _dir_fd_ancestry_identities(dir_fd: int, *, label: str) -> list[tuple[int, int]]:
+    """`(st_dev, st_ino)` of `dir_fd` and EVERY ancestor up to the filesystem root, walked with `..` on pinned fds.
+
+    Astra #171 P1: this is the TRUE directory ancestry of the opened directory. Unlike `os.path.realpath`
+    (which preserves caller case for ordinary components on case-insensitive APFS), the kernel's `..` walk
+    cannot be fooled by an alternate-case spelling of a protected ancestor.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+    out: list[tuple[int, int]] = []
+    try:
+        cur = os.dup(dir_fd)
+    except OSError as exc:
+        raise DeviceValidateError(
+            f"REFUSED: cannot duplicate {label} descriptor for ancestry walk: {exc}", code="unsafe_simulate_json_path"
+        ) from exc
+    try:
+        for _ in range(_SIMJSON_ANCESTRY_MAX_DEPTH):
+            st = os.fstat(cur)
+            out.append((st.st_dev, st.st_ino))
+            try:
+                parent = os.open("..", flags, dir_fd=cur)
+            except OSError as exc:
+                raise DeviceValidateError(
+                    f"REFUSED: cannot walk the directory ancestry of {label}: {exc}", code="unsafe_simulate_json_path"
+                ) from exc
+            try:
+                pst = os.fstat(parent)
+            except OSError as exc:
+                os.close(parent)
+                raise DeviceValidateError(
+                    f"REFUSED: cannot inspect the directory ancestry of {label}: {exc}", code="unsafe_simulate_json_path"
+                ) from exc
+            if (pst.st_dev, pst.st_ino) == (st.st_dev, st.st_ino):
+                os.close(parent)
+                return out
+            os.close(cur)
+            cur = parent
+        raise DeviceValidateError(
+            f"REFUSED: directory ancestry of {label} is deeper than {_SIMJSON_ANCESTRY_MAX_DEPTH} levels",
+            code="unsafe_simulate_json_path",
+        )
+    finally:
+        os.close(cur)
+
+
+def _assert_dir_ancestry_outside_roots(
+    ancestry: Sequence[tuple[int, int]],
+    roots: Sequence[tuple[Path | None, str]],
+    *,
+    raw_dest: str,
+) -> None:
+    """Refuse when ANY protected root's `(st_dev, st_ino)` is in the destination directory's ancestry (root included).
+
+    Identity based, so a nested private directory below a protected root is refused even when its pathname
+    spelling (case, Unicode form, alias) defeats lexical prefix checks (Astra #171 P1). A root that does not
+    exist yet cannot contain anything and is skipped.
+    """
+    held = set(ancestry)
+    for root, desc in roots:
+        if root is None:
+            continue
+        try:
+            rst = os.stat(os.fspath(root))
+        except OSError:
+            continue
+        if (rst.st_dev, rst.st_ino) in held:
+            raise DeviceValidateError(
+                f"REFUSED: simulate-json destination {raw_dest} must stay outside {desc} {root} (directory identity match)",
+                code="unsafe_simulate_json_path",
+            )
+
+
+def _assert_dir_fd_effectively_writable(dir_fd: int, st: os.stat_result, *, label: str) -> None:
+    """Refuse a private directory this process cannot predictably create files in (e.g. owned mode 0500).
+
+    Astra #171 P2: otherwise the first creation attempt happens after the child succeeded, i.e. after the
+    durable projection and policy link were published. Checks the owner write+search bits for a non-root euid
+    plus an effective-id `faccessat` on the opened fd where the platform supports it (also catches read-only
+    mounts). I/O failures during later publication are still handled by the publisher.
+    """
+    if os.geteuid() != 0 and (st.st_mode & 0o300) != 0o300:
+        raise DeviceValidateError(
+            f"REFUSED: {label} is not writable and searchable by the running user "
+            f"(mode=0o{stat.S_IMODE(st.st_mode):o}); the report could not be published",
+            code="unsafe_simulate_json_path",
+        )
+    try:
+        supported = os.access in os.supports_dir_fd and os.access in os.supports_effective_ids
+        ok = os.access(".", os.W_OK | os.X_OK, dir_fd=dir_fd, effective_ids=True) if supported else True
+    except (OSError, NotImplementedError):
+        ok = True
+    if not ok:
+        raise DeviceValidateError(
+            f"REFUSED: {label} is not effectively writable and searchable (read-only mount or denied access)",
+            code="unsafe_simulate_json_path",
+        )
+
+
+def _assert_dir_ancestry_rename_protected(dir_fd: int, *, label: str) -> None:
+    """Prove no unprivileged third party can rename any component on the path from `/` to `dir_fd`.
+
+    Astra #171 P1 (child writes through a pathname). The pinned CFEngine writer opens a temp file and
+    `rename()`s it by PATHNAME inside the directory it was handed, so if any ancestor could be swapped
+    after our fd-relative verification the child could write outside the verified directory. Invariant,
+    checked on the real ancestry (`..` walk over pinned fds, not on path text) for every directory D on the
+    chain, with C the entry of D that leads towards `dir_fd`:
+
+      1. D is owned by root or by this process's euid (anyone else could rename entries in D), AND
+      2. D has no group/other write bit, OR D is sticky (`+t`) and C is owned by root or euid (in a sticky
+         directory only the entry's owner, the directory's owner or root may rename/unlink the entry).
+
+    Entries below the starting directory are assumed to belong to this process (the staging namespace, run
+    and report directories are created `0700` by us and verified separately). A non-sticky group/world
+    writable ancestor, or a foreign-owned one, is refused. Safe sticky `/tmp` (root-owned `1777` holding our
+    `0700` child) is accepted. Not modelled: POSIX/NFSv4 ACL grants beyond the mode bits.
+    """
+    euid = os.geteuid()
+    trusted = (0, euid)
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        cur = os.dup(dir_fd)
+    except OSError as exc:
+        raise DeviceValidateError(
+            f"REFUSED: cannot duplicate {label} descriptor for ancestor stability check: {exc}",
+            code="unsafe_simulate_json_path",
+        ) from exc
+    child_uid = euid
+    try:
+        for _ in range(_SIMJSON_ANCESTRY_MAX_DEPTH):
+            st = os.fstat(cur)
+            mode = stat.S_IMODE(st.st_mode)
+            if st.st_uid not in trusted:
+                raise DeviceValidateError(
+                    f"REFUSED: ancestor directory of {label} is owned by untrusted uid {st.st_uid}; "
+                    "the report path could be renamed while the child runs",
+                    code="unsafe_simulate_json_path",
+                )
+            if (mode & 0o022) and not ((mode & stat.S_ISVTX) and child_uid in trusted):
+                raise DeviceValidateError(
+                    f"REFUSED: ancestor directory of {label} is group/world-writable without the sticky bit "
+                    f"(mode=0o{mode:o}); the report path could be renamed while the child runs",
+                    code="unsafe_simulate_json_path",
+                )
+            try:
+                parent = os.open("..", flags, dir_fd=cur)
+            except OSError as exc:
+                raise DeviceValidateError(
+                    f"REFUSED: cannot walk the ancestors of {label}: {exc}", code="unsafe_simulate_json_path"
+                ) from exc
+            try:
+                pst = os.fstat(parent)
+            except OSError as exc:
+                os.close(parent)
+                raise DeviceValidateError(
+                    f"REFUSED: cannot inspect the ancestors of {label}: {exc}", code="unsafe_simulate_json_path"
+                ) from exc
+            if (pst.st_dev, pst.st_ino) == (st.st_dev, st.st_ino):
+                os.close(parent)
+                return
+            child_uid = st.st_uid
+            os.close(cur)
+            cur = parent
+        raise DeviceValidateError(
+            f"REFUSED: ancestry of {label} is deeper than {_SIMJSON_ANCESTRY_MAX_DEPTH} levels",
+            code="unsafe_simulate_json_path",
+        )
+    finally:
+        os.close(cur)
+
+
+def _plan_run_staging_ns_path(
+    abs_state: Path,
+    *,
+    abs_proj: Path | None,
+    abs_pol: Path | None,
+    rename_stable: bool,
+) -> Path:
+    """Path of the per-UID run staging namespace that a launch WOULD use, computed WITHOUT creating anything.
+
+    Used to exclude `--simulate-json` destinations before the approval store is opened (Astra #171 P1:
+    a destination inside an existing staging namespace must be refused before directory-loss handling can
+    void the rollback witness). Raises the selection's own `DeviceValidateError` when no trusted staging root
+    (with rename-stable ancestry) exists, so the launch is refused BEFORE the store is opened rather than
+    after.
+    """
+    root = _pick_private_run_temp_root(
+        abs_state, abs_proj=abs_proj, abs_pol=abs_pol, create=False, rename_stable=rename_stable
+    )
+    return root / f"{_RUN_STAGING_NS_PREFIX}{os.geteuid()}"
+
+
 def _open_and_validate_simulate_json_dest(
     raw_dest: str,
     *,
@@ -19023,6 +19315,7 @@ def _open_and_validate_simulate_json_dest(
     protected_anchor_paths: Sequence[Path] = (),
     protected_locator_paths: Sequence[Path] = (),
     protected_roots: Sequence[Path] = (),
+    protected_staging_ns: Path | None = None,
 ) -> tuple[int, os.stat_result, Path, str, Path]:
     """Open and validate `--simulate-json` destination parent/leaf BEFORE opening approval store or staging (Issue #169)."""
     dest_parent, dest_leaf = _validate_simulate_json_path_syntax(raw_dest)
@@ -19048,6 +19341,21 @@ def _open_and_validate_simulate_json_dest(
                 code="unsafe_simulate_json_path",
             )
         _assert_simulate_json_fs_allowed(dest_dfd, label=f"simulate-json destination parent {dest_parent}")
+        _assert_dir_fd_effectively_writable(
+            dest_dfd, dest_st, label=f"simulate-json destination parent {dest_parent}"
+        )
+        # Astra #171 P1: identity (not spelling) based exclusion of the state dir, external generations root,
+        # policy target tree and the (not yet created) run staging namespace across the destination's ancestry.
+        _assert_dir_ancestry_outside_roots(
+            _dir_fd_ancestry_identities(dest_dfd, label=f"simulate-json destination parent {dest_parent}"),
+            [
+                (abs_state, "state_dir"),
+                *((r, "protected device root") for r in protected_roots),
+                (abs_pol, "policy_symlink target"),
+                (protected_staging_ns, "run staging namespace"),
+            ],
+            raw_dest=raw_dest,
+        )
 
         state_res = Path(os.path.realpath(os.fspath(abs_state)))
         parent_res = Path(os.path.realpath(os.fspath(dest_parent)))
@@ -19283,9 +19591,11 @@ def _publish_simulate_json_report_from_private_dir(
 
     try:
         parsed = json.loads(report_bytes.decode("utf-8"), parse_constant=_reject_non_rfc_const)
-    except (UnicodeDecodeError, ValueError) as exc:
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        # Astra #171 P3: pathologically nested JSON raises `RecursionError` in the decoder; refuse it as a typed
+        # report error instead of leaking `internal_error`.
         raise DeviceValidateError(
-            f"REFUSED: private simulate-json report is not valid UTF-8 JSON: {exc}",
+            f"REFUSED: private simulate-json report is not valid UTF-8 JSON: {type(exc).__name__}: {exc}",
             code="integrity_error",
         ) from exc
     if not isinstance(parsed, dict):
@@ -20124,6 +20434,8 @@ def run_converge(
           simjson_dir_st: os.stat_result | None = None
           simjson_private_report_path: Path | None = None
           simjson_published = False
+          simjson_surviving_group_terminated = False
+          simjson_surviving_group_error: DeviceValidateError | None = None
           simjson_sha256: str | None = None
           simjson_private_dir_cleaned = False
           try:
@@ -20198,12 +20510,16 @@ def run_converge(
                 except DeviceValidateError:
                     pass
                 protected_locators_pre: list[Path] = [DEFAULT_ANCHOR_LOCATOR_FILE]
-                _loc_env_pre = os.environ.get("TENDCF_ANCHOR_LOCATOR_FILE", "").strip()
-                if _loc_env_pre:
-                    protected_locators_pre.append(Path(_loc_env_pre))
+                _loc_env_pre = _configured_anchor_locator_path()
+                if _loc_env_pre is not None:
+                    protected_locators_pre.append(_loc_env_pre)
                 protected_roots_pre: list[Path] = []
                 if cfg.generations_root is not None:
                     protected_roots_pre.append(Path(cfg.generations_root))
+                # Astra #171 P1: exclude the staging namespace BEFORE `_open_approval_store` (no creation here).
+                planned_staging_ns_pre = _plan_run_staging_ns_path(
+                    abs_state, abs_proj=abs_proj, abs_pol=abs_pol, rename_stable=True
+                )
                 (
                     simjson_dest_dfd,
                     simjson_dest_st,
@@ -20219,6 +20535,7 @@ def run_converge(
                     protected_anchor_paths=protected_anchors_pre,
                     protected_locator_paths=protected_locators_pre,
                     protected_roots=protected_roots_pre,
+                    protected_staging_ns=planned_staging_ns_pre,
                 )
 
             # Step 9 "approved equals applied" gate (R8 H3: classify ONE single validated witness snapshot!).
@@ -20352,10 +20669,19 @@ def run_converge(
 
             def _stage_private_inputs() -> tuple[Path, Path, Path, dict[str, Path]]:
                 nonlocal run_ns_path, run_ns_dfd, run_ns_st, run_ns_dev, run_ns_mnt_id, run_dfd, run_dir_name, run_dir_ino, run_policy_outer, run_lock_fd, run_cfkey_scratch_ino, preserved_ambiguous_staging, simjson_subdir_name, simjson_run_dfd, simjson_dir_st, simjson_private_report_path
-                tmp_root = _pick_private_run_temp_root(abs_state, abs_proj=abs_proj, abs_pol=abs_pol)
+                tmp_root = _pick_private_run_temp_root(
+                    abs_state, abs_proj=abs_proj, abs_pol=abs_pol, rename_stable=(simjson_dest_raw is not None)
+                )
                 # R32 H7 + R31 H6: Pin dedicated versioned namespace fd AND created `run_dfd` across ALL staging!
                 staging_ns = _ensure_versioned_run_staging_ns(tmp_root)
                 if simjson_dest_canonical is not None:
+                    # Defence in depth (the authoritative exclusion ran before the approval store opened).
+                    assert simjson_dest_dfd is not None
+                    _assert_dir_ancestry_outside_roots(
+                        _dir_fd_ancestry_identities(simjson_dest_dfd, label="simulate-json destination parent"),
+                        [(staging_ns, "run staging namespace")],
+                        raw_dest=simjson_dest_raw or os.fspath(simjson_dest_canonical),
+                    )
                     staging_ns_res = Path(os.path.realpath(os.fspath(staging_ns)))
                     if (
                         simjson_dest_canonical == staging_ns_res
@@ -20453,6 +20779,11 @@ def run_converge(
                         run_dfd,
                         sj_dfd,
                         label=f"private simulate-json run directory {sj_name}",
+                    )
+                    # Astra #171 P1: the child renames inside this directory by pathname, so every ancestor up to `/`
+                    # must be unrenameable by third parties (see `_assert_dir_ancestry_rename_protected`).
+                    _assert_dir_ancestry_rename_protected(
+                        sj_dfd, label=f"private simulate-json run directory {sj_name}"
                     )
                     sj_real_dir = Path(os.path.realpath(os.fspath(outer / sj_name)))
                     try:
@@ -21220,6 +21551,27 @@ def run_converge(
                     # the child leader died directly from a signal (raw_rc < 0)!
                     if (received_signal or raw_rc < 0) and _pgroup_alive(proc.pid):
                         _terminate_process_group(proc.pid, proc)
+                    elif simjson_dest_raw is not None and _pgroup_alive(proc.pid):
+                        # Astra #171 P2 (cleanup contract): a `--simulate-json` run must not leave descendants in the
+                        # child's group once the leader is gone. Force-terminate (SIGINT -> SIGTERM -> SIGKILL) and
+                        # CONFIRM group death here, so teardown below can unconditionally remove the private report
+                        # and staging whenever the group is truly dead. If death cannot be confirmed the existing
+                        # group-safety rule applies unchanged: nothing is unlinked or reused while members may run.
+                        simjson_surviving_group_terminated = _terminate_process_group(proc.pid, proc)
+                        simjson_surviving_group_error = DeviceValidateError(
+                            "REFUSED: cf-agent left surviving process-group members after the leader exited; "
+                            "--simulate-json report was not published"
+                            + (
+                                " (group terminated and confirmed dead)"
+                                if simjson_surviving_group_terminated
+                                else " (group death could NOT be confirmed; staging is retained for safety)"
+                            ),
+                            code="integrity_error",
+                            details={
+                                "simulate_json_published": False,
+                                "simulate_json_surviving_group_terminated": simjson_surviving_group_terminated,
+                            },
+                        )
             except BaseException:
                 if proc is not None and not launch_cancel_attempted:
                     _terminate_process_group(proc.pid, proc)
@@ -21245,6 +21597,8 @@ def run_converge(
                 and not timed_out
                 and not received_signal
             ):
+                if simjson_surviving_group_error is not None:
+                    raise simjson_surviving_group_error
                 assert simjson_run_dfd is not None
                 assert simjson_dir_st is not None
                 assert simjson_dest_dfd is not None
@@ -21565,6 +21919,8 @@ def run_converge(
               )
               report["simulate_json_published"] = simjson_published
               report["simulate_json_private_dir_cleaned"] = simjson_private_dir_cleaned
+              if simjson_surviving_group_error is not None:
+                  report["simulate_json_surviving_group_terminated"] = simjson_surviving_group_terminated
               if simjson_sha256 is not None:
                   report["simulate_json_sha256"] = simjson_sha256
           return rc, report
