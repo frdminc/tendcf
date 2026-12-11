@@ -3,9 +3,10 @@
 #
 # REUSE 3.x licensing metadata for tendcf (https://reuse.software/spec-3.3/),
 # mirroring frdminc/fiefd (operator /steps 2026-12-10, frdminc/fiefd#2).
-# Any tracked path matched by no annotation below fails `reuse lint` (fail
-# closed), e.g. a new top-level directory or overlay/<new>/x (`*` does not
-# cross `/`). A file added at the root or anywhere inside a recursively listed
+# A tracked file matched by no annotation below (e.g. under a new top-level
+# directory, or overlay/<new>/x since `*` does not cross `/`) gets no licensing
+# information from this file, so `reuse lint` fails unless the file carries its
+# own SPDX header or a `.license` sidecar. A file added at the root or anywhere inside a recursively listed
 # directory (for example compiler/vendor/x.py) silently inherits
 # GPL-3.0-or-later, so anyone vendoring or copying third-party material MUST
 # add its SPDX header, a `.license` sidecar, or an entry below. When several
@@ -90,7 +91,7 @@ SPDX-FileCopyrightText = [
   "Trail of Bits",
   "2018 Anders Rundgren",
   "2006-2019 WebPKI.org",
-  "2001-2024 Python Software Foundation",
+  "2001-2018 Python Software Foundation",
 ]
 SPDX-License-Identifier = "GPL-3.0-or-later AND Apache-2.0 AND PSF-2.0"
 
