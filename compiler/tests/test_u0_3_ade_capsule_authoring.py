@@ -984,7 +984,18 @@ def test_d0b_gate5_ordinary_file_change_needs_no_marker_but_capsule_symlink_does
 
     def release3_capsule_symlinks(w: Any, rev: str, tree: str) -> None:
         # Same helper file and policy; the capsule tree and its two `.claude/*` symlinks are now added.
+        # The two legacy tombstones stay byte-identical to release 2, so the capsule symlinks (plus their
+        # tree) are the ONLY privileged difference: a dropped tombstone would itself force a marker.
         cap.select_release(w, 2, tendcf_rev=rev, tendcf_tree=tree)
+        legacy_rels = (cap.LEGACY_SKILL_LINK_REL, cap.LEGACY_HOOK_LINK_REL)
+        _, legacy_links = cap._tombstones_yaml(
+            legacy_rels, kind_by_rel=dict.fromkeys(legacy_rels, "symlinks"), host_id=w.host.host_id
+        )
+        scope = w.private_dir / "user-scope.yml"
+        text = scope.read_text(encoding="utf-8")
+        assert text.count("\nsymlinks:\n") == 1
+        legacy_entries = legacy_links.split("symlinks:\n", 1)[1]
+        scope.write_text(text.replace("\nsymlinks:\n", "\nsymlinks:\n" + legacy_entries, 1), encoding="utf-8")
 
     with pytest.MonkeyPatch.context() as mp:
         mp.delenv("TENDCF_DIR", raising=False)
@@ -1003,10 +1014,31 @@ def test_d0b_gate5_ordinary_file_change_needs_no_marker_but_capsule_symlink_does
     assert _ade_entries(goal2)["file"][helper_abs] == _ade_entries(goal3)["file"][helper_abs]
     others = lambda g: {k: v for k, v in g["domains"].items() if k != cap.DOMAIN}  # noqa: E731
     assert others(goal2) == others(goal3), "policy and every other domain must be identical across the pair"
-    # The only privileged difference: both `.claude/*` symlinks are tombstones in release 2, tree-bound in release 3.
+
+    def policy_digest(goal: dict[str, Any]) -> list[str]:
+        found = [
+            body["entries"]["policy-tree"]["tree"]["sha256"]
+            for body in goal["domains"].values()
+            if isinstance(body, dict) and "policy-tree" in body.get("entries", {})
+        ]
+        assert found, "goal carries no policy-tree entry"
+        return found
+
+    assert policy_digest(goal2) == policy_digest(goal3) == [cap.policy_tree_sha256()]
+    # The ONLY symlink ids that differ are the two capsule symlinks: tombstones in R2, tree-bound in R3.
+    links2, links3 = _ade_entries(goal2)["symlink"], _ade_entries(goal3)["symlink"]
+    assert set(links2) == set(links3), "no tombstone may be added or dropped between release 2 and release 3"
+    changed = {k for k in links2 if links2[k] != links3[k]}
+    assert changed == {host.abs_path(cap.SKILL_LINK_REL), host.abs_path(cap.HOOK_LINK_REL)}
     for rel in (cap.SKILL_LINK_REL, cap.HOOK_LINK_REL):
-        assert _ade_entries(goal2)["symlink"][host.abs_path(rel)] == {"state": "absent"}
-        assert "target" in _ade_entries(goal3)["symlink"][host.abs_path(rel)]
+        assert links2[host.abs_path(rel)] == {"state": "absent"}
+        assert "target" in links3[host.abs_path(rel)]
+    for rel in (cap.LEGACY_SKILL_LINK_REL, cap.LEGACY_HOOK_LINK_REL):
+        assert links2[host.abs_path(rel)] == links3[host.abs_path(rel)] == {"state": "absent"}
+    # Every other entry kind (files, link writers, ...) is byte-identical; only symlinks and the artifact tree move.
+    e2, e3 = _ade_entries(goal2), _ade_entries(goal3)
+    assert {k for k in {*e2, *e3} if e2.get(k) != e3.get(k)} == {"symlink", "artifact-tree"}
+    assert "artifact-tree" not in e2 and cap.TREE_NAME in e3["artifact-tree"]
 
 
 class _Device:
