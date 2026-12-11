@@ -545,7 +545,7 @@ def _renameat_noreplace(src_dfd: int, src: str, dst_dfd: int, dst: str) -> tuple
             ctypes.set_errno(0)
             rc = fn(src_dfd, os.fsencode(src), dst_dfd, os.fsencode(dst), _DARWIN_RENAME_EXCL)
             return (True, 0) if rc == 0 else (False, ctypes.get_errno() or errno.EIO)
-        except (AttributeError, OSError, TypeError, ValueError, ctypes.ArgumentError):
+        except Exception:  # noqa: BLE001  Best-effort ctypes/audit lookup must return ENOSYS rather than aborting caller.
             return False, errno.ENOSYS
     if sys.platform.startswith("linux"):
         try:
@@ -556,7 +556,7 @@ def _renameat_noreplace(src_dfd: int, src: str, dst_dfd: int, dst: str) -> tuple
             ctypes.set_errno(0)
             rc = fn(src_dfd, os.fsencode(src), dst_dfd, os.fsencode(dst), _LINUX_RENAME_NOREPLACE)
             return (True, 0) if rc == 0 else (False, ctypes.get_errno() or errno.EIO)
-        except (AttributeError, OSError, TypeError, ValueError, ctypes.ArgumentError):
+        except Exception:  # noqa: BLE001  Best-effort ctypes/audit lookup must return ENOSYS rather than aborting caller.
             return False, errno.ENOSYS
     return False, errno.ENOSYS
 
