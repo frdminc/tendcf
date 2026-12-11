@@ -1905,6 +1905,49 @@ def test_group_only_executable_inside_an_artifact_tree_matches_git_and_job_a(env
     assert res.verdict is Verdict.VERIFIED, [(d.gate, d.code, d.kind, d.entry_id) for d in res.diagnostics]
 
 
+def test_mode_only_change_of_an_existing_artifact_tree_member_needs_its_own_source_grant(env11: Env) -> None:
+    """0644 -> 0654 with identical bytes repackages the member as 0755 (any execute bit) while git still
+    records 100644: approving the tree coordinate must not cover the unlisted source path."""
+    member = "trees/skills/steps/SKILL.md"
+
+    def group_exec(site: Path) -> None:
+        (site / member).chmod(0o654)
+
+    plain = env11.candidate()
+    flipped = env11.candidate(edit=group_exec)
+    assert (flipped.site / member).read_bytes() == (plain.site / member).read_bytes()
+    grant = ApprovedCoordinate("host-a", "user-files", "artifact-tree", "skills", allow_privileged=True)
+
+    res = env11.verify(flipped, approved=(FIX_ALPHA, grant))  # tree coordinate approved, member path not
+    assert res.verdict is Verdict.FAILED, res.to_dict()
+    assert any(d.code == "E_V4_DIFF_OUT_OF_SCOPE" and d.kind == "source" for d in res.diagnostics), res.to_dict()
+
+    ok = env11.verify(flipped, approved=(FIX_ALPHA, grant), sources=("services.yml", member))
+    assert ok.verdict is Verdict.VERIFIED, [(d.gate, d.code, d.kind) for d in ok.diagnostics]
+    quiet = env11.verify(plain)
+    assert quiet.verdict is Verdict.VERIFIED, quiet.to_dict()
+    assert ok.digests["candidate_tree_sha256"] != quiet.digests["candidate_tree_sha256"]  # mode alone moves it
+
+
+def test_staging_rescan_distinguishes_owner_and_any_execute_bits(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    modes = {"plain": 0o644, "group": 0o654, "owner": 0o744}
+    for name, mode in modes.items():
+        (src / name).write_text("same bytes\n", encoding="utf-8")
+        (src / name).chmod(mode)
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    records = vp._stage_tree(src, dest)
+    assert [records[n][1] for n in modes] == [0, 2, 3]  # none / any-execute only / owner and any
+    assert vp._rescan_records(dest) == records
+    before = vp._records_digest(records)
+    (dest / "group").chmod(0o400)  # a flip of the sealed copy after staging is visible to the final rescan
+    assert vp._records_digest(vp._rescan_records(dest)) != before
+    (dest / "group").chmod(0o410)
+    assert vp._records_digest(vp._rescan_records(dest)) == before
+
+
 def test_policy_executable_files_and_empty_directories_survive_staging_and_match_job_a(
     env: Env, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

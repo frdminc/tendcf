@@ -518,8 +518,14 @@ def _hash_regular_file_pinned(root_dir: Path, relpath: str, *, max_bytes: int) -
 
 # --------------------------------------------------------------------------- staged source trees
 
-# rel posix path -> (type 'f' | 'd', executable 0/1, sha256 hex for files)
+# rel posix path -> (type 'f' | 'd' | 'l', execute flags, sha256 hex for files)
 _Records = dict[str, tuple[str, int, str]]
+
+
+def _exec_flags(mode: int) -> int:
+    """Both execute facts a release depends on: bit 0 = git's owner execute bit (`100755` vs `100644`),
+    bit 1 = ANY execute bit (Job A's artifact packager emits 0755 for it)."""
+    return (1 if mode & stat.S_IXUSR else 0) | (2 if mode & 0o111 else 0)
 
 
 def _records_digest(records: Mapping[str, tuple[str, int, str]]) -> str:
@@ -567,7 +573,7 @@ def _stage_tree(src: Path, dest: Path) -> _Records:
                     st = os.fstat(fd)
                     if not stat.S_ISREG(st.st_mode):
                         raise _stop("PRE", Verdict.INCONCLUSIVE, "E_V4_TREE_DIGEST_FAILED")
-                    exe = 1 if st.st_mode & stat.S_IXUSR else 0  # git's convention: the owner bit only
+                    exe = _exec_flags(st.st_mode)
                     h = hashlib.sha256()
                     out = os.open(dest_dir / ent.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                     try:
@@ -584,7 +590,8 @@ def _stage_tree(src: Path, dest: Path) -> _Records:
                         os.close(out)
                     if st.st_mode & 0o111:
                         # Keep every execute bit on the staged copy: git hashing reads the owner bit
-                        # while the artifact packager (Job A) treats ANY execute bit as 0755.
+                        # while the artifact packager (Job A) treats ANY execute bit as 0755 (both are
+                        # also recorded, so a mode-only change of either kind is a source change).
                         os.chmod(dest_dir / ent.name, 0o600 | (st.st_mode & 0o111))
                     records[relpath] = ("f", exe, h.hexdigest())
                 finally:
@@ -621,7 +628,7 @@ def _rescan_records(root: Path) -> _Records:
             if not stat.S_ISREG(st.st_mode):
                 records[rel] = ("l", 0, "")
                 continue
-            records[rel] = ("f", 1 if st.st_mode & 0o100 else 0, hashlib.sha256(Path(p).read_bytes()).hexdigest())
+            records[rel] = ("f", _exec_flags(st.st_mode), hashlib.sha256(Path(p).read_bytes()).hexdigest())
     return records
 
 
