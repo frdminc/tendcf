@@ -1469,7 +1469,7 @@ class LinuxAuditShipperAndTripwireContract(unittest.TestCase):
             "release_lifecycle_lock",
         ]
         idxs = [cmd_fn.find(name) for name in order]
-        for name, idx in zip(order, idxs):
+        for name, idx in zip(order, idxs, strict=False):
             self.assertNotEqual(idx, -1, f"missing {name} in cmd_install")
         self.assertEqual(idxs, sorted(idxs))
 

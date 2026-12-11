@@ -70,7 +70,6 @@ from .recipe_cli import (
     add_step6d_verifier_args,
     build_step6d_verifiers,
     register_recipe_subparser,
-    resolve_policy_trust_root,
     resolve_release_or_policy_trust_root,
 )
 from .trust_root import (

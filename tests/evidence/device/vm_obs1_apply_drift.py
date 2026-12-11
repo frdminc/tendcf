@@ -904,7 +904,7 @@ def run_vm_observation(
             with lib.Workspace(keep=False) as ws:
                 try:
                     scenarios(rec, host)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001  Record unexpected scenario errors as failed evidence.
                     if not rec.doc["scenarios"]:
                         rec.scenario("setup", "real-macos-vm-launchd")
                     rec.check("scenarios ran to completion", None, f"{type(exc).__name__}: {exc}")
@@ -923,7 +923,7 @@ def run_vm_observation(
                         else:
                             vm_removed = True
                             cloned = False
-                    except Exception as exc:
+                    except Exception as exc:  # noqa: BLE001  Keep VM cleanup failures in the evidence record.
                         vm_cleanup_error = f"{type(exc).__name__}: {exc}"
                 rec.doc["vm_cleanup"] = {
                     "clone": clone,

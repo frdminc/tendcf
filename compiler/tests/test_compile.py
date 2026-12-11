@@ -10,7 +10,6 @@ diff before committing it.
 
 from __future__ import annotations
 
-import copy
 import importlib.util
 import json
 import os
@@ -22,7 +21,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from tendcf.cli import load_projector, main
+from tendcf.cli import load_projector
 from tendcf.compile import GOAL_FILE_SCHEMA_VERSION, CompileError, HostSpec, compile_host
 from tendcf.sitemodel import Schemas, SiteModel, load_document, load_site_model, validate_site_model
 
