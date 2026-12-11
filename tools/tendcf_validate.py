@@ -2351,6 +2351,59 @@ def _bootstrap_device_config(
     )
 
 
+def _validate_generations_root(
+    abs_state: Path, generations_root: Path, *, create: bool
+) -> Path:
+    """Resolve and validate the external generations root, creating its leaf only for init."""
+    if not generations_root.is_absolute() or "\x00" in os.fspath(generations_root) or os.fspath(generations_root) == "/":
+        raise DeviceValidateError(
+            "REFUSED: --generations-root must be a non-root absolute path",
+            code="usage_error",
+            exit_code=EXIT_USAGE,
+        )
+    if os.path.lexists(os.fspath(generations_root)) and os.path.islink(os.fspath(generations_root)):
+        raise DeviceValidateError("REFUSED: --generations-root must not be a symlink", code="integrity_error")
+    gp_parent = generations_root.parent
+    abs_gp_parent = Path(os.path.realpath(os.fspath(gp_parent))) if gp_parent.exists() else gp_parent.resolve(strict=False)
+    resolved_gens = abs_gp_parent / generations_root.name
+    # H3: Reject ancestor overlap in BOTH directions!
+    if (
+        resolved_gens == abs_state
+        or resolved_gens.is_relative_to(abs_state)
+        or abs_state.is_relative_to(resolved_gens)
+    ):
+        raise DeviceValidateError(
+            "REFUSED: --generations-root and state_dir must not overlap or contain each other",
+            code="usage_error",
+            exit_code=EXIT_USAGE,
+        )
+    _check_privileged_ancestors(resolved_gens.parent, label="parent of generations_root")
+    if create:
+        try:
+            os.mkdir(os.fspath(resolved_gens), 0o755)
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            raise DeviceValidateError(f"REFUSED: cannot create --generations-root {resolved_gens}: {exc}", code="io_error") from exc
+    try:
+        gst = resolved_gens.lstat()
+    except FileNotFoundError as exc:
+        if create:
+            raise
+        if not resolved_gens.parent.is_dir():
+            raise DeviceValidateError(
+                f"REFUSED: --generations-root parent must be an existing directory: {resolved_gens.parent}",
+                code="io_error",
+            ) from exc
+        return resolved_gens
+    if not stat.S_ISDIR(gst.st_mode) or gst.st_uid != os.geteuid() or (gst.st_mode & 0o022):
+        raise DeviceValidateError(
+            f"REFUSED: --generations-root {resolved_gens} must be a directory owned by euid with no group/world write bits",
+            code="integrity_error",
+        )
+    return resolved_gens
+
+
 def init_device_state(
     state_dir: Path,
     *,
@@ -2417,46 +2470,10 @@ def init_device_state(
                 exit_code=EXIT_USAGE,
             )
         normalized_anchor_str = os.fspath(resolved_anchor)
-    normalized_gens_str: str | None = None
-    resolved_gens_path: Path | None = None
-    if generations_root is not None:
-        if not generations_root.is_absolute() or "\x00" in os.fspath(generations_root) or os.fspath(generations_root) == "/":
-            raise DeviceValidateError(
-                "REFUSED: --generations-root must be a non-root absolute path",
-                code="usage_error",
-                exit_code=EXIT_USAGE,
-            )
-        if os.path.lexists(os.fspath(generations_root)) and os.path.islink(os.fspath(generations_root)):
-            raise DeviceValidateError("REFUSED: --generations-root must not be a symlink", code="integrity_error")
-        gp_parent = generations_root.parent
-        abs_gp_parent = Path(os.path.realpath(os.fspath(gp_parent))) if gp_parent.exists() else gp_parent.resolve(strict=False)
-        resolved_gens = abs_gp_parent / generations_root.name
-        # H3: Reject ancestor overlap in BOTH directions!
-        if (
-            resolved_gens == abs_state
-            or resolved_gens.is_relative_to(abs_state)
-            or abs_state.is_relative_to(resolved_gens)
-        ):
-            raise DeviceValidateError(
-                "REFUSED: --generations-root and state_dir must not overlap or contain each other",
-                code="usage_error",
-                exit_code=EXIT_USAGE,
-            )
-        _check_privileged_ancestors(resolved_gens.parent, label="parent of generations_root")
-        try:
-            os.mkdir(os.fspath(resolved_gens), 0o755)
-        except FileExistsError:
-            pass
-        except OSError as exc:
-            raise DeviceValidateError(f"REFUSED: cannot create --generations-root {resolved_gens}: {exc}", code="io_error") from exc
-        gst = os.lstat(os.fspath(resolved_gens))
-        if not stat.S_ISDIR(gst.st_mode) or gst.st_uid != os.geteuid() or (gst.st_mode & 0o022):
-            raise DeviceValidateError(
-                f"REFUSED: --generations-root {resolved_gens} must be a directory owned by euid with no group/world write bits",
-                code="integrity_error",
-            )
-        resolved_gens_path = resolved_gens
-        normalized_gens_str = os.fspath(resolved_gens).rstrip("/")
+    resolved_gens_path = (
+        _validate_generations_root(abs_state, generations_root, create=True)
+        if generations_root is not None else None
+    )
     _check_privileged_ancestors(abs_state.parent, label="parent of state_dir")
     _ensure_owned_private_dir(abs_state, mode=0o700, label="state_dir")
     with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=30.0):
@@ -2503,7 +2520,9 @@ def init_device_state(
         _ensure_owned_private_dir(abs_state / "rejects", mode=0o700, label="rejects")
         _ensure_owned_private_dir(abs_state / "staging", mode=0o700, label="staging")
         cfg = dataclasses.replace(
-            cfg, rollback_anchor_path=normalized_anchor_str, generations_root=normalized_gens_str
+            cfg,
+            rollback_anchor_path=normalized_anchor_str,
+            generations_root=os.fspath(resolved_gens_path) if resolved_gens_path is not None else None,
         )
         _atomic_write_file_strict(abs_state / "roots" / f"{verified_root.version}.root.json", verified_root.raw_bytes, mode=0o600)
         _atomic_write_file_strict(root_path, verified_root.raw_bytes, mode=0o600)
@@ -4201,6 +4220,7 @@ def _validate_anchor_path_and_parent_nonmutating(
     anchor_path: Path,
     *,
     allow_same_fs_anchor: bool = False,
+    allow_absent_state: bool = False,
     create_leaf_dir: bool = False,
 ) -> Path:
     """Validate an independent file rollback anchor path WITHOUT ever chmodding an existing directory (H5 + M1).
@@ -4208,7 +4228,8 @@ def _validate_anchor_path_and_parent_nonmutating(
     Order of checks (all read-only before any mkdir):
       1. Absolute path, non-empty filename, no NUL, leaf not a symlink.
       2. Resolves strictly outside `abs_state`.
-      3. Deepest existing ancestor has `st_dev != abs_state.st_dev` (unless simulation opt-in).
+      3. Compare the anchor and state filesystems (unless simulation opt-in). For bootstrap preview,
+         use the nearest existing state ancestor when the state directory is absent.
       4. If `anchor_path.parent` ALREADY exists, verify via `_open_owned_dir_fd(..., require_private=True)`
          WITHOUT chmodding it (refuses shared/world/group-accessible directories untouched!).
       5. If `anchor_path.parent` does NOT exist and `create_leaf_dir=True`, require its parent
@@ -4243,9 +4264,21 @@ def _validate_anchor_path_and_parent_nonmutating(
         probe = probe.parent
     if not os.path.lexists(os.fspath(probe)):
         raise DeviceValidateError(f"REFUSED: rollback anchor ancestor missing: {anc_parent}", code="rollback_anchor_unavailable")
+    state_probe = abs_state
+    while True:
+        try:
+            st_state = state_probe.stat()
+            break
+        except OSError as exc:
+            if allow_absent_state and isinstance(exc, FileNotFoundError) and state_probe != state_probe.parent:
+                state_probe = state_probe.parent
+                continue
+            raise DeviceValidateError(
+                f"REFUSED: cannot stat state path for rollback-domain check: {exc}",
+                code="rollback_anchor_unavailable",
+            ) from exc
     try:
-        st_state = os.stat(os.fspath(abs_state))
-        st_anc = os.stat(os.fspath(probe))
+        st_anc = probe.stat()
     except OSError as exc:
         raise DeviceValidateError(f"REFUSED: cannot stat rollback anchor ancestor: {exc}", code="rollback_anchor_unavailable") from exc
     if st_state.st_dev == st_anc.st_dev and not (
@@ -8557,6 +8590,7 @@ def _resolve_rollback_anchor(
     rollback_anchor: Any | None = None,
     rollback_anchor_path: Path | None = None,
     allow_same_fs_anchor: bool = False,
+    allow_absent_state: bool = False,
     create_parent: bool = False,
 ) -> Any:
     """Resolve an independent monotonic RollbackAnchor strictly outside `<state_dir>` with unified conflict refusal (R5 H1 + H3 + M1)."""
@@ -8595,6 +8629,7 @@ def _resolve_rollback_anchor(
                 abs_state,
                 inj_path,
                 allow_same_fs_anchor=allow_same_fs_anchor,
+                allow_absent_state=allow_absent_state,
                 create_leaf_dir=create_parent,
             )
             return _StrictFileRollbackAnchor(
@@ -8634,6 +8669,7 @@ def _resolve_rollback_anchor(
         abs_state,
         first_path,
         allow_same_fs_anchor=allow_same_fs_anchor,
+        allow_absent_state=allow_absent_state,
         create_leaf_dir=create_parent,
     )
     return _StrictFileRollbackAnchor(
@@ -8651,6 +8687,7 @@ def _inspect_independent_witness_state(
     rollback_anchor: Any | None = None,
     rollback_anchor_path: Path | None = None,
     allow_same_fs_anchor: bool = False,
+    allow_absent_state: bool = False,
 ) -> str:
     """Read the independent rollback anchor ONCE and classify it as `'absent'`, `'pending'`, or `'enrolled'` (R8 H3).
 
@@ -8666,6 +8703,7 @@ def _inspect_independent_witness_state(
         rollback_anchor=rollback_anchor,
         rollback_anchor_path=rollback_anchor_path,
         allow_same_fs_anchor=allow_same_fs_anchor,
+        allow_absent_state=allow_absent_state,
         create_parent=False,
     )
     try:
@@ -8701,6 +8739,7 @@ def _check_independent_enrollment_witness(
     rollback_anchor: Any | None = None,
     rollback_anchor_path: Path | None = None,
     allow_same_fs_anchor: bool = False,
+    allow_absent_state: bool = False,
     allow_provisioning_pending: bool = False,
 ) -> bool:
     """Return True iff an independent rollback anchor witnesses committed Step 9 enrollment (or pending when disallowed; R8 H3)."""
@@ -8710,6 +8749,7 @@ def _check_independent_enrollment_witness(
         rollback_anchor=rollback_anchor,
         rollback_anchor_path=rollback_anchor_path,
         allow_same_fs_anchor=allow_same_fs_anchor,
+        allow_absent_state=allow_absent_state,
     )
     if state == "enrolled":
         return True
@@ -9926,57 +9966,45 @@ def _staged_release_dir(
 ) -> Iterator[tuple[DeviceConfig, Path, str | None]]:
     """Unpack any unsigned per-host bundle BEFORE taking `<state_dir>/lock` (Fable L9 + Astra H2)."""
     cfg_pre = bootstrap_config if bootstrap_config is not None else _load_device_config(abs_state)
+    if not is_bundle:
+        if not isinstance(release_source, Path):
+            raise DeviceValidateError(
+                "REFUSED: directory release_source must be a Path",
+                code="usage_error",
+                exit_code=EXIT_USAGE,
+            )
+        _assert_not_symlink_dir(release_source, label="release_dir")
+        yield cfg_pre, release_source, None
+        return
+
     staging_parent: str | None = None
-    bundle_check_ancestors = False
-    if is_bundle and not (read_only or preview_only):
+    bundle_check_ancestors = not (read_only or preview_only)
+    if bundle_check_ancestors:
         staging_root = abs_state / "staging"
         _ensure_owned_private_dir(staging_root, mode=0o700, label="staging")
         staging_parent = os.fspath(staging_root)
-        bundle_check_ancestors = True
     with _locked_staging_dir(
         staging_parent,
         timeout_seconds=lock_timeout,
         ephemeral_parent=_preview_temp_parent(abs_state) if preview_only else None,
     ) as tmp_dir:
-        if is_bundle:
-            if isinstance(release_source, bytes):
-                bundle_bytes = release_source
-            else:
-                try:
-                    bundle_bytes = _TUF.read_regular_file_nofollow(
-                        release_source, max_bytes=MAX_BUNDLE_BYTES, label="host release bundle"
-                    )
-                except _TUF.TufReleaseError as exc:
-                    raise DeviceValidateError(str(exc), code="io_error") from exc
-            if preview_only and bundle_bytes.startswith(b"\x1f\x8b"):
-                import gzip
-                import zlib
-
-                if len(bundle_bytes) > MAX_BUNDLE_BYTES:
-                    raise DeviceValidateError("REFUSED: compressed bundle exceeds size cap", code="tar_unsafe")
-                try:
-                    with gzip.GzipFile(fileobj=io.BytesIO(bundle_bytes)) as compressed:
-                        bundle_bytes = compressed.read(MAX_BUNDLE_BYTES + 1)
-                except (OSError, EOFError, zlib.error) as exc:
-                    raise DeviceValidateError(f"REFUSED: invalid gzip bundle: {exc}", code="tar_unsafe") from exc
-            unpacked_bundle_dir = tmp_dir / "bundle"
-            _unpack_host_bundle_safely(
-                bundle_bytes,
-                host_id=cfg_pre.host_id,
-                dest_dir=unpacked_bundle_dir,
-                check_privileged_ancestors=bundle_check_ancestors,
-                max_schema_version=cfg_pre.max_schema_version,
-            )
-            release_dir = unpacked_bundle_dir
+        if isinstance(release_source, bytes):
+            bundle_bytes = release_source
         else:
-            if not isinstance(release_source, Path):
-                raise DeviceValidateError(
-                    "REFUSED: directory release_source must be a Path",
-                    code="usage_error",
-                    exit_code=EXIT_USAGE,
+            try:
+                bundle_bytes = _TUF.read_regular_file_nofollow(
+                    release_source, max_bytes=MAX_BUNDLE_BYTES, label="host release bundle"
                 )
-            release_dir = release_source
-            _assert_not_symlink_dir(release_dir, label="release_dir")
+            except _TUF.TufReleaseError as exc:
+                raise DeviceValidateError(str(exc), code="io_error") from exc
+        release_dir = tmp_dir / "bundle"
+        _unpack_host_bundle_safely(
+            bundle_bytes,
+            host_id=cfg_pre.host_id,
+            dest_dir=release_dir,
+            check_privileged_ancestors=bundle_check_ancestors,
+            max_schema_version=cfg_pre.max_schema_version,
+        )
         exclude_name = tmp_dir.name if staging_parent is not None else None
         yield cfg_pre, release_dir, exclude_name
 
@@ -11339,11 +11367,14 @@ def preview_release(
     max_schema_version: int | None = None,
     expected_supervisor: str | None = None,
     bootstrap_owner_keys: Sequence[str] = (),
+    generations_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Verify and render a Step 9 proposal without persisting state or issuing a nonce.
+    """Read-only Step 9 preview. Skip nonce issuance and anchor authority-pin write checks.
 
     With an empty or absent state directory, supply an independently trusted bootstrap root, host ID,
     host key, and bootstrap owner keys. Existing state always uses its on-disk trust.
+    For v11, bootstrap projection_sha256 and briefing_sha256 are bound to the exact resolved
+    state_dir and generations_root paths. Use the same paths for init and propose.
     """
     bootstrap_config = None
     bootstrap_state_identity = None
@@ -11369,8 +11400,11 @@ def preview_release(
             _TUF.verify_root_chain(bootstrap_root_bytes, root_updates=(), now=now)
         except _TUF.TufReleaseError as exc:
             raise DeviceValidateError(str(exc), code="tuf_error") from exc
+        if generations_root is not None:
+            resolved = _validate_generations_root(abs_state, generations_root, create=False)
+            bootstrap_config = dataclasses.replace(bootstrap_config, generations_root=os.fspath(resolved))
     else:
-        bootstrap_options = (host_id, host_key, max_schema_version, expected_supervisor)
+        bootstrap_options = (host_id, host_key, max_schema_version, expected_supervisor, generations_root)
         if any(value is not None for value in bootstrap_options) or bootstrap_owner_keys:
             raise DeviceValidateError(
                 "REFUSED: bootstrap preview settings require an explicit trusted bootstrap root",
@@ -11398,23 +11432,30 @@ def preview_release(
     )
     if bootstrap_config is not None and _preview_bootstrap_state_identity(abs_state) != bootstrap_state_identity:
         raise DeviceValidateError("REFUSED: bootstrap state_dir changed during preview", code="integrity_error")
-    return {
+    report = {
         "briefing_sha256": None,
         "briefing": None,
         "diff": None,
         **result,
         "persisted": False,
         "preview_only": True,
+        "trust_basis": "bootstrap_argument" if bootstrap_root_bytes is not None else "state",
         "nonce": None,
     }
+    if bootstrap_root_bytes is not None:
+        report["bootstrap_root_sha256"] = hashlib.sha256(bootstrap_root_bytes).hexdigest()
+    return report
 
 
 def _preview_temp_parent(abs_state: Path) -> Path:
     # Bypass tempfile's default search. TMPDIR can point inside the state directory,
     # and gettempdir() can create a probe file while selecting a default.
-    for candidate in (Path("/tmp"), Path("/var/tmp")):
-        parent = candidate.resolve()
-        if parent.is_dir() and not parent.is_relative_to(abs_state):
+    # TemporaryDirectory uses mkdtemp(0700), including under a shared parent.
+    for candidate in (os.environ.get("TMPDIR"), "/tmp", "/var/tmp"):
+        if not candidate:
+            continue
+        parent = Path(os.path.realpath(candidate))
+        if not parent.is_relative_to(abs_state) and parent.is_dir() and os.access(parent, os.W_OK | os.X_OK):
             return parent
     raise DeviceValidateError(
         "REFUSED: no preview staging directory outside state_dir", code="io_error"
@@ -11484,7 +11525,13 @@ def _propose_or_preview_release(
                 rollback_anchor_path=rollback_anchor_path,
                 allow_same_fs_anchor=allow_same_fs_anchor,
                 allow_provisioning_pending=True,
+                allow_absent_state=bootstrap_config is not None,
             )
+            if bootstrap_config is not None and indep_enrolled:
+                raise DeviceValidateError(
+                    "REFUSED: rollback anchor witnesses enrollment but bootstrap state_dir has no approval store",
+                    code="approval_store_lost",
+                )
             enrolled_or_consented = (
                 _is_consent_enrolled(abs_state)
                 or indep_enrolled
@@ -11573,6 +11620,7 @@ def _propose_or_preview_release(
                         rollback_anchor=rollback_anchor,
                         rollback_anchor_path=rollback_anchor_path,
                         allow_same_fs_anchor=allow_same_fs_anchor,
+                        allow_absent_state=bootstrap_config is not None,
                         create_parent=False,
                     )
                     cur_w_sel: dict[str, Any] | None = None
@@ -11699,7 +11747,7 @@ def _propose_or_preview_release(
 
             return {
                 **vc.result_base,
-                "status": "proposed",
+                "status": "previewed" if preview_only else "proposed",
                 "is_first_adoption": baseline_goal is None,
                 "requires_consent": _goal_requires_local_consent(vc.goal_doc),
                 "baseline_sha256": baseline_sha,
@@ -21019,16 +21067,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         ("refresh", "Step 9: verified metadata-only TUF refresh / fleet-only release advance (identical host content)"),
     ):
         p = sub.add_parser(cname, help=chelp)
+        if cname == "preview":
+            p.description = (
+                "Read-only Step 9 preview. No nonce issuance or anchor authority-pin write checks. "
+                "For v11 bootstrap preview, projection_sha256 and briefing_sha256 are bound to the exact "
+                "resolved --state-dir and --generations-root paths. Use the same paths for init and propose."
+            )
         p.add_argument("--state-dir", type=Path, required=True)
         src = p.add_mutually_exclusive_group(required=True)
         src.add_argument("--release-dir", type=Path)
-        src.add_argument(
-            "--bundle",
-            help=(
-                "Path to per-host bundle tar or tar.gz, or '-' to read from stdin"
-                if cname == "preview" else "Path to per-host bundle tar, or '-' to read from stdin"
-            ),
-        )
+        src.add_argument("--bundle", help="Path to per-host bundle tar, or '-' to read from stdin")
         if cname in ("verify", "apply", "accept", "hold-complete", "refresh"):
             p.add_argument("--projection-out", type=Path, default=None)
             p.add_argument("--policy-symlink", type=Path, default=None)
@@ -21049,6 +21097,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             p.add_argument("--is-readoption", action="store_true")
         if cname == "preview":
             p.add_argument("--bootstrap-root", type=Path, help="Independently trusted root for an empty or absent state-dir")
+            p.add_argument("--generations-root", type=Path, help="External generations root (bootstrap preview only)")
             p.add_argument("--host-id", help="Host ID for first-adoption bootstrap preview")
             p.add_argument("--host-key", help="Host ed25519 key for first-adoption bootstrap preview")
             p.add_argument("--max-schema-version", type=int, default=None)
@@ -21316,6 +21365,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     max_schema_version=args.max_schema_version,
                     expected_supervisor=args.expected_supervisor,
                     bootstrap_owner_keys=args.bootstrap_owner_key,
+                    generations_root=args.generations_root,
                 )
             elif args.cmd == "propose":
                 rep = propose_release(

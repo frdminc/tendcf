@@ -613,6 +613,79 @@ class TestV11DarwinParentGuardsAndActuation(unittest.TestCase):
 
 
 class TestV11EndToEndLifecycleBriefingSweepAndDoctor(unittest.TestCase):
+    def test_v11_bootstrap_preview_matches_propose_at_same_paths(self) -> None:
+        kr = _make_tuf_keyring()
+        policy = _build_tar({"promises.cf": (0o644, b"# policy\n")}, prefix="policy/")
+        blob = b"dotfile\n"
+        tree = _build_tar({"skill/SKILL.md": (0o644, b"# skill\n")})
+        blob_sha, tree_sha = _sha256_pref(blob), _sha256_pref(tree)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            release = root / "release"
+            bootstrap_root = root / "root.json"
+            bootstrap_root.write_bytes(kr["root_v1"])
+            goal = _build_v11_goal(
+                policy_tar_bytes=policy,
+                files={str(root / "config"): {
+                    "state": "present", "bundle": "dotfiles", "owner": CUR_USER, "group": CUR_GROUP,
+                    "mode": "0644", "conflict_policy": "refuse",
+                    "content": {"blob": {"sha256": blob_sha, "size_bytes": len(blob)}},
+                }},
+                trees={"skills": {
+                    "state": "present", "sha256": tree_sha, "file_count": 1, "total_bytes": len(tree),
+                }},
+                symlinks={str(root / "skill"): {
+                    "state": "present", "bundle": "dotfiles", "owner": CUR_USER, "group": CUR_GROUP,
+                    "conflict_policy": "refuse", "target": {"tree": "skills", "relpath": "skill"},
+                }},
+            )
+            _write_v11_release_dir(
+                release, kr=kr, version=1, host_id="mac-v11", policy_tar_bytes=policy,
+                goal_doc=goal, blobs={blob_sha: blob}, trees={tree_sha: tree},
+            )
+            anchor_dir = root / "anchors"
+            anchor_dir.mkdir(mode=0o700)
+            for name, generations_root in (("default", None), ("external", root / "external-generations")):
+                with self.subTest(generations_root=generations_root):
+                    state = root / f"state-{name}"
+                    anchor = anchor_dir / f"{name}.json"
+                    cli_args = [
+                        sys.executable, "-I", "-S", str(REPO / "tools" / "tendcf_validate.py"),
+                        "preview", "--state-dir", str(state), "--release-dir", str(release),
+                        "--bootstrap-root", str(bootstrap_root), "--host-id", "mac-v11", "--host-key", HOST_KEY,
+                        "--max-schema-version", "11", "--expected-supervisor", "launchd",
+                        "--bootstrap-owner-key", OWNER_KEY, "--rollback-anchor", str(anchor),
+                        "--confirmed-domain", "device-trust", "--confirmed-domain", "dotfiles",
+                        "--now", _TUF.format_utc_timestamp(NOW),
+                    ]
+                    if generations_root is not None:
+                        cli_args.extend(("--generations-root", str(generations_root)))
+                    cli = subprocess.run(
+                        cli_args, capture_output=True, timeout=30,
+                        env={**os.environ, "TENDCF_ALLOW_TEST_CLOCK": "1", "TENDCF_ALLOW_SIMULATED_ANCHOR": "1"},
+                    )
+                    self.assertEqual(cli.returncode, 0, cli.stderr)
+                    preview = json.loads(cli.stdout)
+                    self.assertEqual(preview["status"], "previewed")
+                    self.assertEqual(preview["trust_basis"], "bootstrap_argument")
+                    self.assertFalse(state.exists())
+                    self.assertFalse(anchor.exists())
+                    if generations_root is not None:
+                        self.assertFalse(generations_root.exists())
+                    _DV.init_device_state(
+                        state, bootstrap_root_bytes=kr["root_v1"], host_id="mac-v11", host_key=HOST_KEY,
+                        max_schema_version=11, expected_supervisor="launchd", bootstrap_owner_keys=(OWNER_KEY,),
+                        rollback_anchor_path=anchor, generations_root=generations_root, now=NOW,
+                    )
+                    proposal = _DV.propose_release(
+                        state, release_source=release, confirmed_domains=["device-trust", "dotfiles"],
+                        allow_same_fs_anchor=True, now=NOW,
+                    )
+                    self.assertRegex(preview["projection_sha256"], r"^[0-9a-f]{64}$")
+                    self.assertRegex(preview["briefing_sha256"], r"^sha256:[0-9a-f]{64}$")
+                    for digest in ("projection_sha256", "briefing_sha256"):
+                        self.assertEqual(preview[digest], proposal[digest], digest)
+
     def test_full_v11_propose_accept_apply_user_sweep_gc_and_readonly_doctor_cli(self) -> None:
         kr = _make_tuf_keyring()
         pol = _build_tar({"promises.cf": (0o644, b"# policy v1\n")}, prefix="policy/")
