@@ -1372,9 +1372,14 @@ CFEngine + `tendcf-validate` (D45, below).
      - **enrollment and seed bounds:** the Ed25519 seed is generated inside
        the trusted enrollment path; plaintext export, backup and logging
        are prohibited; before signing, the unwrapped public key is checked
-       against the independently enrolled pin; every secret copy is bounded
-       and wiped on every exit path, including errors and signals;
-     - `RLIMIT_CORE = 0`; `codesign -s - -o runtime` with no
+       against the independently enrolled pin; secret lifetimes are bounded
+       and helper-controlled buffers are wiped on every controllable exit
+       (errors, catchable signals); core dumps are disabled
+       (`RLIMIT_CORE = 0`) before the unwrap. Uncatchable termination
+       (`SIGKILL`) runs no cleanup and relies on process teardown, and
+       copies owned by system frameworks cannot be erased by the helper;
+       neither is claimed to be wiped;
+     - `RLIMIT_CORE = 0` (set before any unwrap, as above); `codesign -s - -o runtime` with no
        `get-task-allow` and no DYLD or library-validation exceptions;
      - one-shot exit; no daemon, socket, XPC or ADE integration (`N3`);
      - the key boundary is per host and per user scope; never a
