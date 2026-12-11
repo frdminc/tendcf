@@ -386,6 +386,21 @@ heads, and the `cfengine-all` lead reported green coupled-tip verification on
 and non-root macOS unit tests; per-branch fork PR bodies report the narrower
 per-PR counts). The `overlay/` patch stack itself is unchanged.
 
+**Errata (2026-12-08, CFEngine fork re-pin for `libntech` upstream `a453e5bc` merge).** The
+fork pin in `overlay/fork.json` moved from
+`62e441a9cb1be47fabb65e2275896455b742b1f4` to
+`bf78024be103961fc11ead41cd68e7cbea4791c0` (fast-forward +1 commit on
+`frdminc/core` `tendcf-integration`, updating the `libntech` submodule from
+`48eba4a9ab342d3cf6a0b0220ac02cf4a55f4a93` to
+`e7f582f0e7e5a8e8a55164d08936b112ca8122d4`). The `libntech` advance merges
+upstream `NorthernTechHQ/libntech` `master` at `a453e5bc36` (using `strerror()`
+for `pthread` error codes in `libutils/mutex.c` and `libutils/threaded_queue.c`,
+and C23 `void`-argument prototype updates in `sequence`/`stack`/`threaded_stack`
+and `tests/unit/json_test.c`). The `overlay/` patch stack itself is unchanged;
+Linux CI (`linux.yml`) builds and verifies `bf78024be103` end to end, and
+`macos-fork-build.yml` must be dispatched after merge to refresh the pinned
+macOS artifact.
+
 **What is verified and what is not.** The tree equalities above and the
 `apply`/`check` runs are mechanical and were run. The patched tree builds and
 the loader's tests pass in the `overlay-build` job (`cmdb_test`, `json_test`,
