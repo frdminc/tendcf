@@ -1592,12 +1592,11 @@ standing end-to-end proof ("1. Keep it", B4 rider); ordering inference
 State 1 is reached when the Mac and the phone each converge from a
 Nix-authored site, each refuses a release that fails the handshake and a
 diff its owner refused, and both devices' logs are in the Mac's archive,
-with stage 8 landed. Spike lane and tiered review, and the docs freeze:
+with stage 8 landed. Spike lane and tiered review (and retired docs freeze O4):
 [`docs/agents/review-rule-3.md`](../agents/review-rule-3.md) (summarized in
-`AGENTS.md` standing rule 3; operator ruling, 2026-11-14, B10; operator ordered
-global O4 retirement on 2026-12-06 on
-[frdminc/tendcf#167](https://github.com/frdminc/tendcf/issues/167#issuecomment-7483932016)
-— pending [`#172`](https://github.com/frdminc/tendcf/pull/172) two-frontier review and merge).
+`AGENTS.md` standing rule 3; operator ruling, 2026-11-14, B10; O4 retired
+globally across `tendcf` by operator ruling on 2026-12-06, recorded in
+[frdminc/tendcf#167](https://github.com/frdminc/tendcf/issues/167#issuecomment-7483932016)).
 
 **Operational staging index (added 2026-12-10):**
 [`master-implementation-plan-2026-12-10.md`](master-implementation-plan-2026-12-10.md)
