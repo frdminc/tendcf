@@ -7,6 +7,7 @@ import copy
 import datetime
 import errno
 import fcntl
+import gzip
 import hashlib
 import importlib.util
 import io
@@ -24,6 +25,7 @@ import time
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent.parent
 
@@ -314,6 +316,22 @@ def _snapshot_tree(root: Path) -> dict[str, tuple[int, str]]:
     return out
 
 
+def _snapshot_preview_paths(root: Path) -> dict:
+    snapshot = {}
+    for path in (root, *root.rglob("*")):
+        st = path.lstat()
+        if stat.S_ISLNK(st.st_mode):
+            content = os.readlink(path)
+        elif stat.S_ISREG(st.st_mode):
+            content = hashlib.sha256(path.read_bytes()).hexdigest()
+        else:
+            content = None
+        snapshot[str(path.relative_to(root))] = (
+            st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns, content
+        )
+    return snapshot
+
+
 class TestStep9ConsentIntegration(unittest.TestCase):
     def setUp(self) -> None:
         self.td = Path(tempfile.mkdtemp(prefix="tendcf-step9-"))
@@ -395,6 +413,290 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             now=now,
         )
         return p1
+
+    def _preview_fixture_release(self, version: int, *, goal_version: int | None = None) -> Path:
+        goal = _goal_bytes(
+            policy_tar_bytes=self.pt,
+            service_cmd=["/usr/bin/demo", f"--v{goal_version if goal_version is not None else version}"],
+            owner_key=self.owner_key,
+        )
+        return _cut_release(
+            self.td / f"preview-r{version}",
+            kr=self.kr,
+            release_version=version,
+            policy_tar_bytes=self.pt,
+            goal_bytes=goal,
+        )
+
+    def _assert_preview_parity(self, preview: dict, proposal: dict) -> None:
+        self.assertIs(preview["persisted"], False)
+        self.assertIs(preview["preview_only"], True)
+        self.assertIsNone(preview["nonce"])
+        expected_status = "previewed" if proposal["status"] == "proposed" else proposal["status"]
+        self.assertEqual(preview["status"], expected_status)
+        for key in ("baseline_sha256", "proposed_sha256", "requires_consent", "projection_sha256",
+                    "briefing_sha256", "briefing", "diff", "targets_sha256"):
+            self.assertEqual(preview.get(key), proposal.get(key), key)
+
+    def _run_preview_cli(
+        self, command: str, state: Path, *args: str, stdin: bytes | None = None, tmpdir: Path | None = None
+    ) -> subprocess.CompletedProcess:
+        env = {
+            **os.environ,
+            "TENDCF_ALLOW_SIMULATED_ANCHOR": "1",
+            "TENDCF_ALLOW_TEST_CLOCK": "1",
+        }
+        if tmpdir is not None:
+            env["TMPDIR"] = str(tmpdir)
+        return subprocess.run(
+            [sys.executable, "-I", "-S", str(REPO / "tools" / "tendcf_validate.py"),
+             command, "--state-dir", str(state), "--now", _TUF.format_utc_timestamp(NOW), *args],
+            env=env, input=stdin, capture_output=True, timeout=30,
+        )
+
+    def test_preview_enrolled_directory_and_plain_tar_cli_match_proposal_without_writes(self) -> None:
+        state, anchor = self._init_consented_device()
+        assert anchor is not None
+        rel1 = self._preview_fixture_release(1)
+        self._adopt_v1(state, rel_dir=rel1, proj_out=self.td / "projection.json")
+        rel2 = self._preview_fixture_release(2)
+        bundle = self.td / "preview.tar"
+        bundle_bytes = _DV.bundle_host_release(rel2, host_id="laptop1")
+        bundle.write_bytes(bundle_bytes)
+
+        # A writer would fchmod the lock. A staging cleanup would remove this abandoned tree.
+        (state / "lock").chmod(0o644)
+        abandoned = state / "staging" / "tendcf-apply-abandoned"
+        abandoned.mkdir(mode=0o700)
+        (abandoned / "marker").write_bytes(b"untouched")
+        before = _snapshot_preview_paths(state), _snapshot_preview_paths(anchor.parent)
+
+        with mock.patch.object(_DV, "_locked_staging_dir", side_effect=AssertionError("unexpected staging")):
+            preview = _DV.preview_release(state, release_source=rel2, allow_same_fs_anchor=True, now=NOW)
+        self.assertTrue(preview["diff"])
+        self.assertEqual(preview["trust_basis"], "state")
+        self.assertNotIn("bootstrap_root_sha256", preview)
+        self.assertEqual((_snapshot_preview_paths(state), _snapshot_preview_paths(anchor.parent)), before)
+
+        for source, stdin in ((str(bundle), None), ("-", bundle_bytes)):
+            with self.subTest(source=source):
+                cli = self._run_preview_cli("preview", state, "--bundle", source, stdin=stdin, tmpdir=state / "staging")
+                self.assertEqual(cli.returncode, 0, cli.stderr)
+                self.assertEqual(json.loads(cli.stdout), preview)
+                self.assertEqual((_snapshot_preview_paths(state), _snapshot_preview_paths(anchor.parent)), before)
+
+        tmpdir = self.td / "external-tmp"
+        tmpdir.mkdir(mode=0o700)
+        with (
+            mock.patch.dict(os.environ, {"TMPDIR": str(tmpdir)}),
+            mock.patch.object(tempfile, "TemporaryDirectory", wraps=tempfile.TemporaryDirectory) as temporary_dir,
+        ):
+            self.assertEqual(preview, _DV.preview_release(
+                state, release_source=bundle_bytes, is_bundle=True, allow_same_fs_anchor=True, now=NOW
+            ))
+        self.assertEqual(temporary_dir.call_args.kwargs["dir"], tmpdir.resolve())
+        self.assertEqual(list(tmpdir.iterdir()), [])
+        self.assertEqual((_snapshot_preview_paths(state), _snapshot_preview_paths(anchor.parent)), before)
+
+        proposal = _DV.propose_release(state, release_source=rel2, allow_same_fs_anchor=True, now=NOW)
+        self.assertIsNotNone(proposal["nonce"])
+        self._assert_preview_parity(preview, proposal)
+
+    def test_preview_cli_refuses_gzip_like_propose_without_writes(self) -> None:
+        state, anchor = self._init_consented_device()
+        assert anchor is not None
+        release = self._preview_fixture_release(1)
+        bundle = self.td / "preview.tar.gz"
+        bundle.write_bytes(gzip.compress(_DV.bundle_host_release(release, host_id="laptop1")))
+
+        before = _snapshot_preview_paths(state), _snapshot_preview_paths(anchor.parent)
+        preview = self._run_preview_cli("preview", state, "--bundle", str(bundle))
+        self.assertEqual(preview.returncode, _DV.EXIT_REFUSED, preview.stderr)
+        self.assertEqual(preview.stdout, b"")
+        self.assertEqual(json.loads(preview.stderr)["code"], "tar_unsafe")
+        self.assertEqual((_snapshot_preview_paths(state), _snapshot_preview_paths(anchor.parent)), before)
+
+        proposal = self._run_preview_cli("propose", state, "--bundle", str(bundle))
+        self.assertEqual(proposal.returncode, preview.returncode, proposal.stderr)
+        self.assertEqual(json.loads(proposal.stderr), json.loads(preview.stderr))
+
+    def test_preview_cli_reports_busy_with_writer_lock_without_writes(self) -> None:
+        state, anchor = self._init_consented_device()
+        assert anchor is not None
+        release = self._preview_fixture_release(1)
+        before = _snapshot_preview_paths(state), _snapshot_preview_paths(anchor.parent)
+        with (state / "lock").open("r+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            cli = self._run_preview_cli("preview", state, "--release-dir", str(release))
+            self.assertEqual(cli.returncode, _DV.EXIT_REFUSED, cli.stderr)
+            self.assertEqual(cli.stdout, b"")
+            self.assertEqual(json.loads(cli.stderr)["code"], "busy")
+        self.assertEqual((_snapshot_preview_paths(state), _snapshot_preview_paths(anchor.parent)), before)
+
+    def test_preview_preserves_outstanding_nonce_for_accept(self) -> None:
+        state, anchor = self._init_consented_device()
+        assert anchor is not None
+        release = self._preview_fixture_release(1)
+        options = {
+            "release_source": release, "confirmed_domains": DEFAULT_DOMAINS, "allow_same_fs_anchor": True, "now": NOW,
+        }
+        proposal = _DV.propose_release(state, **options)
+        self.assertIsNotNone(proposal["nonce"])
+
+        before = _snapshot_preview_paths(state), _snapshot_preview_paths(anchor.parent)
+        preview = _DV.preview_release(state, **options)
+        self._assert_preview_parity(preview, proposal)
+        self.assertEqual((_snapshot_preview_paths(state), _snapshot_preview_paths(anchor.parent)), before)
+
+        record = _sign_approval_record(self.owner_seed, {
+            "schema_version": 9,
+            "record_kind": "per-change",
+            "host": HOST_KEY,
+            "signer": self.owner_key,
+            "sig_alg": "ed25519",
+            "proposed_sha256": proposal["proposed_sha256"],
+            "nonce": proposal["nonce"],
+            "approval_seq": 1,
+            "briefing_sha256": preview["briefing_sha256"],
+            "verdict": "accept",
+            "ceremony_class": "baseline",
+        })
+        _DV.accept_release(state, record_bytes=record, projection_out=self.td / "projection.json", **options)
+        self.assertTrue((state / "current").is_symlink())
+
+    def test_preview_first_adoption_with_bootstrapped_or_absent_state(self) -> None:
+        rel1 = self._preview_fixture_release(1)
+        state, anchor = self._init_consented_device()
+        assert anchor is not None
+        absent = self.td / "absent-parent" / "still-absent"
+        empty = self.td / "empty"
+        empty.mkdir(mode=0o700)
+        bootstrap = {
+            "bootstrap_root_bytes": self.kr["root_v1"],
+            "host_id": "laptop1",
+            "host_key": HOST_KEY,
+            "expected_supervisor": "systemd",
+            "bootstrap_owner_keys": (self.owner_key,),
+        }
+        before = _snapshot_preview_paths(self.td)
+        preview = _DV.preview_release(
+            absent, release_source=rel1, confirmed_domains=DEFAULT_DOMAINS, now=NOW,
+            rollback_anchor_path=anchor, allow_same_fs_anchor=True, **bootstrap
+        )
+        self.assertEqual(preview, _DV.preview_release(
+            empty, release_source=rel1, confirmed_domains=DEFAULT_DOMAINS, now=NOW, **bootstrap
+        ))
+        self.assertEqual(_snapshot_preview_paths(self.td), before)
+        self.assertTrue(preview["is_first_adoption"])
+        self.assertEqual(preview["trust_basis"], "bootstrap_argument")
+        self.assertEqual(preview["bootstrap_root_sha256"], hashlib.sha256(self.kr["root_v1"]).hexdigest())
+        self.assertIsNone(preview["baseline_sha256"])
+        self.assertFalse(absent.parent.exists())
+        self.assertFalse((empty / "lock").exists())
+        self.assertFalse(anchor.exists())
+
+        with self.assertRaises(_DV.DeviceValidateError) as refused:
+            _DV.preview_release(state, release_source=rel1, now=NOW, **bootstrap)
+        self.assertEqual(refused.exception.code, "already_initialized")
+        initialized_preview = _DV.preview_release(
+            state, release_source=rel1, confirmed_domains=DEFAULT_DOMAINS, allow_same_fs_anchor=True, now=NOW
+        )
+        self.assertEqual(_snapshot_preview_paths(self.td), before)
+        self.assertEqual(initialized_preview["trust_basis"], "state")
+        self.assertNotIn("bootstrap_root_sha256", initialized_preview)
+        self.assertEqual(
+            {**initialized_preview, "trust_basis": "bootstrap_argument"},
+            {key: value for key, value in preview.items() if key != "bootstrap_root_sha256"},
+        )
+
+        proposal = _DV.propose_release(
+            state, release_source=rel1, confirmed_domains=DEFAULT_DOMAINS, allow_same_fs_anchor=True, now=NOW
+        )
+        self._assert_preview_parity(preview, proposal)
+
+    def test_preview_cli_refuses_incomplete_bootstrap_and_bad_root_signature_without_writes(self) -> None:
+        release = self._preview_fixture_release(1)
+        state = self.td / "absent"
+        root = self.td / "bootstrap.json"
+        bad_root = json.loads(self.kr["root_v1"])
+        sig = bad_root["signatures"][0]["sig"]
+        bad_root["signatures"][0]["sig"] = ("1" if sig[0] == "0" else "0") + sig[1:]
+        root.write_bytes(_TUF.jcs_bytes(bad_root))
+
+        before = _snapshot_preview_paths(self.td)
+        for options, code, rc in (
+            (("--bootstrap-root", str(root)), "usage_error", _DV.EXIT_USAGE),
+            (("--generations-root", str(self.td / "gens")), "usage_error", _DV.EXIT_USAGE),
+            (("--bootstrap-root", str(root), "--host-id", "laptop1", "--host-key", HOST_KEY),
+             "tuf_error", _DV.EXIT_REFUSED),
+        ):
+            with self.subTest(code=code, options=options):
+                cli = self._run_preview_cli("preview", state, "--release-dir", str(release), *options)
+                self.assertEqual(cli.returncode, rc, cli.stderr)
+                self.assertEqual(cli.stdout, b"")
+                self.assertEqual(json.loads(cli.stderr)["code"], code)
+                if code == "tuf_error":
+                    self.assertIn("signature", json.loads(cli.stderr)["error"])
+                self.assertEqual(_snapshot_preview_paths(self.td), before)
+
+    def test_preview_lost_or_corrupt_replay_store_preserves_anchor_and_state(self) -> None:
+        rel1, rel2 = self._preview_fixture_release(1), self._preview_fixture_release(2)
+        for damage, code in (("loss", "approval_store_lost"), ("corruption", "store_rollback_detected")):
+            with self.subTest(damage=damage):
+                state, anchor = self._init_consented_device(damage)
+                assert anchor is not None
+                self._adopt_v1(state, rel_dir=rel1, proj_out=self.td / f"projection-{damage}.json")
+                if damage == "loss":
+                    shutil.rmtree(state / "approval")
+                else:
+                    generation = json.loads(anchor.read_bytes())["store_generation"]
+                    replay = state / "approval" / "replay-store" / f"replay-store.v{generation}.json"
+                    replay.write_bytes(b'{"tampered": true}')
+                before = _snapshot_preview_paths(state), _snapshot_preview_paths(anchor.parent)
+                with self.assertRaises(_DV.DeviceValidateError) as refused:
+                    _DV.preview_release(state, release_source=rel2, allow_same_fs_anchor=True, now=NOW)
+                self.assertEqual(refused.exception.code, code)
+                self.assertEqual((_snapshot_preview_paths(state), _snapshot_preview_paths(anchor.parent)), before)
+
+    def test_preview_tuf_refusals_match_propose_without_writes(self) -> None:
+        state, anchor = self._init_consented_device()
+        assert anchor is not None
+        old, active, expired, tampered = (self._preview_fixture_release(v) for v in range(1, 5))
+        self._adopt_v1(state, rel_dir=active, proj_out=self.td / "projection.json")
+        (tampered / "targets" / "laptop1.goal.json").write_bytes(b"tampered")
+        for release, now in ((old, NOW), (expired, NOW + datetime.timedelta(hours=7)), (tampered, NOW)):
+            with self.subTest(release=release.name):
+                before = _snapshot_preview_paths(state), _snapshot_preview_paths(anchor.parent)
+                with self.assertRaises(_DV.DeviceValidateError) as preview_error:
+                    _DV.preview_release(state, release_source=release, allow_same_fs_anchor=True, now=now)
+                self.assertEqual((_snapshot_preview_paths(state), _snapshot_preview_paths(anchor.parent)), before)
+                with self.assertRaises(_DV.DeviceValidateError) as proposal_error:
+                    _DV.propose_release(state, release_source=release, allow_same_fs_anchor=True, now=now)
+                self.assertEqual(preview_error.exception.code, "tuf_error")
+                self.assertEqual(str(preview_error.exception), str(proposal_error.exception))
+
+    def test_preview_noop_status_and_missing_state_lock(self) -> None:
+        state, anchor = self._init_consented_device()
+        assert anchor is not None
+        rel1 = self._preview_fixture_release(1)
+        self._adopt_v1(state, rel_dir=rel1, proj_out=self.td / "projection.json")
+        refresh = self._preview_fixture_release(2, goal_version=1)
+        for rel, status in ((rel1, "already_applied"), (refresh, "metadata_refresh_only")):
+            with self.subTest(status=status):
+                before = _snapshot_preview_paths(state), _snapshot_preview_paths(anchor.parent)
+                preview = _DV.preview_release(state, release_source=rel, allow_same_fs_anchor=True, now=NOW)
+                self.assertEqual(preview["status"], status)
+                self.assertIsNone(preview["briefing_sha256"])
+                self.assertEqual((_snapshot_preview_paths(state), _snapshot_preview_paths(anchor.parent)), before)
+                proposal = _DV.propose_release(state, release_source=rel, allow_same_fs_anchor=True, now=NOW)
+                self._assert_preview_parity(preview, proposal)
+
+        (state / "lock").unlink()
+        before = _snapshot_preview_paths(state), _snapshot_preview_paths(anchor.parent)
+        with self.assertRaises(_DV.DeviceValidateError) as refused:
+            _DV.preview_release(state, release_source=refresh, allow_same_fs_anchor=True, now=NOW)
+        self.assertEqual(refused.exception.code, "integrity_error")
+        self.assertEqual((_snapshot_preview_paths(state), _snapshot_preview_paths(anchor.parent)), before)
 
     def test_first_adoption_scope_enumeration_confirmed_domains_reject_replay_and_run(self) -> None:
         st, _anc = self._init_consented_device()
