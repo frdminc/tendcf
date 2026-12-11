@@ -73,7 +73,12 @@ from .release_job_a import (
     load_fleet_manifest,
 )
 from .sitemodel import Schemas, SiteModel, SiteModelError, validate_site_model
-from .user_scope import MAX_RELEASE_V11_TOTAL_BYTES, ReleaseV11Budget
+from .user_scope import (
+    MAX_RELEASE_V11_TOTAL_BYTES,
+    ReleaseV11Budget,
+    _resolve_dest_and_owner,
+    _select_entry_for_host,
+)
 
 __all__ = [
     "ApprovedCoordinate",
@@ -562,7 +567,7 @@ def _stage_tree(src: Path, dest: Path) -> _Records:
                     st = os.fstat(fd)
                     if not stat.S_ISREG(st.st_mode):
                         raise _stop("PRE", Verdict.INCONCLUSIVE, "E_V4_TREE_DIGEST_FAILED")
-                    exe = 1 if st.st_mode & 0o111 else 0
+                    exe = 1 if st.st_mode & stat.S_IXUSR else 0  # git's convention: the owner bit only
                     h = hashlib.sha256()
                     out = os.open(dest_dir / ent.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                     try:
@@ -719,8 +724,11 @@ def _read_snapshot_fd(root_fd: int) -> _SnapshotMembers:
                 names = sorted((e.name for e in it), key=os.fsencode)
         except OSError as exc:
             raise _BaselineSnapshotError("unreadable snapshot directory") from exc
+        # Job A's policy tar enumerates every `policy/` member (even an empty `__pycache__/`), so only
+        # the Python tool/plugin subtrees may drop interpreter caches.
+        in_policy = rel_dir == "policy" or rel_dir.startswith("policy/")
         for name in names:
-            if name == "__pycache__" or name.endswith(".pyc"):
+            if not in_policy and (name == "__pycache__" or name.endswith(".pyc")):
                 continue
             rel = f"{rel_dir}/{name}"
             try:
@@ -919,7 +927,7 @@ class _CompiledHost:
     canonical: bytes
     sha256: str
     inventory: Mapping[str, tuple[int, str]] = field(default_factory=dict)  # v11 blob/tree artifacts
-    expected_resources: frozenset[tuple[str, str, str]] = frozenset()  # (domain, kind, entry_id) that must render
+    expected_resources: frozenset[tuple[str, str, str, str]] = frozenset()  # (domain, kind, entry_id, state)
     skipped_services: frozenset[str] = frozenset()
 
 
@@ -929,15 +937,66 @@ class _CompiledSite:
     lock_sha256: str | None
 
 
-def _bound_services(model: SiteModel, host_name: str) -> tuple[frozenset[tuple[str, str, str]], list[str]]:
-    """(expected rendered `(domain, kind, entry_id)` resources, bound-but-skipped service names) for one host.
+_Expected = tuple[str, str, str, str]  # (domain, kind, entry_id, state)
 
-    Derived from the Site Model alone, so a compiler that silently skips a bound service is visible:
-    only `cfengine`-managed services render, and a launchd service's entry id is its `launchd.label`.
+
+def _expected_user_scope(
+    model: SiteModel, host_name: str, host_platform: str, host_users: Mapping[str, Any]
+) -> set[_Expected]:
+    """Files, symlinks (incl. explicit `absent` tombstones) and link-writers the compiler must render."""
+    doc = model.user_scope
+    data = doc.data if doc is not None and isinstance(doc.data, dict) else {}
+    roles = model.roles.data.get("roles", {}) or {}
+    expected: set[_Expected] = set()
+    for key, kind in (("files", "file"), ("symlinks", "symlink"), ("link_writers", "link-writer")):
+        for rec in data.get(key) or []:
+            if not isinstance(rec, dict):
+                continue
+            try:
+                ok, _ = _select_entry_for_host(  # the compiler's own selection rule, not a copy of it
+                    rec,
+                    kind_label=kind,
+                    item_label="<entry>",
+                    where="",
+                    host_name=host_name,
+                    host_platform=host_platform,
+                    roles=roles,
+                    roles_path=model.roles.path,
+                    diagnostics=[],
+                    errors=[],
+                )
+                state = "present" if kind == "link-writer" else rec.get("state")
+                dest, _owner, _group, derr = _resolve_dest_and_owner(
+                    rec,
+                    kind_label=kind,
+                    where="",
+                    host_name=host_name,
+                    host_users=host_users,
+                    need_owner_group=False,
+                    is_link_writer=kind == "link-writer",
+                )
+            except (KeyError, TypeError, AttributeError, ValueError):
+                continue  # malformed records are the compiler's and the schema's refusal, not ours
+            domain = rec.get("domain")
+            if ok and derr is None and dest is not None and isinstance(domain, str) and state in ("present", "absent"):
+                expected.add((domain, kind, dest, state))
+    return expected
+
+
+def _expected_resources(
+    model: SiteModel, host_name: str, host_platform: str, host_users: Mapping[str, Any]
+) -> tuple[frozenset[_Expected], list[str]]:
+    """(expected rendered resources, bound-but-skipped service names) for one host.
+
+    Derived from the Site Model alone, so a compiler that silently skips a bound declaration is visible.
+    Covers launchd services (entry id = `launchd.label`), the interlocks of their bundles, the site's
+    unit-writers, and the host's user-scope files, symlinks and link-writers with their expected state.
     """
     roles = model.roles.data.get("roles", {}) or {}
-    expected: set[tuple[str, str, str]] = set()
+    bundles = model.services.data.get("bundles", {}) or {}
+    expected: set[_Expected] = set()
     skipped: list[str] = []
+    used_bundles: set[str] = set()
     for record in model.services.data.get("services", []) or []:
         if not isinstance(record, dict):
             continue
@@ -955,9 +1014,22 @@ def _bound_services(model: SiteModel, host_name: str) -> tuple[frozenset[tuple[s
         launchd = record.get("launchd")
         label = launchd.get("label") if isinstance(launchd, dict) else None
         if isinstance(label, str) and label:
-            expected.add((SUPERVISION_DOMAIN, "service", label))
+            expected.add((SUPERVISION_DOMAIN, "service", label, "present"))
         else:
-            expected.add((SUPERVISION_DOMAIN, "service", f"<unlabelled:{name}>"))  # can never render: fail closed
+            expected.add((SUPERVISION_DOMAIN, "service", f"<unlabelled:{name}>", "present"))  # fail closed
+        if isinstance(record.get("bundle"), str):
+            used_bundles.add(record["bundle"])
+    if expected:  # a host with services also renders its bundles' interlocks and the site's unit-writers
+        for bundle_id in sorted(used_bundles):
+            bdef = bundles.get(bundle_id)
+            for il in (bdef.get("interlocks") if isinstance(bdef, dict) else None) or []:
+                if isinstance(il, dict) and isinstance(il.get("id"), str):
+                    expected.add((SUPERVISION_DOMAIN, "interlock", il["id"], "present"))
+        for w in model.launchd_writers.data.get("writers", []) or []:
+            key = w.get("prefix", w.get("label")) if isinstance(w, dict) else None
+            if isinstance(key, str) and key:
+                expected.add((SUPERVISION_DOMAIN, "unit-writer", key, "present"))
+    expected |= _expected_user_scope(model, host_name, host_platform, host_users)
     return frozenset(expected), skipped
 
 
@@ -1067,7 +1139,9 @@ def _compile_site(
             goal = json.loads(first.canonical.decode("utf-8"))
             if rfc8785.dumps(goal) != first.canonical or len(first.canonical) > MAX_GOAL_BYTES:
                 raise _stop("V1", Verdict.FAILED, "E_V1_NONDETERMINISTIC", host=entry.host)
-            expected_resources, skipped = _bound_services(model, entry.host)
+            expected_resources, skipped = _expected_resources(
+                model, entry.host, entry.platform, specs[entry.host].users
+            )
             inventory = {
                 rel: (len(data), _sha(data)) for rel, data in sorted((*first.blobs.items(), *first.trees.items()))
             }
@@ -1106,9 +1180,9 @@ def _positive_coverage(compiled: Mapping[str, _CompiledHost]) -> list[TypedDiagn
                     managed += len(bucket) if isinstance(bucket, dict) else 0
         if managed == 0:
             bad.append(TypedDiagnostic(gate="V1", code="E_V1_EMPTY_COVERAGE", host=name))
-        for dom, kind, eid in sorted(ch.expected_resources):
+        for dom, kind, eid, want in sorted(ch.expected_resources):
             entry = _entry(ch.goal, dom, kind, eid)
-            if not isinstance(entry, Mapping) or entry.get("state") != "present":
+            if not isinstance(entry, Mapping) or entry.get("state") != want:
                 bad.append(
                     TypedDiagnostic(gate="V1", code="E_V1_EMPTY_COVERAGE", host=name, domain=dom, kind=kind, entry_id=eid)
                 )
@@ -1805,8 +1879,10 @@ def _verify(
     # identical approved Goal-Files and still differ in source-only files or the release identity.
     if approved_baseline_head_tree is None:
         v4_inc.append(TypedDiagnostic(gate="V4", code="E_V4_BASELINE_DIGEST_MISMATCH", kind="source"))
-    elif not _HEX_TREE_RE.match(approved_baseline_head_tree) or approved_baseline_head_tree != _git_tree_id(
-        base_stage, len(approved_baseline_head_tree)
+    elif (
+        not isinstance(approved_baseline_head_tree, str)
+        or not _HEX_TREE_RE.match(approved_baseline_head_tree)
+        or approved_baseline_head_tree != _git_tree_id(base_stage, len(approved_baseline_head_tree))
     ):
         v4_fail.append(TypedDiagnostic(gate="V4", code="E_V4_BASELINE_DIGEST_MISMATCH", kind="source"))
 

@@ -1642,9 +1642,11 @@ def test_base_source_tree_must_match_the_approved_release_commitment(env: Env) -
     missing = env.verify(cand, approved_baseline_head_tree=None)
     assert missing.verdict is Verdict.INCONCLUSIVE
     assert [(d.code, d.kind) for d in missing.diagnostics] == [("E_V4_BASELINE_DIGEST_MISMATCH", "source")]
-    for bad in ("1" * 40, "not-a-tree"):
-        res = env.verify(cand, approved_baseline_head_tree=bad)
-        assert res.verdict is Verdict.FAILED and "E_V4_BASELINE_DIGEST_MISMATCH" in codes(res)
+    for bad in ("1" * 40, "not-a-tree", 12345, 1.5, True, b"1" * 40, ["1" * 40]):
+        res = env.verify(cand, approved_baseline_head_tree=bad)  # type: ignore[arg-type]
+        assert res.verdict is Verdict.FAILED, (bad, res.to_dict())
+        assert [(d.code, d.kind) for d in res.diagnostics if d.gate == "V4"] == [("E_V4_BASELINE_DIGEST_MISMATCH", "source")]
+        assert "E_INTERNAL_ERROR" not in codes(res)
 
 
 def test_tampered_base_that_already_contains_the_out_of_scope_change_is_refused(env: Env) -> None:
@@ -1748,6 +1750,111 @@ def test_coverage_checks_expected_resource_identities_not_service_counts(
     assert gaps == {("host-a", "supervision", "service", GAMMA)}
 
 
+def _mutate_compiled_host(monkeypatch: pytest.MonkeyPatch, host: str, mutate: Callable[[dict[str, Any]], None]) -> None:
+    """Make the real compiler's output for `host` silently omit or alter a rendered resource."""
+    real = vp.compile_host
+
+    def wrapped(model: Any, spec: Any, *a: Any, **kw: Any) -> Any:
+        res = real(model, spec, *a, **kw)
+        if spec.name != host:
+            return res
+        goal = json.loads(res.canonical)
+        mutate(goal)
+        return dataclasses.replace(res, canonical=rfc8785.dumps(goal))
+
+    monkeypatch.setattr(vp, "compile_host", wrapped)
+
+
+TOMBSTONE_REL = ".local/libexec/old-helper"
+TOMBSTONE = f"{HOME_A}/{TOMBSTONE_REL}"
+
+
+def _add_tombstone(site: Path) -> None:
+    text = (site / "user-scope.yml").read_text(encoding="utf-8")
+    entry = (
+        "files:\n"
+        "  - state: absent\n"
+        "    domain: user-files\n"
+        "    platforms: [macos]\n"
+        "    hosts: [host-a]\n"
+        "    user: primary\n"
+        f"    home_path: {TOMBSTONE_REL}\n"
+    )
+    assert text.count("\nfiles:\n") == 1
+    (site / "user-scope.yml").write_text(text.replace("\nfiles:\n", "\n" + entry, 1), encoding="utf-8")
+
+
+def _drop(domain: str, kind: str, entry_id: str) -> Callable[[dict[str, Any]], None]:
+    def mutate(goal: dict[str, Any]) -> None:
+        goal["domains"][domain]["entries"][kind].pop(entry_id, None)  # the base site has no tombstone
+
+    return mutate
+
+
+def _flip_to_present(domain: str, kind: str, entry_id: str) -> Callable[[dict[str, Any]], None]:
+    def mutate(goal: dict[str, Any]) -> None:
+        goal["domains"][domain]["entries"][kind][entry_id] = {"state": "present"}
+
+    return mutate
+
+
+HELPER_A = f"{HOME_A}/.local/libexec/helper-a"
+STEPS_LINK = f"{HOME_A}/.claude/skills/steps"
+
+
+@pytest.mark.parametrize(
+    ("mutation", "gap"),
+    [
+        (_drop("user-files", "file", HELPER_A), ("user-files", "file", HELPER_A)),
+        (_drop("user-files", "symlink", STEPS_LINK), ("user-files", "symlink", STEPS_LINK)),
+        (_drop("supervision", "interlock", "vpn-authenticated"), ("supervision", "interlock", "vpn-authenticated")),
+        (_drop("supervision", "unit-writer", "com.djbclark.*"), ("supervision", "unit-writer", "com.djbclark.*")),
+        (_drop("user-files", "file", TOMBSTONE), ("user-files", "file", TOMBSTONE)),
+        (_flip_to_present("user-files", "file", TOMBSTONE), ("user-files", "file", TOMBSTONE)),
+    ],
+    ids=["file", "symlink", "interlock", "unit-writer", "tombstone-dropped", "tombstone-state"],
+)
+def test_coverage_expects_every_rendered_resource_kind_not_only_services(
+    env11: Env, monkeypatch: pytest.MonkeyPatch, mutation: Callable[[dict[str, Any]], None], gap: tuple[str, str, str]
+) -> None:
+    """A valid launchd service keeps host-a populated while the compiler silently omits (or mis-states) a
+    host-bound user-scope file, symlink, tombstone, interlock or unit-writer."""
+    cand = env11.candidate(job_a=False, edit=_add_tombstone)
+    clean = env11.verify(cand, sources=("services.yml", "user-scope.yml"))
+    assert "E_V1_EMPTY_COVERAGE" not in codes(clean), clean.to_dict()  # the unmutated compile renders all of it
+
+    _mutate_compiled_host(monkeypatch, "host-a", mutation)
+    res = env11.verify(cand, sources=("services.yml", "user-scope.yml"))
+    assert res.verdict is not Verdict.VERIFIED, res.to_dict()
+    gaps = {(d.host, d.domain, d.kind, d.entry_id) for d in res.diagnostics if d.code == "E_V1_EMPTY_COVERAGE"}
+    assert gaps == {("host-a", *gap)}
+
+
+def _tool_with_mode(mode: int) -> Callable[[Path], None]:
+    def edit(site: Path) -> None:
+        f = site / "tool.sh"
+        f.write_text("#!/bin/sh\n", encoding="utf-8")
+        f.chmod(mode)
+
+    return edit
+
+
+def test_site_source_modes_follow_gits_owner_execute_bit(env: Env) -> None:
+    """Git records 100755 only for the OWNER execute bit; a group-only executable is 100644."""
+    _, plain_pin = copy_base(env, "mode-0644", _tool_with_mode(0o644))
+    odd, odd_pin = copy_base(env, "mode-0654", _tool_with_mode(0o654))
+    owner, owner_pin = copy_base(env, "mode-0744", _tool_with_mode(0o744))
+    assert odd_pin == plain_pin  # real `git write-tree`: 0654 is a plain 100644 file
+    assert owner_pin != plain_pin  # and the owner bit does change the tree
+    for base, pin, mode in ((odd, odd_pin, 0o654), (owner, owner_pin, 0o744)):
+        cand = env.candidate(edit=_tool_with_mode(mode))
+        res = env.verify(cand, base_site_dir=base, approved_baseline_head_tree=pin)
+        assert res.verdict is Verdict.VERIFIED, (mode, res.to_dict())
+    # a pin computed with a different owner bit does not match
+    res = env.verify(env.candidate(edit=_tool_with_mode(0o654)), base_site_dir=odd, approved_baseline_head_tree=owner_pin)
+    assert res.verdict is Verdict.FAILED and "E_V4_BASELINE_DIGEST_MISMATCH" in codes(res)
+
+
 def test_policy_executable_files_and_empty_directories_survive_staging_and_match_job_a(
     env: Env, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1758,11 +1865,17 @@ def test_policy_executable_files_and_empty_directories_survive_staging_and_match
     script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     script.chmod(0o755)
     (mod / "policy" / "empty-dir").mkdir()
+    (mod / "policy" / "__pycache__").mkdir()  # Job A packages every policy member, even this empty directory
+    (mod / "policy" / "bin" / "stale.cpython-314.pyc").write_bytes(b"\x00pyc")
     pin = vp._snapshot_digest(mod)
     assert pin != env.snapshot_sha  # the commitment covers modes and directories, not just bytes
     plain = mod.parent / "snap-plain"
     shutil.copytree(env.snapshot, plain)
     assert vp._snapshot_digest(plain) == env.snapshot_sha
+    no_cache = mod.parent / "snap-no-pycache"
+    shutil.copytree(mod, no_cache)
+    (no_cache / "policy" / "__pycache__").rmdir()
+    assert vp._snapshot_digest(no_cache) != pin  # a policy cache directory is part of the commitment
     script_plain = mod.parent / "snap-noexec"
     shutil.copytree(mod, script_plain)
     (script_plain / "policy" / "bin" / "run.sh").chmod(0o644)
@@ -1776,6 +1889,7 @@ def test_policy_executable_files_and_empty_directories_survive_staging_and_match
     with tarfile.open(cand.manifest.parent / "targets" / "policy-tree.tar") as tf:
         members = {m.name: m for m in tf.getmembers()}
     assert members["policy/empty-dir"].isdir() and members["policy/bin/run.sh"].mode == 0o755
+    assert members["policy/__pycache__"].isdir() and "policy/bin/stale.cpython-314.pyc" in members
     res = env.verify(cand, baseline_tendcf_snapshot=mod, expected_baseline_snapshot_sha256=pin)
     assert res.verdict is Verdict.VERIFIED, res.to_dict()
     with vp._baseline_session(mod, (env.base,), pin) as baseline:
