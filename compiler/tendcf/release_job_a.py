@@ -50,6 +50,7 @@ GIT_HASH_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}\Z")
 TARGET_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 ED25519_KEY_RE = re.compile(r"^ed25519:[0-9a-f]{64}\Z")
+DEFAULT_NIX_ENTRY = "site.nix"
 
 
 class ReleaseJobAError(ValueError):
@@ -319,7 +320,7 @@ def _load_nix_site_model(
     site_fd: int,
     tendcf_root: Path,
     nix_entry: str | Path,
-    nix_instantiate: str | Path | None,
+    nix_instantiate: str | Path,
 ) -> SiteModel:
     relpath = _validate_confined_relpath(
         str(nix_entry) if isinstance(nix_entry, Path) else nix_entry, label="--nix-entry"
@@ -329,7 +330,9 @@ def _load_nix_site_model(
     try:
         value = plugin.eval_nix_file(entry, recipe_dir=site_dir, nix_instantiate=nix_instantiate)
     except plugin.NixEvalError as exc:
-        raise SiteModelError(f"Nix evaluation failed for {entry}: {exc}") from exc
+        # L6: evaluator diagnostics can contain private paths or input bytes.
+        status = f" (exit {exc.returncode})" if exc.returncode is not None else ""
+        raise ReleaseJobAError(f"REFUSED: {exc.code}{status}") from None
 
     if not isinstance(value, dict):
         raise SiteModelError(f"{entry}: Nix Site Model must be an object")
@@ -363,7 +366,7 @@ def compile_fleet_job_a(
     input_cache_dir: Path | None = None,
     max_v11_total_bytes: int = MAX_RELEASE_V11_TOTAL_BYTES,
     frontend: str = "yaml",
-    nix_entry: str | Path = "site.nix",
+    nix_entry: str | Path = DEFAULT_NIX_ENTRY,
     nix_instantiate: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run release-mode Job A fleet compilation and emit `targets/*` + canonical `job-a-manifest.json`."""
@@ -373,7 +376,11 @@ def compile_fleet_job_a(
         raise ReleaseJobAError(f"REFUSED: {exc}") from exc
     if frontend not in ("yaml", "nix"):
         raise ReleaseJobAError(f"REFUSED: unsupported Job A frontend {frontend!r}")
-    if os.environ.get("TENDCF_DIR") or (frontend == "nix" and "TENDCF_DIR" in os.environ):
+    if frontend == "nix" and nix_instantiate is None:
+        raise ReleaseJobAError("REFUSED: --frontend nix requires an explicit --nix-instantiate")
+    if frontend == "yaml" and (nix_instantiate is not None or str(nix_entry) != DEFAULT_NIX_ENTRY):
+        raise ReleaseJobAError("REFUSED: --nix-instantiate and custom --nix-entry require --frontend nix")
+    if "TENDCF_DIR" in os.environ:
         raise ReleaseJobAError(
             "REFUSED: Job A release compilation forbids $TENDCF_DIR override (D46 Activation step 7 / F9)"
         )
@@ -598,8 +605,8 @@ def register_release_job_a_subparser(subparsers: argparse._SubParsersAction[argp
 def _configure_compile_fleet_parser(cf: argparse.ArgumentParser) -> None:
     cf.add_argument("--site", required=True, help="Site-private directory holding the Site Model inputs")
     cf.add_argument("--frontend", choices=("yaml", "nix"), default="yaml", help="Site Model frontend (default: yaml)")
-    cf.add_argument("--nix-entry", default="site.nix", help="Nix entry path relative to --site (default: site.nix)")
-    cf.add_argument("--nix-instantiate", help="Absolute path to the pinned nix-instantiate executable")
+    cf.add_argument("--nix-entry", default=DEFAULT_NIX_ENTRY, help="Nix entry path relative to --site (default: site.nix)")
+    cf.add_argument("--nix-instantiate", help="Absolute path to the pinned executable (required for --frontend nix)")
     cf.add_argument("--fleet", required=True, help="Fleet manifest YAML/JSON listing hosts to compile")
     cf.add_argument("--site-lock", dest="site_lock", required=True, help="Canonical site.lock path")
     cf.add_argument("--output-dir", dest="output_dir", required=True, help="Output directory for targets/ and job-a-manifest.json")

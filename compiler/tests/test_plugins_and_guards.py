@@ -368,7 +368,8 @@ def test_nix_frontend_builds_exact_restricted_argv_and_isolated_env(
         "    'conf_dir_is_empty_dir': os.path.isdir(conf_dir) and os.listdir(conf_dir) == [],\n"
         "    'user_conf_is_empty_file': os.path.isfile(user_conf) and os.path.getsize(user_conf) == 0,\n"
         "}\n"
-        "print(json.dumps(payload))\n"
+        "payload['unicode'] = 'café'\n"
+        "sys.stdout.buffer.write(json.dumps(payload, ensure_ascii=False).encode('utf-8'))\n"
     )
     # Capture the child environment before Python starts. A platform loader
     # (for example nix-ld) can add runtime variables when launching Python.
@@ -417,7 +418,8 @@ def test_nix_frontend_builds_exact_restricted_argv_and_isolated_env(
     assert child_env["HOME"] == child_env["TMPDIR"] != "host-marker"
     assert child_env["PATH"] == os.defpath
     assert child_env["TZ"] == "UTC"
-    assert child_env["LANG"] == child_env["LC_ALL"] == "C.UTF-8"
+    assert child_env["LANG"] == child_env["LC_ALL"] == "C"
+    assert result["unicode"] == "café"
     assert result["private_cwd"] is True
     assert result["conf_dir_is_empty_dir"] is True
     assert result["user_conf_is_empty_file"] is True
@@ -439,6 +441,66 @@ def test_nix_frontend_refuses_invalid_pinned_executable(tmp_path: Path) -> None:
     for pin in (non_executable, tmp_path):
         with pytest.raises(nix_plugin.NixEvalError, match="not an executable regular file"):
             nix_plugin.eval_nix_file(recipe, nix_instantiate=pin)
+
+    class BytesPath:
+        def __fspath__(self) -> bytes:
+            return os.fsencode(non_executable)
+
+    for pin in (os.fsencode(non_executable), BytesPath()):
+        with pytest.raises(nix_plugin.NixEvalError, match="must be a text path"):
+            nix_plugin.eval_nix_file(recipe, nix_instantiate=pin)
+    with pytest.raises(nix_plugin.NixEvalError, match="traversal segments"):
+        nix_plugin.eval_nix_file(recipe, nix_instantiate=tmp_path / ".." / tmp_path.name / non_executable.name)
+    non_executable.chmod(0o777)
+    with pytest.raises(nix_plugin.NixEvalError, match="must not be world-writable"):
+        nix_plugin.eval_nix_file(recipe, nix_instantiate=non_executable)
+
+
+@pytest.mark.parametrize("literal", ["NaN", "Infinity", "-Infinity", "1e500"])
+def test_nix_frontend_rejects_non_finite_json(tmp_path: Path, literal: str) -> None:
+    nix_plugin = load_plugin("frontend", "nix")
+    recipe = tmp_path / "site.nix"
+    recipe.touch()
+    stub = tmp_path / "nix-instantiate"
+    stub.write_text(f'#!/bin/sh\nprintf \'{{"number": {literal}}}\'\n', encoding="utf-8")
+    stub.chmod(0o700)
+
+    with pytest.raises(nix_plugin.NixEvalError, match="non-finite JSON") as error:
+        nix_plugin.eval_nix_file(recipe, nix_instantiate=stub)
+    assert error.value.code == "nix_eval_invalid_json"
+
+
+@pytest.mark.parametrize(("stream", "fd"), [("stdout", 1), ("stderr", 2)])
+def test_nix_frontend_caps_subprocess_output(tmp_path: Path, stream: str, fd: int) -> None:
+    nix_plugin = load_plugin("frontend", "nix")
+    recipe = tmp_path / "site.nix"
+    recipe.touch()
+    limit = getattr(nix_plugin, f"MAX_{stream.upper()}_BYTES")
+    stub = tmp_path / "nix-instantiate"
+    stub.write_text(
+        f"#!{sys.executable}\n"
+        "import os, time\n"
+        f"remaining = {limit} + 1\n"
+        "while remaining:\n"
+        f"    remaining -= os.write({fd}, b'x' * min(remaining, 65536))\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o700)
+
+    with pytest.raises(nix_plugin.NixEvalError, match=f"exceeded its {stream} limit") as error:
+        nix_plugin.eval_nix_file(recipe, nix_instantiate=stub, timeout=5)
+    assert error.value.code == "nix_eval_output_limit"
+
+
+def test_real_nix_frontend_decodes_utf8_in_c_locale(tmp_path: Path) -> None:
+    exe = shutil.which("nix-instantiate")
+    if exe is None:
+        pytest.skip("nix-instantiate is unavailable")
+    recipe = tmp_path / "site.nix"
+    recipe.write_text('{ word = "café"; }\n', encoding="utf-8")
+    nix_plugin = load_plugin("frontend", "nix")
+    assert nix_plugin.eval_nix_file(recipe, nix_instantiate=exe) == {"word": "café"}
 
 
 def test_nix_frontend_h1_hardening_empty_dir_delimiters_symlinks_and_timeout(tmp_path: Path) -> None:

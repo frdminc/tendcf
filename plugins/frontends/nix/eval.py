@@ -22,7 +22,8 @@ Hardening enforced before launching `nix-instantiate`:
   along the path from `allowed_dir` down to the target recipe file.
 - Launches Nix with an allowlisted environment and private home, temp and
   configuration paths, closes stdin (`DEVNULL`), and bounds execution with a
-  finite timeout (default 300 s, matching `tests/nix/run_nix_eval.py`).
+  finite timeout (default 300 s, matching `tests/nix/run_nix_eval.py`) and byte
+  limits on stdout and stderr.
 """
 
 from __future__ import annotations
@@ -30,10 +31,12 @@ from __future__ import annotations
 import json
 import math
 import os
+import selectors
 import shutil
 import stat
 import subprocess
 import tempfile
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -43,6 +46,8 @@ PLUGIN_NAME = "nix"
 FRONTEND_DISPLAY_NAME = "nix2cf"
 
 DEFAULT_TIMEOUT_SECONDS = 300.0
+MAX_STDOUT_BYTES = 16 * 1024 * 1024
+MAX_STDERR_BYTES = 256 * 1024
 
 # Tested D-b Nix evaluation limits (docs/architecture/plugin-layout.md §4 item 3).
 NIX_RESTRICTED_OPTIONS: tuple[tuple[str, str], ...] = (
@@ -56,14 +61,32 @@ NIX_RESTRICTED_OPTIONS: tuple[tuple[str, str], ...] = (
 class NixEvalError(Exception):
     """Restricted Nix evaluation could not start, failed, timed out, or returned invalid JSON."""
 
+    def __init__(
+        self, message: str, *, code: str = "nix_recipe_invalid", returncode: int | None = None
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.returncode = returncode
+
 
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     seen: set[str] = set()
     for key, _ in pairs:
         if key in seen:
-            raise NixEvalError(f"nix-instantiate output has duplicate JSON key {key!r}")
+            raise ValueError("duplicate JSON key")
         seen.add(key)
     return dict(pairs)
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant {token}")
+
+
+def _parse_finite_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON number")
+    return value
 
 
 def build_nix_eval_argv(exe: str, allowed_dir: Path, recipe_file: Path) -> list[str]:
@@ -194,34 +217,99 @@ def _resolve_recipe_paths(
 
 
 def _nix_executable(
-    pinned: str | Path | None, env: Mapping[str, str] | None
+    pinned: str | os.PathLike[str] | None, env: Mapping[str, str] | None
 ) -> str:
+    code = "nix_executable_invalid"
     if pinned is None:
         search_path = (os.environ if env is None else env).get("PATH", os.defpath)
         exe = shutil.which("nix-instantiate", path=search_path)
         if exe is None:
             raise NixEvalError(
-                "nix-instantiate not found on PATH; the Nix frontend needs a Nix install"
+                "nix-instantiate not found on PATH; the Nix frontend needs a Nix install",
+                code=code,
             )
         return os.path.abspath(exe)
 
-    exe = os.fspath(pinned)
-    if not exe.strip() or "\x00" in exe or not os.path.isabs(exe):
-        raise NixEvalError("pinned nix-instantiate must be a non-empty absolute path without NUL bytes")
+    if not isinstance(pinned, (str, os.PathLike)):
+        raise NixEvalError("pinned nix-instantiate must be a text path", code=code)
     try:
-        regular = stat.S_ISREG(os.stat(exe).st_mode)
+        exe = os.fspath(pinned)
+    except TypeError as exc:
+        raise NixEvalError("pinned nix-instantiate must be a text path", code=code) from exc
+    if not isinstance(exe, str):
+        raise NixEvalError("pinned nix-instantiate must be a text path", code=code)
+    if not exe.strip() or "\x00" in exe or not os.path.isabs(exe):
+        raise NixEvalError(
+            "pinned nix-instantiate must be a non-empty absolute path without NUL bytes", code=code
+        )
+    if ".." in Path(exe).parts:
+        raise NixEvalError("pinned nix-instantiate must not contain '..' traversal segments", code=code)
+    try:
+        mode = os.stat(exe).st_mode
     except OSError as exc:
-        raise NixEvalError(f"cannot inspect pinned nix-instantiate {exe}: {exc}") from exc
-    if not regular or not os.access(exe, os.X_OK):
-        raise NixEvalError(f"pinned nix-instantiate is not an executable regular file: {exe}")
+        raise NixEvalError(f"cannot inspect pinned nix-instantiate {exe}: {exc}", code=code) from exc
+    if not stat.S_ISREG(mode) or not os.access(exe, os.X_OK):
+        raise NixEvalError(f"pinned nix-instantiate is not an executable regular file: {exe}", code=code)
+    if mode & stat.S_IWOTH:
+        raise NixEvalError("pinned nix-instantiate must not be world-writable", code=code)
+    # Keep the symlink spelling in argv[0] for multicall Nix installations.
     return exe
+
+
+def _run_nix(argv: list[str], env: Mapping[str, str], cwd: str, timeout: float) -> bytearray:
+    """Drain both POSIX pipes under one deadline, retaining only bounded stdout."""
+    deadline = time.monotonic() + timeout
+    stdout = bytearray()
+    sizes = {"stdout": 0, "stderr": 0}
+    try:
+        with subprocess.Popen(
+            argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=env, cwd=cwd,
+        ) as proc:
+            try:
+                with selectors.DefaultSelector() as selector:
+                    selector.register(proc.stdout, selectors.EVENT_READ, ("stdout", MAX_STDOUT_BYTES))
+                    selector.register(proc.stderr, selectors.EVENT_READ, ("stderr", MAX_STDERR_BYTES))
+                    while selector.get_map():
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise subprocess.TimeoutExpired(argv, timeout)
+                        for key, _ in selector.select(remaining):
+                            stream, limit = key.data
+                            chunk = os.read(key.fd, min(64 * 1024, limit - sizes[stream] + 1))
+                            if not chunk:
+                                selector.unregister(key.fileobj)
+                                continue
+                            sizes[stream] += len(chunk)
+                            if sizes[stream] > limit:
+                                raise NixEvalError(
+                                    f"nix-instantiate exceeded its {stream} limit of {limit} bytes",
+                                    code="nix_eval_output_limit",
+                                )
+                            if stream == "stdout":
+                                stdout.extend(chunk)
+                returncode = proc.wait(timeout=max(0, deadline - time.monotonic()))
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+    except subprocess.TimeoutExpired:
+        raise NixEvalError(
+            f"nix-instantiate timed out after {timeout}s", code="nix_eval_timeout"
+        ) from None
+    except OSError as exc:
+        raise NixEvalError("failed to run nix-instantiate", code="nix_eval_failed") from exc
+    if returncode != 0:
+        raise NixEvalError(
+            f"nix-instantiate exited {returncode}", code="nix_eval_failed", returncode=returncode
+        )
+    return stdout
 
 
 def eval_nix_file(
     file_path: Path | str,
     *,
     recipe_dir: Path | str | None = None,
-    nix_instantiate: str | Path | None = None,
+    nix_instantiate: str | os.PathLike[str] | None = None,
     env: Mapping[str, str] | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
 ) -> Any:
@@ -243,8 +331,8 @@ def eval_nix_file(
             "PATH": os.defpath,
             "HOME": td,
             "TMPDIR": td,
-            "LC_ALL": "C.UTF-8",
-            "LANG": "C.UTF-8",
+            "LC_ALL": "C",
+            "LANG": "C",
             "TZ": "UTC",
             "NIX_PATH": "",
             "NIX_CONF_DIR": str(empty_dir),
@@ -252,29 +340,16 @@ def eval_nix_file(
         }
 
         argv = build_nix_eval_argv(exe, allowed_dir, resolved_file)
-        try:
-            proc = subprocess.run(
-                argv,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                encoding="utf-8",
-                env=run_env,
-                cwd=td,
-                timeout=timeout,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise NixEvalError(
-                f"nix-instantiate timed out after {timeout}s evaluating {resolved_file}"
-            ) from exc
-        except (OSError, UnicodeError) as exc:
-            raise NixEvalError(f"failed to run nix-instantiate: {exc}") from exc
-
-    if proc.returncode != 0:
-        detail = proc.stderr.rstrip("\n")
-        raise NixEvalError(detail or f"nix-instantiate exited {proc.returncode}")
+        stdout = _run_nix(argv, run_env, td, timeout)
 
     try:
-        return json.loads(proc.stdout, object_pairs_hook=_reject_duplicate_keys)
+        return json.loads(
+            stdout.decode("utf-8"),
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_json_constant,
+            parse_float=_parse_finite_json_float,
+        )
     except (ValueError, RecursionError) as exc:
-        raise NixEvalError(f"nix-instantiate did not return JSON: {exc}") from exc
+        raise NixEvalError(
+            f"nix-instantiate did not return JSON: {exc}", code="nix_eval_invalid_json"
+        ) from None

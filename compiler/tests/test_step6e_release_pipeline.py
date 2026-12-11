@@ -466,12 +466,14 @@ def test_c1_h1_to_h9_m1_m3_workflow_templates_parsed_yaml_security_invariants() 
     ("missing-section", "missing required Nix Site Model sections: roles"),
     ("wrong-section-type", "section 'user_scope' must be an object"),
     ("bad-schema", "Site Model schema validation failed"),
-    ("symlink-entry", "regular non-symlink file"),
-    ("symlink-entry-parent", "symlinked directory"),
+    ("symlink-site-dir", "site_dir .* is a symlink"),
+    ("symlink-entry", "nix_recipe_invalid"),
+    ("symlink-entry-parent", "nix_recipe_invalid"),
     ("entry-escape", "forbidden path traversal"),
     ("tendcf-dir", r"forbids \$TENDCF_DIR"),
     ("tendcf-dir-empty", r"forbids \$TENDCF_DIR"),
-    ("eval-error", "Nix evaluation failed.*deliberate stub error"),
+    ("missing-pin", "requires an explicit --nix-instantiate"),
+    ("eval-error", r"^REFUSED: nix_eval_failed \(exit 1\)$"),
 ])
 def test_nix_job_a_refuses_bad_inputs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, problem: str, match: str
@@ -484,6 +486,9 @@ def test_nix_job_a_refuses_bad_inputs(
     stub = tmp_path / "nix-instantiate"
     model = {"services": {}, "roles": {}, "launchd_writers": {}}
     entry_arg = "site.nix"
+    pin: Path | None = stub
+    ran = tmp_path / "ran-nix"
+    sentinel = "SECRET_HOST_TOKEN=job-a-sentinel"
 
     if problem == "top-level-list":
         model = []
@@ -493,6 +498,10 @@ def test_nix_job_a_refuses_bad_inputs(
         del model["roles"]
     elif problem == "wrong-section-type":
         model["user_scope"] = None
+    elif problem == "symlink-site-dir":
+        link = tmp_path / "site-link"
+        link.symlink_to(site, target_is_directory=True)
+        site = link
     elif problem == "symlink-entry":
         entry.rename(site / "real.nix")
         entry.symlink_to("real.nix")
@@ -508,22 +517,61 @@ def test_nix_job_a_refuses_bad_inputs(
         monkeypatch.setenv("TENDCF_DIR", str(REPO))
     elif problem == "tendcf-dir-empty":
         monkeypatch.setenv("TENDCF_DIR", "")
+    elif problem == "missing-pin":
+        monkeypatch.setenv("PATH", str(tmp_path))
+        pin = None
 
-    script = f"import sys\nsys.stdout.write({json.dumps(model)!r})\n"
+    script = (
+        "import pathlib, sys\n"
+        f"pathlib.Path({str(ran)!r}).touch()\n"
+        f"sys.stdout.write({json.dumps(model)!r})\n"
+    )
     if problem == "eval-error":
-        script = "import sys\nsys.exit('deliberate stub error')\n"
+        script = f"import sys\nsys.exit({f'{entry}: {sentinel}'!r})\n"
     stub.write_text(f"#!{sys.executable}\n{script}", encoding="utf-8")
     stub.chmod(0o700)
+    if problem == "missing-pin":
+        assert shutil.which("nix-instantiate") == str(stub)
 
     output = tmp_path / "output"
-    with pytest.raises(ReleaseJobAError, match=match):
+    with pytest.raises(ReleaseJobAError, match=match) as error:
         compile_fleet_job_a(
             site_dir=site, fleet_manifest_path=site / "unused-fleet.yml",
             site_lock_path=REPO / "examples" / "site-lock.json", output_dir=output,
             site_repo="https://github.com/example/tendcf-private-home",
             head_commit="a" * 40, head_tree="b" * 40, job_a_run_id="gha-1-1",
-            frontend="nix", nix_entry=entry_arg, nix_instantiate=stub,
+            frontend="nix", nix_entry=entry_arg, nix_instantiate=pin,
         )
+    assert not output.exists()
+    if problem == "missing-pin":
+        assert not ran.exists()
+    if problem == "eval-error":
+        assert sentinel not in str(error.value)
+        assert str(site) not in str(error.value)
+
+
+@pytest.mark.parametrize("command", [("release-job-a",), ("release", "compile-fleet")])
+@pytest.mark.parametrize(("extra", "override", "match"), [
+    (("--nix-instantiate", "/bin/false"), None, "require --frontend nix"),
+    (("--nix-entry", "custom.nix"), None, "require --frontend nix"),
+    ((), "", "forbids $TENDCF_DIR"),
+])
+def test_yaml_job_a_rejects_misconfiguration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture,
+    command: tuple[str, ...], extra: tuple[str, ...], override: str | None, match: str,
+) -> None:
+    if override is None:
+        monkeypatch.delenv("TENDCF_DIR", raising=False)
+    else:
+        monkeypatch.setenv("TENDCF_DIR", override)
+    output = tmp_path / "output"
+    assert cli_main([
+        *command, *extra, "--site", str(tmp_path), "--fleet", str(tmp_path / "unused-fleet.yml"),
+        "--site-lock", str(REPO / "examples" / "site-lock.json"), "--output-dir", str(output),
+        "--site-repo", "https://github.com/example/tendcf-private-home",
+        "--head-commit", "a" * 40, "--head-tree", "b" * 40, "--job-a-run-id", "gha-1-1",
+    ]) == 1
+    assert match in capsys.readouterr().err
     assert not output.exists()
 
 
