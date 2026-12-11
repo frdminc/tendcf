@@ -26,7 +26,7 @@ import tarfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import rfc8785
 import yaml
@@ -229,7 +229,7 @@ def load_fleet_manifest(path: Path) -> tuple[FleetHostEntry, ...]:
     if not isinstance(doc, dict) or not isinstance(doc.get("hosts"), list) or not doc["hosts"]:
         raise ReleaseJobAError("REFUSED: fleet manifest must contain a non-empty 'hosts' list")
 
-    base_dir = path.resolve().parent
+    _base_dir = path.resolve().parent
     entries: list[FleetHostEntry] = []
     seen_hosts: set[str] = set()
     seen_keys: set[str] = set()

@@ -155,7 +155,7 @@
 #      one entry and installs the rest; the fork did before R13 (`8f0076b81`,
 #      B-5b), which is the 2026-11-02 fail-open.
 #  9b. the loader's strict-parse and class refusals, one fixture each in
-#      tests/policy/fixtures/loader-*.json plus inline Cluster D fixtures (g)-(j)
+#      tests/policy/fixtures/loader-*.json.invalid plus inline Cluster D fixtures (g)-(j)
 #      for fork 75dee108 (overlay libntech 0007-0008, core 0003-0004; issues
 #      #66, #67, #68, #69) and inline RFC-8259 strict-JSON fixtures (k) for fork
 #      aee51485 (overlay libntech 0009; issue #118), each beside a valid
@@ -440,7 +440,7 @@ check "probe control: a file that loads has tendcf_service" \
 # nothing (the fork's strict parse, LoadCMDBData reading with JsonParseFileStrict,
 # cmdb.c:1187 at 4443504), where a lenient loader keeps the last member and
 # installs both containers. Positive evidence only: both "absent" lines.
-probe loader-dup-member.json "$work/probe-capability.out"
+probe loader-dup-member.json.invalid "$work/probe-capability.out"
 if grep -q "cmdb-probe: tendcf_interlock absent" "$work/probe-capability.out" &&
    grep -q "cmdb-probe: tendcf_service absent" "$work/probe-capability.out"; then
     fork_loader=1
@@ -4720,12 +4720,12 @@ dup_member="Could not parse JSON file .*host_specific\\.json: Unwilling to parse
 # The lenient parser keeps the last (valid) one; the strict parse the loader reads
 # with (cmdb.c:73-96 ReadJsonFileMode, :1185-1191) refuses the file before any
 # validation, so the first value is no longer discarded unseen.
-strict_case dup-member loader-dup-member.json "$dup_member" no fork "$interlock_line" tendcf_interlock tendcf_service
+strict_case dup-member loader-dup-member.json.invalid "$dup_member" no fork "$interlock_line" tendcf_interlock tendcf_service
 # (b) `vars` twice at the top level, the later one without the interlock
-strict_case dup-vars loader-dup-vars.json "$dup_member" no fork "$runit_line" tendcf_service
+strict_case dup-vars loader-dup-vars.json.invalid "$dup_member" no fork "$runit_line" tendcf_service
 # (c) a complete valid document, then more input (the lenient parser stops after
 # the first document and ignores the rest)
-strict_case trailing loader-trailing.json \
+strict_case trailing loader-trailing.json.invalid \
     "Could not parse JSON file .*host_specific\\.json: Unwilling to parse json data with trailing non-whitespace characters" \
     no fork "$interlock_line" tendcf_interlock tendcf_service
 # (d) a default-namespace class whose name is whitespace only: refused in
@@ -4772,8 +4772,8 @@ fork_only "class-exists: the existing class was not redefined by the CMDB" \
 # is claimed: the loader's own ERR is the only trace. On any loader the file is
 # empty or lenient-empty, so no report and no actuation hold everywhere; only the
 # loader's refusal is fork-only.
-for spec in "empty-dup-vars:loader-empty-dup-vars.json:Unwilling to parse json data with a duplicate object member" \
-            "empty-trailing:loader-empty-trailing.json:Unwilling to parse json data with trailing non-whitespace characters"; do
+for spec in "empty-dup-vars:loader-empty-dup-vars.json.invalid:Unwilling to parse json data with a duplicate object member" \
+            "empty-trailing:loader-empty-trailing.json.invalid:Unwilling to parse json data with trailing non-whitespace characters"; do
     name=${spec%%:*}; rest=${spec#*:}; fixture=${rest%%:*}; pattern=${rest#*:}
     out="$work/strict-$name.out"
     cp "$repo/tests/policy/fixtures/$fixture" "$work/data/host_specific.json"

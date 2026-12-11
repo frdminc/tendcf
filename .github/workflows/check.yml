@@ -14,6 +14,12 @@ permissions:
   contents: read
 
 jobs:
+  correctness-lint:
+    if: github.event_name != 'schedule'
+    uses: djbclark/djbclark-ade/.github/workflows/ade-lint.yml@4b887576fb6fbb497aaaa7fb01afd4cf8dc5edc5
+    with:
+      ade-ref: 4b887576fb6fbb497aaaa7fb01afd4cf8dc5edc5
+
   check:
     runs-on: ubuntu-latest
     if: github.event_name != 'schedule'
@@ -29,7 +35,7 @@ jobs:
           tools/schema_lint.py
           tools/recompute_goal_hashes.py --check
           python3 -I -m unittest discover -s tests/schema -v
-          uv run --with 'jsonschema>=4.21' --with rfc3339-validator --with rfc8785 python3 -m unittest discover -s tests/schema -v
+          uv run --with pyyaml --with 'jsonschema>=4.21' --with rfc3339-validator --with rfc8785 python3 -m unittest discover -s tests/schema -v
 
       # Runs the projector too: schema_lint imports tools/projector.py and gates
       # project(goal-file.json) against examples/host_specific.json, which is

@@ -244,7 +244,7 @@ class Attempt:
 
     def run(self, argv: list[str], *, cwd: Path | None = None) -> subprocess.CompletedProcess:
         return subprocess.run(
-            argv, cwd=cwd, env=self.env, capture_output=True, text=True, timeout=600
+            argv, cwd=cwd, env=self.env, capture_output=True, text=True, timeout=600, check=False
         )
 
     def git(self, repo: Path, *args: str) -> str:

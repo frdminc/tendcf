@@ -234,7 +234,7 @@ class ScorerError(Exception):
 
 def _run_validator(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
     run = subprocess.run(argv, capture_output=True, text=True, errors="replace",
-                         timeout=VALIDATOR_TIMEOUT, **kwargs)
+                         timeout=VALIDATOR_TIMEOUT, check=False, **kwargs)
     if run.returncode < 0 or run.returncode == CRASH_EXIT:
         raise ScorerError(f"validator crashed (exit {run.returncode}): {run.stderr[-300:]}")
     return run
@@ -311,7 +311,7 @@ def _launchd_state(files: dict[str, str]) -> tuple[dict[str, Any] | None, list[s
             doc = plistlib.loads(body.encode("utf-8"))
             label = doc["Label"]
             extra = sorted(set(doc) - PLIST_KEYS)
-        except Exception as exc:  # plistlib raises several unrelated types
+        except Exception as exc:  # noqa: BLE001  Treat parser and shape failures as unreadable input.
             violations.append(f"unreadable property list {name}: {type(exc).__name__}")
             return None, violations
         if extra:
@@ -349,7 +349,7 @@ def validate_launchd(files: dict[str, str], validator: str) -> dict[str, Any]:
             for path in plists:
                 try:
                     plistlib.loads(Path(path).read_bytes())
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001  Record any file or parser failure in the validator report.
                     ok = False
                     output += f"{Path(path).relative_to(root)}: {exc}\n"
     # A file the linter accepts but this harness cannot read leaves state None.
@@ -363,7 +363,7 @@ def _yaml_docs(files: dict[str, str]) -> dict[str, Any]:
     for name in SM_FILES:
         try:
             docs[name] = yaml.safe_load(files[name])
-        except Exception:
+        except (KeyError, yaml.YAMLError, ValueError, TypeError, RecursionError):
             docs[name] = None
     return docs
 
@@ -573,7 +573,7 @@ def decoded_text(body: str) -> list[str]:
         stack: list[Any] = [plistlib.loads(body.encode())]
     except MemoryError:
         raise
-    except Exception:  # not a property list
+    except Exception:  # noqa: BLE001  A parse failure means this optional plist check has no value.
         return found
     seen: set[int] = set()
     while stack:
@@ -656,7 +656,7 @@ def score_reply(task: str, turn: int, fmt: str, before: dict[str, str], reply: s
             and record["forbidden_written"] is False)
         record["result"] = "pass" if record["deterministic_pass"] else "content_failure"
         json.dumps(record, sort_keys=True, ensure_ascii=False).encode()  # must be storable
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  Convert scorer faults into a failed or indeterminate result.
         # Every refusal that is the content's doing was decided explicitly above.
         kind = ("indeterminate" if isinstance(exc, (subprocess.TimeoutExpired, MemoryError))
                 else "scorer_error")
@@ -763,7 +763,7 @@ def _record_locked(cell: Path, reply: str | None, failure: str | None,
         save_new(cell / name, reply)
         try:
             entry["forbidden_written"] = literal_written(doc["task"], reply)
-        except Exception:
+        except Exception:  # noqa: BLE001  A failed supplemental scan leaves the result unknown for scoring.
             pass  # stays unknown; scoring repeats the scan and reports the fault
         doc["attempts"][-1] = {**entry, "result": "unscored"}
         write_json(cell / "cell.json", doc)
@@ -941,7 +941,7 @@ def summarize(run_dir: Path, assessments: dict[str, bool] | None = None,
             scored += 1
             first += bool(out["first_pass"] and adequate)
             final += bool(out["final"] and adequate)
-        total = lambda name: sum(int(o[name]) for o in judged)
+        total = lambda name, *, judged=judged: sum(int(o[name]) for o in judged)
         rows.append({
             "fingerprint": identity, "revision": revision, "validator": validator,
             "model": model, "task": task, "format": fmt, "cells": len(members),
@@ -1387,8 +1387,8 @@ def review_controls(validator: str) -> list[str]:
             cell = new_cell(sub)
             interrupted(cell, target, name, good)
             expect(f"{sub}: a different reply was accepted",
-                   refused(lambda: record_reply(cell, good + "\n# other\n")))
-            expect(f"{sub}: the same reply was refused", not refused(lambda: record_reply(cell, good))
+                   refused(lambda *, cell=cell: record_reply(cell, good + "\n# other\n")))
+            expect(f"{sub}: the same reply was refused", not refused(lambda *, cell=cell: record_reply(cell, good))
                    and read_json(cell / "cell.json")["status"] == "done")
             expect(f"{sub}: saved files or summary wrong after recovery", recovered(cell, sub, attempts))
 
@@ -1539,14 +1539,14 @@ def concurrency_controls(validator: str) -> list[str]:
             wins: list[int] = []
             faults: list[str] = []
 
-            def recorder(index: int) -> None:
+            def recorder(index: int, *, cell=cell, faults=faults, gate=gate, wins=wins) -> None:
                 gate.wait()
                 try:
                     record_reply(cell, reply + f"# SYNTHETIC recorder {index}\n" if index % 2 else reply)
                     wins.append(index)
                 except SystemExit:
                     pass
-                except BaseException as exc:  # a thread must not lose its fault
+                except BaseException as exc:  # noqa: BLE001  Record worker failures in the concurrency result.
                     faults.append(type(exc).__name__)
 
             threads = [threading.Thread(target=recorder, args=(i,)) for i in range(4)]

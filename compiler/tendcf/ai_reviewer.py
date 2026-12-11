@@ -262,7 +262,7 @@ def build_untrusted_recipe_review_payload(
                 raise AIReviewerError(
                     f"REFUSED: binary recipe file {rel!r} exceeds remaining AI review request budget "
                     f"({MAX_AI_REQUEST_BYTES} bytes)"
-                )
+                ) from None
             content_text = raw.hex()
             encoding = "hex"
         entry = {

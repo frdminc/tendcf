@@ -20,7 +20,6 @@ EVDIR = REPO / "tests" / "evidence" / "device"
 if str(EVDIR) not in sys.path:
     sys.path.insert(0, str(EVDIR))
 
-import lib  # noqa: E402
 import linux_vm_obs1_apply_drift as obs1_linux  # noqa: E402
 
 
@@ -242,7 +241,7 @@ class FakeLinuxSystemdGuest:
             return obs1_linux.CmdResult(0, "", "")
         try:
             doc = json.loads(self.inv_bytes.decode("utf-8"))
-        except Exception:
+        except (UnicodeError, ValueError, RecursionError):
             if self.misbehave == "missing_refusal_line":
                 return obs1_linux.CmdResult(0, "", "")
             return obs1_linux.CmdResult(0, f"R: {obs1_linux.REFUSAL}\n", "")

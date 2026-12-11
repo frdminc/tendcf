@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import io
 import json
 import os
 import shutil
@@ -17,7 +16,7 @@ import tempfile
 import warnings
 import zipfile
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -44,7 +43,6 @@ from tendcf.plugin_manifest import (
     load_site_plugins_config,
     parse_release_manifest_bytes,
     parse_site_plugins_toml,
-    render_site_plugins_toml,
     utc_now,
     write_site_plugins_config,
 )
@@ -1854,8 +1852,7 @@ def test_pr125_review_bot_manifest_pep440_extras_and_env_regressions(
 ) -> None:
     """Regressions for PR #125 Macroscope & Codex review-bot findings (non-GPG unit slice)."""
     import tendcf.plugin_env as pe
-    from tendcf.plugin_manifest import PluginPin, WheelDependencyPin
-    from tendcf.plugins import clear_plugin_cache, plugin_env_import_context
+    from tendcf.plugins import plugin_env_import_context
 
     # 1. Macroscope 4728526031: Unhashable TOML values (e.g., list) raise PluginManifestError, NOT TypeError!
     bad_toml = b'schema_version = 1\n[trust]\nwithout_ai = []\n'
@@ -2278,18 +2275,10 @@ def test_codex_astra_r1_all_9_findings_regressions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Comprehensive regressions for Codex gpt-6.2-astra R1 H1-H4 and M1-M4 (M5 covered in tests/ci/test_device_boundary.py)."""
-    import sysconfig
-    import tendcf.plugin_env as pe
     from tendcf.plugin_manifest import (
         MAX_SAFE_RELEASE_SEQ,
-        PluginPin,
         file_bytes_sha256_or_empty,
         site_plugins_mutation_lock,
-    )
-    from tendcf.plugins import (
-        clear_plugin_cache,
-        get_active_plugin_snapshot,
-        plugin_env_import_context,
     )
 
     now = utc_now()

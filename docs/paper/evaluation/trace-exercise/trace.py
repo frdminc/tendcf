@@ -87,7 +87,7 @@ def _env() -> dict[str, str]:
 
 
 def _run(argv: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(argv, cwd=cwd, env=_env(), capture_output=True, text=True, timeout=120)
+    return subprocess.run(argv, cwd=cwd, env=_env(), capture_output=True, text=True, timeout=120, check=False)
 
 
 def _checked(argv: list[str], cwd: Path) -> str:
