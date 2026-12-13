@@ -30,6 +30,12 @@ checked against the caller's pre-authoring digest, copied into a private
 staging directory, and executed from verified bytes (no external bytecode, no
 `sys.path` change, no content-blind caches).
 
+Release handoff (issue #205): `verify_patch()` is only a gate when the proposer cannot choose its inputs or
+its retry counter.  `run_trusted_verify_patch()` is the trusted caller's entry point: it takes every input from a
+`TrustedVerifyPatchCustody`, takes the attempt number from a durable `VerifyAttemptLedger` (never from the caller),
+and signs a receipt that `tools/release_pipeline.py` verifies before Job B' / Job B will sign a synthesized or
+repaired release.
+
 Output discipline (`L6`): a serialized `VerifyPatchResult` carries only closed
 public enums (gate names, error codes, resource kinds), SHA-256 digests and
 `opaque:<sha256[:16]>` tokens for every untrusted identifier.  Raw subprocess
@@ -41,7 +47,9 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import datetime
 import enum
+import fcntl
 import hashlib
 import json
 import os
@@ -88,10 +96,15 @@ __all__ = [
     "GateResult",
     "MAX_RETRIES",
     "OracleRunResult",
+    "RECEIPT_KIND",
     "TargetDefectSpec",
+    "TrustedVerifyOutcome",
+    "TrustedVerifyPatchCustody",
     "TypedDiagnostic",
+    "VerifyAttemptLedger",
     "Verdict",
     "VerifyPatchResult",
+    "run_trusted_verify_patch",
     "verify_patch",
 ]
 
@@ -2087,3 +2100,334 @@ def _verify(
         )
     )
     return VerifyPatchResult(_overall(gates), tuple(gates), digests, attempt)
+
+
+# --------------------------------------------------------------------------- trusted release handoff
+#
+# `verify_patch()` is a library: its verdict is only meaningful when the *proposer* cannot choose its
+# inputs or its retry counter.  The pieces below give the trusted caller (the Job B' / Job B host, which
+# is the only holder of the baseline snapshot, oracle, approved coordinates, expected handoff digest and
+# attempt ledger) a single entry point that (a) takes the retry counter from a durable ledger it owns,
+# (b) runs `V1`-`V4`, and (c) signs a receipt that `tools/release_pipeline.py` (stdlib-only, so it cannot
+# import this module) verifies before it will sign a synthesized or repaired release.
+
+RECEIPT_KIND = "verify-patch-receipt"
+LEDGER_KIND = "verify-patch-attempt-ledger"
+RECEIPT_SCHEMA_VERSION = 1
+DEFAULT_RECEIPT_TTL_SECONDS = 3600
+MAX_LEDGER_BYTES = 1024 * 1024
+_CHAIN_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")
+_TS_FMT = "%Y-%m-%dT%H:%M:%SZ"
+
+
+class VerifyLedgerError(Exception):
+    """The durable attempt ledger is missing, unsafe or malformed (always fail closed)."""
+
+
+def _canonical_sha(doc: Any) -> str:
+    return _sha(rfc8785.dumps(doc))
+
+
+@dataclass(frozen=True)
+class TrustedVerifyPatchCustody:
+    """Everything the proposer must not be able to choose, held by the trusted caller.
+
+    `approved_baseline_goal_sha256`, `approved_baseline_head_tree` and `previous_release_version` must be
+    derived by the caller from the *authenticated* previous release (`tools/release_pipeline.py`
+    `derive_verify_patch_baseline`), never read from the proposer's tree.  There is deliberately no
+    `attempt` field: the retry counter belongs to the ledger.
+    """
+
+    site_repo: str
+    head_commit: str
+    head_tree: str
+    job_a_run_id: str
+    site_lock_sha256: str
+    previous_release_version: int
+    baseline_tendcf_snapshot: Path
+    expected_baseline_snapshot_sha256: str
+    base_site_dir: Path
+    candidate_site_dir: Path
+    target: TargetDefectSpec
+    oracle: OracleFn
+    oracle_id: str
+    approved_coordinates: tuple[ApprovedCoordinate, ...]
+    approved_baseline_goal_sha256: Mapping[str, str]
+    approved_baseline_head_tree: str
+    job_a_manifest_path: Path
+    job_b_handoff_manifest_sha256: str
+    approved_coverage_changes: tuple[ApprovedDomainCoverage, ...] = ()
+    approved_source_changes: tuple[str, ...] = ()
+    expected_head_commit: str | None = None
+    fleet_manifest_relpath: str = "fleet.yml"
+    site_lock_relpath: str = "site.lock"
+    input_cache: Path | None = None
+    pw_dir_resolver: Callable[[str], str | None] | None = None
+    pw_dir_resolvers: Mapping[str, Callable[[str], str | None]] | None = None
+    extra_state_dirs: Mapping[str, Collection[str]] | Collection[str] | None = None
+
+    def chain_id(self) -> str:
+        """Identity of one authoring chain: same repo, same authenticated baseline, same target defect.
+
+        Candidates are deliberately *not* part of it, so retrying with a different candidate spends the
+        same budget."""
+        t = self.target
+        return _canonical_sha(
+            {
+                "site_repo": self.site_repo,
+                "previous_release_version": self.previous_release_version,
+                "baseline_goal_sha256": {k: self.approved_baseline_goal_sha256[k] for k in sorted(self.approved_baseline_goal_sha256)},
+                "baseline_head_tree": self.approved_baseline_head_tree,
+                "target": [t.rule_id, t.host, t.domain, t.kind, t.entry_id, t.field],
+            }
+        )
+
+    def commitment_sha256(self) -> str:
+        """Digest of every custody-held input.  The release gate compares it with the value the trusted
+        caller expects, so a receipt issued over different coordinates/oracle/snapshot is refused."""
+        return _canonical_sha(
+            {
+                "chain_id": self.chain_id(),
+                "baseline_snapshot_sha256": self.expected_baseline_snapshot_sha256,
+                "oracle_id": self.oracle_id,
+                "approved_coordinates": sorted(
+                    [c.host, c.domain, c.kind, c.entry_id, c.allow_absent, c.allow_privileged, c.allow_interlock_change]
+                    for c in self.approved_coordinates
+                ),
+                "approved_coverage_changes": sorted(
+                    [c.host, c.domain, c.allow_privileged] for c in self.approved_coverage_changes
+                ),
+                "approved_source_changes": sorted(self.approved_source_changes),
+                "job_b_handoff_manifest_sha256": self.job_b_handoff_manifest_sha256,
+                "head_commit": self.head_commit,
+                "head_tree": self.head_tree,
+                "job_a_run_id": self.job_a_run_id,
+                "site_lock_sha256": self.site_lock_sha256,
+            }
+        )
+
+
+class VerifyAttemptLedger:
+    """Durable, trusted retry counter (`<= MAX_RETRIES` retries = `MAX_RETRIES + 1` admitted runs per chain).
+
+    Lives in a directory owned by the verifying account and closed to group/other (checked on every use).
+    A run is *reserved* (counted, fsynced) before it starts, so a crash or a failed run can never refund an
+    attempt.  The file is also read by `tools/release_pipeline.py`, which refuses a receipt the ledger does
+    not know or whose attempt number differs from the recorded one."""
+
+    def __init__(self, path: Path | str) -> None:
+        self.path = Path(path)
+
+    # ---- file plumbing
+    def _check_dir(self) -> int:
+        try:
+            fd = os.open(os.fspath(self.path.parent), _DIR_FLAGS)
+        except OSError as exc:
+            raise VerifyLedgerError("ledger directory unavailable") from exc
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o022:
+            os.close(fd)
+            raise VerifyLedgerError("ledger directory must be owned by the verifier and closed to group/other")
+        return fd
+
+    @contextlib.contextmanager
+    def _locked(self) -> Iterator[int]:
+        dir_fd = self._check_dir()
+        try:
+            lock_fd = os.open(
+                self.path.name + ".lock",
+                os.O_RDWR | os.O_CREAT | _NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+                0o600,
+                dir_fd=dir_fd,
+            )
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                yield dir_fd
+            finally:
+                os.close(lock_fd)
+        finally:
+            os.close(dir_fd)
+
+    def _load(self, dir_fd: int) -> dict[str, Any]:
+        try:
+            fd = os.open(self.path.name, _FILE_FLAGS, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return {"schema_version": 1, "ledger_kind": LEDGER_KIND, "chains": {}}
+        except OSError as exc:
+            raise VerifyLedgerError("ledger unreadable") from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
+                raise VerifyLedgerError("ledger must be a private regular file owned by the verifier")
+            raw = _read_fd_bounded(fd, MAX_LEDGER_BYTES)
+        except (OSError, ReleaseJobAError) as exc:
+            raise VerifyLedgerError("ledger unreadable") from exc
+        finally:
+            os.close(fd)
+        try:
+            doc = json.loads(raw.decode("utf-8"))
+            canonical = rfc8785.dumps(doc) == raw
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise VerifyLedgerError("ledger malformed") from exc
+        chains = doc.get("chains") if isinstance(doc, dict) else None
+        if not canonical or doc.get("schema_version") != 1 or doc.get("ledger_kind") != LEDGER_KIND or not isinstance(chains, dict):
+            raise VerifyLedgerError("ledger malformed")
+        for cid, rec in chains.items():
+            started = rec.get("attempts_started") if isinstance(rec, dict) else None
+            receipts = rec.get("receipts") if isinstance(rec, dict) else None
+            if (
+                not _CHAIN_ID_RE.match(cid)
+                or isinstance(started, bool)
+                or not isinstance(started, int)
+                or started < 0
+                or not isinstance(receipts, dict)
+            ):
+                raise VerifyLedgerError("ledger malformed")
+        return doc
+
+    def _store(self, dir_fd: int, doc: Mapping[str, Any]) -> None:
+        data = rfc8785.dumps(doc)
+        tmp = f".{self.path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW | getattr(os, "O_CLOEXEC", 0), 0o600, dir_fd=dir_fd)
+        try:
+            _write_all(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, self.path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        os.fsync(dir_fd)
+
+    # ---- API
+    def attempts_started(self, chain_id: str) -> int:
+        with self._locked() as dir_fd:
+            return int(self._load(dir_fd)["chains"].get(chain_id, {}).get("attempts_started", 0))
+
+    def reserve(self, chain_id: str) -> int | None:
+        """Admit one more run: returns its 0-based attempt number, or `None` when the budget is spent."""
+        if not _CHAIN_ID_RE.match(chain_id):
+            raise VerifyLedgerError("invalid chain id")
+        with self._locked() as dir_fd:
+            doc = self._load(dir_fd)
+            rec = doc["chains"].setdefault(chain_id, {"attempts_started": 0, "receipts": {}})
+            attempt = rec["attempts_started"]
+            if attempt > MAX_RETRIES:
+                return None
+            rec["attempts_started"] = attempt + 1
+            self._store(dir_fd, doc)
+            return int(attempt)
+
+    def record_receipt(self, chain_id: str, attempt: int, receipt_sha256: str) -> None:
+        if not _SHA256_RE.match(receipt_sha256):
+            raise VerifyLedgerError("invalid receipt digest")
+        with self._locked() as dir_fd:
+            doc = self._load(dir_fd)
+            rec = doc["chains"].get(chain_id)
+            if rec is None or not (0 <= attempt < rec["attempts_started"]):
+                raise VerifyLedgerError("receipt for an attempt that was never reserved")
+            rec["receipts"][receipt_sha256] = attempt
+            self._store(dir_fd, doc)
+
+
+@dataclass(frozen=True)
+class TrustedVerifyOutcome:
+    result: VerifyPatchResult
+    receipt: bytes | None = None
+    receipt_sha256: str | None = None
+
+
+def _refused(code: str, verdict: Verdict = Verdict.FAILED, attempt: int = 0) -> TrustedVerifyOutcome:
+    return TrustedVerifyOutcome(_early(attempt, "PRE", verdict, code))
+
+
+def run_trusted_verify_patch(
+    custody: TrustedVerifyPatchCustody,
+    *,
+    ledger_path: Path | str,
+    signer: Any,
+    claimed_attempt: int | None = None,
+    now: datetime.datetime | None = None,
+    ttl_seconds: int = DEFAULT_RECEIPT_TTL_SECONDS,
+) -> TrustedVerifyOutcome:
+    """Run `V1`-`V4` with a ledger-owned retry counter and sign a receipt over the verdict.
+
+    `claimed_attempt` exists only so a proposer-supplied count can be *rejected*: it is never used as the
+    counter, and any value other than the ledger's own current count is refused before any work.  A receipt
+    is issued for every verdict that ran (the release gate refuses all but `VERIFIED`); none is issued when
+    the budget is spent, the ledger is unusable or the run itself could not complete.
+    """
+    if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int) or not 60 <= ttl_seconds <= 24 * 3600:
+        raise ValueError("ttl_seconds must be within [60, 86400]")
+    ledger = VerifyAttemptLedger(ledger_path)
+    chain = custody.chain_id()
+    try:
+        if claimed_attempt is not None and claimed_attempt != ledger.attempts_started(chain):
+            return _refused("E_RETRY_BUDGET_EXCEEDED")
+        attempt = ledger.reserve(chain)
+    except VerifyLedgerError:
+        return _refused("E_INTERNAL_ERROR", Verdict.INCONCLUSIVE)
+    if attempt is None:
+        return _refused("E_RETRY_BUDGET_EXCEEDED")
+
+    result = verify_patch(
+        baseline_tendcf_snapshot=custody.baseline_tendcf_snapshot,
+        expected_baseline_snapshot_sha256=custody.expected_baseline_snapshot_sha256,
+        base_site_dir=custody.base_site_dir,
+        candidate_site_dir=custody.candidate_site_dir,
+        target=custody.target,
+        oracle=custody.oracle,
+        approved_coordinates=custody.approved_coordinates,
+        approved_baseline_goal_sha256=custody.approved_baseline_goal_sha256,
+        approved_coverage_changes=custody.approved_coverage_changes,
+        approved_source_changes=custody.approved_source_changes,
+        approved_baseline_head_tree=custody.approved_baseline_head_tree,
+        job_a_manifest_path=custody.job_a_manifest_path,
+        job_b_handoff_manifest_sha256=custody.job_b_handoff_manifest_sha256,
+        expected_head_commit=custody.expected_head_commit or custody.head_commit,
+        fleet_manifest_relpath=custody.fleet_manifest_relpath,
+        site_lock_relpath=custody.site_lock_relpath,
+        input_cache=custody.input_cache,
+        pw_dir_resolver=custody.pw_dir_resolver,
+        pw_dir_resolvers=custody.pw_dir_resolvers,
+        extra_state_dirs=custody.extra_state_dirs,
+        attempt=attempt,
+    )
+    if result.attempt != attempt:  # e.g. an early refusal that reports attempt 0: the receipt still carries the ledger's number
+        result = replace(result, attempt=attempt)
+
+    current = (now or datetime.datetime.now(datetime.timezone.utc)).astimezone(datetime.timezone.utc)
+    digests = result.digests
+    body: dict[str, Any] = {
+        "schema_version": RECEIPT_SCHEMA_VERSION,
+        "attestation_kind": RECEIPT_KIND,
+        "site_repo": custody.site_repo,
+        "head_commit": custody.head_commit,
+        "head_tree": custody.head_tree,
+        "job_a_run_id": custody.job_a_run_id,
+        "site_lock_sha256": custody.site_lock_sha256,
+        "job_a_manifest_sha256": custody.job_b_handoff_manifest_sha256,
+        "previous_release_version": custody.previous_release_version,
+        "baseline_head_tree": custody.approved_baseline_head_tree,
+        "baseline_goal_sha256": {k: custody.approved_baseline_goal_sha256[k] for k in sorted(custody.approved_baseline_goal_sha256)},
+        "candidate_goal_sha256": dict(sorted((digests.get("candidate_goal_sha256") or {}).items())),
+        "custody_sha256": custody.commitment_sha256(),
+        "chain_id": chain,
+        "attempt": attempt,
+        "verdict": result.verdict.value,
+        "gates": {g.gate: g.verdict.value for g in result.gates},
+        "result_sha256": _sha(result.to_json_bytes()),
+        "issued_at": current.strftime(_TS_FMT),
+        "expires_at": (current + datetime.timedelta(seconds=ttl_seconds)).strftime(_TS_FMT),
+        "signer": signer.keyid,
+        "sig_alg": "ed25519",
+    }
+    signature = signer.sign(rfc8785.dumps(body))
+    if not isinstance(signature, str):
+        raise TypeError("signer.sign must return the signature string")
+    body["signature"] = signature
+    raw = rfc8785.dumps(body)
+    receipt_sha = _sha(raw)
+    try:
+        ledger.record_receipt(chain, attempt, receipt_sha)
+    except VerifyLedgerError:
+        return TrustedVerifyOutcome(result)  # unrecorded receipts are never released
+    return TrustedVerifyOutcome(result, raw, receipt_sha)

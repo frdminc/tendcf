@@ -26,6 +26,13 @@ Implements `docs/architecture/change-process.md` §3/§6/§8 and
      `preview_sha256` and `derived_plugin_set` match the approved record (or enforces
      explicit `--break-glass` ceremony marker), and signs TUF `targets.json`,
      `snapshot.json`, `timestamp.json` via `tools/tuf_release.py`.
+  4. Synthesized/repaired releases (issue #205, `V1`-`V4` / `E6`): when the TRUSTED caller passes a
+     `VerifyPatchPolicy`, Job B' and Job B refuse unless a signed `verify-patch-receipt` (issued by
+     `compiler/tendcf/verify_patch.py` `run_trusted_verify_patch` under the caller's custody) is `VERIFIED`
+     on all four gates, bound to this release and to the AUTHENTICATED previous release (`E6`), recorded in the
+     trusted attempt ledger within the `<= 2` retry budget, and role-separated from the proposer, the human
+     preview approver and the TUF release signers.  Job B' binds the receipt digest into the signed approval,
+     so Job B cannot be downgraded to the ordinary path.  Releases without a policy are unchanged.
 """
 
 from __future__ import annotations
@@ -7839,10 +7846,15 @@ def verify_job_b_prime_approval_bytes(
         "sig_alg",
         "signature",
     }
-    optional_keys = {"base_commit"}
+    optional_keys = {"base_commit", "verify_patch_receipt_sha256"}
     actual_keys = set(doc.keys())
     if not required_keys.issubset(actual_keys) or not actual_keys.issubset(required_keys | optional_keys):
         raise ReleasePipelineError(f"REFUSED: job-b-prime-approval has unexpected keys: {sorted(doc.keys())}")
+    if "verify_patch_receipt_sha256" in doc and (
+        not isinstance(doc["verify_patch_receipt_sha256"], str)
+        or not _TUF.PREFIXED_SHA256_RE.match(doc["verify_patch_receipt_sha256"])
+    ):
+        raise ReleasePipelineError("REFUSED: job-b-prime-approval invalid verify_patch_receipt_sha256")
     if "base_commit" in doc and doc["base_commit"] is not None:
         if not isinstance(doc["base_commit"], str) or not _TUF.GIT_HASH_RE.match(doc["base_commit"]):
             raise ReleasePipelineError("REFUSED: job-b-prime-approval invalid base_commit")
@@ -10356,6 +10368,312 @@ def evaluate_gates_3_to_5(
 
 
 # ---------------------------------------------------------------------------
+# Synthesized / repaired releases: mandatory trusted `verify_patch` handoff gate (issue #205, `V1`-`V4` / `E6`)
+# ---------------------------------------------------------------------------
+#
+# `compiler/tendcf/verify_patch.py` (which needs third-party libraries and so cannot be imported here)
+# runs the authoring verifier under the trusted caller's custody (baseline snapshot, oracle, approved
+# coordinates, expected handoff digest, durable retry ledger) and signs a `verify-patch-receipt` under an
+# enrolled `attestation_keys` key.  Job B' and Job B refuse to continue a release declared synthesized or
+# repaired (`VerifyPatchPolicy` supplied) unless that receipt is `VERIFIED`, fresh, signed, bound to the
+# release being signed and to the AUTHENTICATED previous release (never anything the proposer wrote), and
+# recorded in the trusted ledger with an attempt number inside the retry budget.  Ordinary human-authored
+# releases pass no policy and are unchanged.
+
+VERIFY_PATCH_RECEIPT_KIND = "verify-patch-receipt"
+VERIFY_PATCH_LEDGER_KIND = "verify-patch-attempt-ledger"
+VERIFY_PATCH_MAX_RETRIES = 2
+VERIFY_PATCH_GATES = ("V1", "V2", "V3", "V4")
+MAX_VERIFY_PATCH_LEDGER_BYTES = 1024 * 1024
+_VERIFY_PATCH_RECEIPT_KEYS = frozenset(
+    {
+        "schema_version",
+        "attestation_kind",
+        "site_repo",
+        "head_commit",
+        "head_tree",
+        "job_a_run_id",
+        "site_lock_sha256",
+        "job_a_manifest_sha256",
+        "previous_release_version",
+        "baseline_head_tree",
+        "baseline_goal_sha256",
+        "candidate_goal_sha256",
+        "custody_sha256",
+        "chain_id",
+        "attempt",
+        "verdict",
+        "gates",
+        "result_sha256",
+        "issued_at",
+        "expires_at",
+        "signer",
+        "sig_alg",
+        "signature",
+    }
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class VerifyPatchPolicy:
+    """Trusted-caller declaration that a release is synthesized/repaired (never proposer-supplied).
+
+    `expected_custody_sha256` is the custody commitment the trusted caller computed for the inputs it
+    holds (`TrustedVerifyPatchCustody.commitment_sha256()`); `proposer_key_ids` names every key that
+    authored or repaired the change, so self-approval and covered-signer reuse can be refused."""
+
+    receipt_path: Path
+    ledger_path: Path
+    expected_custody_sha256: str
+    proposer_key_ids: tuple[str, ...]
+
+
+def derive_verify_patch_baseline(previous: _TUF.VerifiedRelease | None) -> tuple[dict[str, str], str]:
+    """Per-host baseline of the AUTHENTICATED previous release: `({goal slug: sha256}, source tree id)`.
+
+    This is the only legitimate source of the `approved_baseline_goal_sha256` / `approved_baseline_head_tree`
+    custody inputs (`E6`); the bytes are the ones `verify_tuf_release` already authenticated."""
+    if previous is None:
+        raise ReleasePipelineError("REFUSED: verify_patch gate requires an authenticated previous release (E6)")
+    goals: dict[str, str] = {}
+    for tpath in sorted(previous.targets.targets):
+        if not (tpath.startswith("targets/") and tpath.endswith(".goal.json")) or tpath.count("/") != 1:
+            continue
+        data = previous.target_bytes.get(tpath)
+        if data is None:
+            raise ReleasePipelineError(f"REFUSED: authenticated previous release missing in-memory bytes for {tpath!r}")
+        goals[tpath[len("targets/") : -len(".goal.json")]] = _TUF.sha256_prefixed(data)
+    tree = previous.targets.custom.get("site_private_tree")
+    if not goals or not isinstance(tree, str) or not tree:
+        raise ReleasePipelineError("REFUSED: authenticated previous release carries no goal baseline / source tree (E6)")
+    return goals, tree
+
+
+def _read_verify_patch_ledger(path: Path) -> dict[str, Any]:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(os.fspath(path), flags)
+    except OSError as exc:
+        raise ReleasePipelineError(f"REFUSED: verify_patch attempt ledger unavailable ({type(exc).__name__})") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
+            raise ReleasePipelineError(
+                "REFUSED: verify_patch attempt ledger must be a private regular file owned by the verifying account"
+            )
+        raw = os.read(fd, MAX_VERIFY_PATCH_LEDGER_BYTES + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > MAX_VERIFY_PATCH_LEDGER_BYTES:
+        raise ReleasePipelineError("REFUSED: verify_patch attempt ledger too large")
+    try:
+        doc = _TUF.parse_canonical_json_bytes(raw, label="verify-patch attempt ledger")
+    except _TUF.TufReleaseError as exc:
+        raise ReleasePipelineError(str(exc)) from exc
+    if (
+        doc.get("schema_version") != 1
+        or doc.get("ledger_kind") != VERIFY_PATCH_LEDGER_KIND
+        or not isinstance(doc.get("chains"), dict)
+    ):
+        raise ReleasePipelineError("REFUSED: verify_patch attempt ledger malformed")
+    return doc
+
+
+def verify_verify_patch_receipt(
+    raw: bytes,
+    *,
+    base_trust_root: Mapping[str, Any],
+    policy: VerifyPatchPolicy,
+    expected_site_repo: str,
+    expected_head_commit: str,
+    expected_head_tree: str,
+    expected_job_a_run_id: str,
+    expected_site_lock_sha256: str,
+    expected_job_a_manifest_sha256: str,
+    expected_previous_release_version: int,
+    previous_verified_release: _TUF.VerifiedRelease | None,
+    candidate_artifacts: Mapping[str, bytes],
+    now: datetime.datetime | None = None,
+) -> tuple[dict[str, Any], str]:
+    """Verify the signed receipt against THIS pipeline's own recomputed state; returns `(receipt, sha256)`."""
+    current_time = now or datetime.datetime.now(datetime.timezone.utc)
+    doc = _verify_signed_attestation_jcs(
+        raw,
+        expected_kind=VERIFY_PATCH_RECEIPT_KIND,
+        allowed_signers=base_trust_root.get("attestation_keys", ()),
+        label="verify-patch-receipt.json",
+    )
+    if set(doc) != _VERIFY_PATCH_RECEIPT_KEYS:
+        raise ReleasePipelineError(f"REFUSED: verify-patch-receipt has unexpected keys: {sorted(doc)}")
+    receipt_sha = _TUF.sha256_prefixed(raw)
+    try:
+        issued = _TUF.parse_utc_timestamp(doc["issued_at"], label="receipt.issued_at")
+        expires = _TUF.parse_utc_timestamp(doc["expires_at"], label="receipt.expires_at")
+    except _TUF.TufReleaseError as exc:
+        raise ReleasePipelineError(str(exc)) from exc
+    if expires <= issued or current_time < issued or current_time >= expires:
+        raise ReleasePipelineError("REFUSED: verify-patch-receipt expired or not yet valid")
+
+    # Verdict: only a complete VERIFIED run passes; INCONCLUSIVE / FAILED / missing gates never do.
+    verdict = doc["verdict"]
+    if verdict != "VERIFIED":
+        raise ReleasePipelineError(
+            f"REFUSED: verify_patch verdict is {verdict!r}, not 'VERIFIED' (INCONCLUSIVE and FAILED never pass)"
+        )
+    gates = doc["gates"]
+    if not isinstance(gates, dict) or gates != {g: "VERIFIED" for g in VERIFY_PATCH_GATES}:
+        raise ReleasePipelineError("REFUSED: verify_patch receipt does not show V1-V4 all VERIFIED")
+
+    # Release identity bound to this very release.
+    for name, expected in (
+        ("site_repo", expected_site_repo),
+        ("head_commit", expected_head_commit),
+        ("head_tree", expected_head_tree),
+        ("job_a_run_id", expected_job_a_run_id),
+        ("site_lock_sha256", expected_site_lock_sha256),
+        ("job_a_manifest_sha256", expected_job_a_manifest_sha256),
+        ("custody_sha256", policy.expected_custody_sha256),
+    ):
+        if doc[name] != expected:
+            raise ReleasePipelineError(
+                f"REFUSED: verify-patch-receipt {name} mismatch; verification does not carry to this release "
+                "(stale, re-targeted or tampered handoff)"
+            )
+
+    # E6: the baseline the verifier compared against must be the AUTHENTICATED previous release.
+    if (
+        isinstance(doc["previous_release_version"], bool)
+        or doc["previous_release_version"] != expected_previous_release_version
+        or expected_previous_release_version < 1
+    ):
+        raise ReleasePipelineError(
+            "REFUSED: verify-patch-receipt previous_release_version does not match the authenticated previous release (stale baseline)"
+        )
+    auth_goals, auth_tree = derive_verify_patch_baseline(previous_verified_release)
+    base_goals = doc["baseline_goal_sha256"]
+    if (
+        not isinstance(base_goals, dict)
+        or any(not isinstance(v, str) or not _TUF.PREFIXED_SHA256_RE.match(v) for v in base_goals.values())
+        or sorted(base_goals.values()) != sorted(auth_goals.values())
+        or doc["baseline_head_tree"] != auth_tree
+    ):
+        raise ReleasePipelineError(
+            "REFUSED: verify-patch-receipt baseline does not match the authenticated previous release (stale baseline, E6)"
+        )
+    cand_goals = doc["candidate_goal_sha256"]
+    actual_goals = sorted(
+        _TUF.sha256_prefixed(data)
+        for tpath, data in candidate_artifacts.items()
+        if tpath.startswith("targets/") and tpath.endswith(".goal.json") and tpath.count("/") == 1
+    )
+    if (
+        not isinstance(cand_goals, dict)
+        or any(not isinstance(v, str) for v in cand_goals.values())
+        or sorted(cand_goals.values()) != actual_goals
+    ):
+        raise ReleasePipelineError(
+            "REFUSED: verify-patch-receipt candidate Goal-Files differ from the Job A artifacts being signed (handoff digest mismatch)"
+        )
+
+    # Retry budget comes from the trusted ledger, never from the receipt alone.
+    attempt = doc["attempt"]
+    if isinstance(attempt, bool) or not isinstance(attempt, int) or not 0 <= attempt <= VERIFY_PATCH_MAX_RETRIES:
+        raise ReleasePipelineError(
+            f"REFUSED: verify-patch-receipt attempt {attempt!r} outside the retry budget (<= {VERIFY_PATCH_MAX_RETRIES} retries)"
+        )
+    ledger = _read_verify_patch_ledger(policy.ledger_path)
+    chain = ledger["chains"].get(doc["chain_id"]) if isinstance(doc["chain_id"], str) else None
+    receipts = chain.get("receipts") if isinstance(chain, dict) else None
+    started = chain.get("attempts_started") if isinstance(chain, dict) else None
+    if (
+        not isinstance(receipts, dict)
+        or isinstance(started, bool)
+        or not isinstance(started, int)
+        or not 1 <= started <= VERIFY_PATCH_MAX_RETRIES + 1
+    ):
+        raise ReleasePipelineError(
+            "REFUSED: verify_patch attempt ledger has no in-budget record for this chain (retry budget spent or unknown chain)"
+        )
+    recorded = receipts.get(receipt_sha)
+    if isinstance(recorded, bool) or recorded != attempt or attempt >= started:
+        raise ReleasePipelineError(
+            "REFUSED: verify-patch-receipt is not recorded in the trusted attempt ledger with this attempt number "
+            "(a proposer-supplied or reset attempt count is never trusted)"
+        )
+    return doc, receipt_sha
+
+
+def enforce_verify_patch_gate(
+    policy: VerifyPatchPolicy,
+    *,
+    base_trust_root: Mapping[str, Any],
+    site_repo: str,
+    head_commit: str,
+    head_tree: str,
+    job_a_run_id: str,
+    site_lock_sha256: str,
+    previous_release_version: int,
+    eval_res: GateEvaluationResult,
+    approval_signer: str | None,
+    human_review_signer: str | None = None,
+    release_signer_keyids: Sequence[str] = (),
+    break_glass: bool = False,
+    now: datetime.datetime | None = None,
+) -> tuple[bytes, str]:
+    """Mandatory Job B'/Job B gate for a synthesized/repaired release; returns `(receipt bytes, receipt sha256)`."""
+    if break_glass:
+        raise ReleasePipelineError("REFUSED: a synthesized/repaired release can never use break-glass")
+    if previous_release_version < 1:
+        raise ReleasePipelineError(
+            "REFUSED: a synthesized/repaired release needs an authenticated previous release baseline (E6)"
+        )
+    if not isinstance(policy.expected_custody_sha256, str) or not _TUF.PREFIXED_SHA256_RE.match(policy.expected_custody_sha256):
+        raise ReleasePipelineError("REFUSED: verify_patch policy needs the trusted caller's custody commitment")
+    proposers = tuple(policy.proposer_key_ids)
+    if not proposers or any(not isinstance(k, str) or not k for k in proposers):
+        raise ReleasePipelineError("REFUSED: verify_patch policy must name the proposer key ids (self-approval check)")
+    try:
+        raw = _TUF.read_regular_file_nofollow(policy.receipt_path, max_bytes=MAX_FILE_BYTES, label="verify-patch-receipt.json")
+    except _TUF.TufReleaseError as exc:
+        raise ReleasePipelineError(f"REFUSED: synthesized/repaired release lacks verify_patch evidence: {exc}") from exc
+    doc, receipt_sha = verify_verify_patch_receipt(
+        raw,
+        base_trust_root=base_trust_root,
+        policy=policy,
+        expected_site_repo=site_repo,
+        expected_head_commit=head_commit,
+        expected_head_tree=head_tree,
+        expected_job_a_run_id=job_a_run_id,
+        expected_site_lock_sha256=site_lock_sha256,
+        expected_job_a_manifest_sha256=eval_res.manifest_sha256,
+        expected_previous_release_version=previous_release_version,
+        previous_verified_release=eval_res.previous_verified_release,
+        candidate_artifacts=eval_res.artifacts,
+        now=now,
+    )
+
+    # L3/L4: role separation.  The proposer never signs, approves or releases its own change.
+    attest = set(base_trust_root.get("attestation_keys", ()))
+    ceremony = set(base_trust_root.get("ceremony_keys", ()))
+    if attest & ceremony:
+        raise ReleasePipelineError(
+            "REFUSED: attestation_keys and ceremony_keys overlap; synthesized/repaired releases need independent roles"
+        )
+    covered = attest | ceremony
+    signers = {k for k in (doc["signer"], approval_signer, human_review_signer) if k} | set(release_signer_keyids)
+    if set(proposers) & (covered | signers):
+        raise ReleasePipelineError(
+            "REFUSED: a proposer key is enrolled as, or acts as, a verifier/approver/release signer "
+            "(self-approval or covered-signer use on synthesized/repaired changes)"
+        )
+    if set(release_signer_keyids) & covered:
+        raise ReleasePipelineError(
+            "REFUSED: TUF release signers must not be attestation or ceremony keys (covered-signer use)"
+        )
+    return raw, receipt_sha
+
+
+# ---------------------------------------------------------------------------
 # Job B' (produce preview + signed approval) & Job B (verify + TUF sign)
 # ---------------------------------------------------------------------------
 
@@ -10402,6 +10720,7 @@ def run_job_b_prime(
     approval_ttl_seconds: int = 24 * 3600,
     goal_validator: Callable[[str, Path], None] | None = None,
     host_v11_facts: Mapping[str, Mapping[str, Any]] | None = None,
+    verify_patch_policy: VerifyPatchPolicy | None = None,
     now: datetime.datetime | None = None,
 ) -> tuple[GateEvaluationResult, bytes]:
     """Run plugin-free Job B': evaluate Gates 1/3–5, write `preview.json` and signed `job-b-prime-approval.json`."""
@@ -10497,6 +10816,23 @@ def run_job_b_prime(
     }
     if base_commit is not None:
         unsigned_approval["base_commit"] = base_commit
+    receipt_bytes: bytes | None = None
+    if verify_patch_policy is not None:
+        # Synthesized/repaired release: no approval is signed without a trusted, VERIFIED, ledger-recorded receipt.
+        receipt_bytes, receipt_sha = enforce_verify_patch_gate(
+            verify_patch_policy,
+            base_trust_root=base_tr,
+            site_repo=site_repo,
+            head_commit=head_commit,
+            head_tree=head_tree,
+            job_a_run_id=str(eval_res.manifest["job_a_run_id"]),
+            site_lock_sha256=site_lock_sha256,
+            previous_release_version=previous_release_version,
+            eval_res=eval_res,
+            approval_signer=attestation_signer.keyid,
+            now=current_time,
+        )
+        unsigned_approval["verify_patch_receipt_sha256"] = receipt_sha
     approval_bytes = sign_job_b_prime_approval(unsigned_approval, attestation_signer)
     verify_job_b_prime_approval_bytes(
         approval_bytes,
@@ -10515,6 +10851,8 @@ def run_job_b_prime(
     )
     output_dir.mkdir(parents=True, exist_ok=True)
     _TUF.atomic_write_bytes(output_dir / "preview.json", eval_res.preview_bytes, mode=0o644)
+    if receipt_bytes is not None:
+        _TUF.atomic_write_bytes(output_dir / "verify-patch-receipt.json", receipt_bytes, mode=0o644)
     _TUF.atomic_write_bytes(output_dir / "job-b-prime-approval.json", approval_bytes, mode=0o644)
     return eval_res, approval_bytes
 
@@ -10568,6 +10906,7 @@ def run_job_b(
     break_glass: bool = False,
     goal_validator: Callable[[str, Path], None] | None = None,
     host_v11_facts: Mapping[str, Mapping[str, Any]] | None = None,
+    verify_patch_policy: VerifyPatchPolicy | None = None,
     now: datetime.datetime | None = None,
 ) -> _TUF.VerifiedRelease:
     """Run protected plugin-free Job B: verify PR approval + merged tree (`C1`, `H3`–`H8`, `M3`), re-run Gates 3–5, sign TUF release."""
@@ -10590,6 +10929,8 @@ def run_job_b(
         raise ReleasePipelineError(
             "REFUSED: non-break-glass Job B requires independent --expected-job-a-run-id from CI run provenance"
         )
+    if break_glass and verify_patch_policy is not None:
+        raise ReleasePipelineError("REFUSED: a synthesized/repaired release can never use break-glass")
 
     base_tr, _ = load_trust_root_plugin_free(base_trust_root_path)
     site_lock_doc, _, site_lock_sha256 = load_site_lock_plugin_free(site_lock_path)
@@ -10712,7 +11053,41 @@ def run_job_b(
         if approval["migration"] != migration:
             raise ReleasePipelineError("REFUSED: Job B migration flag != approved migration flag")
         job_b_prime_run_id = str(approval["job_b_prime_run_id"])
+        approved_receipt_sha = approval.get("verify_patch_receipt_sha256")
+        if verify_patch_policy is None and approved_receipt_sha is not None:
+            raise ReleasePipelineError(
+                "REFUSED: the signed approval declares a synthesized/repaired release (verify_patch receipt bound) "
+                "but Job B was not given the verify_patch policy; the gate cannot be dropped at signing time"
+            )
+        if verify_patch_policy is not None:
+            if approved_receipt_sha is None:
+                raise ReleasePipelineError(
+                    "REFUSED: synthesized/repaired release but the signed approval binds no verify_patch receipt"
+                )
+            _, receipt_sha = enforce_verify_patch_gate(
+                verify_patch_policy,
+                base_trust_root=base_tr,
+                site_repo=site_repo,
+                head_commit=approved_head_commit,
+                head_tree=merged_tree,
+                job_a_run_id=expected_job_a_run_id,
+                site_lock_sha256=site_lock_sha256,
+                previous_release_version=previous_release_version,
+                eval_res=eval_res,
+                approval_signer=str(approval["signer"]),
+                human_review_signer=str(hr["signer"]),
+                release_signer_keyids=tuple(
+                    s.keyid for s in (*targets_signers, *snapshot_signers, *timestamp_signers)
+                ),
+                now=current_time,
+            )
+            if receipt_sha != approved_receipt_sha:
+                raise ReleasePipelineError(
+                    "REFUSED: verify_patch receipt differs from the one bound into the signed Job B' approval"
+                )
     else:
+        if verify_patch_policy is not None:
+            raise ReleasePipelineError("REFUSED: a synthesized/repaired release can never use break-glass")
         if signer_path != "break-glass":
             raise ReleasePipelineError("REFUSED: break_glass=True requires signer_path='break-glass'")
 
@@ -10844,6 +11219,36 @@ def _parse_recipe_entrypoints(entries: Sequence[str] | None) -> dict[str, str] |
             raise ReleasePipelineError(f"REFUSED: invalid --recipe-entrypoint {item!r}")
         out[name] = rel
     return out
+
+
+def _add_verify_patch_args(parser: argparse.ArgumentParser) -> None:
+    """Flags declaring a synthesized/repaired release (all four together, or none)."""
+    parser.add_argument("--verify-patch-receipt", type=Path, default=None)
+    parser.add_argument("--verify-patch-ledger", type=Path, default=None)
+    parser.add_argument("--verify-patch-custody-sha256", default=None)
+    parser.add_argument("--verify-patch-proposer-key", action="append", default=[])
+
+
+def _verify_patch_policy_from_args(args: argparse.Namespace) -> VerifyPatchPolicy | None:
+    given = (
+        args.verify_patch_receipt is not None,
+        args.verify_patch_ledger is not None,
+        args.verify_patch_custody_sha256 is not None,
+        bool(args.verify_patch_proposer_key),
+    )
+    if not any(given):
+        return None
+    if not all(given):
+        raise ReleasePipelineError(
+            "REFUSED: --verify-patch-receipt, --verify-patch-ledger, --verify-patch-custody-sha256 and "
+            "--verify-patch-proposer-key must be given together"
+        )
+    return VerifyPatchPolicy(
+        receipt_path=args.verify_patch_receipt,
+        ledger_path=args.verify_patch_ledger,
+        expected_custody_sha256=args.verify_patch_custody_sha256,
+        proposer_key_ids=tuple(args.verify_patch_proposer_key),
+    )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -11076,6 +11481,7 @@ def _build_parser() -> argparse.ArgumentParser:
     bp.add_argument("--workflow-or-signer-change-sha256", default=None)
     bp.add_argument("--schema-lint-bin", type=Path, default=None)
     bp.add_argument("--schema-lint-python", type=Path, default=None)
+    _add_verify_patch_args(bp)
     bp.add_argument("--now", default=None)
     bp.add_argument("--json", action="store_true", dest="as_json")
 
@@ -11129,6 +11535,7 @@ def _build_parser() -> argparse.ArgumentParser:
     jb.add_argument("--schema-lint-bin", type=Path, default=None)
     jb.add_argument("--schema-lint-python", type=Path, default=None)
     jb.add_argument("--break-glass", action="store_true")
+    _add_verify_patch_args(jb)
     jb.add_argument("--now", default=None)
     jb.add_argument("--json", action="store_true", dest="as_json")
 
@@ -11541,6 +11948,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 tools_changed=args.tools_changed,
                 workflow_or_signer_change_sha256=args.workflow_or_signer_change_sha256,
                 goal_validator=gv,
+                verify_patch_policy=_verify_patch_policy_from_args(args),
                 now=now_dt,
             )
             payload = {
@@ -11618,6 +12026,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 workflow_or_signer_change_sha256=args.workflow_or_signer_change_sha256,
                 break_glass=args.break_glass,
                 goal_validator=gv,
+                verify_patch_policy=_verify_patch_policy_from_args(args),
                 now=now_dt,
             )
             if args.write_hwm is not None:
