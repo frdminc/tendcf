@@ -507,7 +507,13 @@ def _supervise(
     return header, (bytes(stdout) if header["rc"] == 0 else b"")
 
 
-def _read_config_line(fd: int, deadline: float) -> dict[str, Any]:
+def _read_config_line(fd: int, deadline: float, parent_pid: int | None = None) -> dict[str, Any]:
+    """Read the one-line JSON config; give up on EOF, the deadline, or a vanished parent.
+
+    `parent_pid` (when given) is the pid the supervisor was started under; the
+    wait is sliced so a parent that died without closing the pipe (a forked sibling
+    may hold its write end) is noticed.
+    """
     data = bytearray()
     with selectors.DefaultSelector() as selector:
         selector.register(fd, selectors.EVENT_READ)
@@ -515,7 +521,9 @@ def _read_config_line(fd: int, deadline: float) -> dict[str, Any]:
             remaining = deadline - time.monotonic()
             if remaining <= 0 or len(data) > _MAX_CONFIG_BYTES:
                 raise ValueError("config")
-            if not selector.select(remaining):
+            if parent_pid is not None and os.getppid() != parent_pid:
+                raise ValueError("config parent gone")
+            if not selector.select(min(remaining, _PARENT_POLL_SECONDS)):
                 continue
             chunk = os.read(fd, 65536)
             if not chunk:
@@ -531,15 +539,30 @@ def _read_config_line(fd: int, deadline: float) -> dict[str, Any]:
     return cfg
 
 
-def _write_all(fd: int, payload: bytes) -> None:
+def _write_report(fd: int, payload: bytes, parent_pid: int | None, deadline: float) -> None:
+    """Deliver the report without ever blocking on a reader that may never come.
+
+    The pipe is non-blocking and written from a selector loop in short slices that
+    also watch the parent (a forked sibling can keep the read end open after the
+    caller died) and a delivery deadline. A closed reader, a vanished parent or an
+    expired deadline just end the write: there is nobody left to report to.
+    """
+    os.set_blocking(fd, False)
     view = memoryview(payload)
-    while view:
-        try:
-            view = view[os.write(fd, view):]
-        except InterruptedError:
-            continue
-        except OSError:  # the parent closed its end: nothing left to report to
-            return
+    with selectors.DefaultSelector() as selector:
+        selector.register(fd, selectors.EVENT_WRITE)
+        while view:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or (parent_pid is not None and os.getppid() != parent_pid):
+                return
+            if not selector.select(min(remaining, _PARENT_POLL_SECONDS)):
+                continue
+            try:
+                view = view[os.write(fd, view):]
+            except (BlockingIOError, InterruptedError):
+                continue
+            except OSError:  # the reader closed its end
+                return
 
 
 def _supervisor_main() -> int:
@@ -548,6 +571,7 @@ def _supervisor_main() -> int:
         # Set, never assumed: an ignored SIGCHLD is inherited across exec and would
         # let the kernel discard the child's status.
         signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    started_under = os.getppid()
     wake_r, wake_w = os.pipe()
     os.set_blocking(wake_r, False)
     os.set_blocking(wake_w, False)
@@ -558,13 +582,18 @@ def _supervisor_main() -> int:
 
     for signum in _CALLER_SIGNALS:
         signal.signal(signum, on_signal)
+    parent_pid: int | None = started_under
     try:
-        cfg = _read_config_line(0, time.monotonic() + _SUPERVISOR_CONFIG_SECONDS)
+        cfg = _read_config_line(0, time.monotonic() + _SUPERVISOR_CONFIG_SECONDS, started_under)
+        parent_pid = cfg["parent_pid"]
         header, out = _supervise(cfg, 0, wake_r)
     except (ValueError, OSError, KeyError, TypeError, UnicodeDecodeError):
         header, out = {"v": _FRAME_VERSION, "error": "bad_config", "rc": None, "stream": None}, b""
     header["out_len"] = len(out)
-    _write_all(1, json.dumps(header, sort_keys=True).encode("ascii") + b"\n" + out)
+    _write_report(
+        1, json.dumps(header, sort_keys=True).encode("ascii") + b"\n" + out, parent_pid,
+        time.monotonic() + _SUPERVISOR_GRACE_SECONDS,
+    )
     return 0
 
 
@@ -621,16 +650,51 @@ def _decode_frame(frame: bytes, timeout: float) -> bytearray:
     return bytearray(out)
 
 
-def _finish_supervisor(proc: subprocess.Popen[bytes]) -> None:
+def _open_pidfd(pid: int) -> int | None:
+    """A kernel handle on the supervisor child, immune to pid reuse (Linux); else `None`."""
+    if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+        with suppress(OSError):
+            return os.pidfd_open(pid, 0)
+    return None
+
+
+def _kill_stalled_supervisor(proc: subprocess.Popen[bytes], pidfd: int | None) -> None:
+    """SIGKILL a supervisor that never read a complete config (no `nix-instantiate` exists).
+
+    This is the only signal the caller ever sends, and only in that case: there is
+    no evaluator or process group to protect, so nothing else is lost. With a pidfd
+    the kernel guarantees the signal cannot reach a recycled pid, even under
+    `SIGCHLD=SIG_IGN` or a caller `waitpid(-1)` reaper; without one, `Popen.kill`
+    is used only while `poll()` shows the child is still ours.
+    """
+    if pidfd is not None:
+        with suppress(OSError):
+            signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+        return
+    if proc.poll() is None:
+        with suppress(OSError):
+            proc.kill()
+
+
+def _finish_supervisor(
+    proc: subprocess.Popen[bytes], pidfd: int | None = None, config_delivered: bool = True
+) -> None:
     """Cancel (close the control pipe), drain the report, and reap the supervisor.
 
     Closing stdin is the only cancellation signal; the supervisor then kills and
-    reaps `nix-instantiate` itself. Nothing here signals or waits for any process
-    other than the supervisor, and every wait is bounded.
+    reaps `nix-instantiate` itself. A supervisor that never received the whole
+    config (`config_delivered` false) has not started anything, so if it does not
+    exit promptly on the EOF it is killed (`_kill_stalled_supervisor`). Every wait
+    here is bounded.
     """
     with suppress(OSError):
         proc.stdin.close()
-    deadline = time.monotonic() + _SUPERVISOR_GRACE_SECONDS
+    if not config_delivered:
+        with suppress(subprocess.TimeoutExpired, OSError):
+            proc.wait(timeout=min(1.0, _SUPERVISOR_GRACE_SECONDS))
+        if proc.returncode is None:
+            _kill_stalled_supervisor(proc, pidfd)
+    deadline = time.monotonic() + _SUPERVISOR_GRACE_SECONDS  # a fresh budget for drain and reap
     with selectors.DefaultSelector() as selector:
         with suppress(OSError, ValueError):
             selector.register(proc.stdout, selectors.EVENT_READ)
@@ -693,9 +757,10 @@ def _run_nix_guarded(
     except OSError as exc:
         raise NixEvalError("failed to run nix-instantiate", code="nix_eval_failed") from exc
     frame = bytearray()
+    pidfd = _open_pidfd(proc.pid)
+    pending = memoryview(config)
     try:
         limit = MAX_STDOUT_BYTES + _MAX_HEADER_BYTES
-        pending = memoryview(config)
         try:
             stdin_fd = proc.stdin.fileno()
             os.set_blocking(stdin_fd, False)  # a supervisor that never reads cannot block us
@@ -746,7 +811,12 @@ def _run_nix_guarded(
                             )
                 guard.check()
     finally:
-        _finish_supervisor(proc)
+        try:
+            _finish_supervisor(proc, pidfd, config_delivered=not pending)
+        finally:
+            if pidfd is not None:
+                with suppress(OSError):
+                    os.close(pidfd)
     return _decode_frame(bytes(frame), timeout)
 
 

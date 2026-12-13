@@ -423,9 +423,9 @@ def test_signal_during_timeout_cleanup_is_not_lost_and_does_not_hang(
     previous = signal.signal(signal.SIGTERM, lambda signum, _frame: seen.append(signum))
     real_finish = nix._finish_supervisor
 
-    def finish_with_signal(proc: Any) -> None:
+    def finish_with_signal(*args: Any, **kwargs: Any) -> None:
         os.kill(os.getpid(), signal.SIGTERM)  # handler runs here and only records
-        real_finish(proc)
+        real_finish(*args, **kwargs)
 
     monkeypatch.setattr(nix, "_finish_supervisor", finish_with_signal)
     try:
@@ -941,18 +941,35 @@ def test_caller_death_with_a_forked_sibling_holding_the_control_pipe_still_cance
                 _reap_if_alive(pid)
 
 
-def _stalled_supervisor(monkeypatch: pytest.MonkeyPatch) -> None:
+def _stalled_supervisor(monkeypatch: pytest.MonkeyPatch, *, use_pidfd: bool) -> None:
     """A supervisor that never reads its stdin and never reports (bounded sleep)."""
     monkeypatch.setattr(
         nix, "_supervisor_command", lambda: [sys.executable, "-c", "import time; time.sleep(12)"]
     )
     monkeypatch.setattr(nix, "_SUPERVISOR_GRACE_SECONDS", 1.0)
+    _SpyPopen.instances = []
+    monkeypatch.setattr(nix.subprocess, "Popen", _SpyPopen)
+    if not use_pidfd:
+        monkeypatch.delattr(nix.os, "pidfd_open", raising=False)  # as on macOS
 
 
+def _assert_supervisor_gone() -> None:
+    (supervisor,) = _SpyPopen.instances
+    assert supervisor.returncode is not None, "the stalled supervisor was left alive"
+    assert not _alive(supervisor.pid)
+
+
+_PIDFD_PARAMS = [
+    pytest.param(True, id="pidfd", marks=pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="Linux pidfd")),
+    pytest.param(False, id="popen-kill"),
+]
+
+
+@pytest.mark.parametrize("use_pidfd", _PIDFD_PARAMS)
 def test_stalled_supervisor_cannot_hold_a_large_config_upload_past_the_deadline(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_pidfd: bool
 ) -> None:
-    _stalled_supervisor(monkeypatch)
+    _stalled_supervisor(monkeypatch, use_pidfd=use_pidfd)
     guard = nix._CallerSignalGuard()
     big_argv = ["x" * (1024 * 1024)]  # far beyond the pipe capacity
     started = time.monotonic()
@@ -961,12 +978,14 @@ def test_stalled_supervisor_cannot_hold_a_large_config_upload_past_the_deadline(
             nix._run_nix_guarded(big_argv, {}, str(tmp_path), 1.5, guard)
     assert err.value.code == "nix_eval_timeout"
     assert time.monotonic() - started < 10, "the blocked upload ignored the deadline"
+    _assert_supervisor_gone()
 
 
+@pytest.mark.parametrize("use_pidfd", _PIDFD_PARAMS)
 def test_stalled_supervisor_large_upload_responds_to_a_caller_signal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_pidfd: bool
 ) -> None:
-    _stalled_supervisor(monkeypatch)
+    _stalled_supervisor(monkeypatch, use_pidfd=use_pidfd)
     seen: list[int] = []
     previous = signal.signal(signal.SIGTERM, lambda signum, _frame: seen.append(signum))
     big_argv = ["x" * (1024 * 1024)]
@@ -978,5 +997,89 @@ def test_stalled_supervisor_large_upload_responds_to_a_caller_signal(
         assert err.value.code == "nix_eval_interrupted"
         assert seen == [signal.SIGTERM]
         assert time.monotonic() - started < 10, "the blocked upload ignored the caller signal"
+        _assert_supervisor_gone()
     finally:
         signal.signal(signal.SIGTERM, previous)
+
+
+def test_a_delivered_config_never_gets_the_supervisor_killed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only an incomplete upload may be killed: a healthy supervisor is cancelled through the pipe."""
+    kills: list[int] = []
+    monkeypatch.setattr(nix, "_kill_stalled_supervisor", lambda proc, pidfd: kills.append(proc.pid))
+    stub = _fake_nix(tmp_path, 'print("{}")\n')
+    out = nix._run_nix([str(stub)], {"PATH": os.defpath}, str(tmp_path), 30.0)
+    assert bytes(out).strip() == b"{}"
+    assert kills == []
+
+
+def test_real_supervisor_with_a_partial_config_exits_on_eof(tmp_path: Path) -> None:
+    """A real supervisor never stalls on an unterminated config: closing stdin ends it."""
+    sup = subprocess.Popen(
+        nix._supervisor_command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, start_new_session=True,
+    )
+    try:
+        sup.stdin.write(b'{"v": 1, "argv": ["x"')  # no terminator
+        sup.stdin.flush()
+        sup.stdin.close()
+        assert sup.wait(timeout=15) == 0
+        header = json.loads(sup.stdout.read().split(b"\n", 1)[0])
+        assert header["error"] == "bad_config"
+    finally:
+        if sup.poll() is None:
+            sup.kill()
+            sup.wait()
+        sup.stdout.close()
+
+
+def test_supervisor_report_delivery_cannot_hang_when_the_caller_dies_with_a_sibling_on_the_pipe(
+    tmp_path: Path,
+) -> None:
+    """Big report, nobody reading, a forked sibling keeps the read end open, the caller dies."""
+    stub = _fake_nix(tmp_path, 'import sys\nsys.stdout.write("x" * 1000000)\n')  # report > pipe capacity
+    sup_pid_file = tmp_path / "supervisor.pid"
+    sibling_pid_file = tmp_path / "sibling.pid"
+    caller = tmp_path / "caller.py"
+    caller.write_text(
+        textwrap.dedent(
+            f"""
+            import json, os, subprocess, sys, time
+            from pathlib import Path
+            from tendcf.plugins import load_plugin
+            nix = load_plugin("frontend", "nix")
+            cfg = {{"v": 1, "argv": [{str(stub)!r}], "env": {{"PATH": os.defpath}}, "cwd": {str(tmp_path)!r},
+                   "timeout": 120, "max_stdout": 16 * 1024 * 1024, "max_stderr": 256 * 1024,
+                   "parent_pid": os.getpid()}}
+            sup = subprocess.Popen(nix._supervisor_command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, start_new_session=True)
+            sup.stdin.write(json.dumps(cfg).encode() + b"\\n")
+            sup.stdin.flush()
+            pid = os.fork()
+            if pid == 0:  # sibling: holds the report pipe's read end (and the control pipe's write end)
+                time.sleep(120)
+                os._exit(0)
+            Path({str(sibling_pid_file)!r}).write_text(str(pid))
+            Path({str(sup_pid_file)!r}).write_text(str(sup.pid))
+            time.sleep(120)  # never reads the report
+            """
+        ),
+        encoding="utf-8",
+    )
+    proc = subprocess.Popen([sys.executable, str(caller)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    sibling = supervisor = 0
+    try:
+        supervisor = int(_wait_for(sup_pid_file))
+        sibling = int(_wait_for(sibling_pid_file))
+        time.sleep(1.5)  # the supervisor has run the stub and is now blocked writing its report
+        assert _alive(supervisor), "the supervisor must still be waiting to deliver its report"
+        os.kill(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=30)
+        assert _wait_dead(supervisor, 10), "the supervisor hung writing a report nobody will read"
+        assert _alive(sibling), "the sibling must outlive the caller and keep the pipe open"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        _reap_if_alive(*(pid for pid in (supervisor, sibling) if pid))
