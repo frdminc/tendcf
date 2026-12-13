@@ -6,6 +6,7 @@ Every test drives `plugins/frontends/nix/eval.py` through a fast fake
 
 from __future__ import annotations
 
+import ctypes
 import errno
 import json
 import os
@@ -53,6 +54,17 @@ def _wait_dead(pid: int, limit: float = 10.0) -> bool:
             return True
         time.sleep(0.05)
     return not _alive(pid)
+
+
+def _collect_exit_status(pid: int, limit: float) -> int | None:
+    """`waitpid` status of our (re-parented) child within `limit` seconds, else `None`."""
+    deadline = time.monotonic() + limit
+    while time.monotonic() < deadline:
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done:
+            return status
+        time.sleep(0.05)
+    return None
 
 
 def _wait_for(path: Path, limit: float = 15.0) -> str:
@@ -1002,6 +1014,149 @@ def test_stalled_supervisor_large_upload_responds_to_a_caller_signal(
         signal.signal(signal.SIGTERM, previous)
 
 
+def _spy_raw_kills(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Record every raw pid signal aimed at a supervisor (`Popen.kill`, `os.kill`, `send_signal`)."""
+    sent: list[int] = []
+    real_kill = os.kill
+
+    def spy_os_kill(pid: int, sig: int) -> None:
+        if sig != 0 and _SpyPopen.instances and pid == _SpyPopen.instances[-1].pid:
+            sent.append(pid)
+        real_kill(pid, sig)
+
+    real_popen_kill = _SpyPopen.kill
+
+    def spy_popen_kill(self: Any) -> None:
+        sent.append(self.pid)
+        real_popen_kill(self)
+
+    monkeypatch.setattr(nix.os, "kill", spy_os_kill)
+    monkeypatch.setattr(_SpyPopen, "kill", spy_popen_kill)
+    return sent
+
+
+def _no_pidfd(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(*_a: Any, **_k: Any) -> int:
+        raise OSError(errno.ENOSYS, "pidfd_open unavailable")
+
+    monkeypatch.setattr(nix.os, "pidfd_open", refuse, raising=False)
+
+
+def _cleanup_stalled(supervisor: Any) -> None:
+    with suppress(OSError):
+        os.kill(supervisor.pid, signal.SIGKILL)
+    with suppress(Exception):
+        supervisor.wait(timeout=5)
+    with suppress(Exception):
+        supervisor.stdout.close()
+
+
+def test_without_a_pidfd_and_with_sigchld_ignored_no_raw_pid_signal_is_sent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No pidfd and no exclusive reap (SIGCHLD ignored): a recycled pid must never be signalled."""
+    _stalled_supervisor(monkeypatch, use_pidfd=True)
+    _no_pidfd(monkeypatch)
+    sent = _spy_raw_kills(monkeypatch)
+    previous = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    try:
+        guard = nix._CallerSignalGuard()
+        with guard.installed():
+            with pytest.raises(nix.NixEvalError) as err:
+                nix._run_nix_guarded(["x" * (1024 * 1024)], {}, str(tmp_path), 1.5, guard)
+        assert err.value.code == "nix_eval_timeout"
+        assert sent == [], "a raw pid signal was sent without exclusive reap ownership"
+    finally:
+        signal.signal(signal.SIGCHLD, previous)
+        for supervisor in _SpyPopen.instances:
+            _cleanup_stalled(supervisor)
+
+
+def test_without_a_pidfd_on_a_worker_thread_no_raw_pid_signal_is_sent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Off the main thread another thread could change SIGCHLD: no raw pid signal either."""
+    _stalled_supervisor(monkeypatch, use_pidfd=True)
+    _no_pidfd(monkeypatch)
+    sent = _spy_raw_kills(monkeypatch)
+    outcome: list[BaseException | None] = []
+
+    def work() -> None:
+        guard = nix._CallerSignalGuard()
+        try:
+            with guard.installed():
+                nix._run_nix_guarded(["x" * (1024 * 1024)], {}, str(tmp_path), 1.5, guard)
+            outcome.append(None)
+        except BaseException as exc:  # noqa: BLE001 - reported below
+            outcome.append(exc)
+
+    thread = threading.Thread(target=work)
+    thread.start()
+    thread.join(timeout=30)
+    try:
+        assert not thread.is_alive()
+        assert isinstance(outcome[0], nix.NixEvalError) and outcome[0].code == "nix_eval_timeout"
+        assert sent == [], "a raw pid signal was sent from a worker thread"
+    finally:
+        for supervisor in _SpyPopen.instances:
+            _cleanup_stalled(supervisor)
+
+
+@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="Linux pidfd")
+def test_a_pidfd_kills_the_stalled_supervisor_even_with_sigchld_ignored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The kernel-verified identity makes the kill safe where a raw pid signal would not be."""
+    _stalled_supervisor(monkeypatch, use_pidfd=True)
+    sent = _spy_raw_kills(monkeypatch)
+    previous = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    try:
+        guard = nix._CallerSignalGuard()
+        with guard.installed():
+            with pytest.raises(nix.NixEvalError) as err:
+                nix._run_nix_guarded(["x" * (1024 * 1024)], {}, str(tmp_path), 1.5, guard)
+        assert err.value.code == "nix_eval_timeout"
+        (supervisor,) = _SpyPopen.instances
+        assert _wait_dead(supervisor.pid, 5), "the pidfd kill did not take"
+        assert sent == [], "a pidfd kill must not fall back to a raw pid signal"
+    finally:
+        signal.signal(signal.SIGCHLD, previous)
+        for supervisor in _SpyPopen.instances:
+            _cleanup_stalled(supervisor)
+
+
+def test_real_supervisor_stdin_is_nonblocking_while_it_waits_for_the_config(tmp_path: Path) -> None:
+    """The config read is a non-blocking selector loop: a partial config then silence still ends on EOF."""
+    sup = subprocess.Popen(
+        nix._supervisor_command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, start_new_session=True,
+    )
+    try:
+        sup.stdin.write(b'{"v": 1')
+        sup.stdin.flush()
+        time.sleep(0.5)  # several 0.1 s poll slices pass with the config still incomplete
+        assert sup.poll() is None
+        sup.stdin.close()
+        assert sup.wait(timeout=15) == 0
+    finally:
+        if sup.poll() is None:
+            sup.kill()
+            sup.wait()
+        sup.stdout.close()
+
+
+def test_config_reader_makes_the_supervisor_stdin_nonblocking() -> None:
+    r, w = os.pipe()
+    try:
+        assert os.get_blocking(r)
+        os.write(w, b'{"v": 1, "parent_pid": %d}\n' % os.getpid())
+        nix._read_config_line(r, time.monotonic() + 5.0, os.getppid())
+        assert not os.get_blocking(r), "the config pipe must be non-blocking"
+    finally:
+        os.close(r)
+        os.close(w)
+
+
 def test_a_delivered_config_never_gets_the_supervisor_killed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1034,8 +1189,9 @@ def test_real_supervisor_with_a_partial_config_exits_on_eof(tmp_path: Path) -> N
         sup.stdout.close()
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="needs F_GETPIPE_SZ, FIONREAD and PR_SET_CHILD_SUBREAPER")
 def test_supervisor_report_delivery_cannot_hang_when_the_caller_dies_with_a_sibling_on_the_pipe(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Big report, nobody reading, a forked sibling keeps the read end open, the caller dies."""
     stub = _fake_nix(tmp_path, 'import sys\nsys.stdout.write("x" * 1000000)\n')  # report > pipe capacity
@@ -1045,7 +1201,7 @@ def test_supervisor_report_delivery_cannot_hang_when_the_caller_dies_with_a_sibl
     caller.write_text(
         textwrap.dedent(
             f"""
-            import json, os, subprocess, sys, time
+            import fcntl, json, os, struct, subprocess, sys, termios, time
             from pathlib import Path
             from tendcf.plugins import load_plugin
             nix = load_plugin("frontend", "nix")
@@ -1061,25 +1217,47 @@ def test_supervisor_report_delivery_cannot_hang_when_the_caller_dies_with_a_sibl
                 time.sleep(120)
                 os._exit(0)
             Path({str(sibling_pid_file)!r}).write_text(str(pid))
+            # Readiness, not a sleep: the report pipe holds a full pipe's worth of the report,
+            # so the supervisor has begun delivering and its next write cannot complete.
+            fd = sup.stdout.fileno()
+            capacity = fcntl.fcntl(fd, 1032)  # F_GETPIPE_SZ
+            end = time.monotonic() + 60
+            while time.monotonic() < end:
+                queued = struct.unpack("i", fcntl.ioctl(fd, termios.FIONREAD, bytes(4)))[0]
+                if queued >= capacity:
+                    break
+                time.sleep(0.01)
+            else:
+                sys.exit(3)
             Path({str(sup_pid_file)!r}).write_text(str(sup.pid))
             time.sleep(120)  # never reads the report
             """
         ),
         encoding="utf-8",
     )
+    # Become the subreaper so the orphaned supervisor reparents to this test: its real
+    # exit status can then be collected (a plain `_wait_dead` would accept a crash).
+    libc = ctypes.CDLL(None, use_errno=True)
+    assert libc.prctl(36, 1, 0, 0, 0) == 0, "PR_SET_CHILD_SUBREAPER"  # 36 = PR_SET_CHILD_SUBREAPER
     proc = subprocess.Popen([sys.executable, str(caller)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     sibling = supervisor = 0
     try:
-        supervisor = int(_wait_for(sup_pid_file))
         sibling = int(_wait_for(sibling_pid_file))
-        time.sleep(1.5)  # the supervisor has run the stub and is now blocked writing its report
+        supervisor = int(_wait_for(sup_pid_file))  # written only once the report pipe is full
         assert _alive(supervisor), "the supervisor must still be waiting to deliver its report"
         os.kill(proc.pid, signal.SIGKILL)
         proc.wait(timeout=30)
-        assert _wait_dead(supervisor, 10), "the supervisor hung writing a report nobody will read"
+        status = _collect_exit_status(supervisor, 10)
+        assert status is not None, "the supervisor hung writing a report nobody will read"
+        assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, f"unclean supervisor exit: {status:#x}"
         assert _alive(sibling), "the sibling must outlive the caller and keep the pipe open"
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.wait()
         _reap_if_alive(*(pid for pid in (supervisor, sibling) if pid))
+        for pid in (supervisor, sibling):
+            if pid:
+                with suppress(ChildProcessError):
+                    os.waitpid(pid, 0)
+        libc.prctl(36, 0, 0, 0, 0)

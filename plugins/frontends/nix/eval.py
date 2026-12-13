@@ -515,6 +515,7 @@ def _read_config_line(fd: int, deadline: float, parent_pid: int | None = None) -
     may hold its write end) is noticed.
     """
     data = bytearray()
+    os.set_blocking(fd, False)  # a stalled upload must never block past the poll slice
     with selectors.DefaultSelector() as selector:
         selector.register(fd, selectors.EVENT_READ)
         while b"\n" not in data:
@@ -525,7 +526,10 @@ def _read_config_line(fd: int, deadline: float, parent_pid: int | None = None) -
                 raise ValueError("config parent gone")
             if not selector.select(min(remaining, _PARENT_POLL_SECONDS)):
                 continue
-            chunk = os.read(fd, 65536)
+            try:
+                chunk = os.read(fd, 65536)
+            except BlockingIOError:
+                continue
             if not chunk:
                 raise ValueError("config eof")
             data.extend(chunk)
@@ -664,14 +668,22 @@ def _kill_stalled_supervisor(proc: subprocess.Popen[bytes], pidfd: int | None) -
     This is the only signal the caller ever sends, and only in that case: there is
     no evaluator or process group to protect, so nothing else is lost. With a pidfd
     the kernel guarantees the signal cannot reach a recycled pid, even under
-    `SIGCHLD=SIG_IGN` or a caller `waitpid(-1)` reaper; without one, `Popen.kill`
-    is used only while `poll()` shows the child is still ours.
+    `SIGCHLD=SIG_IGN` or a caller `waitpid(-1)` reaper. Without one, a raw pid
+    signal is only safe when this thread exclusively owns the reap: the main thread
+    (no other thread can change the disposition) with `SIGCHLD` at `SIG_DFL`, so
+    the zombie stays until our own `wait()` and the pid cannot be recycled. In any
+    other case nothing is signalled: the closed stdin already makes a real
+    supervisor exit on EOF, and a recycled pid must never be killed.
     """
     if pidfd is not None:
         with suppress(OSError):
             signal.pidfd_send_signal(pidfd, signal.SIGKILL)
         return
-    if proc.poll() is None:
+    exclusive_reap = (
+        threading.current_thread() is threading.main_thread()
+        and signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL
+    )
+    if exclusive_reap and proc.poll() is None:
         with suppress(OSError):
             proc.kill()
 
