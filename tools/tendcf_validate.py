@@ -562,20 +562,12 @@ def _validate_ed25519_key(key: Any, *, label: str) -> str:
 
 
 def _durable_fsync_fd(fd: int) -> None:
-    """Flush file or directory state to durable storage (`os.fsync` + Darwin `F_FULLFSYNC`)."""
-    os.fsync(fd)
-    fullsync = getattr(fcntl, "F_FULLFSYNC", None)
-    if fullsync is not None:
-        try:
-            fcntl.fcntl(fd, fullsync)
-        except OSError as exc:
-            if exc.errno not in (
-                errno.ENOTSUP,
-                getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
-                errno.EINVAL,
-                errno.ENOTTY,
-            ):
-                raise
+    """Flush file or directory state to durable storage (`os.fsync` + Darwin `F_FULLFSYNC`).
+
+    Delegates to `approval_enforce._durable_fsync_fd` so an unsupported-`F_FULLFSYNC` fallback is counted once, in one
+    place, and surfaced as `fullfsync_downgraded` in the `status` / `run` reports (Issue #151 item 6).
+    """
+    _AE._durable_fsync_fd(fd)
 
 
 def _fsync_fd_strict(fd: int, *, label: str) -> None:
@@ -16981,6 +16973,8 @@ def get_device_status(
             "current_meta": current[1].to_dict() if current is not None else None,
             "approval_store": approval_summary,
             "integrity_verified": integrity_ok,
+            # Issue #151 item 6: process-scoped durability diagnostic (F_FULLFSYNC -> os.fsync fallback observed).
+            "fullfsync_downgraded": _AE.fullfsync_downgraded(),
         }
 
 
@@ -23098,6 +23092,8 @@ def run_converge(
               "projection_sha256": meta.projection_sha256,
               "signals_forwarded": received_signal,
               "staging_retained_for_surviving_pgroup": staging_retained,
+              # Issue #151 item 6: process-scoped durability diagnostic (F_FULLFSYNC -> os.fsync fallback observed).
+              "fullfsync_downgraded": _AE.fullfsync_downgraded(),
           }
           if handed_off_pin_pid is not None:
               report["pin_helper_pid"] = handed_off_pin_pid

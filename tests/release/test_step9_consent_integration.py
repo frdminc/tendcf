@@ -332,6 +332,39 @@ def _snapshot_preview_paths(root: Path) -> dict:
     return snapshot
 
 
+def _pid_write_src(path: Path | str, *, indent: str = "", pid_expr: str = "os.getpid()") -> str:
+    """Child-side source line(s) that publish a PID ATOMICALLY (temp file + `os.replace`, newline-terminated).
+
+    Issue #151 item 8: a parent that polled `pid_file.exists()` and immediately parsed it could observe the file after
+    `open(..., "w")` created it but before the PID bytes landed, failing with `int('')`. Requires `os` and `pathlib`
+    to be imported by the child source (every caller does).
+    """
+    return (
+        f"{indent}_pid_dst = pathlib.Path({os.fspath(path)!r}); "
+        f"_pid_tmp = _pid_dst.with_name(_pid_dst.name + '.tmp'); "
+        f"_pid_tmp.write_text(str({pid_expr}) + '\\n', encoding='ascii'); "
+        f"os.replace(_pid_tmp, _pid_dst)\n"
+    )
+
+
+def _wait_read_pid_file(path: Path | str, *, timeout: float = 5.0) -> int:
+    """Poll until `path` holds a complete newline-terminated decimal PID, then return it (never `int('')`)."""
+    target = Path(path)
+    deadline = time.monotonic() + timeout
+    last: str = ""
+    while True:
+        try:
+            last = target.read_text(encoding="ascii")
+        except (FileNotFoundError, UnicodeDecodeError):
+            last = ""
+        body = last[:-1] if last.endswith("\n") else None
+        if body is not None and body.isascii() and body.isdigit():
+            return int(body)
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"PID file {target} did not hold a complete newline-terminated PID within {timeout}s (last={last!r})")
+        time.sleep(0.02)
+
+
 class TestStep9ConsentIntegration(unittest.TestCase):
     def setUp(self) -> None:
         self.td = Path(tempfile.mkdtemp(prefix="tendcf-step9-"))
@@ -18290,7 +18323,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         child_obs = self.td / "r28_h5_child_obs.json"
         child_script = (
             "import os, pathlib, time\n"
-            f"pathlib.Path({str(child_pid_file)!r}).write_text(str(os.getpid()), encoding='ascii')\n"
+            + _pid_write_src(child_pid_file, indent="") +
             f"rel = pathlib.Path({str(release_child_flag)!r})\n"
             "end = time.monotonic() + 10.0\n"
             "while not rel.exists() and time.monotonic() < end:\n"
@@ -18326,11 +18359,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         )
         child_pid: int | None = None
         try:
-            deadline = time.monotonic() + 5.0
-            while not child_pid_file.exists() and time.monotonic() < deadline:
-                time.sleep(0.02)
-            self.assertTrue(child_pid_file.exists())
-            child_pid = int(child_pid_file.read_text(encoding="ascii").strip())
+            child_pid = _wait_read_pid_file(child_pid_file)
 
             # Abruptly kill the wrapper with SIGKILL while child A continues running!
             os.kill(wrapper.pid, signal.SIGKILL)
@@ -18879,7 +18908,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         worker_obs = self.td / "r29_h4_worker_obs.json"
         worker_code = (
             "import os, pathlib, time\n"
-            f"pathlib.Path({str(worker_pid_file)!r}).write_text(str(os.getpid()), encoding='ascii')\n"
+            + _pid_write_src(worker_pid_file, indent="") +
             f"rel = pathlib.Path({str(release_worker)!r})\n"
             "end = time.monotonic() + 10.0\n"
             "while not rel.exists() and time.monotonic() < end:\n"
@@ -18921,11 +18950,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         )
         worker_pid: int | None = None
         try:
-            end = time.monotonic() + 5.0
-            while not worker_pid_file.exists() and time.monotonic() < end:
-                time.sleep(0.02)
-            self.assertTrue(worker_pid_file.exists())
-            worker_pid = int(worker_pid_file.read_text(encoding="ascii").strip())
+            worker_pid = _wait_read_pid_file(worker_pid_file)
             os.kill(wrapper.pid, signal.SIGKILL)
             wrapper.wait(timeout=5.0)
 
@@ -18968,7 +18993,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         desc_pid_file = self.td / "r29_h4_desc.pid"
         desc_code = (
             "import os, pathlib, time\n"
-            f"pathlib.Path({str(desc_pid_file)!r}).write_text(str(os.getpid()), encoding='ascii')\n"
+            + _pid_write_src(desc_pid_file, indent="") +
             f"stop = pathlib.Path({str(desc_stop)!r})\n"
             "end = time.monotonic() + 10.0\n"
             "while not stop.exists() and time.monotonic() < end:\n"
@@ -18989,11 +19014,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             )
             self.assertEqual(rc_s1, 0)
             self.assertEqual(rep_s1["status"], "ok")
-            end3 = time.monotonic() + 5.0
-            while not desc_pid_file.exists() and time.monotonic() < end3:
-                time.sleep(0.02)
-            self.assertTrue(desc_pid_file.exists())
-            desc_pid = int(desc_pid_file.read_text(encoding="ascii").strip())
+            desc_pid = _wait_read_pid_file(desc_pid_file)
             # While the detached descendant is STILL ALIVE, the next ordinary run MUST succeed (NOT `locked_skip`)!
             os.kill(desc_pid, 0)
             rc_s2, rep_s2 = _DV.run_converge(
@@ -19122,7 +19143,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             "import fcntl, os, pathlib, time\n"
             "wd_real = (fcntl.fcntl(int(os.environ['TENDCF_VERIFIED_WORKDIR_FD']), fcntl.F_GETPATH, b'\\x00' * 1024).split(b'\\x00', 1)[0].decode() if hasattr(fcntl, 'F_GETPATH') else os.path.realpath(os.environ['TENDCF_VERIFIED_WORKDIR']))\n"
             f"pathlib.Path({str(child_wd_file)!r}).write_text(wd_real, encoding='utf-8')\n"
-            f"pathlib.Path({str(child_pid_file)!r}).write_text(str(os.getpid()), encoding='ascii')\n"
+            + _pid_write_src(child_pid_file, indent="") +
             f"rel = pathlib.Path({str(release_child)!r})\n"
             "end = time.monotonic() + 10.0\n"
             "while not rel.exists() and time.monotonic() < end:\n"
@@ -19158,11 +19179,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         )
         child_pid: int | None = None
         try:
-            end = time.monotonic() + 5.0
-            while not child_pid_file.exists() and time.monotonic() < end:
-                time.sleep(0.02)
-            self.assertTrue(child_pid_file.exists())
-            child_pid = int(child_pid_file.read_text(encoding="ascii").strip())
+            child_pid = _wait_read_pid_file(child_pid_file)
             orphan_dir = Path(child_wd_file.read_text(encoding="utf-8"))
             self.assertTrue(orphan_dir.exists())
 
@@ -20013,7 +20030,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             "    try: return fcntl.fcntl(fd, fcntl.F_GETPATH, b'\\x00' * 1024).split(b'\\x00', 1)[0].decode()\n"
             "    finally: os.close(fd)\n"
             f"pathlib.Path({str(worker_wd_file)!r}).write_text(_phys(os.environ['TENDCF_VERIFIED_WORKDIR']), encoding='utf-8')\n"
-            f"pathlib.Path({str(worker_pid_file)!r}).write_text(str(os.getpid()), encoding='ascii')\n"
+            + _pid_write_src(worker_pid_file, indent="") +
             f"go = pathlib.Path({str(go_flag)!r})\n"
             "end = time.monotonic() + 10.0\n"
             "while not go.exists() and time.monotonic() < end:\n"
@@ -20045,7 +20062,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             end = time.monotonic() + 5.0
             while not worker_pid_file.exists() and time.monotonic() < end:
                 time.sleep(0.02)
-            worker_pid = int(worker_pid_file.read_text(encoding="ascii").strip())
+            worker_pid = _wait_read_pid_file(worker_pid_file)
             staged_dir = Path(worker_wd_file.read_text(encoding="utf-8"))
             self.assertTrue(staged_dir.is_dir())
 
@@ -22073,7 +22090,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             "    try: return fcntl.fcntl(fd, fcntl.F_GETPATH, b'\\x00' * 1024).split(b'\\x00', 1)[0].decode()\n"
             "    finally: os.close(fd)\n"
             f"pathlib.Path({str(worker_wd_file)!r}).write_text(_phys(os.environ['TENDCF_VERIFIED_WORKDIR']), encoding='utf-8')\n"
-            f"pathlib.Path({str(worker_pid_file)!r}).write_text(str(os.getpid()), encoding='ascii')\n"
+            + _pid_write_src(worker_pid_file, indent="") +
             f"pathlib.Path({str(worker_ready)!r}).write_text('1', encoding='ascii')\n"
             f"go = pathlib.Path({str(worker_go)!r})\n"
             "end = time.monotonic() + 10.0\n"
@@ -22117,7 +22134,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             while not worker_ready.exists() and time.monotonic() < end:
                 time.sleep(0.02)
             self.assertTrue(worker_ready.exists())
-            _wpid = int(worker_pid_file.read_text(encoding="ascii").strip())
+            _wpid = _wait_read_pid_file(worker_pid_file)
             real_wd = Path(worker_wd_file.read_text(encoding="utf-8"))
             # Rename original staging dir aside and place a poisoned replacement at the exact same pathname!
             real_wd.rename(moved_aside)
@@ -22404,7 +22421,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             "import json, os, pathlib, subprocess, sys, time\n"
             "args = sys.argv[1:]\n"
             "if args and args[0] == '--worker':\n"
-            f"    pathlib.Path({str(worker_pid_file)!r}).write_text(str(os.getpid()), encoding='ascii')\n"
+            + _pid_write_src(worker_pid_file, indent="    ") +
             f"    pathlib.Path({str(worker_ready)!r}).write_text('1', encoding='ascii')\n"
             f"    go = pathlib.Path({str(worker_go)!r})\n"
             "    end = time.monotonic() + 10.0\n"
@@ -22453,7 +22470,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             while not worker_ready.exists() and time.monotonic() < end:
                 time.sleep(0.02)
             self.assertTrue(worker_ready.exists())
-            _wpid = int(worker_pid_file.read_text(encoding="ascii").strip())
+            _wpid = _wait_read_pid_file(worker_pid_file)
 
             # Advance the shared `pol_link` to a V2 directory while the surviving worker is still alive!
             v2_dir = self.td / "r34_h2_v2_policy"
@@ -25897,6 +25914,10 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         orig_write_c = _DV.os.write
         leader_pid_box: list[int] = []
         teardown_poll_count = [0]
+        # Issue #151 item 5: record that the DETACH hook actually saw the leader in zombie state `Z`, so this subcase
+        # proves the intended "exited BEFORE accept()" ordering rather than ordinary asynchronous cleanup (a vanished
+        # `/proc/<pid>/stat` or a timeout would leave this False).
+        leader_zombie_observed_at_detach = [False]
 
         def _timeout_exec_c(fd: int, timeout_s: float) -> bool:
             poll_calls_c[0] += 1
@@ -25927,6 +25948,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                         st_txt = Path(f"/proc/{leader_pid_box[0]}/stat").read_text(encoding="ascii", errors="ignore")
                         rp = st_txt.rfind(")")
                         if rp != -1 and st_txt[rp + 2 : rp + 3] == "Z":
+                            leader_zombie_observed_at_detach[0] = True
                             break
                     except OSError:
                         break
@@ -25953,6 +25975,11 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             self.assertEqual(exc_c.code, "timeout")
             self.assertEqual(len(leader_pid_box), 1)
             leader_pid_c = leader_pid_box[0]
+            self.assertTrue(
+                leader_zombie_observed_at_detach[0],
+                "DETACH hook must have observed the lone leader in zombie state `Z` before returning "
+                "(race ordering, not ordinary asynchronous cleanup)",
+            )
             self.assertIsInstance(exc_c.details, dict)
             assert exc_c.details is not None
             self.assertTrue(exc_c.details["cancellation_pending"])
@@ -26283,6 +26310,168 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             self.assertEqual(cm_d.exception.code, "integrity_error")
             self.assertFalse(os.path.lexists(proj_d))
             self.assertFalse(os.path.lexists(pol_d))
+
+            # Subcase E (Issue #151 / PR #155 R2 L2): euid==0 where the canonical (F_GETPATH) path cannot be opened
+            # because an ancestor is untrusted (`_open_owned_dir_fd` raises) MUST refuse BEFORE publishing outputs and
+            # never fall back to the unverified canonical path.
+            orig_open_owned = _DV._open_owned_dir_fd
+
+            def _untrusted_canon_ancestor(path: Any, *args: Any, **kwargs: Any) -> int:
+                if kwargs.get("label") == "Darwin root canonical run workdir":
+                    raise _DV.DeviceValidateError(
+                        "REFUSED: privileged directory ancestor of the canonical run workdir has untrusted uid/mode",
+                        code="integrity_error",
+                    )
+                return orig_open_owned(path, *args, **kwargs)
+
+            proj_e = orig_wd / "data" / "unpub_e.json"
+            pol_e = orig_wd / "inputs_e"
+            with (
+                mock.patch.object(_DV, "_open_owned_dir_fd", side_effect=_untrusted_canon_ancestor) as open_owned_e,
+                self.assertRaises(_DV.DeviceValidateError) as cm_e,
+            ):
+                _DV.run_converge(
+                    st,
+                    projection_out=proj_e,
+                    policy_symlink=pol_e,
+                    command=[os.fspath(fake_bin / "cf-agent"), "--workdir", str(orig_wd), "-f", str(pol_e / "tendcf_services.cf")],
+                    allow_same_fs_anchor=True,
+                )
+            self.assertEqual(cm_e.exception.code, "integrity_error")
+            self.assertIn("cannot open inode-stable verified workdir", str(cm_e.exception))
+            self.assertTrue(
+                any(c.kwargs.get("label") == "Darwin root canonical run workdir" for c in open_owned_e.call_args_list),
+                "the canonical-path ancestry walk must have been attempted",
+            )
+            self.assertFalse(os.path.lexists(proj_e))
+            self.assertFalse(os.path.lexists(pol_e))
+
+            # Subcase F (Issue #151 / PR #155 R2 L2): the canonical path resolves correctly for the fallback but the
+            # directory is MOVED before launch: the pre-launch `F_GETPATH` recheck must refuse with `integrity_error`.
+            moved_to = self.td / "obs2_dc_moved_target"
+            moved_to.mkdir(mode=0o700)
+            getpath_calls = [0]
+
+            def _moved_after_first_getpath(fd: int, op: int, *args: Any) -> Any:
+                if op == _fcntl.F_GETPATH:
+                    getpath_calls[0] += 1
+                    if getpath_calls[0] >= 2:
+                        return os.fsencode(os.fspath(moved_to)) + b"\x00"
+                return orig_fcntl(fd, op, *args)
+
+            proj_f = orig_wd / "data" / "unpub_f.json"
+            pol_f = orig_wd / "inputs_f"
+            with (
+                mock.patch.object(_DV.fcntl, "fcntl", side_effect=_moved_after_first_getpath),
+                self.assertRaises(_DV.DeviceValidateError) as cm_f,
+            ):
+                _DV.run_converge(
+                    st,
+                    projection_out=proj_f,
+                    policy_symlink=pol_f,
+                    command=[os.fspath(fake_bin / "cf-agent"), "--workdir", str(orig_wd), "-f", str(pol_f / "tendcf_services.cf")],
+                    allow_same_fs_anchor=True,
+                )
+            self.assertEqual(cm_f.exception.code, "integrity_error")
+            self.assertIn("path moved before launch", str(cm_f.exception))
+            self.assertGreaterEqual(getpath_calls[0], 2, "fallback and pre-launch recheck are two distinct F_GETPATH reads")
+
+    def test_issue151_status_and_run_reports_surface_fullfsync_downgrade(self) -> None:
+        """Issue #151 item 6 / PR #155 R1 L4: `status` and `run` reports carry a boolean `fullfsync_downgraded`.
+
+        False on a clean process; True once any durable fsync in the process fell back from `F_FULLFSYNC` to plain
+        `os.fsync` on an unsupported volume. Purely diagnostic: the same operations succeed either way.
+        """
+        import errno as _errno
+        from unittest import mock
+
+        ae = _DV._AE
+        st, _anc = self._init_consented_device("state_i151_fsync")
+        pt = _policy_tar(b"# i151 fsync policy\n")
+        g1 = _goal_bytes(policy_tar_bytes=pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "i151_fs_r1", kr=self.kr, release_version=1, policy_tar_bytes=pt, goal_bytes=g1)
+        proj = self.td / "i151_fs_wd" / "host_specific.json"
+        proj.parent.mkdir(mode=0o700)
+        pol_link = self.td / "i151_fs_wd" / "inputs"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj, pol_link=pol_link)
+
+        real_fcntl = ae.fcntl.fcntl
+        fullsync_op = 51
+
+        def _unsupported_fullfsync(fd: int, op: int, *args: Any) -> Any:
+            if op == fullsync_op:
+                raise OSError(_errno.ENOTSUP, "F_FULLFSYNC unsupported on this volume")
+            return real_fcntl(fd, op, *args)
+
+        ae._reset_fullfsync_downgrades_for_tests()
+        try:
+            clean_status = _DV.get_device_status(st, allow_same_fs_anchor=True, now=NOW)
+            self.assertIs(clean_status["fullfsync_downgraded"], False)
+            rc0, rep0 = _DV.run_converge(
+                st,
+                projection_out=proj,
+                policy_symlink=pol_link,
+                command=[sys.executable, "-I", "-S", "-c", "pass"],
+                verified_policy_env_contract=True,
+                allow_same_fs_anchor=True,
+            )
+            self.assertEqual(rc0, 0)
+            self.assertIs(rep0["fullfsync_downgraded"], False)
+
+            with (
+                mock.patch.object(ae.fcntl, "F_FULLFSYNC", fullsync_op, create=True),
+                mock.patch.object(ae.fcntl, "fcntl", side_effect=_unsupported_fullfsync),
+            ):
+                probe_fd = os.open(os.fspath(self.td), os.O_RDONLY)
+                try:
+                    _DV._durable_fsync_fd(probe_fd)  # tendcf_validate's helper delegates to the counted one
+                finally:
+                    os.close(probe_fd)
+            self.assertTrue(ae.fullfsync_downgraded())
+
+            status = _DV.get_device_status(st, allow_same_fs_anchor=True, now=NOW)
+            self.assertEqual(status["status"], clean_status["status"])
+            self.assertIs(status["fullfsync_downgraded"], True)
+            rc1, rep1 = _DV.run_converge(
+                st,
+                projection_out=proj,
+                policy_symlink=pol_link,
+                command=[sys.executable, "-I", "-S", "-c", "pass"],
+                verified_policy_env_contract=True,
+                allow_same_fs_anchor=True,
+            )
+            self.assertEqual(rc1, 0)
+            self.assertIs(rep1["fullfsync_downgraded"], True)
+        finally:
+            ae._reset_fullfsync_downgrades_for_tests()
+
+    def test_open_dir_walk_fd_refuses_untrusted_privileged_ancestor_when_euid_is_root(self) -> None:
+        """Issue #151 / PR #155 R2 L2: the privileged-ancestor walk that backs the Darwin canonical-workdir fallback.
+
+        Runs on every platform (no kernel `F_GETPATH` needed): with a simulated `euid == 0`, a directory chain that
+        is not root-owned/non-group-world-writable (the test user's own tree, sticky/writable TMPDIR) is refused as
+        `integrity_error` ("untrusted uid/mode"), while `check_privileged_ancestors=False` still opens it.
+        """
+        from unittest import mock
+
+        if os.geteuid() == 0:
+            self.skipTest("needs a non-root caller to model an untrusted (non-root-owned) ancestor")
+        target = self.td / "i151_untrusted_anc" / "leaf"
+        target.mkdir(parents=True, mode=0o700)
+        os.chmod(target, 0o700)
+        os.chmod(target.parent, 0o700)
+
+        with mock.patch.object(_DV.os, "geteuid", return_value=0):
+            with self.assertRaises(_DV.DeviceValidateError) as cm:
+                _DV._open_dir_walk_fd(target, label="canonical run workdir", check_privileged_ancestors=True)
+            self.assertEqual(cm.exception.code, "integrity_error")
+            self.assertIn("untrusted uid/mode", str(cm.exception))
+            # Same chain with the privileged-ancestor check disabled is opened (proves the refusal is that check).
+            fd = _DV._open_dir_walk_fd(target, label="canonical run workdir", check_privileged_ancestors=False)
+            try:
+                self.assertTrue(stat.S_ISDIR(os.fstat(fd).st_mode))
+            finally:
+                os.close(fd)
 
     def test_obs2_darwin_cfkey_prep_dir_stays_empty_and_reclaimed_on_publish_failure(self) -> None:
         from unittest import mock
@@ -27717,7 +27906,9 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             "sj = [a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--simulate-json=')][0]\n"
             "open(sj, 'w').write('{\"format_version\":1,\"files\":[{\"path\":\"/survivor\"}]}\\n')\n"
             "p = subprocess.Popen([sys.executable, '-S', '-c', 'import time; time.sleep(300)'], stderr=subprocess.DEVNULL)\n"
-            f"open({os.fspath(pidfile)!r}, 'w').write(str(p.pid))\n"
+            f"_pt = {os.fspath(pidfile)!r} + '.tmp'\n"
+            "open(_pt, 'w').write(str(p.pid) + '\\n')\n"
+            f"__import__('os').replace(_pt, {os.fspath(pidfile)!r})\n"
         )
 
         def _running(pid: int) -> bool:
@@ -27741,7 +27932,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         assert cm.exception.details is not None
         self.assertTrue(cm.exception.details["simulate_json_surviving_group_terminated"])
         self.assertFalse(cm.exception.details["simulate_json_published"])
-        self.assertFalse(_running(int(pidfile.read_text())), "surviving descendant must be dead")
+        self.assertFalse(_running(_wait_read_pid_file(pidfile)), "surviving descendant must be dead")
         self.assertEqual(dest.read_bytes(), prior, "prior report must not be replaced")
         self.assertEqual([p.name for p in env.ns_dir.iterdir()] if env.ns_dir.is_dir() else [], [])
 
@@ -27753,7 +27944,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         self.assertTrue(rep["simulate_json_surviving_group_terminated"])
         self.assertTrue(rep["simulate_json_private_dir_cleaned"])
         self.assertFalse(rep["staging_retained_for_surviving_pgroup"])
-        self.assertFalse(_running(int(pidfile.read_text())))
+        self.assertFalse(_running(_wait_read_pid_file(pidfile)))
         self.assertEqual(dest.read_bytes(), prior)
         self.assertEqual([p.name for p in env.ns_dir.iterdir()] if env.ns_dir.is_dir() else [], [])
 
@@ -27766,12 +27957,12 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             ):
                 self._i169_fix_run(env, self._i169_fix_cmd(env, dest))
             self.assertIn("could NOT be confirmed", str(cm_unc.exception))
-            self.assertTrue(_running(int(pidfile.read_text())))
+            self.assertTrue(_running(_wait_read_pid_file(pidfile)))
             self.assertTrue(env.ns_dir.is_dir() and any(env.ns_dir.iterdir()), "staging must be retained")
             self.assertEqual(dest.read_bytes(), prior)
         finally:
             try:
-                os.kill(int(pidfile.read_text()), signal.SIGKILL)
+                os.kill(_wait_read_pid_file(pidfile), signal.SIGKILL)
             except (OSError, ValueError):
                 pass
 

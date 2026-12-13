@@ -634,6 +634,54 @@ for target in sys.argv[1:]:
 """
 
 
+# Pure-stdlib guest helper (Issue #151 / PR #155 R2 L2): roll a state directory back to a snapshot IN PLACE, i.e.
+# empty `dst` and re-populate it from `src` WITHOUT replacing `dst` itself, so `dst` keeps its (st_dev, st_ino)
+# identity. Any top-level names given after `src` are KEPT untouched in `dst` (not removed, not overwritten from `src`):
+# the caller keeps `consent-authority.json` so the caller-authority pins still match and `run` is refused on the
+# post-authority-check rollback path rather than at the authority-identity check. Prints
+# `{"before": [dev, ino], "after": [dev, ino], "kept": [...]}` so the caller can assert identity was preserved.
+GUEST_INPLACE_ROLLBACK_PY = r"""
+import json, os, shutil, stat, sys
+
+dst, src = sys.argv[1], sys.argv[2]
+keep = set(sys.argv[3:])
+before = os.stat(dst)
+for name in os.listdir(dst):
+    if name in keep:
+        continue
+    path = os.path.join(dst, name)
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path)
+    else:
+        os.unlink(path)
+for name in os.listdir(src):
+    if name in keep:
+        continue
+    s_path = os.path.join(src, name)
+    d_path = os.path.join(dst, name)
+    if os.path.isdir(s_path) and not os.path.islink(s_path):
+        shutil.copytree(s_path, d_path, symlinks=True)
+    else:
+        shutil.copy2(s_path, d_path, follow_symlinks=False)
+for name in os.listdir(src):
+    if name in keep:
+        continue
+    for root, dirs, files in os.walk(os.path.join(src, name), followlinks=False):
+        for entry in [""] + dirs + files:
+            s_path = os.path.join(root, entry) if entry else root
+            d_path = os.path.normpath(os.path.join(dst, os.path.relpath(s_path, src)))
+            st = os.lstat(s_path)
+            os.lchown(d_path, st.st_uid, st.st_gid)
+    top = os.lstat(os.path.join(src, name))
+    os.lchown(os.path.join(dst, name), top.st_uid, top.st_gid)
+src_st = os.stat(src)
+os.chown(dst, src_st.st_uid, src_st.st_gid)
+os.chmod(dst, stat.S_IMODE(src_st.st_mode))
+after = os.stat(dst)
+sys.stdout.write(json.dumps({"before": [before.st_dev, before.st_ino], "after": [after.st_dev, after.st_ino], "kept": sorted(keep & set(os.listdir(dst)))}) + "\n")
+"""
+
+
 def _create_sparse_anchor_disk(path: Path, size_bytes: int = ANCHOR_DISK_BYTES) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(os.fspath(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -828,6 +876,28 @@ class Obs2VmHost:
             raise drv.StepFail(
                 f"failed writing {path} in guest (rc {r.rc}): {drv.clip(r.stderr or r.stdout, 240)}"
             )
+
+    def rollback_state_dir_in_place(self, state_dir: str, snapshot: str, *, keep: tuple[str, ...] = ()) -> dict[str, Any]:
+        """Restore `snapshot` over `state_dir` IN PLACE (state-dir identity preserved; `keep` names left untouched)."""
+        r = drv.rssh(
+            self.ctx,
+            self.t,
+            ["sudo", "-n", self.guest_python, "-I", "-S", "-B", "-c", GUEST_INPLACE_ROLLBACK_PY, state_dir, snapshot, *keep],
+            timeout=120,
+        )
+        if r.rc != 0:
+            raise drv.StepFail(f"in-place state-dir rollback failed (rc {r.rc}): {drv.clip(r.stderr or r.stdout, 240)}")
+        try:
+            doc = json.loads(r.stdout)
+            before, after = doc["before"], doc["after"]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise drv.StepFail(f"in-place state-dir rollback emitted unparsable identity proof: {exc}") from exc
+        return {
+            "before": before,
+            "after": after,
+            "identity_preserved": before == after,
+            "kept": doc.get("kept"),
+        }
 
     def fullsync_guest_paths(self, *paths: str) -> None:
         r = drv.rssh(
@@ -1688,6 +1758,51 @@ def scenarios(rec: lib.Recorder, host: Obs2VmHost) -> None:
         sc["name"] in (obs_ok["cf_marker"].get("text") or ""),
     ])
 
+    # 11. In-place state-dir rollback preserving state-dir identity (PR #155 R2 L2). Unlike Scenario 10a (which replaces
+    # the whole directory and is refused at the authority-identity check), restoring a pre-v2 snapshot INTO the same
+    # directory keeps its (st_dev, st_ino), so `run` passes the authority check and must fail closed on the
+    # post-authority-check rollback path while the separate-disk anchor stays at v2.
+    sc, _ = host.setup_scenario("in-place-state-dir-rollback-identity-preserved", "real-macos-vm-separate-disk-anchor")
+    snap_v1 = f"{sc['root']}/state-v1-inplace-snap"
+    cp_ip = drv.rssh(host.ctx, host.t, ["sudo", "-n", "/bin/cp", "-pRP", sc["state_dir"], snap_v1], timeout=60)
+    if cp_ip.rc != 0:
+        raise drv.StepFail(f"failed snapshotting v1 state for in-place rollback: {drv.clip(cp_ip.stderr, 200)}")
+    rec_v2, _ = host.propose_and_sign_v2(sc, verdict="accept", seq=2, label="inplace-rollback-v2")
+    a2 = host.run_validate_cli(
+        "accept v2 (advances separate-disk anchor) before in-place rollback",
+        [
+            "accept",
+            "--state-dir", sc["state_dir"],
+            "--release-dir", host.rel_v2,
+            "--record", rec_v2,
+            "--projection-out", sc["proj_path"],
+            "--policy-symlink", sc["pol_link"],
+        ],
+    )
+    rec.check("v2 accept succeeds before in-place rollback", 0, a2["rc"])
+    # `consent-authority.json` is rotated by the v2 accept; keep the CURRENT token so both caller-authority pins
+    # (store-dir realpath + state-instance token) still match and the rollback is only visible to the store/anchor
+    # generation comparison that happens AFTER the authority check.
+    ident = host.rollback_state_dir_in_place(sc["state_dir"], snap_v1, keep=("consent-authority.json",))
+    host.fullsync_guest_paths(sc["root"])
+    rec.check(
+        "in-place rollback preserved state-dir (st_dev, st_ino) identity and the current authority token",
+        [True, ["consent-authority.json"]],
+        [ident["identity_preserved"], ident["kept"]],
+    )
+    run_ip = host.run_cf_agent_validated("run fails closed on in-place state-volume rollback", sc)
+    rec.check(
+        "run refuses in-place rolled-back state past the authority check (not an authority-identity mismatch)",
+        [True, "store_missing_rollback"],
+        [run_ip["rc"] != 0, run_ip["code"]],
+    )
+    obs_ip = host.observe("after refused run on in-place rolled-back state", sc)
+    rec.check(
+        "refused run executed no policy from the rolled-back v1 state",
+        False,
+        obs_ip["cf_marker"]["exists"],
+    )
+
 
 def run_vm_obs2(
     *,
@@ -1936,12 +2051,18 @@ def run_vm_obs2(
                 return rec.finish(ws, out_path)
         finally:
             with drv.signals_ignored():
-                if cloned and not teardown_attempted and vm is not None:
-                    drv.remove_vm(ctx, clone, vm.proc)
-                if artifact_tmpdir is not None:
-                    shutil.rmtree(artifact_tmpdir, ignore_errors=True)
-                if work_tmpdir is not None:
-                    shutil.rmtree(work_tmpdir, ignore_errors=True)
+                # PR #155 R2 L3: a VM-removal error must never skip deleting the temporary work/artifact trees
+                # (they hold the sparse anchor disk and staged releases); it still propagates after they are gone.
+                try:
+                    if cloned and not teardown_attempted and vm is not None:
+                        drv.remove_vm(ctx, clone, vm.proc)
+                finally:
+                    try:
+                        if artifact_tmpdir is not None:
+                            shutil.rmtree(artifact_tmpdir, ignore_errors=True)
+                    finally:
+                        if work_tmpdir is not None:
+                            shutil.rmtree(work_tmpdir, ignore_errors=True)
 
 
 def main(argv: list[str] | None = None, ctx: drv.Ctx | None = None) -> int:

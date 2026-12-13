@@ -228,6 +228,17 @@ class FakeStep9Guest:
             )
             return drv.Result(r.returncode, r.stdout, r.stderr)
 
+        # in-place state-dir rollback helper (identity-preserving)
+        if len(cmd) >= 8 and cmd[1:5] == ["-I", "-S", "-B", "-c"] and cmd[5] == obs2_vm.GUEST_INPLACE_ROLLBACK_PY:
+            r = subprocess.run(
+                [sys.executable, "-I", "-S", "-B", "-c", obs2_vm.GUEST_INPLACE_ROLLBACK_PY,
+                 self.map_path(cmd[6]), self.map_path(cmd[7]), *cmd[8:]],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            return drv.Result(r.returncode, r.stdout, r.stderr)
+
         # Basic filesystem helpers
         if cmd[:2] == ["/bin/mkdir", "-p"]:
             for p in cmd[2:]:
@@ -445,7 +456,7 @@ class TestVmObs2RebootInterrupt(unittest.TestCase):
                 obs2_vm.scenarios(rec, host)
             return rec, guest
 
-    def test_all_ten_scenarios_pass_against_real_step9_validator(self) -> None:
+    def test_all_eleven_scenarios_pass_against_real_step9_validator(self) -> None:
         rec, guest = self._run_scenarios()
         names = [s["name"] for s in rec.doc["scenarios"]]
         self.assertEqual(
@@ -461,6 +472,7 @@ class TestVmObs2RebootInterrupt(unittest.TestCase):
                 "refuse-poweroff-before-anchor",
                 "refuse-poweroff-after-return",
                 "separate-disk-rollback-detection-and-recovery",
+                "in-place-state-dir-rollback-identity-preserved",
             ],
         )
         # 9 power-offs: Scenarios 2..9 (8 crash boundaries) + Scenario 10a (rollback reboot)
@@ -555,6 +567,66 @@ class TestVmObs2RebootInterrupt(unittest.TestCase):
                 )
             # Tempdirs cleaned up
             self.assertEqual(list(state_dir.glob("obs2-work-*")), [])
+
+    def test_remove_vm_failure_in_finally_still_deletes_temp_trees(self) -> None:
+        """PR #155 R2 L3: a `remove_vm` error during final cleanup must not skip `shutil.rmtree(work_tmpdir)`."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "state"
+            state_dir.mkdir(mode=0o700)
+            (state_dir / "known_hosts").write_text("192.168.64.55 ssh-ed25519 AAAA\n", encoding="utf-8")
+            key = state_dir / "id_ed25519"
+            key.write_text("dummy\n", encoding="utf-8")
+            image_path = VMDIR / "image.json"
+            tarball = root / "cfengine.tar.gz"
+            tarball.write_bytes(b"fake-tarball")
+            sha_file = root / "cfengine.tar.gz.sha256"
+            digest = hashlib.sha256(b"fake-tarball").hexdigest()
+            sha_file.write_text(f"{digest}  cfengine.tar.gz\n", encoding="utf-8")
+
+            releases_dir = root / "unit-releases"
+            obs2_vm.build_tuf_releases(
+                releases_dir,
+                marker_path=obs2_vm.SHARED_CF_MARKER_PATH,
+                now=datetime.datetime.now(datetime.timezone.utc),
+            )
+            guest = FakeStep9Guest(root / "guest", releases_dir=releases_dir)
+            runner = _FakeRunner(guest)
+            ctx = drv.Ctx(state_dir=state_dir, runner=runner)
+
+            seen_work_dirs: list[Path] = []
+
+            def _interrupted_scenarios(_rec: Any, _host: Any) -> None:
+                # The work tree exists (anchor disk + releases) at the moment the run is interrupted.
+                seen_work_dirs.extend(state_dir.glob("obs2-work-*"))
+                raise drv.Interrupted()
+
+            def _failing_remove_vm(_ctx: Any, _name: str, _proc: Any = None) -> str:
+                raise RuntimeError("simulated tart delete failure")
+
+            with (
+                mock.patch.object(drv, "check_owner_refusal", return_value=(None, None)),
+                mock.patch.object(drv, "golden_usable", return_value=key),
+                mock.patch.object(drv, "stage_renderer_bundle", return_value="/tmp/inst-stage"),
+                mock.patch.object(drv, "rssh", side_effect=guest.handle_rssh),
+                mock.patch.object(drv, "wait_for_ssh", return_value=None),
+                mock.patch.object(obs2_vm.subprocess, "Popen", side_effect=guest.popen_blocked),
+                mock.patch.object(obs2_vm.time, "sleep", return_value=None),
+                mock.patch.object(obs2_vm, "scenarios", side_effect=_interrupted_scenarios),
+                mock.patch.object(drv, "remove_vm", side_effect=_failing_remove_vm),
+                self.assertRaises(RuntimeError),
+            ):
+                obs2_vm.run_vm_obs2(
+                    ctx=ctx,
+                    image_path=image_path,
+                    tarball=tarball,
+                    sha256_path=sha_file,
+                    artifact_run=None,
+                    out_path=root / "out" / "obs2.json",
+                )
+            self.assertEqual(len(seen_work_dirs), 1, "work tree must have existed when the run was interrupted")
+            self.assertEqual(list(state_dir.glob("obs2-work-*")), [], "remove_vm failure must not leak the work tree")
+            self.assertEqual(list(state_dir.glob("obs2-artifact-*")), [])
 
     def test_leftover_clone_fails_vm_cleanup_check(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -665,6 +737,7 @@ class TestVmObs2RebootInterrupt(unittest.TestCase):
             "GUEST_BLOCKED_ACCEPT_PY",
             "GUEST_WRITE_FILE_PY",
             "GUEST_FULLSYNC_TREE_PY",
+            "GUEST_INPLACE_ROLLBACK_PY",
         ):
             src = getattr(obs2_vm, name)
             compile(src, f"<{name}>", "exec")
