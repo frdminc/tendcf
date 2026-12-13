@@ -43,6 +43,7 @@ Covers:
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import datetime
 import hashlib
@@ -50,6 +51,7 @@ import importlib.util
 import json
 import os
 import shutil
+import stat
 import sys
 import tempfile
 import threading
@@ -3861,14 +3863,27 @@ class TestSectionHIssue151Followups(_EnforcerTestBase):
         self.assertEqual(cm_dangling.exception.code, "anchor_parent_unsafe")
         self.assertFalse((self.tmp / "does-not-exist").exists())
 
-        # 4. Existing private parent owned by someone else is refused (simulated euid mismatch).
+        # 4. Existing private parent owned by someone else is refused. Only `mine`'s own inode reports a foreign uid, so
+        #    every ancestor (including `self.tmp`) stays trusted and the refusal is provably the FINAL-directory check.
         mine = self.tmp / "mine"
         mine.mkdir(mode=0o700)
         os.chmod(mine, 0o700)
-        with mock.patch.object(AE.os, "geteuid", return_value=os.geteuid() + 1):
+        mine_ino = os.stat(mine).st_ino
+        real_fstat = os.fstat
+
+        def _foreign_mine_fstat(fd: int) -> Any:
+            st = real_fstat(fd)
+            if st.st_ino == mine_ino and stat.S_ISDIR(st.st_mode):
+                fields = list(st)
+                fields[4] = os.geteuid() + 1  # st_uid
+                return os.stat_result(fields)
+            return st
+
+        with mock.patch.object(AE.os, "fstat", side_effect=_foreign_mine_fstat):
             with self.assertRaises(AE.StoreRollbackError) as cm_owner:
                 AE.FileRollbackAnchor(mine / "hw.anchor", require_private=True).write(self._anchor_state(1))
         self.assertEqual(cm_owner.exception.code, "anchor_parent_unsafe")
+        self.assertIn("owned by uid", str(cm_owner.exception))
         self.assertEqual(os.listdir(mine), [])
 
         # 5. Private existing parent is accepted.
@@ -3985,10 +4000,13 @@ class TestSectionHIssue151Followups(_EnforcerTestBase):
         self.assertEqual(anchor.read(), self._anchor_state(1))
 
     def test_private_dir_walk_follows_only_the_exact_os_alias_and_never_leaks_fds(self) -> None:
-        real = self.tmp / "alias-real"
+        # On macOS the temp root lives under `/var -> private/var`; that alias is NOT in this test's custom alias table,
+        # so build everything under the fully resolved temp root.
+        real_tmp = Path(os.path.realpath(self.tmp))
+        real = real_tmp / "alias-real"
         real.mkdir(mode=0o700)
         os.chmod(real, 0o700)
-        alias = self.tmp / "alias-link"
+        alias = real_tmp / "alias-link"
         os.symlink("alias-real", alias)  # relative target, exactly like Darwin's `/var -> private/var`
         target = alias / "inner"
         # Not in the alias table: refused.
@@ -4014,12 +4032,12 @@ class TestSectionHIssue151Followups(_EnforcerTestBase):
 
         # No descriptor leaks across success or refusal (Linux: count /proc/self/fd).
         if os.path.isdir("/proc/self/fd"):
-            os.symlink(real, self.tmp / "inter-nope-link")
+            os.symlink(real, real_tmp / "inter-nope-link")
             before = len(os.listdir("/proc/self/fd"))
             for _ in range(5):
-                os.close(AE._open_or_create_private_dir_fd(self.tmp / "leak" / "a" / "b"))
+                os.close(AE._open_or_create_private_dir_fd(real_tmp / "leak" / "a" / "b"))
                 with self.assertRaises(OSError):
-                    AE._open_or_create_private_dir_fd(self.tmp / "inter-nope-link" / "a", os_aliases={})
+                    AE._open_or_create_private_dir_fd(real_tmp / "inter-nope-link" / "a", os_aliases={})
             self.assertEqual(len(os.listdir("/proc/self/fd")), before)
 
     def test_private_dir_walk_refuses_untrusted_ancestors_but_accepts_sticky_world_writable(self) -> None:
@@ -4550,6 +4568,169 @@ class TestSectionHIssue151Followups(_EnforcerTestBase):
         # A tighter cap that is representable still tightens (never extends).
         self.assertEqual(self.enforcer.invalidate_outstanding_nonces(now_utc=now, ttl_seconds=600), 0)
         self.assertEqual(self.store.snapshot()["outstanding_nonces"][nonce]["expires_at"], "9999-12-31T12:10:00Z")
+
+    # ---- Round 5: authenticated owner vetoes/rejections may use the reserved headroom ---------------------------
+
+    def _fresh_store_and_enforcer(self, label: str) -> None:
+        self.anchor = AE.InMemoryRollbackAnchor()
+        self.store_dir = self.tmp / f"replay-store-{label}"
+        self.store = AE.ReplayStore.provision(self.store_dir, KEY_HOST, anchor=self.anchor, baseline_goal=self.baseline)
+        self.enforcer = AE.ApprovalEnforcer(KEY_HOST, self.store)
+
+    def _assert_owner_veto_uses_reserved_headroom(self, build: Any, act: Any, *, expect_exc: Any = None) -> None:
+        """Calibrate the veto's resulting store size, then prove it only fits through the reserved headroom.
+
+        `build(self)` prepares state on the current `self.enforcer` and returns a context; `act(enf, ctx)` performs the
+        authenticated owner veto/reject (raising `expect_exc` AFTER a successful durable commit where the code path
+        legitimately does so). Ordinary writes are capped 1 byte below the post-veto size while the full cap leaves
+        50 bytes of room, so only `revocation=True` commits can land.
+        """
+
+        def _run(enf: Any) -> None:
+            try:
+                act(enf, ctx)
+            except Exception as exc:  # noqa: BLE001 - classification below
+                if expect_exc is None or not isinstance(exc, expect_exc):
+                    raise
+
+        ctx = build(self)
+        size_before = len(AE.jcs_dumps(self.store.snapshot()))
+        _run(self.enforcer)
+        size_after = len(AE.jcs_dumps(self.store.snapshot()))
+        self.assertNotEqual(size_before, size_after, "the veto must change the stored state")
+
+        self._fresh_store_and_enforcer("r5-" + str(size_after))
+        ctx = build(self)
+        before = copy.deepcopy(self.store.snapshot())
+        full_cap = max(size_before, size_after) + 50  # the pre-veto store must stay readable
+        small = AE.ReplayStore(
+            self.store_dir,
+            KEY_HOST,
+            anchor=self.anchor,
+            max_store_bytes=full_cap,
+            revocation_headroom_bytes=full_cap - (size_after - 1),
+        )
+        self.assertEqual(full_cap - small.revocation_headroom_bytes, size_after - 1)
+        enf = AE.ApprovalEnforcer(KEY_HOST, small)
+        # Control: an ordinary write of that size really is refused by the ordinary cap, leaving state untouched.
+        with self.assertRaises(AE.StoreRollbackError) as cm_ord:
+            enf.issue_per_change_nonce(proposed_sha256=_sha("ctl"), ceremony_class="ordinary", now_utc=T1)
+        self.assertEqual(cm_ord.exception.code, "store_size_cap_exceeded")
+        self.assertEqual(small.snapshot(), before)
+        # The authenticated owner veto still lands.
+        _run(enf)
+        after_snap = small.snapshot()
+        self.assertNotEqual(after_snap, before)
+        self.assertLessEqual(len(AE.jcs_dumps(after_snap)), full_cap)
+
+    def _hold_window_setup(self, *, strip_schema_version: bool = False) -> tuple[str, dict[str, Any], bytes]:
+        _, nonce, _ = self.enroll_active(grant_id="hold-g", mode="hold-window", hold_seconds=300, now_utc=T0)
+        prop, diff = make_ordinary_service_change(self.baseline, service_id="com.tendcf.held")
+        prop_hash = AE.canonical_sha256(prop)
+        app = self.make_app_bytes(
+            grant_id="hold-g", generation=1, application_seq=1, enrollment_nonce=nonce, proposed=prop
+        )
+        res = self.enforcer.process_standing_application(app, proposed_goal=prop, diff=diff, now_utc=T0)
+        self.assertEqual(res.decision, "held")
+        if strip_schema_version:  # simulate a genuine pre-upgrade hold on disk
+            with self.store.locked():
+                st = self.store.load_verified_unlocked()
+                st["pending_holds"][prop_hash].pop("proposed_schema_version", None)
+                self.store.commit_unlocked(st)
+        reject_rec = {
+            "schema_version": 9,
+            "record_kind": "per-change",
+            "host": KEY_HOST,
+            "signer": KEY_OWNER,
+            "sig_alg": "ed25519",
+            "baseline_sha256": AE.canonical_sha256(self.baseline),
+            "proposed_sha256": prop_hash,
+            "nonce": "stale-unissued-nonce-0000000000",
+            "approval_seq": 0,
+            "verdict": "reject",
+            "refused": ["supervision/service/com.tendcf.held"],
+            "ceremony_class": "baseline",
+        }
+        return prop_hash, prop, sign_json(reject_rec, SEED_OWNER)
+
+    def test_owner_hold_window_reject_uses_reserved_headroom_when_ordinary_writes_are_refused(self) -> None:
+        def build(t: Any) -> Any:
+            return t._hold_window_setup()
+
+        def act(enf: Any, ctx: Any) -> None:
+            prop_hash, _prop, reject_bytes = ctx
+            res = enf.process_per_change(reject_bytes, now_utc=T1)
+            self.assertEqual(res.decision, "rejected")
+            self.assertEqual(len(res.cancelled_holds), 1)
+            self.assertNotIn(prop_hash, enf.store.snapshot()["pending_holds"])
+            self.assertIn(prop_hash, enf.store.snapshot()["persisted_rejects"])
+
+        self._assert_owner_veto_uses_reserved_headroom(build, act)
+
+    def test_owner_legacy_hold_veto_and_its_promotion_use_reserved_headroom(self) -> None:
+        # (a) preserved authenticated veto on a legacy hold lacking proposed_schema_version (commit, then ambiguity error)
+        def build_a(t: Any) -> Any:
+            return t._hold_window_setup(strip_schema_version=True)
+
+        def act_a(enf: Any, ctx: Any) -> None:
+            _h, _p, reject_bytes = ctx
+            enf.process_per_change(reject_bytes, now_utc=T1)
+
+        self._assert_owner_veto_uses_reserved_headroom(build_a, act_a, expect_exc=AE.MalformedRecordError)
+
+        # (b) promotion of that preserved veto into persisted_rejects once hash-bound bytes resolve the family
+        self._fresh_store_and_enforcer("r5-promo-src")
+
+        def build_b(t: Any) -> Any:
+            ctx = t._hold_window_setup(strip_schema_version=True)
+            t.enforcer.confirm_hold_displayed(ctx[0], now_mono=1000.0, boot_epoch=EPOCH_1)
+            with contextlib.suppress(AE.MalformedRecordError):
+                t.enforcer.process_per_change(ctx[2], now_utc=T1)
+            self.assertIn(ctx[0], t.store.snapshot()["pending_legacy_vetoes"])
+            return ctx
+
+        def act_b(enf: Any, ctx: Any) -> None:
+            prop_hash, prop, _rb = ctx
+            with contextlib.suppress(AE.ReplayError):
+                enf.complete_hold_window(
+                    prop_hash,
+                    proposed_goal=prop,
+                    now_utc=T1 + datetime.timedelta(seconds=120),
+                    now_mono=1400.0,
+                    boot_epoch=EPOCH_1,
+                )
+            self.assertIn(prop_hash, enf.store.snapshot()["persisted_rejects"])
+
+        self._assert_owner_veto_uses_reserved_headroom(build_b, act_b)
+
+    def test_owner_per_change_reject_uses_reserved_headroom(self) -> None:
+        def build(t: Any) -> Any:
+            prop, diff = make_ordinary_service_change(t.baseline, service_id="com.tendcf.rej")
+            prop_hash = AE.canonical_sha256(prop)
+            nonce = t.enforcer.issue_per_change_nonce(proposed_sha256=prop_hash, ceremony_class="ordinary", now_utc=T0)
+            rec = {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": KEY_HOST,
+                "signer": KEY_OWNER,
+                "sig_alg": "ed25519",
+                "baseline_sha256": AE.canonical_sha256(t.baseline),
+                "proposed_sha256": prop_hash,
+                "nonce": nonce,
+                "approval_seq": 1,
+                "verdict": "reject",
+                "refused": ["supervision/service/com.tendcf.rej"],
+                "ceremony_class": "ordinary",
+            }
+            return prop_hash, sign_json(rec, SEED_OWNER), prop, diff
+
+        def act(enf: Any, ctx: Any) -> None:
+            prop_hash, raw, prop, diff = ctx
+            res = enf.process_per_change(raw, proposed_goal=prop, diff=diff, now_utc=T1)
+            self.assertEqual(res.decision, "rejected")
+            self.assertIn(prop_hash, enf.store.snapshot()["persisted_rejects"])
+
+        self._assert_owner_veto_uses_reserved_headroom(build, act)
 
 
 if __name__ == "__main__":

@@ -2145,8 +2145,9 @@ class ReplayStore:
         """Crash-safe two-phase commit holding ONE pinned `store_dir` fd from candidate write through cleanup (R25 H3).
 
         Size cap (Issue #151 item 3): ordinary writes are refused above `max_store_bytes -
-        revocation_headroom_bytes`; terminal revocations (`revocation=True`) and the fail-closed void
-        (`is_void=True`) may use the reserved headroom up to the full `max_store_bytes` DoS cap.
+        revocation_headroom_bytes`; terminal revocations and authenticated owner vetoes/rejections
+        (`revocation=True`) and the fail-closed void (`is_void=True`) may use the reserved headroom up to the full
+        `max_store_bytes` DoS cap.
 
         Phase 1: Atomically write & fsync immutable `replay-store.v<gen>.json` relative to pinned `sfd`.
         Phase 2: Advance independent `RollbackAnchor` to `(gen, sha256)` — this is the single atomic commit point.
@@ -2162,7 +2163,7 @@ class ReplayStore:
             raise StoreRollbackError(
                 "store_size_cap_exceeded",
                 f"serialized replay store size {len(raw)} exceeds write cap {write_cap} "
-                f"(read cap {self.max_store_bytes}; {self.revocation_headroom_bytes} bytes reserved for terminal revocations)",
+                f"(read cap {self.max_store_bytes}; {self.revocation_headroom_bytes} bytes reserved for terminal revocations and owner vetoes/rejections)",
             )
         digest = hashlib.sha256(raw).hexdigest()
         gen = state["store_generation"]
@@ -2222,6 +2223,12 @@ class ReplayStore:
         after_commit_hook: Callable[[], None] | None = None,
         revocation: bool = False,
     ) -> None:
+        """Commit `state` as generation + 1.
+
+        `revocation=True` is reserved for authenticated terminal grant revocations and authenticated owner
+        vetoes/rejections (hold-window veto, per-change reject, promotion of a preserved legacy veto): these only
+        ever cancel authority, so they may use the headroom reserved below the full `max_store_bytes` cap.
+        """
         if self._in_actuation_tx:
             raise ReplayError(
                 "nested_mutation_during_actuation",
@@ -3639,7 +3646,8 @@ class ApprovalEnforcer:
             state["persisted_rejects"][proposed_sha256] = dict(matched)
             state["pending_holds"].pop(proposed_sha256, None)
             self._advance_utc_clock(state, now_dt)
-            self.store.commit_unlocked(state)
+            # An authenticated owner veto may use the reserved headroom (it only ever cancels, never extends authority).
+            self.store.commit_unlocked(state, revocation=True)
             return True
         return False
 
@@ -5144,6 +5152,7 @@ class ApprovalEnforcer:
                                 state,
                                 before_replace_hook=before_replace_hook,
                                 before_anchor_hook=before_anchor_hook,
+                                revocation=True,  # authenticated owner veto: may use the reserved headroom
                             )
                         raise MalformedRecordError(
                             "held_proposal_version_ambiguous",
@@ -5167,6 +5176,7 @@ class ApprovalEnforcer:
                     state,
                     before_replace_hook=before_replace_hook,
                     before_anchor_hook=before_anchor_hook,
+                    revocation=True,  # authenticated owner hold-window veto: may use the reserved headroom
                 )
                 return PerChangeResult(
                     decision="rejected",
@@ -5411,6 +5421,7 @@ class ApprovalEnforcer:
                     state,
                     before_replace_hook=before_replace_hook,
                     before_anchor_hook=before_anchor_hook,
+                    revocation=True,  # authenticated owner per-change reject: may use the reserved headroom
                 )
                 self.store.nonce_consume_count += 1
                 return PerChangeResult(
