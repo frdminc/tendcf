@@ -7,16 +7,35 @@ literals distinguished from identifiers, paths and URIs) and follows every
 `import <static relative path>` through the staged tree, so extensionless
 imported files are checked exactly like `*.nix` files.
 
-The subset refuses what cannot be shown static, with fixed reason codes only:
+The subset is a POSITIVE grammar (everything not listed is refused, with fixed
+reason codes only):
 
-* `import` of anything but a static relative path literal (`dynamic_import`),
-* `builtins` used other than as `builtins.<identifier>` (bare, `with builtins`,
-  `builtins."x"`, `builtins.${...}`),
-* fetchers, `getFlake`, `importNative`, `exec`, `storePath`, `findFile`,
-  `nixPath`, `scopedImport`, `derivation` (as `builtins.<name>` or as a free
-  identifier), `__`-prefixed internals,
+* `import` of exactly a static relative path literal (`import ./x`,
+  `import (./x)`); extensionless files and directories (`default.nix`) are
+  followed. Anything else is `recipe_dynamic_construct`.
+* `builtins` only as `builtins.<name>` with `<name>` in `ALLOWED_BUILTINS`:
+  pure data, math, string, list and attribute-set functions. `builtins.readFile`
+  is allowed ONLY with a static relative path literal operand
+  (`builtins.readFile ./model.json`, optionally parenthesised) naming a regular
+  file of the staged tree. `path`, `readDir`, `pathExists`, `toFile`, `getEnv`,
+  fetchers, `getFlake`, `importNative`, `exec`, `storePath`, `findFile`,
+  `nixPath`, `scopedImport`, `derivation` and every other name are refused
+  (`foreign_recipe_source` for known foreign sources, `recipe_builtin_not_allowed`
+  for the rest). Bare `builtins`, `with builtins`, `builtins."x"`,
+  `builtins.${...}` and `builtins.builtins` are refused.
+* An interpolation `${...}` outside a string is allowed only in attribute-set
+  KEY position (`{ "${k}" = v; }` / `{ ${k} = v; }`, i.e. directly after `{` or
+  `;`), where it merely names an attribute; as an attribute SELECTION or
+  has-attribute operand (`x.${k}`, `x ? ${k}`) it is refused. The expression
+  inside is lexed and checked like any other. Interpolation inside string
+  literals is tokenized and checked the same way.
 * `<NIX_PATH>` lookups, unquoted URIs, absolute and `~` paths, paths with
-  interpolation, and paths escaping the tree.
+  interpolation, and paths whose lexical normalisation leaves the staged root
+  (`recipe_path_escape`). `..` segments are allowed only when the path, joined
+  to the importing file's directory and normalised, still stays strictly inside
+  the staged root (the staged copy has no symlinks, so lexical and OS
+  resolution agree): `nix/custom.nix` may `import ../site.nix`; `import
+  ../../x` from `nix/` escapes and is refused.
 
 Ordinary string values (including URLs) and comments are not inspected.
 `restrict-eval`, an empty `allowed-uris` and an empty `NIX_PATH` remain the
@@ -40,12 +59,34 @@ LEX = "recipe_lex_error"
 UNRESOLVED = "recipe_import_unresolved"
 TOO_BIG = "recipe_closure_too_large"
 NOT_UTF8 = "recipe_not_utf8"
+BUILTIN = "recipe_builtin_not_allowed"
 
 DENIED_NAMES = frozenset(
     {
         "fetchurl", "fetchTarball", "fetchGit", "fetchTree", "fetchMercurial", "fetchClosure",
         "fetchzip", "fetchFromGitHub", "fetchFromGitLab", "getFlake", "importNative", "exec",
         "storePath", "findFile", "nixPath", "scopedImport", "derivation", "derivationStrict", "import",
+    }
+)
+ALLOWED_BUILTINS = frozenset(
+    {
+        # arithmetic / bits
+        "add", "sub", "mul", "div", "lessThan", "ceil", "floor", "bitAnd", "bitOr", "bitXor",
+        # lists
+        "all", "any", "concatLists", "concatMap", "elem", "elemAt", "filter", "foldl'", "genList",
+        "genericClosure", "groupBy", "head", "tail", "length", "map", "partition", "sort", "zipAttrsWith",
+        # attribute sets
+        "attrNames", "attrValues", "catAttrs", "functionArgs", "getAttr", "hasAttr", "intersectAttrs",
+        "listToAttrs", "mapAttrs", "removeAttrs",
+        # strings / versions / hashing / (de)serialisation of values
+        "baseNameOf", "dirOf", "compareVersions", "concatStringsSep", "hashString", "match", "parseDrvName",
+        "replaceStrings", "split", "splitVersion", "stringLength", "substring", "toString", "fromJSON",
+        "fromTOML", "toJSON",
+        # type tests and control
+        "isAttrs", "isBool", "isFloat", "isFunction", "isInt", "isList", "isNull", "isPath", "isString",
+        "typeOf", "seq", "deepSeq", "tryEval", "throw",
+        # static in-tree data read: the operand is checked separately (`_static_read_target`)
+        "readFile",
     }
 )
 ALLOWED_DUNDER = frozenset({"__functor", "__toString", "__structuredAttrs", "__ignoreNulls"})
@@ -229,13 +270,33 @@ def _normalise(importer_dir: str, literal: str) -> str:
     return "" if joined == "." else joined
 
 
-def _check_context(toks: list[Tok], importer_dir: str, imports: list[str]) -> None:
+def _static_operand(toks: list[Tok], start: int) -> str | None:
+    """The path literal at `toks[start]`, or parenthesised `( path )`; `None` when the operand is anything else."""
+    n = len(toks)
+    if start < n and toks[start].kind == "path":
+        return toks[start].text
+    if (
+        start + 2 < n
+        and toks[start] == Tok("punct", "(")
+        and toks[start + 1].kind == "path"
+        and toks[start + 2] == Tok("punct", ")")
+    ):
+        return toks[start + 1].text
+    return None
+
+
+def _check_context(toks: list[Tok], importer_dir: str, imports: list[str], reads: list[str]) -> None:
     n = len(toks)
     for idx, tok in enumerate(toks):
         nxt = toks[idx + 1] if idx + 1 < n else None
         prev = toks[idx - 1] if idx > 0 else None
+        if tok == Tok("punct", "${"):
+            # attribute-set KEY position only; `x.${k}` / `x ? ${k}` select dynamically
+            if prev not in (Tok("punct", "{"), Tok("punct", ";")):
+                raise NixSubsetError(DYNAMIC)
+            continue
         if tok.kind == "path":
-            _normalise(importer_dir, tok.text)  # refuses `..` escapes and absolute paths
+            _normalise(importer_dir, tok.text)  # refuses escapes and absolute paths
             continue
         if tok.kind != "id":
             continue
@@ -244,26 +305,24 @@ def _check_context(toks: list[Tok], importer_dir: str, imports: list[str]) -> No
             continue  # attribute selection (`builtins.<name>` itself is checked at `builtins`)
         if name == "builtins":
             after = toks[idx + 2] if idx + 2 < n else None
-            if nxt is None or nxt != Tok("punct", ".") or after is None or after.kind != "id":
+            if nxt != Tok("punct", ".") or after is None or after.kind != "id":
                 raise NixSubsetError(DYNAMIC)
             if after.text in DENIED_NAMES or after.text == "builtins":
                 raise NixSubsetError(FOREIGN)
+            if after.text not in ALLOWED_BUILTINS:
+                raise NixSubsetError(BUILTIN)
+            if after.text == "readFile":
+                target = _static_operand(toks, idx + 3)
+                if target is None:
+                    raise NixSubsetError(DYNAMIC)
+                reads.append(_normalise(importer_dir, target))
             continue
         if name.startswith("__") and name not in ALLOWED_DUNDER:
             raise NixSubsetError(FOREIGN)
         if name == "import":
             if nxt == Tok("punct", "="):
                 continue  # a binding named `import`
-            target = None
-            if nxt is not None and nxt.kind == "path":
-                target = nxt.text
-            elif (
-                nxt == Tok("punct", "(")
-                and idx + 3 < n
-                and toks[idx + 2].kind == "path"
-                and toks[idx + 3] == Tok("punct", ")")
-            ):
-                target = toks[idx + 2].text
+            target = _static_operand(toks, idx + 1)
             if target is None:
                 raise NixSubsetError(DYNAMIC)
             imports.append(_normalise(importer_dir, target))
@@ -274,22 +333,34 @@ def _check_context(toks: list[Tok], importer_dir: str, imports: list[str]) -> No
             raise NixSubsetError(FOREIGN)
 
 
-def _imports_of(source: str, importer_dir: str) -> list[str]:
+def _imports_of(source: str, importer_dir: str) -> tuple[list[str], list[str]]:
     contexts: list[list[Tok]] = []
     _lex_expr(source, 0, contexts, 0, until_brace=False)
     imports: list[str] = []
+    reads: list[str] = []
     for toks in contexts:
-        _check_context(toks, importer_dir, imports)
-    return imports
+        _check_context(toks, importer_dir, imports, reads)
+    return imports, reads
 
 
-def validate_closure(entry: str, read: Callable[[str], bytes | None], is_dir: Callable[[str], bool]) -> dict[str, bytes]:
+def validate_closure(
+    entry: str,
+    read: Callable[[str], bytes | None],
+    is_dir: Callable[[str], bool],
+    is_file: Callable[[str], bool] | None = None,
+) -> dict[str, bytes]:
     """Validate the static import closure of `entry`; return `{relpath: bytes}` of every recipe file.
 
     `read(rel)` returns the staged bytes of a regular file (or `None`), and
     `is_dir(rel)` tells whether `rel` is a staged directory (imported as its
-    `default.nix`). Raises `NixSubsetError` with a fixed reason.
+    `default.nix`); `is_file(rel)` (default: `read(rel) is not None`) tells whether a
+    static `builtins.readFile` target is a regular file of the staged tree.
+    Raises `NixSubsetError` with a fixed reason.
     """
+    if is_file is None:
+        def is_file(rel: str) -> bool:  # noqa: F811 - default implementation
+            return read(rel) is not None
+
     closure: dict[str, bytes] = {}
     pending = [entry]
     while pending:
@@ -309,7 +380,11 @@ def validate_closure(entry: str, read: Callable[[str], bytes | None], is_dir: Ca
             raise NixSubsetError(NOT_UTF8)
         closure[rel] = data
         importer_dir = posixpath.dirname(rel)
-        for target in _imports_of(source, importer_dir):
+        imports, reads = _imports_of(source, importer_dir)
+        for data_target in reads:
+            if not is_file(data_target):
+                raise NixSubsetError(UNRESOLVED)
+        for target in imports:
             if is_dir(target):
                 target = posixpath.join(target, "default.nix") if target else "default.nix"
             if target not in closure:

@@ -79,8 +79,182 @@ NO_NETWORK_POLICY_ID = "tendcf-nix-eval-offline/v1"
 DIAGNOSTIC_MAX_CHARS = 2048
 
 
+# --- L6: typed, closed-vocabulary diagnostics ------------------------------------------------------
+# What may be shown to an operator or a CI log is decided by membership in these closed sets and by
+# integers, never by the shape of free text. `public_diagnostic` renders ONLY from the typed fields of a
+# `ReleaseJobAError`; a message that does not decode into them is suppressed.
+
+DIAGNOSTIC_CODES = frozenset(
+    {
+        "device_trust_invalid", "fleet_manifest_invalid", "job_a_cli_usage_error", "job_a_compile_failed",
+        "job_a_unexpected_error", "nix_entry_invalid", "nix_eval_failed", "nix_eval_interrupted",
+        "nix_eval_invalid_json", "nix_eval_output_limit", "nix_eval_timeout", "nix_executable_changed_during_evaluation",
+        "nix_executable_digest_mismatch", "nix_executable_invalid", "nix_executable_pin_invalid",
+        "nix_no_network_policy_unverified", "nix_no_network_policy_violated", "nix_recipe_invalid",
+        "nix_site_model_invalid", "nix_site_model_load_failed", "output_write_failed", "pinned_read_failed",
+        "policy_tree_unreadable", "provenance_out_invalid", "recipe_tree_changed_during_evaluation",
+        "recipe_tree_digest_mismatch", "recipe_tree_pin_invalid", "relpath_invalid", "schemas_load_failed",
+        "site_lock_load_failed", "v11_budget_invalid", "yaml_site_model_load_failed",
+    }
+)
+DIAGNOSTIC_REASONS = frozenset(
+    {
+        # site dir / load / compile classification
+        "permission_denied", "missing_site_dir", "os_error", "symlink_site_dir", "site_dir_not_directory",
+        "site_dir_open_failed", "plugin_load_failed", "lockfile_error", "site_model_error", "load_failed",
+        "v11_budget_exceeded", "user_scope_error", "input_cache_error", "compile_error", "value_error",
+        # fleet manifest
+        "device_trust_path_invalid", "duplicate_host_key_or_slug", "host_invalid", "host_key_invalid",
+        "host_not_object", "hosts_missing", "platform_invalid", "supervisor_unsupported", "target_slug_invalid",
+        "unparseable", "unreadable", "users_invalid",
+        # executable identity
+        "changed", "mutable_parent", "not_absolute", "not_a_path", "not_executable_regular_file", "too_large",
+        "traversal", "untrusted_owner", "untrusted_path_component", "writable",
+        # recipe set / Nix subset
+        "entry_missing", "recipe_set_symlink", "recipe_set_special_file", "foreign_recipe_flake",
+        "recipe_set_too_large", "recipe_set_too_deep", "recipe_set_unsafe_name", "recipe_set_unreadable",
+        "recipe_file_too_large", "recipe_tree_changed", "foreign_recipe_source", "recipe_dynamic_construct",
+        "recipe_path_escape", "recipe_lex_error", "recipe_import_unresolved", "recipe_closure_too_large",
+        "recipe_not_utf8", "recipe_builtin_not_allowed",
+        # evaluated model shape
+        "expected_object", "expected_section_object", "missing_sections", "unknown_sections",
+        # outputs and pinned reads
+        "goal_file", "blob", "tree", "policy_tar", "manifest", "output_dir", "output_dir_changed_identity",
+        "output_subdir_changed_identity", "output_replaced", "not_regular", "root_open",
+        # policy tarball
+        "changed_during_tar", "file_open", "non_regular", "no_regular_files", "open", "subdir_open", "symlink",
+        "unsafe_name",
+        # provenance sidecar
+        "path", "parent_missing", "parent_not_directory", "destination_unreadable", "symlink_destination",
+        "destination_not_regular", "destination_multiply_linked", "inside_output_dir", "output_dir_unreadable",
+        "parent_segment", "output_dir_parent_segment", "output_dir_path", "write_failed",
+        # path confinement, locks, budgets, YAML inputs
+        "not_confined", "input_missing", "input_not_regular", "input_too_large", "input_unreadable",
+        "user_scope_wrong_casing", "invalid max_total_bytes",
+    }
+)
+DIAGNOSTIC_PHRASES = frozenset(
+    {
+        "--frontend nix requires an explicit --nix-instantiate",
+        "--nix-instantiate and custom --nix-entry require --frontend nix",
+        "Job A release compilation forbids $TENDCF_DIR override (D46 Activation step 7 / F9)",
+        "--site-repo must be an https:// URL",
+        "--head-commit and --head-tree must be 40- or 64-hex git hashes",
+        "invalid --job-a-run-id",
+        "invalid --input-cache",
+        "unsupported Job A frontend",
+        "Nix digest pins require --frontend nix",
+        "--provenance-out requires --frontend nix",
+        "site.lock missing required 'tendcf' pin",
+        "Job A must run from an in-tree tendcf checkout containing schema/ and policy/",
+    }
+)
+# One schema finding as `opaque_schema_finding` renders it: only schema-declared names, indices and `*`.
+_FINDING_RE = re.compile(
+    r"^site-model#[a-z_]{1,32}: /[A-Za-z0-9_*./$-]{0,400}: schema_violation \([A-Za-z0-9_$]{1,40}\) "
+    r"schema=/[A-Za-z0-9_*./$-]{0,400}(?: (?:expected|missing)=[A-Za-z0-9_,*-]{0,200})?\Z"
+)
+_MESSAGE_RE = re.compile(
+    r"^REFUSED: (?P<code>[a-z][a-z0-9_]{0,63})(?: \((?P<inner>[^()]{1,200})\))?"
+    r"(?: (?P<kind>target_index|fleet_index)=(?P<index>[0-9]{1,6}))?\Z"
+)
+_EXIT_RE = re.compile(r"^exit (?P<rc>[0-9]{1,3})\Z")
+
+
 class ReleaseJobAError(ValueError):
-    """Job A release compilation or deterministic packaging failed closed."""
+    """Job A release compilation or deterministic packaging failed closed.
+
+    Carries typed diagnostic fields (`code`, `reasons`, `index`/`index_kind`,
+    `exit_code`, `phrase`, `findings`). They are validated against the closed
+    vocabularies above; a field that is not in them is dropped, never kept.
+    Raisers may pass them explicitly or let the constructor decode a message
+    whose entire text is an exact rendering of such fields. Free text decodes
+    into nothing, and `render_public()` then returns `None`.
+    """
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        code: str | None = None,
+        reasons: tuple[str, ...] = (),
+        index: int | None = None,
+        index_kind: str | None = None,
+        exit_code: int | None = None,
+        phrase: str | None = None,
+        findings: tuple[str, ...] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code: str | None = None
+        self.reasons: tuple[str, ...] = ()
+        self.index: int | None = None
+        self.index_kind: str | None = None
+        self.exit_code: int | None = None
+        self.phrase: str | None = None
+        self.findings: tuple[str, ...] | None = None
+        if code is not None or phrase is not None or findings is not None:
+            self._adopt(code, reasons, index, index_kind, exit_code, phrase, findings)
+        elif isinstance(message, str):
+            self._decode(message)
+
+    def _adopt(
+        self, code: str | None, reasons: tuple[str, ...], index: int | None, index_kind: str | None,
+        exit_code: int | None, phrase: str | None, findings: tuple[str, ...] | None,
+    ) -> None:
+        if phrase is not None and phrase in DIAGNOSTIC_PHRASES:
+            self.phrase = phrase
+        if findings is not None and findings and all(isinstance(f, str) and _FINDING_RE.match(f) for f in findings):
+            self.findings = tuple(findings)
+        if code is not None and code in DIAGNOSTIC_CODES and all(r in DIAGNOSTIC_REASONS for r in reasons):
+            self.code = code
+            self.reasons = tuple(reasons)
+            if isinstance(exit_code, int) and not isinstance(exit_code, bool) and 0 <= exit_code <= 999:
+                self.exit_code = exit_code
+            if (
+                isinstance(index, int) and not isinstance(index, bool) and 0 <= index <= 999_999
+                and index_kind in ("target_index", "fleet_index")
+            ):
+                self.index, self.index_kind = index, index_kind
+
+    def _decode(self, message: str) -> None:
+        if message.startswith("REFUSED: ") and message[len("REFUSED: "):] in DIAGNOSTIC_PHRASES:
+            self.phrase = message[len("REFUSED: "):]
+            return
+        m = _MESSAGE_RE.match(message)
+        if m is None:
+            return
+        reasons: list[str] = []
+        exit_code: int | None = None
+        inner = m.group("inner")
+        if inner is not None:
+            if inner in DIAGNOSTIC_REASONS:
+                reasons = [inner]
+            elif (em := _EXIT_RE.match(inner)) is not None:
+                exit_code = int(em.group("rc"))
+            else:
+                reasons = inner.split(", ")
+        self._adopt(
+            m.group("code"), tuple(reasons), int(m.group("index")) if m.group("index") else None,
+            m.group("kind"), exit_code, None, None,
+        )
+
+    def render_public(self) -> str | None:
+        """The only text that may leave the process, built from the validated typed fields; `None` if there are none."""
+        if self.phrase is not None:
+            return f"REFUSED: {self.phrase}"
+        if self.findings is not None:
+            text = "REFUSED: Site Model schema validation failed: " + "; ".join(self.findings)
+            return text if len(text) <= DIAGNOSTIC_MAX_CHARS else None
+        if self.code is None:
+            return None
+        text = f"REFUSED: {self.code}"
+        if self.exit_code is not None:
+            text += f" (exit {self.exit_code})"
+        elif self.reasons:
+            text += " (" + ", ".join(self.reasons) + ")"
+        if self.index is not None and self.index_kind is not None:
+            text += f" {self.index_kind}={self.index}"
+        return text
 
 
 @dataclass(frozen=True)
@@ -505,8 +679,10 @@ def _walk_tree(root_fd: int, *, copy_fd: int | None = None, skip_git: bool = Fal
     return files, dirs
 
 
-def _tree_digest(files: Mapping[str, str]) -> str:
-    return "sha256:" + hashlib.sha256(rfc8785.dumps({"files": dict(files)})).hexdigest()
+def _tree_digest(files: Mapping[str, str], dirs: set[str] | frozenset[str]) -> str:
+    """Canonical tree pin: every regular file's digest AND every directory (an empty directory changes what
+    `readDir`/`pathExists` observe, so it must change the pin)."""
+    return "sha256:" + hashlib.sha256(rfc8785.dumps({"dirs": sorted(dirs), "files": dict(files)})).hexdigest()
 
 
 @dataclass
@@ -531,10 +707,10 @@ class StagedRecipeTree:
         except OSError:
             raise _nix_recipe_refusal("recipe_tree_changed") from None
         try:
-            files, _ = _walk_tree(fd)
+            files, dirs = _walk_tree(fd)
         finally:
             os.close(fd)
-        if _tree_digest(files) != self.tree_sha256:
+        if _tree_digest(files, dirs) != self.tree_sha256:
             raise ReleaseJobAError("REFUSED: recipe_tree_changed_during_evaluation")
 
     def cleanup(self) -> None:
@@ -606,13 +782,13 @@ def _stage_site_tree(site_fd: int, *, entry_relpath: str) -> StagedRecipeTree:
                 os.close(cur)
 
         try:
-            closure = validate_closure(entry_relpath, read, lambda rel: rel in dirs)
+            closure = validate_closure(entry_relpath, read, lambda rel: rel in dirs, lambda rel: rel in files)
         except NixSubsetError as exc:
             raise _nix_recipe_refusal(exc.reason) from None
         _seal_staged_dirs(root_fd, dirs)
         staged = StagedRecipeTree(
             root=Path(base),
-            tree_sha256=_tree_digest(files),
+            tree_sha256=_tree_digest(files, dirs),
             recipe_files={rel: files[rel] for rel in sorted(closure)},
             entry_sha256=files[entry_relpath],
             file_count=len(files),
@@ -686,10 +862,49 @@ def _check_sha256_pin(value: str | None, *, code: str) -> str | None:
     return value
 
 
-@dataclass(frozen=True)
+def _fd_exec_supported() -> bool:
+    """Linux can execute an already-authenticated descriptor as `/proc/self/fd/<n>`."""
+    return sys.platform.startswith("linux") and os.path.isdir("/proc/self/fd")
+
+
+@dataclass
 class NixExecutableIdentity:
+    """The authenticated Nix executable: digest, resolved path and (Linux) the open descriptor it was hashed from.
+
+    With `fd >= 0` the launch executes THAT inode (`exec_fd`), so replacing the
+    file or any path component after verification cannot change what runs; the
+    owner must `close()` it. Without a descriptor, the launch is by path and
+    `_authenticate_nix_executable` required an immutable (root-owned,
+    non-writable) directory chain instead.
+    """
+
     sha256: str
     real_path: str
+    fd: int = -1
+
+    @property
+    def fd_bound(self) -> bool:
+        return self.fd >= 0
+
+    def rehash(self) -> str:
+        """Digest of the executable object again, read from the pinned descriptor (detects in-place modification)."""
+        digest = hashlib.sha256()
+        offset = 0
+        while True:
+            chunk = os.pread(self.fd, 1 << 20, offset)
+            if not chunk:
+                break
+            offset += len(chunk)
+            if offset > MAX_NIX_EXECUTABLE_BYTES:
+                raise ReleaseJobAError("REFUSED: nix_executable_changed_during_evaluation")
+            digest.update(chunk)
+        return "sha256:" + digest.hexdigest()
+
+    def close(self) -> None:
+        if self.fd >= 0:
+            with suppress(OSError):
+                os.close(self.fd)
+            self.fd = -1
 
 
 def _trusted_owner_ids() -> frozenset[int]:
@@ -753,8 +968,37 @@ def _resolve_trusted_executable_path(spelled: str) -> str:
     return cur
 
 
+def _check_immutable_chain(real: str) -> None:
+    """Without descriptor-bound execution the path must be un-swappable by anyone but root.
+
+    Every directory above the file is root-owned; one that group/world can write
+    is accepted only when sticky (like `/nix/store`) AND the entry it holds on our
+    path is root-owned, since a sticky directory lets only an entry's owner (or the
+    directory's owner) rename or remove it. Never a directory the current user can
+    write to, never an entry a non-root account owns.
+    """
+    child = real
+    try:
+        child_uid = os.lstat(child).st_uid
+    except OSError:
+        raise ReleaseJobAError("REFUSED: nix_executable_invalid (unreadable)") from None
+    while True:
+        cur = posixpath.dirname(child)
+        try:
+            st = os.stat(cur)
+        except OSError:
+            raise ReleaseJobAError("REFUSED: nix_executable_invalid (unreadable)") from None
+        writable_by_others = bool(st.st_mode & 0o022)
+        sticky = bool(st.st_mode & stat.S_ISVTX)
+        if st.st_uid != 0 or (writable_by_others and not (sticky and child_uid == 0)):
+            raise ReleaseJobAError("REFUSED: nix_executable_invalid (mutable_parent)")
+        if cur == child or cur == "/":
+            return
+        child, child_uid = cur, st.st_uid
+
+
 def _authenticate_nix_executable(
-    path: str | os.PathLike[str], expected_sha256: str | None
+    path: str | os.PathLike[str], expected_sha256: str | None, *, keep_fd: bool = False
 ) -> NixExecutableIdentity:
     """Authenticate the exact file the pinned Nix path names and return its digest and resolved path.
 
@@ -763,9 +1007,14 @@ def _authenticate_nix_executable(
     the open) and `fstat`-checked: regular, executable, owned by root or the
     current user, and not writable by anyone (so it cannot be overwritten in
     place: Nix store files are `0555`). The SHA-256 is computed from that
-    descriptor and the spelled path must still name the same inode. Execution is
-    then bound to the returned `real_path`, with `argv[0]` keeping the pinned
-    spelling for multicall `nix`. Shared libraries are not covered by the digest.
+    descriptor and the spelled path must still name the same inode.
+
+    With `keep_fd` on Linux the descriptor stays open in the returned identity
+    and the launch executes it (`/proc/self/fd/<n>`), keeping `argv[0]` at the
+    pinned spelling for multicall `nix`: the executed object IS the verified
+    object. Otherwise (`keep_fd` false, or no `/proc/self/fd`) execution is by
+    path, which is only accepted when every directory above the file is
+    root-owned and non-writable. Shared libraries are not covered by the digest.
     """
     try:
         spelled = os.fspath(path)
@@ -776,10 +1025,14 @@ def _authenticate_nix_executable(
     if ".." in Path(spelled).parts:
         raise ReleaseJobAError("REFUSED: nix_executable_invalid (traversal)")
     real = _resolve_trusted_executable_path(spelled)
+    fd_bound = keep_fd and _fd_exec_supported()
+    if not fd_bound:
+        _check_immutable_chain(real)
     try:
         fd = os.open(real, _FILE_FLAGS)
     except OSError:
         raise ReleaseJobAError("REFUSED: nix_executable_invalid (unreadable)") from None
+    keep = False
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or not (st.st_mode & 0o111):
@@ -806,19 +1059,58 @@ def _authenticate_nix_executable(
             raise ReleaseJobAError("REFUSED: nix_executable_invalid (changed)") from None
         if not (os.path.samestat(now_spelled, os.fstat(fd)) and os.path.samestat(now_real, os.fstat(fd))):
             raise ReleaseJobAError("REFUSED: nix_executable_invalid (changed)")
+        actual = "sha256:" + digest.hexdigest()
+        if expected_sha256 is not None and actual != expected_sha256:
+            raise ReleaseJobAError("REFUSED: nix_executable_digest_mismatch")
+        keep = fd_bound
+        return NixExecutableIdentity(sha256=actual, real_path=real, fd=fd if keep else -1)
     except OSError:
         raise ReleaseJobAError("REFUSED: nix_executable_invalid (unreadable)") from None
     finally:
-        os.close(fd)
-    actual = "sha256:" + digest.hexdigest()
-    if expected_sha256 is not None and actual != expected_sha256:
-        raise ReleaseJobAError("REFUSED: nix_executable_digest_mismatch")
-    return NixExecutableIdentity(sha256=actual, real_path=real)
+        if not keep:
+            os.close(fd)
 
 
 _CHILD_ENV_KEYS = frozenset(
     {"PATH", "HOME", "TMPDIR", "LC_ALL", "LANG", "TZ", "NIX_PATH", "NIX_CONF_DIR", "NIX_USER_CONF_FILES"}
 )
+
+
+def _verify_private_launch_dir(env: Mapping[str, str], refuse: Any) -> None:
+    """Bind the config environment to the launch's REAL private objects, not to path spellings.
+
+    `eval_nix_file` creates one fresh `0700` directory that is `HOME` and `TMPDIR`
+    and holds exactly an empty config directory (`NIX_CONF_DIR`) and a 0-byte
+    regular config file (`NIX_USER_CONF_FILES`). Anything else (a missing,
+    non-empty, symlinked, foreign-owned or external object) means Nix could read
+    configuration this run did not create, and the offline attestation is refused.
+    """
+    me = os.geteuid() if hasattr(os, "geteuid") else None
+    home = env["HOME"]
+    if not os.path.isabs(home) or env["TMPDIR"] != home or not posixpath.basename(home).startswith("tendcf-nix-conf."):
+        raise refuse()
+    try:
+        st_home = os.lstat(home)
+        if not stat.S_ISDIR(st_home.st_mode) or (me is not None and st_home.st_uid != me) or (st_home.st_mode & 0o077):
+            raise refuse()
+        if sorted(os.listdir(home)) != ["conf.d", "empty.conf"]:
+            raise refuse()
+        conf_dir, conf_file = env["NIX_CONF_DIR"], env["NIX_USER_CONF_FILES"]
+        if posixpath.dirname(conf_dir) != home or posixpath.dirname(conf_file) != home:
+            raise refuse()
+        st_dir = os.lstat(conf_dir)
+        if not stat.S_ISDIR(st_dir.st_mode) or (me is not None and st_dir.st_uid != me) or os.listdir(conf_dir):
+            raise refuse()
+        st_file = os.lstat(conf_file)
+        if (
+            not stat.S_ISREG(st_file.st_mode)
+            or st_file.st_size != 0
+            or st_file.st_nlink != 1
+            or (me is not None and st_file.st_uid != me)
+        ):
+            raise refuse()
+    except OSError:
+        raise refuse() from None
 
 
 def _make_launch_validator(
@@ -854,11 +1146,7 @@ def _make_launch_validator(
             raise refuse()
         if set(env) != _CHILD_ENV_KEYS or env["NIX_PATH"] != "" or env["PATH"] != os.defpath:
             raise refuse()
-        home = env["HOME"]
-        if not os.path.isabs(home) or any(
-            not env[k].startswith(home + os.sep) for k in ("NIX_CONF_DIR", "NIX_USER_CONF_FILES")
-        ):
-            raise refuse()
+        _verify_private_launch_dir(env, refuse)
         record.clear()
         record.update(
             {
@@ -904,46 +1192,15 @@ def _opaque_boundary(fn: Any) -> Any:
     return wrapper
 
 
-# The only shapes a diagnostic may take on the wire: an enumerated code with an enumerated reason list and
-# an opaque numeric index (never a host, slug, file or path), one fixed usage phrase, or the schema findings
-# that `opaque_schema_finding` already derives from the schema alone (never from recipe values or keys).
-_CODE_DIAGNOSTIC_RE = re.compile(
-    r"^REFUSED: [a-z][a-z0-9_]{0,63}(?: \([a-z0-9_]{1,48}(?:(?:, | )[a-z0-9_]{1,48}){0,5}\))?"
-    r"(?: (?:target_index|fleet_index)=[0-9]{1,6})?\Z"
-)
-_SCHEMA_DIAGNOSTIC_RE = re.compile(
-    r"^REFUSED: Site Model schema validation failed: site-model#[a-z_]{1,32}:[ -~]{0,2000}\Z"
-)
-_FIXED_DIAGNOSTICS = frozenset(
-    {
-        "REFUSED: --frontend nix requires an explicit --nix-instantiate",
-        "REFUSED: --nix-instantiate and custom --nix-entry require --frontend nix",
-        "REFUSED: Job A release compilation forbids $TENDCF_DIR override (D46 Activation step 7 / F9)",
-        "REFUSED: --site-repo must be an https:// URL",
-        "REFUSED: --head-commit and --head-tree must be 40- or 64-hex git hashes",
-        "REFUSED: invalid --job-a-run-id",
-        "REFUSED: invalid --input-cache",
-        "REFUSED: unsupported Job A frontend",
-        "REFUSED: Nix digest pins require --frontend nix",
-        "REFUSED: --provenance-out requires --frontend nix",
-        "REFUSED: site.lock missing required 'tendcf' pin",
-        "REFUSED: Job A must run from an in-tree tendcf checkout containing schema/ and policy/",
-        "REFUSED: job_a_cli_usage_error",
-    }
-)
-
-
 def public_diagnostic(exc: BaseException) -> str:
-    """The only text the Job A CLI may print for a failure (`L6`): grammar-checked, else a fixed code."""
+    """The only text the Job A CLI may print for a failure (`L6`), rendered from typed closed-vocabulary fields.
+
+    Never from `str(exc)`: a `ReleaseJobAError` whose fields do not decode into the closed code, reason,
+    phrase or structured-finding sets (a lowercase private slug, a schema-shaped sentence carrying a path)
+    is suppressed, and any other exception type is the fixed unexpected-error code.
+    """
     if isinstance(exc, ReleaseJobAError):
-        text = str(exc)
-        if (
-            text in _FIXED_DIAGNOSTICS
-            or _CODE_DIAGNOSTIC_RE.match(text)
-            or (len(text) <= DIAGNOSTIC_MAX_CHARS and _SCHEMA_DIAGNOSTIC_RE.match(text))
-        ):
-            return text
-        return "REFUSED: job_a_diagnostic_suppressed"
+        return exc.render_public() or "REFUSED: job_a_diagnostic_suppressed"
     return "REFUSED: job_a_unexpected_error"
 
 
@@ -989,6 +1246,7 @@ def _load_nix_site_model(
     *,
     recipe_root: Path | None = None,
     exec_path: str | None = None,
+    exec_fd: int | None = None,
     argv_validator: Any = None,
 ) -> SiteModel:
     """Evaluate the Nix entry. `recipe_root` is the immutable staged copy Nix is allowed to read (never `site_dir`)."""
@@ -1002,7 +1260,9 @@ def _load_nix_site_model(
     entry = eval_root / relpath
     plugin = load_plugin("frontend", "nix", tendcf_root=tendcf_root)
     extra: dict[str, Any] = {}
-    if exec_path is not None:
+    if exec_fd is not None:
+        extra["exec_fd"] = exec_fd
+    elif exec_path is not None:
         extra["exec_path"] = exec_path
     if argv_validator is not None:
         extra["argv_validator"] = argv_validator
@@ -1119,6 +1379,7 @@ def compile_fleet_job_a(
 
     site_fd: int | None = None
     staged_cleanup: list[StagedRecipeTree] = []
+    identity_cleanup: list[NixExecutableIdentity] = []
     try:
         load_code = f"{frontend}_site_model_load_failed"
         try:
@@ -1147,10 +1408,12 @@ def compile_fleet_job_a(
             if tree_pin is not None and staged.tree_sha256 != tree_pin:
                 raise ReleaseJobAError("REFUSED: recipe_tree_digest_mismatch")
             assert nix_instantiate is not None
-            identity = _authenticate_nix_executable(nix_instantiate, exe_pin)
+            identity = _authenticate_nix_executable(nix_instantiate, exe_pin, keep_fd=True)
+            identity_cleanup.append(identity)
             load_kwargs = {
                 "recipe_root": staged.root,
                 "exec_path": identity.real_path,
+                "exec_fd": identity.fd if identity.fd_bound else None,
                 "argv_validator": _make_launch_validator(
                     spelled_exe=os.fspath(nix_instantiate), staged=staged, entry_relpath=entry_rel,
                     record=launch_record,
@@ -1177,7 +1440,12 @@ def compile_fleet_job_a(
             staged.verify()
             assert nix_instantiate is not None
             try:
-                _authenticate_nix_executable(nix_instantiate, identity.sha256)
+                if identity.fd_bound:
+                    # the executed object is the authenticated inode; detect in-place modification of it
+                    if identity.rehash() != identity.sha256:
+                        raise ReleaseJobAError("REFUSED: nix_executable_changed_during_evaluation")
+                else:
+                    _authenticate_nix_executable(nix_instantiate, identity.sha256)
             except ReleaseJobAError:
                 raise ReleaseJobAError("REFUSED: nix_executable_changed_during_evaluation") from None
             if provenance_out is not None:
@@ -1195,7 +1463,10 @@ def compile_fleet_job_a(
 
         problems = validate_site_model(model, schemas, opaque=True)
         if problems:
-            raise ReleaseJobAError(f"REFUSED: Site Model schema validation failed: {'; '.join(problems[:5])}")
+            raise ReleaseJobAError(
+            f"REFUSED: Site Model schema validation failed: {'; '.join(problems[:5])}",
+            findings=tuple(problems[:5]),
+        )
 
         fleet = load_fleet_manifest(fleet_manifest_path)
 
@@ -1320,6 +1591,8 @@ def compile_fleet_job_a(
     finally:
         for leftover in staged_cleanup:
             leftover.cleanup()
+        for held in identity_cleanup:
+            held.close()
         if site_fd is not None:
             os.close(site_fd)
 
@@ -1344,12 +1617,21 @@ def _resolve_provenance_destination(provenance_out: str | os.PathLike[str], outp
     raw = os.fspath(provenance_out)
     if not isinstance(raw, str) or not raw or "\x00" in raw:
         raise _prov_refusal("path")
-    absolute = os.path.abspath(raw)
-    name = os.path.basename(absolute)
+    out_raw = os.fspath(output_dir)
+    if not isinstance(out_raw, str) or not out_raw or "\x00" in out_raw:
+        raise _prov_refusal("output_dir_path")
+    # `abspath`/`normpath` collapse `symlink/..` lexically while the kernel (and `PinnedOutputDir`) follow the
+    # symlink first, so the two can name different directories. Refuse parent segments BEFORE any normalization:
+    # with none present, lexical and OS path semantics agree and `realpath` below is exact.
+    if ".." in raw.split("/"):
+        raise _prov_refusal("parent_segment")
+    if ".." in out_raw.split("/"):
+        raise _prov_refusal("output_dir_parent_segment")
+    name = os.path.basename(raw)
     if not name or name in (".", ".."):
         raise _prov_refusal("path")
     try:
-        parent_real = os.path.realpath(os.path.dirname(absolute), strict=True)
+        parent_real = os.path.realpath(os.path.dirname(raw) or ".", strict=True)
         parent_st = os.lstat(parent_real)
     except (OSError, RuntimeError):
         raise _prov_refusal("parent_missing") from None
@@ -1369,12 +1651,11 @@ def _resolve_provenance_destination(provenance_out: str | os.PathLike[str], outp
             raise _prov_refusal("destination_not_regular")
         if dest_st.st_nlink != 1:
             raise _prov_refusal("destination_multiply_linked")
-    out_abs = os.path.abspath(os.fspath(output_dir))
-    out_real = os.path.realpath(out_abs)
+    out_real = os.path.realpath(out_raw)
     if dest == out_real or dest.startswith(out_real.rstrip(os.sep) + os.sep) or out_real.startswith(dest + os.sep):
         raise _prov_refusal("inside_output_dir")
     try:
-        out_st = os.stat(out_real)
+        out_st = os.stat(out_raw)  # the identity PinnedOutputDir opens: same spelling, OS path semantics
     except FileNotFoundError:
         out_st = None
     except OSError:

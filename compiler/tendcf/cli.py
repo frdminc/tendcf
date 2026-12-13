@@ -1939,7 +1939,10 @@ def build_parser(*, opaque: bool = False) -> argparse.ArgumentParser:
 
 
 def _is_job_a_invocation(argv: list[str]) -> bool:
-    return argv[:1] in (["release-job-a"], ["release"])
+    # Anywhere in argv, not only first: a misplaced unknown option BEFORE the command (`--<private> release-job-a`)
+    # is otherwise reported by the ordinary root parser, which echoes it. A stray `release` value for another
+    # command merely makes that command's usage errors opaque too, which is harmless.
+    return "release-job-a" in argv or "release" in argv
 
 
 def main(argv: list[str] | None = None) -> int:

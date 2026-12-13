@@ -15,6 +15,7 @@ import os
 import shutil
 import stat
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -73,14 +74,17 @@ def _sha(path: Path) -> str:
 
 
 def _tree_oracle(root: Path) -> str:
-    """Independent re-implementation of the tree pin: sha256 of canonical `{"files": {relpath: sha256}}`."""
-    files = {}
+    """Independent re-implementation of the tree pin: sha256 of canonical `{"dirs": [...], "files": {relpath: sha256}}`."""
+    files, dirs = {}, []
     for p in sorted(root.rglob("*")):
         rel = p.relative_to(root)
-        if rel.parts[0] == ".git" or not p.is_file():
+        if rel.parts[0] == ".git":
             continue
-        files[rel.as_posix()] = "sha256:" + hashlib.sha256(p.read_bytes()).hexdigest()
-    body = json.dumps({"files": files}, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        if p.is_dir():
+            dirs.append(rel.as_posix())
+        elif p.is_file():
+            files[rel.as_posix()] = "sha256:" + hashlib.sha256(p.read_bytes()).hexdigest()
+    body = json.dumps({"dirs": sorted(dirs), "files": files}, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return "sha256:" + hashlib.sha256(body.encode("ascii")).hexdigest()
 
 
@@ -206,6 +210,29 @@ def _entry(content: str):
     (_entry("import /etc/passwd\n"), "recipe_path_escape"),
     (_imported(b"\xff\xfe{}"), "recipe_not_utf8"),
     (_imported(b"{}\x00"), "recipe_not_utf8"),
+    # positive builtins allowlist: unlisted builtins and non-static readFile operands are refused
+    (_entry("builtins.path { path = ./.; }\n"), "recipe_builtin_not_allowed"),
+    (_entry("builtins.readDir ./.\n"), "recipe_builtin_not_allowed"),
+    (_entry("builtins.pathExists ./site.nix\n"), "recipe_builtin_not_allowed"),
+    (_entry('builtins.toFile "x" "y"\n'), "recipe_builtin_not_allowed"),
+    (_entry('builtins.getEnv "HOME"\n'), "recipe_builtin_not_allowed"),
+    (_entry("builtins.currentTime\n"), "recipe_builtin_not_allowed"),
+    (_entry("builtins.someFutureBuiltin\n"), "recipe_builtin_not_allowed"),
+    (_entry('builtins.readFile "/etc/passwd"\n'), "recipe_dynamic_construct"),
+    (_entry('builtins.readFile (./a + "/b")\n'), "recipe_dynamic_construct"),
+    (_entry("let p = ./x; in builtins.readFile p\n"), "recipe_dynamic_construct"),
+    (_entry("builtins.readFile /etc/passwd\n"), "recipe_path_escape"),
+    (_entry("builtins.readFile ../outside.json\n"), "recipe_path_escape"),
+    (_entry("builtins.readFile ./missing.json\n"), "recipe_import_unresolved"),
+    (_entry("builtins.map builtins.readFile []\n"), "recipe_dynamic_construct"),
+    # dynamic attribute SELECTION / has-attr is refused (attribute-set KEY interpolation is allowed, below)
+    (_entry('let k = "x"; s = {}; in s.${k}\n'), "recipe_dynamic_construct"),
+    (_entry('{ a.${"b"} = 1; }\n'), "recipe_dynamic_construct"),
+    (_entry('let k = "x"; in {} ? ${k}\n'), "recipe_dynamic_construct"),
+    # `..` may not leave the staged root, however it is spelled
+    (_entry("import ../outside.nix\n"), "recipe_path_escape"),
+    (_entry("import ./a/../../outside.nix\n"), "recipe_path_escape"),
+
     (_imported(b"#" * (release_job_a.MAX_RECIPE_FILE_BYTES + 1)), "recipe_file_too_large"),
 ])
 def test_ineligible_recipe_set_is_refused_before_nix_runs(tmp_path: Path, mutate, reason: str) -> None:
@@ -226,6 +253,38 @@ def test_ineligible_recipe_set_is_refused_before_nix_runs(tmp_path: Path, mutate
 ])
 def test_comments_and_string_urls_pass_the_eligibility_gate(tmp_path: Path, entry: str, fake_compile: None) -> None:
     site = _site(tmp_path, entry)
+    stub, ran = _stub(tmp_path, _model())
+    compile_fleet_job_a(**_nix_kwargs(tmp_path, site, stub))
+    assert ran.exists()
+
+
+def _write(site: Path, files: dict[str, str]) -> None:
+    for rel, text in files.items():
+        target = site / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+
+
+@pytest.mark.parametrize(("entry", "files"), [
+    # static in-tree data read (the existing e2e shape) and JSON decoding
+    ("builtins.fromJSON (builtins.readFile ./model.json)\n", {"model.json": "{}"}),
+    ('{ services = {}; "${builtins.readFile ./private.txt}" = {}; }\n', {"private.txt": "k"}),
+    ("builtins.readFile (./nested/data.txt)\n", {"nested/data.txt": "x"}),
+    # pure builtins from the allowlist
+    ("builtins.map (x: x + 1) [ 1 2 ]\n", {}),
+    ("builtins.concatStringsSep \",\" [ \"a\" \"b\" ]\n", {}),
+    # attribute-set KEY interpolation (declaration), not selection
+    ('let k = "x"; in { ${k} = 1; "${k}-b" = 2; }\n', {}),
+    ('let k = "x"; in { a = 1; ${k} = 2; }\n', {}),
+    # `..` that stays inside the staged root, from a nested file
+    ("import ./nix/custom.nix\n", {"nix/custom.nix": "import ../shared.nix\n", "shared.nix": "{}\n"}),
+    ("import ./a/b/../c.nix\n", {"a/c.nix": "{}\n"}),
+])
+def test_positive_grammar_accepts_static_in_tree_forms(
+    tmp_path: Path, fake_compile: None, entry: str, files: dict[str, str]
+) -> None:
+    site = _site(tmp_path, entry)
+    _write(site, files)
     stub, ran = _stub(tmp_path, _model())
     compile_fleet_job_a(**_nix_kwargs(tmp_path, site, stub))
     assert ran.exists()
@@ -525,7 +584,10 @@ def test_pins_require_the_nix_frontend(tmp_path: Path) -> None:
 
 
 def _auth(path: Path | str, pin: str | None = None):
-    return release_job_a._authenticate_nix_executable(path, pin)
+    """Authenticate with the descriptor-bound launch mode (Linux); the descriptor is closed again here."""
+    identity = release_job_a._authenticate_nix_executable(path, pin, keep_fd=True)
+    identity.close()
+    return identity
 
 
 def test_relative_and_traversal_executable_paths_are_refused(tmp_path: Path) -> None:
@@ -633,23 +695,37 @@ def test_retargeting_a_symlink_hop_between_verification_and_use_is_detected(tmp_
         _auth(link, ident.sha256)
 
 
-def test_retargeting_the_symlink_during_evaluation_is_refused(tmp_path: Path) -> None:
+def test_retargeting_the_symlink_during_evaluation_cannot_change_what_runs(tmp_path: Path, fake_compile: None) -> None:
+    """Linux: the verified inode is executed through its descriptor, so a path swap mid-run is harmless."""
     link_dir = tmp_path / "bin"
     link_dir.mkdir(mode=0o700)
     link = link_dir / "nix-instantiate"
-    stub2, _ = _stub(tmp_path, _model(), extra="# different bytes\n", name="nix-two")
+    stub2, ran2 = _stub(tmp_path, _model(), extra="# different bytes\n", name="nix-two")
     flip = f"os.unlink({str(link)!r}); os.symlink({str(stub2)!r}, {str(link)!r})\n"
     stub1, ran1 = _stub(tmp_path, _model(), extra=flip, name="nix-one")
     link.symlink_to(stub1)
     site = _site(tmp_path)
-    text = _refused(_nix_kwargs(tmp_path, site, link))
-    assert ran1.exists()
+    provenance: dict[str, object] = {}
+    compile_fleet_job_a(**_nix_kwargs(tmp_path, site, link, provenance_out=provenance))
+    assert ran1.exists() and not ran2.exists()
+    assert provenance["nix_executable_sha256"] == _sha(stub1)
+
+
+def test_in_place_modification_of_the_executed_object_is_detected(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    modify = (
+        f"p = {str(tmp_path / 'nix-instantiate')!r}\n"
+        "os.chmod(p, 0o700)\n"
+        "open(p, 'a').write('# modified in place\\n')\n"
+    )
+    stub, ran = _stub(tmp_path, _model(), extra=modify)
+    text = _refused(_nix_kwargs(tmp_path, site, stub))
+    assert ran.exists()
     assert text == "REFUSED: nix_executable_changed_during_evaluation"
-    assert not (tmp_path / "out").exists()
 
 
-def test_execution_is_bound_to_the_verified_path_not_the_current_symlink_target(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_replacing_the_verified_file_before_spawn_still_executes_the_authenticated_inode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_compile: None
 ) -> None:
     good, ran_good = _stub(tmp_path, _model(), name="nix-good")
     evil, ran_evil = _stub(tmp_path, _model(), name="nix-evil")
@@ -659,22 +735,64 @@ def test_execution_is_bound_to_the_verified_path_not_the_current_symlink_target(
     link.symlink_to(good)
     real_factory = release_job_a._make_launch_validator
 
-    def flipping_factory(**kw: Any) -> Any:
+    def swapping_factory(**kw: Any) -> Any:
         inner = real_factory(**kw)
 
         def validate(argv: list[str], env: dict[str, str]) -> None:
             inner(argv, env)
-            link.unlink()  # swap the path right before spawn, after verification
-            link.symlink_to(evil)
+            os.replace(evil, good)  # the resolved leaf now holds different bytes (and a different inode)
+            link.unlink()
+            link.symlink_to(evil)   # and the spelled path points somewhere else too
 
         return validate
 
-    monkeypatch.setattr(release_job_a, "_make_launch_validator", flipping_factory)
+    monkeypatch.setattr(release_job_a, "_make_launch_validator", swapping_factory)
     site = _site(tmp_path)
-    text = _refused(_nix_kwargs(tmp_path, site, link))
-    assert ran_good.exists(), "the verified file ran"
-    assert not ran_evil.exists(), "the swapped-in file must never run"
-    assert text == "REFUSED: nix_executable_changed_during_evaluation"
+    compile_fleet_job_a(**_nix_kwargs(tmp_path, site, link))
+    assert ran_good.exists(), "the authenticated inode ran"
+    assert not ran_evil.exists(), "the replacement must never run"
+
+
+def test_without_descriptor_execution_a_user_writable_parent_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Non-Linux fallback: execution is by path, so the directory chain must be root-owned and non-writable."""
+    monkeypatch.setattr(release_job_a, "_fd_exec_supported", lambda: False)
+    stub, ran = _stub(tmp_path, _model())
+    with pytest.raises(ReleaseJobAError) as err:
+        release_job_a._authenticate_nix_executable(stub, None, keep_fd=True)
+    assert str(err.value) == "REFUSED: nix_executable_invalid (mutable_parent)"
+    site = _site(tmp_path)
+    assert _refused(_nix_kwargs(tmp_path, site, stub)) == "REFUSED: nix_executable_invalid (mutable_parent)"
+    assert not ran.exists()
+
+
+@pytest.mark.skipif(not Path("/nix/store").is_dir(), reason="needs an immutable root-owned path (/nix/store)")
+def test_without_descriptor_execution_an_immutable_store_path_is_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
+    real = shutil.which("nix-instantiate")
+    if real is None or not os.path.realpath(real).startswith("/nix/store/"):
+        pytest.skip("no /nix/store nix-instantiate")
+    monkeypatch.setattr(release_job_a, "_fd_exec_supported", lambda: False)
+    identity = release_job_a._authenticate_nix_executable(real, None, keep_fd=True)
+    assert identity.fd < 0 and identity.real_path.startswith("/nix/store/")
+
+
+@pytest.mark.skipif(shutil.which("nix-instantiate") is None, reason="needs a real nix-instantiate")
+def test_real_nix_runs_through_the_authenticated_descriptor_with_multicall_argv0(
+    tmp_path: Path, fake_compile: None
+) -> None:
+    exe = shutil.which("nix-instantiate")
+    assert exe is not None
+    site = _site(tmp_path, "{ services = builtins.fromJSON (builtins.readFile ./services.json);"
+                           " roles = builtins.fromJSON (builtins.readFile ./roles.json);"
+                           " launchd_writers = builtins.fromJSON (builtins.readFile ./writers.json); }\n")
+    for key, fname in (("services", "services.json"), ("roles", "roles.json"), ("launchd_writers", "writers.json")):
+        (site / fname).write_text(json.dumps(_model()[key]), encoding="utf-8")
+    provenance: dict[str, object] = {}
+    compile_fleet_job_a(**{**_kwargs(site, tmp_path / "out", frontend="nix", nix_instantiate=exe),
+                           "provenance_out": provenance})
+    assert provenance["nix_executable_sha256"] == _sha(Path(os.path.realpath(exe)))
+    assert provenance["no_network_policy"]["launch_argv_verified"] is True
 
 
 # --- (8) E11: the no-network policy is verified on the concrete launch ------------------------------
@@ -694,10 +812,14 @@ def _good_argv(exe: str, staged: release_job_a.StagedRecipeTree) -> list[str]:
 
 
 def _good_env(tmp_path: Path) -> dict[str, str]:
-    home = str(tmp_path / "home")
+    """The environment `eval_nix_file` builds, backed by real objects: a private 0700 HOME holding an empty
+    config directory and a 0-byte config file."""
+    home = tempfile.mkdtemp(prefix="tendcf-nix-conf.", dir=tmp_path)
+    os.mkdir(home + "/conf.d")
+    Path(home, "empty.conf").write_text("", encoding="utf-8")
     return {
         "PATH": os.defpath, "HOME": home, "TMPDIR": home, "LC_ALL": "C", "LANG": "C", "TZ": "UTC",
-        "NIX_PATH": "", "NIX_CONF_DIR": home + "/nix-conf", "NIX_USER_CONF_FILES": home + "/nix.conf",
+        "NIX_PATH": "", "NIX_CONF_DIR": home + "/conf.d", "NIX_USER_CONF_FILES": home + "/empty.conf",
     }
 
 
@@ -770,20 +892,108 @@ def test_argument_dependent_drift_is_refused_by_the_concrete_launch_validator(tm
         staged.cleanup()
 
 
-@pytest.mark.parametrize("env_change", [
-    {"NIX_PATH": "nixpkgs=/x"}, {"PATH": "/usr/bin"}, {"EXTRA": "1"}, {"NIX_CONF_DIR": "/etc/nix"},
-])
-def test_child_environment_drift_is_refused(tmp_path: Path, env_change: dict[str, str]) -> None:
+def _validate_env(tmp_path: Path, env: dict[str, str]) -> None:
     staged, fd = _staged_for(tmp_path)
     try:
         validate = release_job_a._make_launch_validator(
             spelled_exe="/pinned/nix", staged=staged, entry_relpath="site.nix", record={}
         )
-        with pytest.raises(ReleaseJobAError, match="nix_no_network_policy_violated"):
-            validate(_good_argv("/pinned/nix", staged), {**_good_env(tmp_path), **env_change})
+        validate(_good_argv("/pinned/nix", staged), env)
     finally:
         os.close(fd)
         staged.cleanup()
+
+
+@pytest.mark.parametrize("env_change", [
+    {"NIX_PATH": "nixpkgs=/x"}, {"PATH": "/usr/bin"}, {"EXTRA": "1"}, {"NIX_CONF_DIR": "/etc/nix"},
+])
+def test_child_environment_drift_is_refused(tmp_path: Path, env_change: dict[str, str]) -> None:
+    with pytest.raises(ReleaseJobAError, match="nix_no_network_policy_violated"):
+        _validate_env(tmp_path, {**_good_env(tmp_path), **env_change})
+
+
+def test_a_real_private_launch_directory_is_accepted(tmp_path: Path) -> None:
+    _validate_env(tmp_path, _good_env(tmp_path))
+
+
+def _nonexistent_conf_dir(env: dict[str, str]) -> None:
+    os.rmdir(env["NIX_CONF_DIR"])
+
+
+def _nonempty_conf_dir(env: dict[str, str]) -> None:
+    Path(env["NIX_CONF_DIR"], "extra.conf").write_text("", encoding="utf-8")
+
+
+def _nonexistent_conf_file(env: dict[str, str]) -> None:
+    os.unlink(env["NIX_USER_CONF_FILES"])
+
+
+def _nonempty_conf_file(env: dict[str, str]) -> None:
+    Path(env["NIX_USER_CONF_FILES"]).write_text("substituters = https://example.invalid\n", encoding="utf-8")
+
+
+def _conf_file_symlink(env: dict[str, str]) -> None:
+    target = Path(env["HOME"]) / "real.conf"
+    target.write_text("", encoding="utf-8")
+    os.unlink(env["NIX_USER_CONF_FILES"])
+    os.symlink(target, env["NIX_USER_CONF_FILES"])
+
+
+def _conf_dir_symlink(env: dict[str, str]) -> None:
+    os.rmdir(env["NIX_CONF_DIR"])
+    os.mkdir(env["HOME"] + "/other")
+    os.symlink(env["HOME"] + "/other", env["NIX_CONF_DIR"])
+
+
+def _home_group_readable(env: dict[str, str]) -> None:
+    os.chmod(env["HOME"], 0o750)
+
+
+def _extra_entry_in_home(env: dict[str, str]) -> None:
+    Path(env["HOME"], "nix.conf").write_text("", encoding="utf-8")
+
+
+def _tmpdir_differs(env: dict[str, str]) -> None:
+    env["TMPDIR"] = "/tmp"
+
+
+def _home_is_a_symlink(env: dict[str, str]) -> None:
+    real = env["HOME"]
+    link = real.rstrip("/") + "-link"
+    os.symlink(real, link)
+    link_env = {k: v.replace(real, link) for k, v in env.items()}
+    env.update(link_env)
+
+
+def _external_home(env: dict[str, str]) -> None:
+    ext = tempfile.mkdtemp(prefix="elsewhere.", dir=Path(env["HOME"]).parent)
+    os.mkdir(ext + "/conf.d")
+    Path(ext, "empty.conf").write_text("", encoding="utf-8")
+    env.update(HOME=ext, TMPDIR=ext, NIX_CONF_DIR=ext + "/conf.d", NIX_USER_CONF_FILES=ext + "/empty.conf")
+
+
+def _conf_objects_outside_home(env: dict[str, str]) -> None:
+    ext = tempfile.mkdtemp(prefix="outside.", dir=Path(env["HOME"]).parent)
+    os.mkdir(ext + "/conf.d")
+    Path(ext, "empty.conf").write_text("", encoding="utf-8")
+    env.update(NIX_CONF_DIR=ext + "/conf.d", NIX_USER_CONF_FILES=ext + "/empty.conf")
+
+
+def _home_relative(env: dict[str, str]) -> None:
+    env.update(HOME="relative/home", TMPDIR="relative/home")
+
+
+@pytest.mark.parametrize("mutate", [
+    _nonexistent_conf_dir, _nonempty_conf_dir, _nonexistent_conf_file, _nonempty_conf_file,
+    _conf_file_symlink, _conf_dir_symlink, _home_group_readable, _extra_entry_in_home, _tmpdir_differs,
+    _home_is_a_symlink, _external_home, _conf_objects_outside_home, _home_relative,
+])
+def test_config_environment_must_denote_the_launchs_real_private_objects(tmp_path: Path, mutate) -> None:
+    env = _good_env(tmp_path)
+    mutate(env)
+    with pytest.raises(ReleaseJobAError) as err:
+        _validate_env(tmp_path, env)
+    assert str(err.value) == "REFUSED: nix_no_network_policy_violated"
 
 
 @pytest.mark.parametrize("dropped", sorted(EXPECTED_OPTIONS))
@@ -1037,6 +1247,120 @@ def test_provenance_sibling_of_the_output_dir_is_allowed_and_overwritten_as_owne
     assert stat.S_IMODE(dest.stat().st_mode) == 0o600
 
 
+# --- the tree pin covers directories, not only files -----------------------------------------------
+
+
+def _stage(site: Path) -> tuple[release_job_a.StagedRecipeTree, int]:
+    fd = os.open(site, os.O_RDONLY | os.O_DIRECTORY)
+    return release_job_a._stage_site_tree(fd, entry_relpath="site.nix"), fd
+
+
+def test_tree_digest_changes_when_an_empty_directory_is_added(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    staged, fd = _stage(site)
+    before = staged.tree_sha256
+    assert before == _tree_oracle(site)
+    staged.cleanup()
+    os.close(fd)
+    (site / "emptydir").mkdir()
+    staged2, fd2 = _stage(site)
+    try:
+        assert staged2.tree_sha256 != before
+        assert staged2.tree_sha256 == _tree_oracle(site)
+    finally:
+        staged2.cleanup()
+        os.close(fd2)
+
+
+def test_verify_refuses_an_empty_directory_added_to_or_removed_from_the_staged_copy(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    (site / "keep").mkdir()
+    staged, fd = _stage(site)
+    try:
+        staged.verify()
+        os.chmod(staged.root, 0o700)
+        os.mkdir(staged.root / "added")
+        with pytest.raises(ReleaseJobAError, match="recipe_tree_changed_during_evaluation"):
+            staged.verify()
+        os.rmdir(staged.root / "added")
+        staged.verify()
+        os.chmod(staged.root / "keep", 0o700)
+        os.rmdir(staged.root / "keep")
+        with pytest.raises(ReleaseJobAError, match="recipe_tree_changed_during_evaluation"):
+            staged.verify()
+    finally:
+        staged.cleanup()
+        os.close(fd)
+
+
+def test_empty_directory_added_by_the_evaluator_is_refused_end_to_end(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    extra = "os.chmod(root, 0o700)\nos.mkdir(os.path.join(root, 'sneaky'))\n"
+    stub, _, _ = _probe_stub(tmp_path, _model(), extra=extra)
+    assert _refused(_nix_kwargs(tmp_path, site, stub)) == "REFUSED: recipe_tree_changed_during_evaluation"
+
+
+def test_recipe_tree_pin_must_include_empty_directories(tmp_path: Path, fake_compile: None) -> None:
+    site = _site(tmp_path)
+    (site / "emptydir").mkdir()
+    stub, _ = _stub(tmp_path, _model())
+    compile_fleet_job_a(**_nix_kwargs(tmp_path, site, stub, recipe_tree_sha256=_tree_oracle(site)))
+    files_only = "sha256:" + hashlib.sha256(json.dumps(
+        {"files": {p.name: _sha(p) for p in sorted(site.iterdir()) if p.is_file()}},
+        sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    assert _refused(_nix_kwargs(tmp_path, site, stub, recipe_tree_sha256=files_only)) == (
+        "REFUSED: recipe_tree_digest_mismatch"
+    )
+
+
+# --- (1, round 3) provenance disjointness is never decided on a lexically normalised path -----------
+
+
+def test_symlink_then_parent_segment_cannot_aim_the_sidecar_at_the_manifest(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`link/../out` is `tmp/out` lexically but `elsewhere/out` for the kernel: both spellings must be refused."""
+    site = _full_nix_site(tmp_path)
+    stub, ran = _stub(tmp_path, _model())
+    deep = tmp_path / "elsewhere" / "deep"
+    deep.mkdir(parents=True)
+    victim_dir = tmp_path / "elsewhere" / "out"
+    victim_dir.mkdir()
+    (victim_dir / "job-a-manifest.json").write_text("PRE-EXISTING", encoding="utf-8")
+    (tmp_path / "out").mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(deep, target_is_directory=True)
+    cases = [
+        # (output-dir spelling, provenance spelling, expected reason)
+        (str(tmp_path / "out"), f"{link}/../out/job-a-manifest.json", "parent_segment"),
+        (f"{link}/../out", str(tmp_path / "out" / "job-a-manifest.json"), "output_dir_parent_segment"),
+        (f"{link}/../out", f"{link}/../out/job-a-manifest.json", "parent_segment"),
+        (str(tmp_path / "out"), f"{tmp_path}/out/../out/job-a-manifest.json", "parent_segment"),
+    ]
+    for out_spelling, prov_spelling, reason in cases:
+        rc = cli_main(_cli_argv(site, stub, Path(out_spelling), "--provenance-out", prov_spelling))
+        assert rc == 1
+        assert capsys.readouterr().err == f"REFUSED: provenance_out_invalid ({reason})\n"
+    assert (victim_dir / "job-a-manifest.json").read_text() == "PRE-EXISTING"
+    assert not ran.exists(), "refused before any compilation"
+
+
+def test_provenance_resolves_against_the_same_directory_identity_the_output_dir_opens(
+    tmp_path: Path, fake_compile: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Without `..`, a symlinked output-dir spelling and its target name one directory: provenance inside is refused."""
+    site = _full_nix_site(tmp_path)
+    stub, _ = _stub(tmp_path, _model())
+    real_out = tmp_path / "real-out"
+    real_out.mkdir()
+    out_alias = tmp_path / "out-alias"
+    out_alias.symlink_to(real_out, target_is_directory=True)
+    rc = cli_main(_cli_argv(site, stub, out_alias, "--provenance-out", str(real_out / "job-a-manifest.json")))
+    assert rc == 1
+    assert capsys.readouterr().err == "REFUSED: provenance_out_invalid (inside_output_dir)\n"
+    assert list(real_out.iterdir()) == []
+
+
 # --- (6) argparse errors never reach the terminal: both entry points -------------------------------
 
 
@@ -1063,6 +1387,22 @@ def test_argparse_errors_are_opaque_through_both_entry_points(
     assert captured.out == ""
     assert captured.err == "REFUSED: job_a_cli_usage_error\n"
     assert SENTINEL not in captured.err and "usage:" not in captured.err
+
+
+@pytest.mark.parametrize("prefix", [
+    [f"--{SENTINEL}"], [f"--{SENTINEL}", "x"], ["-Z", SENTINEL], [f"--{SENTINEL}=1"],
+])
+@pytest.mark.parametrize("command", [["release-job-a"], ["release", "compile-fleet"], ["release"]])
+def test_leading_unknown_option_before_the_job_a_command_is_opaque_on_the_main_cli(
+    capsys: pytest.CaptureFixture[str], prefix: list[str], command: list[str]
+) -> None:
+    with pytest.raises(SystemExit) as exit_info:
+        cli_main([*prefix, *command, "--site", SENTINEL])
+    assert exit_info.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "REFUSED: job_a_cli_usage_error\n"
+    assert SENTINEL not in captured.err
 
 
 # --- L6: one opaque diagnostic boundary across the whole entry point -------------------------------
@@ -1278,38 +1618,80 @@ def test_cli_never_prints_raw_exceptions_or_unsafe_messages(
 
 
 @pytest.mark.parametrize("message", [
-    "REFUSED: fixed_code (a_b)",
-    "REFUSED: fixed_code (a_b) target_index=3",
-    "REFUSED: fixed_code fleet_index=12",
     "REFUSED: nix_recipe_invalid (recipe_set_symlink)",
     "REFUSED: job_a_compile_failed (v11_budget_exceeded) target_index=1",
+    "REFUSED: fleet_manifest_invalid (hosts_missing)",
+    "REFUSED: fleet_manifest_invalid (host_key_invalid) fleet_index=12",
+    "REFUSED: output_write_failed (goal_file, os_error) target_index=0",
     "REFUSED: nix_eval_failed (exit 3)",
+    "REFUSED: device_trust_invalid target_index=7",
+    "REFUSED: job_a_cli_usage_error",
+    "REFUSED: --site-repo must be an https:// URL",
 ])
-def test_public_diagnostic_passes_the_allowlisted_grammar(message: str) -> None:
+def test_public_diagnostic_renders_closed_vocabulary_messages(message: str) -> None:
     assert public_diagnostic(ReleaseJobAError(message)) == message
 
 
+def test_public_diagnostic_renders_from_explicit_typed_fields_not_from_the_message_text() -> None:
+    exc = ReleaseJobAError(f"{SENTINEL} /home/private/path", code="nix_recipe_invalid", reasons=("recipe_set_symlink",))
+    assert public_diagnostic(exc) == "REFUSED: nix_recipe_invalid (recipe_set_symlink)"
+    exc = ReleaseJobAError("anything", code="job_a_compile_failed", reasons=("compile_error",), index=4,
+                           index_kind="target_index")
+    assert public_diagnostic(exc) == "REFUSED: job_a_compile_failed (compile_error) target_index=4"
+    assert exc.code == "job_a_compile_failed" and exc.index == 4
+
+
 @pytest.mark.parametrize("message", [
-    "REFUSED: " + "x" * (release_job_a.DIAGNOSTIC_MAX_CHARS + 1),
-    f"REFUSED: fixed_code ({SENTINEL})",                       # uppercase / unlisted free text in the reason
-    "REFUSED: fixed_code (host=my-private-host)",
-    "REFUSED: fixed_code (path=/home/user/secret)",
-    "REFUSED: fixed_code target_index=abc",
-    "REFUSED: fixed_code host=mac",
+    "REFUSED: my_secret_host",                                     # lowercase private slug as a code
+    "REFUSED: fixed_code (a_b)",                                   # well-formed but not in the closed set
+    f"REFUSED: nix_recipe_invalid ({SENTINEL.lower()})",           # lowercase private token as a reason
+    "REFUSED: nix_recipe_invalid (my_secret_host)",
+    "REFUSED: job_a_compile_failed (my_secret_host) target_index=1",
+    "REFUSED: fleet_manifest_invalid (hosts_missing, my_secret_host)",
+    "REFUSED: job_a_compile_failed (compile_error) host=mac",
+    "REFUSED: job_a_compile_failed (compile_error) target_index=abc",
     "REFUSED: device_trust_invalid (host=mac)",
+    "REFUSED: Site Model schema validation failed: /etc/secret/path",
+    "REFUSED: Site Model schema validation failed: site-model#services: /etc/secret/path",
+    "schema validation failed: /etc/secret/path",
+    "REFUSED: " + "x" * (release_job_a.DIAGNOSTIC_MAX_CHARS + 1),
     "REFUSED: cannot safely write targets/trees/abc",
     "REFUSED: relpath ../private/secret.yml is bad",
     "REFUSED: fixed_code\nsecond line",
-    "REFUSED: fixed_code \x1b[31m",
+    "REFUSED: nix_recipe_invalid (recipe_set_symlink) \x1b[31m",
     "no prefix at all",
     "",
 ])
-def test_public_diagnostic_suppresses_anything_outside_the_grammar(message: str) -> None:
-    assert public_diagnostic(ReleaseJobAError(message)) == "REFUSED: job_a_diagnostic_suppressed"
+def test_public_diagnostic_suppresses_anything_outside_the_closed_vocabulary(message: str) -> None:
+    exc = ReleaseJobAError(message)
+    assert exc.render_public() is None
+    assert public_diagnostic(exc) == "REFUSED: job_a_diagnostic_suppressed"
+
+
+def test_schema_findings_render_only_when_passed_as_structured_findings() -> None:
+    real = "site-model#services: /services/*/name: schema_violation (type) schema=/properties/services/items expected=string"
+    assert public_diagnostic(ReleaseJobAError("anything", findings=(real,))) == (
+        f"REFUSED: Site Model schema validation failed: {real}"
+    )
+    forged = "site-model#services: /etc/secret/path"
+    assert public_diagnostic(ReleaseJobAError("x", findings=(forged,))) == "REFUSED: job_a_diagnostic_suppressed"
+    assert public_diagnostic(ReleaseJobAError("x", findings=(real, forged))) == "REFUSED: job_a_diagnostic_suppressed"
+
+
+def test_a_real_schema_failure_is_reported_through_structured_findings(tmp_path: Path) -> None:
+    site = _yaml_site(tmp_path)
+    (site / "services.yml").write_text(f"services: {SENTINEL.lower()}\n", encoding="utf-8")
+    with pytest.raises(ReleaseJobAError) as err:
+        compile_fleet_job_a(**_kwargs(site, tmp_path / "out"))
+    assert err.value.findings, "schema findings are carried as structured findings"
+    text = public_diagnostic(err.value)
+    assert text.startswith("REFUSED: Site Model schema validation failed: site-model#")
+    assert SENTINEL.lower() not in text and str(tmp_path) not in text
 
 
 def test_public_diagnostic_non_job_a_errors_become_a_fixed_code() -> None:
     assert public_diagnostic(ValueError(SENTINEL)) == "REFUSED: job_a_unexpected_error"
+    assert public_diagnostic(KeyError("REFUSED: nix_recipe_invalid (recipe_set_symlink)")) == "REFUSED: job_a_unexpected_error"
 
 
 def test_device_trust_and_compile_stage_diagnostics_stay_opaque_via_cli(

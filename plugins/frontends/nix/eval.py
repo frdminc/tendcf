@@ -435,10 +435,20 @@ def _supervise(
     sizes = {"stdout": 0, "stderr": 0}
     stdout = bytearray()
     try:
+        exe = cfg.get("exe")
+        exe_fd = cfg.get("exe_fd")
+        pass_fds: tuple[int, ...] = ()
+        if exe_fd is not None:
+            # Execute the authenticated OBJECT, not a pathname that could be replaced meanwhile: the
+            # descriptor was opened by the caller after verification and is inherited here.
+            if isinstance(exe_fd, bool) or not isinstance(exe_fd, int) or exe_fd < 3:
+                raise ValueError("bad exe_fd")
+            exe = f"/proc/self/fd/{exe_fd}"
+            pass_fds = (exe_fd,)
         proc = subprocess.Popen(
-            list(cfg["argv"]), executable=cfg.get("exe"), stdin=subprocess.DEVNULL,
+            list(cfg["argv"]), executable=exe, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=dict(cfg["env"]), cwd=cfg["cwd"],
-            start_new_session=True,
+            start_new_session=True, pass_fds=pass_fds,
         )
     except (OSError, ValueError):
         header["error"] = "os_error"
@@ -762,7 +772,8 @@ def _finish_supervisor(
 
 
 def _run_nix(
-    argv: list[str], env: Mapping[str, str], cwd: str, timeout: float, executable: str | None = None
+    argv: list[str], env: Mapping[str, str], cwd: str, timeout: float, executable: str | None = None,
+    executable_fd: int | None = None,
 ) -> bytearray:
     """Run `nix-instantiate` under the single-owner supervisor and return its stdout.
 
@@ -777,9 +788,9 @@ def _run_nix(
     try:
         try:
             with guard.installed():
-                if executable is None:
+                if executable is None and executable_fd is None:
                     return _run_nix_guarded(argv, env, cwd, timeout, guard)
-                return _run_nix_guarded(argv, env, cwd, timeout, guard, executable)
+                return _run_nix_guarded(argv, env, cwd, timeout, guard, executable, executable_fd)
         finally:
             _replay_signals(guard, list(guard.received))
     except _CallerSignal as caught:
@@ -790,12 +801,12 @@ def _run_nix(
 
 def _run_nix_guarded(
     argv: list[str], env: Mapping[str, str], cwd: str, timeout: float, guard: _CallerSignalGuard,
-    executable: str | None = None,
+    executable: str | None = None, executable_fd: int | None = None,
 ) -> bytearray:
     guard.check()  # already signalled: do not spawn anything
     config = json.dumps(
         {
-            "v": _FRAME_VERSION, "argv": list(argv), "exe": executable, "env": dict(env), "cwd": cwd,
+            "v": _FRAME_VERSION, "argv": list(argv), "exe": executable, "exe_fd": executable_fd, "env": dict(env), "cwd": cwd,
             "timeout": timeout, "max_stdout": MAX_STDOUT_BYTES, "max_stderr": MAX_STDERR_BYTES,
             "parent_pid": os.getpid(),
         }
@@ -807,6 +818,7 @@ def _run_nix_guarded(
             _supervisor_command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, env={"PATH": os.defpath, "LC_ALL": "C"}, cwd=cwd,
             close_fds=True, start_new_session=True,
+            pass_fds=(executable_fd,) if executable_fd is not None else (),
         )
     except OSError as exc:
         raise NixEvalError("failed to run nix-instantiate", code="nix_eval_failed") from exc
@@ -920,6 +932,7 @@ def eval_nix_file(
     env: Mapping[str, str] | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     exec_path: str | os.PathLike[str] | None = None,
+    exec_fd: int | None = None,
     argv_validator: Callable[[list[str], dict[str, str]], None] | None = None,
 ) -> Any:
     """Return parsed JSON from restricted Nix. `env` supplies only the executable search PATH.
@@ -929,6 +942,11 @@ def eval_nix_file(
     raises propagates and nothing is spawned. `exec_path` (an absolute, already
     authenticated path) is the file actually executed, while `argv[0]` keeps the
     pinned spelling so a multicall `nix` still dispatches on its invoked name.
+    `exec_fd` (Linux, `/proc/self/fd` available) is an open descriptor of the
+    authenticated executable: it is inherited by the supervisor and executed as
+    `/proc/self/fd/<n>`, so the object that was verified is the object that runs
+    even if its path is replaced meanwhile; it takes precedence over `exec_path`.
+    The caller keeps ownership of the descriptor and closes it.
     """
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
         raise NixEvalError(f"timeout must be a positive finite number, got {timeout!r}")
@@ -961,9 +979,18 @@ def eval_nix_file(
             exec_real = os.fspath(exec_path)
             if not isinstance(exec_real, str) or not os.path.isabs(exec_real) or "\x00" in exec_real:
                 raise NixEvalError("exec_path must be an absolute path", code="nix_executable_invalid")
+        if exec_fd is not None:
+            if (
+                isinstance(exec_fd, bool)
+                or not isinstance(exec_fd, int)
+                or exec_fd < 3
+                or not os.path.isdir("/proc/self/fd")
+            ):
+                raise NixEvalError("exec_fd requires an open descriptor and /proc/self/fd", code="nix_executable_invalid")
+            exec_real = None
         if argv_validator is not None:
             argv_validator(list(argv), dict(run_env))
-        stdout = _run_nix(argv, run_env, td, timeout, exec_real)
+        stdout = _run_nix(argv, run_env, td, timeout, exec_real, exec_fd)
 
     try:
         return json.loads(
