@@ -2959,30 +2959,106 @@ def _claim_meta_identity_fields_valid(meta: Mapping[str, Any]) -> bool:
     )
 
 
+def _inspect_parent_stage_entry(
+    parent_dfd: int,
+    entry_name: str,
+    *,
+    state_dev: int,
+    state_mnt: Any,
+    dir_label: str,
+) -> str | None:
+    """Read-only shared eligibility check for an interrupted parent-stage entry (reconciliation AND `doctor`).
+
+    Returns `None` when the entry is a same-device directory that is provably empty (what reconciliation removes), else the
+    refusal reason reconciliation raises as `pending_claim_recovery_required`. Never mutates.
+    """
+    try:
+        est = os.lstat(entry_name, dir_fd=parent_dfd)
+    except OSError as exc:
+        return f"cannot inspect {dir_label} entry {entry_name!r}: {exc}"
+    if not stat.S_ISDIR(est.st_mode) or est.st_dev != state_dev:
+        return f"{dir_label} entry {entry_name!r} is not a same-device directory; preserving"
+    try:
+        entry_fd = os.open(entry_name, _O_DIR_NOFOLLOW, dir_fd=parent_dfd)
+    except OSError as exc:
+        return f"cannot open {dir_label} entry {entry_name!r}: {exc}"
+    try:
+        try:
+            _assert_same_mount(state_dev, state_mnt, entry_fd, label=f"{dir_label}/{entry_name}")
+            ps_children = os.listdir(entry_fd)
+        except (OSError, V11Stage4Error) as exc:
+            return f"cannot inspect contents of {dir_label} entry {entry_name!r}: {exc}"
+    finally:
+        os.close(entry_fd)
+    if ps_children:
+        return f"{dir_label} entry {entry_name!r} is non-empty ({ps_children!r}); preserving"
+    return None
+
+
+def _classify_claim_slot_contents(contents: Sequence[str]) -> str:
+    """Shared shape rule for a `claims/claim-*` slot: `empty` | `preclaim` | `claimed` | `incomplete` (reconciliation AND `doctor`)."""
+    if not contents:
+        return "empty"
+    if "entry" not in contents and all(n == "meta.json" or n.startswith(".tmp-meta.json-") for n in contents):
+        return "preclaim"
+    if "entry" not in contents or "meta.json" not in contents:
+        return "incomplete"
+    return "claimed"
+
+
+def _load_claim_slot_meta(slot_dfd: int, slot_name: str) -> dict[str, Any]:
+    """Read + structurally validate a claimed slot's `meta.json` (schema 2 + identity fields); shared by reconcile and `doctor`."""
+    try:
+        meta_raw = _read_regular_file_at_dfd(slot_dfd, "meta.json", max_bytes=8192, label=f"claims/{slot_name}/meta.json")
+        meta = json.loads(meta_raw.decode("utf-8"))
+    except (OSError, ValueError, V11Stage4Error) as exc:
+        raise V11Stage4Error(
+            f"interrupted claim {slot_name!r} has missing or corrupt meta.json: {exc}",
+            code="pending_claim_recovery_required",
+        ) from exc
+    if not isinstance(meta, dict) or meta.get("schema_version") != 2:
+        raise V11Stage4Error(
+            f"interrupted claim {slot_name!r} has invalid or legacy meta schema",
+            code="pending_claim_recovery_required",
+        )
+    if not _claim_meta_identity_fields_valid(meta):
+        raise V11Stage4Error(
+            f"interrupted claim {slot_name!r} has invalid identity/intent metadata",
+            code="pending_claim_recovery_required",
+        )
+    return meta
+
+
 def _doctor_claim_slot_recoverable(
     claims_dfd: int,
     entry_name: str,
     *,
     expected_dev: int,
     expected_mnt_id: Any,
+    state_dir: Path,
+    pw_dir_resolver: Callable[[str], str | None],
+    extra_state_dirs: Collection[str],
+    allow_privileged: bool = True,
 ) -> bool:
-    """Read-only: would `_reconcile_interrupted_claims` be able to recover this `claims/` entry without refusing?
+    """Read-only: can `_reconcile_interrupted_claims` recover this `claims/` entry WITHOUT refusing? (`False` => `integrity`.)
 
-    Mirrors reconciliation's shape rules: a legacy `.parent-stage-*` dir must be an empty directory; otherwise the entry must be a
-    `claim-*` slot that is empty, pre-claim metadata only (no `entry`), or holds both `entry` and a valid schema-2 `meta.json`.
-    Anything else (missing/corrupt `meta.json`, unexpected names or contents, I/O errors) is unrecoverable
-    (`pending_claim_recovery_required`, an `integrity` failure). Never mutates.
+    `allow_privileged=True` models a resumed apply that carries at least the authorization the interrupted run recorded in
+    the claim's own `meta.json` (`allow_privileged` there is the effective upper bound, as in reconciliation).
+
+    Uses the same predicates as reconciliation: `.parent-stage-*` must be a verified-empty same-device dir; otherwise a
+    `claim-*` slot must be empty, pre-claim metadata only, or `claimed` with a valid schema-2 `meta.json` AND a restore that
+    reconciliation can actually perform: the destination's verified parent must open and the destination leaf must be free
+    (`renameat` no-replace). A claim that only reconciliation's authorized-unlink branch could clear (destination occupied
+    again) cannot be established read-only here and is conservatively reported as unrecoverable. Never mutates.
     """
     try:
         if _LEGACY_PARENT_STAGE_NAME_RE.fullmatch(entry_name) is not None:
-            est = os.lstat(entry_name, dir_fd=claims_dfd)
-            if not stat.S_ISDIR(est.st_mode) or est.st_dev != expected_dev:
-                return False
-            fd = os.open(entry_name, _O_DIR_NOFOLLOW, dir_fd=claims_dfd)
-            try:
-                return not os.listdir(fd)
-            finally:
-                os.close(fd)
+            return (
+                _inspect_parent_stage_entry(
+                    claims_dfd, entry_name, state_dev=expected_dev, state_mnt=expected_mnt_id, dir_label="claims"
+                )
+                is None
+            )
         if not entry_name.startswith("claim-"):
             return False
         slot_dfd, _sst = _open_or_create_subdir_at_dfd(
@@ -2995,19 +3071,33 @@ def _doctor_claim_slot_recoverable(
             create=False,
         )
         try:
-            contents = sorted(os.listdir(slot_dfd))
-            if not contents:
+            shape = _classify_claim_slot_contents(sorted(os.listdir(slot_dfd)))
+            if shape in ("empty", "preclaim"):
                 return True
-            if "entry" not in contents and all(n == "meta.json" or n.startswith(".tmp-meta.json-") for n in contents):
-                return True
-            if "entry" not in contents or "meta.json" not in contents:
+            if shape != "claimed":
                 return False
-            meta = json.loads(
-                _read_regular_file_at_dfd(slot_dfd, "meta.json", max_bytes=8192, label=f"claims/{entry_name}/meta.json").decode("utf-8")
-            )
-            return isinstance(meta, dict) and meta.get("schema_version") == 2 and _claim_meta_identity_fields_valid(meta)
+            meta = _load_claim_slot_meta(slot_dfd, entry_name)
         finally:
             os.close(slot_dfd)
+        owner = meta.get("owner")
+        eff_allow_priv = bool(allow_privileged and bool(meta.get("allow_privileged", False)))
+        ph = open_parent_nofollow_verified(
+            meta["dest_path"],
+            state_dir=state_dir,
+            owner=owner if isinstance(owner, str) and owner else None,
+            pw_dir_resolver=pw_dir_resolver,
+            extra_state_dirs=extra_state_dirs,
+            allow_privileged=eff_allow_priv,
+            create_missing_parents=False,
+        )
+        try:
+            try:
+                os.lstat(ph.leaf, dir_fd=ph.dir_fd)
+            except FileNotFoundError:
+                return True
+            return False  # destination occupied: a no-replace restore is refused
+        finally:
+            os.close(ph.dir_fd)
     except (OSError, ValueError, V11Stage4Error):
         return False
 
@@ -3065,40 +3155,11 @@ def _reconcile_interrupted_claims(
     pstage_dfd: int | None = None
 
     def _recover_empty_parent_stage_entry(parent_dfd: int, entry_name: str, *, dir_label: str) -> None:
-        try:
-            est = os.lstat(entry_name, dir_fd=parent_dfd)
-        except OSError as exc:
-            raise V11Stage4Error(
-                f"cannot inspect {dir_label} entry {entry_name!r}: {exc}",
-                code="pending_claim_recovery_required",
-            ) from exc
-        if not stat.S_ISDIR(est.st_mode) or est.st_dev != state_st.st_dev:
-            raise V11Stage4Error(
-                f"{dir_label} entry {entry_name!r} is not a same-device directory; preserving",
-                code="pending_claim_recovery_required",
-            )
-        try:
-            entry_fd = os.open(entry_name, _O_DIR_NOFOLLOW, dir_fd=parent_dfd)
-        except OSError as exc:
-            raise V11Stage4Error(
-                f"cannot open {dir_label} entry {entry_name!r}: {exc}",
-                code="pending_claim_recovery_required",
-            ) from exc
-        try:
-            _assert_same_mount(state_st.st_dev, state_mnt, entry_fd, label=f"{dir_label}/{entry_name}")
-            ps_children = os.listdir(entry_fd)
-        except OSError as exc:
-            raise V11Stage4Error(
-                f"cannot inspect contents of {dir_label} entry {entry_name!r}: {exc}",
-                code="pending_claim_recovery_required",
-            ) from exc
-        finally:
-            os.close(entry_fd)
-        if ps_children:
-            raise V11Stage4Error(
-                f"{dir_label} entry {entry_name!r} is non-empty ({ps_children!r}); preserving",
-                code="pending_claim_recovery_required",
-            )
+        refusal = _inspect_parent_stage_entry(
+            parent_dfd, entry_name, state_dev=state_st.st_dev, state_mnt=state_mnt, dir_label=dir_label
+        )
+        if refusal is not None:
+            raise V11Stage4Error(refusal, code="pending_claim_recovery_required")
         try:
             os.rmdir(entry_name, dir_fd=parent_dfd)
             _fsync_fd(parent_dfd)
@@ -3177,16 +3238,15 @@ def _reconcile_interrupted_claims(
             )
             try:
                 slot_contents = sorted(os.listdir(slot_dfd))
+                slot_shape = _classify_claim_slot_contents(slot_contents)
                 # M1: Provably empty claim slot recovers idempotently!
-                if not slot_contents:
+                if slot_shape == "empty":
                     os.rmdir(slot_name, dir_fd=claims_dfd)
                     _fsync_fd(claims_dfd)
                     recovered.append(f"cleaned_empty:{slot_name}")
                     continue
                 # M1/M2: Pre-claim metadata staging only (no "entry" moved yet — only meta.json and/or .tmp-meta.json-*):
-                if "entry" not in slot_contents and all(
-                    n == "meta.json" or n.startswith(".tmp-meta.json-") for n in slot_contents
-                ):
+                if slot_shape == "preclaim":
                     for pre_f in slot_contents:
                         os.unlink(pre_f, dir_fd=slot_dfd)
                     _fsync_fd(slot_dfd)
@@ -3195,27 +3255,13 @@ def _reconcile_interrupted_claims(
                     recovered.append(f"cleaned_preclaim:{slot_name}")
                     continue
 
-                if "entry" not in slot_contents or "meta.json" not in slot_contents:
+                if slot_shape != "claimed":
                     raise V11Stage4Error(
                         f"interrupted claim {slot_name!r} has incomplete or unexpected contents {slot_contents!r}",
                         code="pending_claim_recovery_required",
                     )
 
-                try:
-                    meta_raw = _read_regular_file_at_dfd(
-                        slot_dfd, "meta.json", max_bytes=8192, label=f"claims/{slot_name}/meta.json"
-                    )
-                    meta = json.loads(meta_raw.decode("utf-8"))
-                except (OSError, ValueError, V11Stage4Error) as exc:
-                    raise V11Stage4Error(
-                        f"interrupted claim {slot_name!r} has missing or corrupt meta.json: {exc}",
-                        code="pending_claim_recovery_required",
-                    ) from exc
-                if not isinstance(meta, dict) or meta.get("schema_version") != 2:
-                    raise V11Stage4Error(
-                        f"interrupted claim {slot_name!r} has invalid or legacy meta schema",
-                        code="pending_claim_recovery_required",
-                    )
+                meta = _load_claim_slot_meta(slot_dfd, slot_name)
                 dest_path = meta.get("dest_path")
                 expected_kind = meta.get("expected_kind")
                 removal_intent = meta.get("removal_intent")
@@ -3225,11 +3271,6 @@ def _reconcile_interrupted_claims(
                 owner = meta.get("owner")
                 expected_target = meta.get("expected_target")
                 auth_allow_priv = bool(meta.get("allow_privileged", False))
-                if not _claim_meta_identity_fields_valid(meta):
-                    raise V11Stage4Error(
-                        f"interrupted claim {slot_name!r} has invalid identity/intent metadata",
-                        code="pending_claim_recovery_required",
-                    )
 
                 # H2: Re-verify BOTH (expected_dev, expected_ino) AND kind/target inside 0700 slot!
                 ok_identity, _err_code = _inspect_claimed_object_matches_kind(
@@ -4800,18 +4841,23 @@ def classify_doctor_finding_code(code: Any) -> str:
 def classify_doctor_halt_status(status: str, findings: Sequence[Mapping[str, Any]]) -> str | None:
     """Return the single display halt class for a `doctor` report (`None` ONLY for a clean `ok` report).
 
-    Fail closed: an unknown status, a non-`ok` status with no findings, a non-mapping finding, or a finding with
+    Fail closed: an unknown status, a non-`list` findings value, an `ok` status that carries findings, a non-`ok` status
+    with no findings, a non-mapping finding, or a finding with
     a missing, non-string, unmapped or `INCONCLUSIVE` code is `integrity`; it is never `None` and never a passing
     value. With several findings the most severe class wins (`integrity` > `needs-release` > `needs-owner` >
     `needs-reconverge` > `self-clearing`).
     """
     if status not in ("ok", "findings", "busy"):
         return "integrity"
-    items = list(findings) if isinstance(findings, (list, tuple)) else None
-    if items is None:
+    # Strictly a `list` (a tuple, string, mapping or `None` is a malformed stage result, not "no findings").
+    if not isinstance(findings, list):
         return "integrity"
+    items = list(findings)
     if not items:
         return None if status == "ok" else "integrity"
+    if status == "ok":
+        # Contradictory report: `ok` can never carry findings; do not let a mild finding class mask the inconsistency.
+        return "integrity"
     worst = "self-clearing"
     for item in items:
         cls = classify_doctor_finding_code(item.get("code") if isinstance(item, Mapping) else None)
@@ -5212,11 +5258,30 @@ def run_v11_doctor(
                     for entry_name in sorted(os.listdir(sub_dfd)):
                         epath = os.fspath(state_dir / sub_name / entry_name)
                         if failing_code is not None:
-                            if sub_name == "claims" and not _doctor_claim_slot_recoverable(
-                                sub_dfd,
-                                entry_name,
-                                expected_dev=st_st_doc.st_dev,
-                                expected_mnt_id=st_mnt_doc,
+                            if (
+                                sub_name == "claims"
+                                and not _doctor_claim_slot_recoverable(
+                                    sub_dfd,
+                                    entry_name,
+                                    expected_dev=st_st_doc.st_dev,
+                                    expected_mnt_id=st_mnt_doc,
+                                    state_dir=state_dir,
+                                    pw_dir_resolver=eff_pw,
+                                    extra_state_dirs=all_extra,
+                                )
+                            ) or (
+                                sub_name == _PARENT_STAGE_DIRNAME
+                                and (
+                                    _PARENT_STAGE_NAME_RE.fullmatch(entry_name) is None
+                                    or _inspect_parent_stage_entry(
+                                        sub_dfd,
+                                        entry_name,
+                                        state_dev=st_st_doc.st_dev,
+                                        state_mnt=st_mnt_doc,
+                                        dir_label=_PARENT_STAGE_DIRNAME,
+                                    )
+                                    is not None
+                                )
                             ):
                                 # Reconciliation would refuse this slot (`pending_claim_recovery_required`): not self-recoverable.
                                 findings.append(
@@ -5224,7 +5289,7 @@ def run_v11_doctor(
                                         "code": "pending_claim_recovery_required",
                                         "domain": "device-trust",
                                         "path": epath,
-                                        "detail": f"unrecoverable claim slot (missing/corrupt meta.json or unexpected contents): {sub_name}/{entry_name}",
+                                        "detail": f"unrecoverable interrupted entry (reconciliation would refuse it; manual inspection required): {sub_name}/{entry_name}",
                                     }
                                 )
                                 continue

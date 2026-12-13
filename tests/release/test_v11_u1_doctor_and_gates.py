@@ -364,12 +364,15 @@ class TestHaltClassifier(unittest.TestCase):
 
     def test_clean_ok_is_none_and_only_then(self) -> None:
         self.assertIsNone(self.classify("ok", []))
-        self.assertIsNone(self.classify("ok", ()))
+        # A tuple is not a `list`: a malformed stage result, never "no findings".
+        self.assertEqual(self.classify("ok", ()), "integrity")  # type: ignore[arg-type]
+        self.assertEqual(self.classify("findings", ({"code": "missing_entry"},)), "integrity")  # type: ignore[arg-type]
         # Non-ok without findings is inconsistent -> fail closed, never None.
         for status in ("findings", "busy", "refused", "", "weird"):
             self.assertEqual(self.classify(status, []), "integrity", status)
-        # `ok` WITH findings never passes: the findings decide.
-        self.assertEqual(self.classify("ok", [{"code": "missing_entry"}]), "needs-reconverge")
+        # `ok` WITH findings is self-contradictory: fail closed to integrity, NOT the (mild) class of the finding.
+        self.assertEqual(self.classify("ok", [{"code": "missing_entry"}]), "integrity")
+        self.assertEqual(self.classify("ok", [{"code": "state_busy"}]), "integrity")
 
     def test_each_code_class(self) -> None:
         cases = {
@@ -539,7 +542,7 @@ class TestRunV11DoctorHaltStatus(unittest.TestCase):
         )
 
     def _run(self) -> dict[str, Any]:
-        return _V11S4.run_v11_doctor(self.state, goal_doc=self.goal)
+        return _V11S4.run_v11_doctor(self.state, goal_doc=self.goal, pw_dir_resolver=lambda _u: os.fspath(self.root))
 
     def test_ok_missing_drift_and_interrupted_slot(self) -> None:
         sch = _load_schema()
@@ -572,68 +575,123 @@ class TestRunV11DoctorHaltStatus(unittest.TestCase):
         self.assertIn("interrupted_claim_slot", [f["code"] for f in rep["findings"]])
         self.assertEqual(rep["halt_status"], "needs-reconverge")
 
-    def _claim_meta(self, **over: Any) -> bytes:
+    def _resolver(self) -> Any:
+        return lambda _u: os.fspath(self.root)
+
+    def _reconcile(self) -> None:
+        """The REAL reconciliation, run against the same state (mutates: removes what it recovers)."""
+        _V11S4._reconcile_interrupted_claims(
+            self.state, self.goal, tombstone_entries_map={}, prev_by_norm={}, staged_trees={}, generations_root=None,
+            pw_dir_resolver=self._resolver(), allow_privileged=True,
+            extra_state_dirs=(os.fspath(self.state), os.path.realpath(os.fspath(self.state))),
+        )
+
+    def _claim_meta(self, entry: Path | None = None, **over: Any) -> bytes:
+        st = os.lstat(entry) if entry is not None else None
         meta: dict[str, Any] = {
             "schema_version": 2, "dest_path": os.fspath(self.dest), "expected_kind": "reg",
-            "removal_intent": "tombstone_file", "domain": "dotfiles", "expected_dev": 1, "expected_ino": 2,
-            "owner": CUR_USER, "expected_target": None,
+            "removal_intent": "tombstone_file", "domain": "dotfiles",
+            "expected_dev": st.st_dev if st else 1, "expected_ino": st.st_ino if st else 2,
+            "owner": CUR_USER, "expected_target": None, "allow_privileged": True,
         }
         meta.update(over)
         return json.dumps(meta).encode("utf-8")
 
-    def test_unrecoverable_claim_slots_are_integrity_but_recoverable_ones_stay_reconverge(self) -> None:
+    def test_doctor_diagnosis_matches_what_reconciliation_actually_does_for_claims_and_parent_stage(self) -> None:
+        """Every `needs-reconverge` interruption genuinely reconciles; every one reconciliation refuses is `integrity`."""
+        sch = _load_schema()
         self.dest.write_bytes(self.blob)
         os.chmod(self.dest, 0o644)
         claims = self.state / "claims"
-        claims.mkdir(mode=0o700)
+        pstage = self.state / "parent-stage"
+        stage_name = "parent-stage-123-0123456789abcdef"
 
-        def run_with(name: str, populate: Any) -> dict[str, Any]:
-            slot = claims / name
-            slot.mkdir(mode=0o700)
-            populate(slot)
-            try:
-                return self._run()
-            finally:
-                shutil.rmtree(slot)
+        def mk_claim(name: str, **kw: Any) -> Any:
+            def populate() -> None:
+                slot = claims / name
+                slot.mkdir(parents=True, mode=0o700)
+                if kw.get("entry"):
+                    (slot / "entry").write_bytes(b"x")
+                if "meta" in kw:
+                    meta = kw["meta"]
+                    (slot / "meta.json").write_bytes(meta() if callable(meta) else meta)
+                if kw.get("tmp_meta"):
+                    (slot / ".tmp-meta.json-1").write_bytes(b"{}")
+                if kw.get("vacate_dest"):
+                    self.dest.unlink()
+            return populate
 
-        def entry_only(slot: Path) -> None:
-            (slot / "entry").write_bytes(b"x")
+        def restorable_meta(**over: Any) -> Any:
+            return lambda: self._claim_meta(claims / "claim-valid" / "entry", **over)
 
-        def entry_corrupt_meta(slot: Path) -> None:
-            (slot / "entry").write_bytes(b"x")
-            (slot / "meta.json").write_bytes(b"{not json")
+        def mk_stage(kind: str) -> Any:
+            def populate() -> None:
+                pstage.mkdir(mode=0o700, exist_ok=True)
+                if kind == "empty_dir":
+                    (pstage / stage_name).mkdir(mode=0o700)
+                elif kind == "nonempty_dir":
+                    (pstage / stage_name).mkdir(mode=0o700)
+                    (pstage / stage_name / "leftover").write_bytes(b"x")
+                elif kind == "bad_name":
+                    (pstage / "unexpected-name").mkdir(mode=0o700)
+                elif kind == "file":
+                    (pstage / stage_name).write_bytes(b"x")
+            return populate
 
-        def entry_legacy_meta(slot: Path) -> None:
-            (slot / "entry").write_bytes(b"x")
-            (slot / "meta.json").write_bytes(self._claim_meta(schema_version=1))
-
-        def entry_bad_fields(slot: Path) -> None:
-            (slot / "entry").write_bytes(b"x")
-            (slot / "meta.json").write_bytes(self._claim_meta(expected_kind="bogus"))
-
-        def entry_valid_meta(slot: Path) -> None:
-            (slot / "entry").write_bytes(b"x")
-            (slot / "meta.json").write_bytes(self._claim_meta())
-
-        def preclaim_meta_only(slot: Path) -> None:
-            (slot / "meta.json").write_bytes(b"{}")
-
-        sch = _load_schema()
-        for name, populate, code, halt in (
-            ("claim-2-missingmeta", entry_only, "pending_claim_recovery_required", "integrity"),
-            ("claim-3-corrupt", entry_corrupt_meta, "pending_claim_recovery_required", "integrity"),
-            ("claim-4-legacy", entry_legacy_meta, "pending_claim_recovery_required", "integrity"),
-            ("claim-5-badfields", entry_bad_fields, "pending_claim_recovery_required", "integrity"),
-            ("not-a-claim", lambda slot: None, "pending_claim_recovery_required", "integrity"),
-            ("claim-6-valid", entry_valid_meta, "interrupted_claim_slot", "needs-reconverge"),
-            ("claim-7-preclaim", preclaim_meta_only, "interrupted_claim_slot", "needs-reconverge"),
-            ("claim-8-empty", lambda slot: None, "interrupted_claim_slot", "needs-reconverge"),
-        ):
-            with self.subTest(slot=name):
-                rep = run_with(name, populate)
-                self.assertEqual([f["code"] for f in rep["findings"]], [code], rep)
-                self.assertEqual(rep["halt_status"], halt, rep)
+        cases = [
+            # (label, populate, expected doctor code, expected halt, reconcile ok?)
+            ("claim-empty", mk_claim("claim-1-empty"), "interrupted_claim_slot", "needs-reconverge", True),
+            ("claim-preclaim", mk_claim("claim-2-pre", meta=b"{}", tmp_meta=True), "interrupted_claim_slot", "needs-reconverge", True),
+            ("claim-restorable", mk_claim("claim-valid", entry=True, meta=restorable_meta(), vacate_dest=True),
+             "interrupted_claim_slot", "needs-reconverge", True),
+            ("claim-restorable-stale-identity", mk_claim("claim-valid", entry=True, meta=restorable_meta(expected_ino=987654321),
+                                                         vacate_dest=True),
+             "interrupted_claim_slot", "needs-reconverge", True),
+            ("claim-occupied-destination", mk_claim("claim-valid", entry=True, meta=restorable_meta()),
+             "pending_claim_recovery_required", "integrity", False),
+            ("claim-missing-meta", mk_claim("claim-3-nometa", entry=True), "pending_claim_recovery_required", "integrity", False),
+            ("claim-corrupt-meta", mk_claim("claim-4-bad", entry=True, meta=b"{not json"),
+             "pending_claim_recovery_required", "integrity", False),
+            ("claim-legacy-meta", mk_claim("claim-5-old", entry=True, meta=self._claim_meta(schema_version=1)),
+             "pending_claim_recovery_required", "integrity", False),
+            ("claim-bad-fields", mk_claim("claim-6-fields", entry=True, meta=self._claim_meta(expected_kind="bogus")),
+             "pending_claim_recovery_required", "integrity", False),
+            ("claim-meta-only-with-garbage", mk_claim("claim-7-junk", meta=b"{}", tmp_meta=True, entry=False)
+             , "interrupted_claim_slot", "needs-reconverge", True),
+            ("not-a-claim-name", mk_claim("not-a-claim"), "pending_claim_recovery_required", "integrity", False),
+            ("stage-empty-dir", mk_stage("empty_dir"), "interrupted_parent_stage", "needs-reconverge", True),
+            ("stage-nonempty-dir", mk_stage("nonempty_dir"), "pending_claim_recovery_required", "integrity", False),
+            ("stage-unexpected-name", mk_stage("bad_name"), "pending_claim_recovery_required", "integrity", False),
+            ("stage-regular-file", mk_stage("file"), "pending_claim_recovery_required", "integrity", False),
+        ]
+        for label, populate, code, halt, reconciles in cases:
+            with self.subTest(case=label):
+                for d in (claims, pstage):
+                    shutil.rmtree(d, ignore_errors=True)
+                self.dest.write_bytes(self.blob)
+                os.chmod(self.dest, 0o644)
+                populate()
+                rep = self._run()
+                interruption = [f["code"] for f in rep["findings"] if f["code"] in (
+                    "interrupted_claim_slot", "interrupted_parent_stage", "pending_claim_recovery_required")]
+                self.assertEqual(interruption, [code], rep)
+                self.assertEqual(rep["halt_status"], "integrity" if halt == "integrity" else
+                                 _V11S4.classify_doctor_halt_status("findings", rep["findings"]), rep)
+                if halt == "needs-reconverge":
+                    self.assertIn(rep["halt_status"], ("needs-reconverge",), rep)
                 self.assertEqual(_schema_errors(sch, rep), [])
+                # The real reconciliation must agree with the diagnosis.
+                if reconciles:
+                    self._reconcile()
+                    self.assertFalse(
+                        [n for d in (claims, pstage) if d.exists() for n in os.listdir(d)],
+                        "a recoverable interruption was not cleaned up by reconciliation")
+                else:
+                    with self.assertRaises(_V11S4.V11Stage4Error) as cm:
+                        self._reconcile()
+                    self.assertEqual(cm.exception.code, "pending_claim_recovery_required", label)
+        for d in (claims, pstage):
+            shutil.rmtree(d, ignore_errors=True)
 
     def test_legacy_quarantine_claim_and_symlink_drift_escalate_to_integrity(self) -> None:
         self.dest.write_bytes(self.blob)
@@ -995,8 +1053,9 @@ class TestN1PinnedProductionAnchor(unittest.TestCase):
                 self.assertEqual(refusals, ["rollback_anchor_same_domain"] * len(calls))
                 after = {k: _snapshot(v) for k, v in watched.items()}
                 self.assertEqual(after, before, "a refusal wrote bytes")
-                # doctor: integrity finding, not an exception and not a pass.
+                # doctor: integrity finding, not an exception and not a pass (and read-only: nothing is written).
                 rep = dev.doctor()
+                self.assertEqual({k: _snapshot(v) for k, v in watched.items()}, before, "doctor wrote bytes")
                 self.assertEqual((rep["status"], rep["halt_status"]), ("findings", "integrity"), rep)
                 self.assertIn("rollback_anchor_same_domain", [f["code"] for f in rep["findings"]])
                 self.assertEqual(_schema_errors(_load_schema(), rep), [])
@@ -1372,13 +1431,22 @@ class TestRound2Regressions(unittest.TestCase):
             self.assertEqual(_DV.get_device_status(dev.state, now=NOW, allow_same_fs_anchor=True)["status"], "ok")
             dev.rewrite_config(disallow_standing_grants=True)
             home_before = _snapshot(dev.home)
-            with self.assertRaises(_DV.DeviceValidateError) as cm:
-                _DV.apply_v11_user_state(dev.state, now=NOW, allow_same_fs_anchor=True)
-            self.assertEqual(cm.exception.code, "standing_grant_present")
+            watched_before = {"state": _snapshot(dev.state), "anchor": _snapshot(self.same_fs_anchor.parent)}
+            # The refusal must be a read-only PREFLIGHT: neither the writable state lock (O_CREAT + fchmod) nor the writable
+            # approval-store lock may be taken, and not one byte under state_dir / the anchor domain may change.
+            with mock.patch.object(_DV, "_acquire_state_lock", side_effect=AssertionError("writable state lock taken")), \
+                    mock.patch.object(_AE.ReplayStore, "locked", side_effect=AssertionError("writable store lock taken")):
+                with self.assertRaises(_DV.DeviceValidateError) as cm:
+                    _DV.apply_v11_user_state(dev.state, now=NOW, allow_same_fs_anchor=True)
+                self.assertEqual(cm.exception.code, "standing_grant_present")
+                with self.assertRaises(_DV.DeviceValidateError) as cm2:
+                    _DV.reconcile_device_actuation(dev.state, allow_same_fs_anchor=True)
+                self.assertEqual(cm2.exception.code, "standing_grant_present")
             self.assertEqual(_snapshot(dev.home), home_before, "apply-user actuated despite tampered standing state")
-            with self.assertRaises(_DV.DeviceValidateError) as cm2:
-                _DV.reconcile_device_actuation(dev.state, allow_same_fs_anchor=True)
-            self.assertEqual(cm2.exception.code, "standing_grant_present")
+            self.assertEqual(
+                {"state": _snapshot(dev.state), "anchor": _snapshot(self.same_fs_anchor.parent)},
+                watched_before, "an E4 refusal wrote bytes under state_dir or the anchor domain",
+            )
             st = _DV.get_device_status(dev.state, now=NOW, allow_same_fs_anchor=True)
             self.assertEqual(st["status"], "standing_grant_present", st)
             self.assertIs(st["integrity_verified"], False)
@@ -1432,6 +1500,251 @@ class TestRound2Regressions(unittest.TestCase):
                     with self.assertRaises(_DV.DeviceValidateError, msg=label) as cm:
                         call()
                 self.assertEqual(cm.exception.code, "standing_grants_disallowed", label)
+
+
+# ---------------------------------------------------------------------------
+# 6. Seat 2 (Astra) round-3 regressions
+# ---------------------------------------------------------------------------
+
+class TestRound3Regressions(unittest.TestCase):
+    def setUp(self) -> None:
+        td, root = _tmp_root()
+        self.addCleanup(td.cleanup)
+        self.root = root
+        self.kr = _H._make_tuf_keyring()
+        self.indep_parent = _independent_tmp_parent(root)
+        self.same_fs_anchor_dir = root / "anchor_domain"
+        self.same_fs_anchor_dir.mkdir(mode=0o700)
+
+    def _indep_anchor(self) -> Path:
+        if self.indep_parent is None:
+            self.skipTest("no writable directory on an independent filesystem on this host")
+        d = Path(tempfile.mkdtemp(prefix="tendcf-u1-anchor-", dir=self.indep_parent))
+        self.addCleanup(lambda: shutil.rmtree(d, ignore_errors=True))
+        os.chmod(d, 0o700)
+        return d / "anchor.json"
+
+    def _init_kw(self, state: Path, anchor: Path | None, **extra: Any) -> dict[str, Any]:
+        return dict(
+            state_dir=state, bootstrap_root_bytes=self.kr["root_v1"], host_id=HOST_ID, host_key=HOST_KEY, max_schema_version=11,
+            expected_supervisor="launchd", bootstrap_owner_keys=(OWNER_KEY,), rollback_anchor_path=anchor, now=NOW, **extra,
+        )
+
+    # -- P1: push-only before consent provisioning on an N1-pinned device ---------------------------------------------------
+
+    def _push_only_release(self, rel_dir: Path) -> Path:
+        pol = _H._build_tar({"promises.cf": (0o644, b"# policy\n")}, prefix="policy/")
+        content = b"push-only\n"
+        dest = self.root / "pushed" / "config.txt"
+        goal = _H._build_v11_goal(
+            policy_tar_bytes=pol, tier="operator", local_yes_required=False,
+            files={
+                os.fspath(dest): {
+                    "state": "present", "bundle": "dotfiles", "owner": CUR_USER, "group": CUR_GROUP, "mode": "0644",
+                    "conflict_policy": "refuse",
+                    "content": {"blob": {"sha256": _H._sha256_pref(content), "size_bytes": len(content)}},
+                }
+            },
+        )
+        _H._write_v11_release_dir(
+            rel_dir, kr=self.kr, version=1, host_id=HOST_ID, policy_tar_bytes=pol, goal_doc=goal,
+            blobs={_H._sha256_pref(content): content})
+        return rel_dir
+
+    def test_n1_pinned_device_refuses_a_signed_push_only_goal_before_consent_provisioning(self) -> None:
+        anchor = self._indep_anchor()
+        rel = self._push_only_release(self.root / "rel")
+        proj, pol_link = self.root / "proj.json", self.root / "policy-link"
+        with _env():
+            # Positive control: the SAME signed push-only goal applies on an unpinned device (the fixture is valid).
+            ctl_state = self.root / "ctl-state"
+            _DV.init_device_state(**self._init_kw(ctl_state, None))
+            ctl = _DV.verify_and_apply_release(
+                ctl_state, release_source=rel, projection_out=self.root / "ctl-proj.json",
+                policy_symlink=self.root / "ctl-policy", now=NOW)
+            self.assertEqual(ctl["status"], "applied", ctl)
+
+            state = self.root / "state"
+            _DV.init_device_state(**self._init_kw(state, anchor, disallow_simulated_anchor=True))
+            before = _snapshot(state)
+            with self.assertRaises(_DV.DeviceValidateError) as cm:
+                _DV.verify_and_apply_release(
+                    state, release_source=rel, projection_out=proj, policy_symlink=pol_link, now=NOW, record_rejects=False)
+            self.assertEqual(cm.exception.code, "consent_required")
+            self.assertEqual(_snapshot(state), before, "a refused push-only apply wrote bytes under state_dir")
+            self.assertFalse(os.path.lexists(proj) or os.path.lexists(pol_link), "projection/policy were published")
+            self.assertFalse(os.path.lexists(state / "current"), "a generation was committed")
+            # A dry run (verify only) stays non-actuating and allowed.
+            dry = _DV.verify_and_apply_release(
+                state, release_source=rel, dry_run=True, projection_out=proj, policy_symlink=pol_link, now=NOW)
+            self.assertEqual(dry["status"], "dry_run", dry)
+            self.assertFalse(os.path.lexists(state / "current"))
+
+    def test_n1_consent_provisioned_predicate(self) -> None:
+        pinned = _DV.DeviceConfig(
+            host_id=HOST_ID, host_key=HOST_KEY, max_schema_version=11, expected_supervisor="launchd",
+            created_at="2026-12-02T16:00:00Z", disallow_simulated_anchor=True)
+        plain = _DV.DeviceConfig(
+            host_id=HOST_ID, host_key=HOST_KEY, max_schema_version=11, expected_supervisor="launchd",
+            created_at="2026-12-02T16:00:00Z")
+        for present, enrolled in ((False, False), (True, False), (False, True)):
+            with self.assertRaises(_DV.DeviceValidateError, msg=(present, enrolled)) as cm:
+                _DV._require_n1_consent_provisioned(pinned, approval_present=present, consent_enrolled=enrolled, what="x")
+            self.assertEqual(cm.exception.code, "consent_required")
+            _DV._require_n1_consent_provisioned(plain, approval_present=present, consent_enrolled=enrolled, what="x")
+        _DV._require_n1_consent_provisioned(pinned, approval_present=True, consent_enrolled=True, what="x")
+
+    # -- P2: repeated init zero-write ------------------------------------------------------------------------------------
+
+    def test_repeated_init_is_refused_before_any_write_even_when_the_pinned_volume_vanished(self) -> None:
+        anchor = self._indep_anchor()
+        with _env():
+            dev = _Device(self.root, anchor=anchor, flags={"disallow_simulated_anchor": True}, same_fs=False)
+            gens = self.root / "never-created-gens"
+            stale = self.root / "Volumes" / "B1"
+            stale.mkdir(parents=True, mode=0o700)
+            watched = {"state": dev.state, "volumes": self.root / "Volumes"}
+            for volume_gone in (False, True):
+                if volume_gone:
+                    dev.rewrite_config(rollback_anchor_path=os.fspath(stale / "anchor.json"))
+                before = {k: _snapshot(v) for k, v in watched.items()}
+                variants = (
+                    self._init_kw(dev.state, anchor, disallow_simulated_anchor=True),
+                    self._init_kw(dev.state, anchor),  # omits the existing N1 pin
+                    self._init_kw(dev.state, stale / "anchor.json", disallow_simulated_anchor=True),
+                    self._init_kw(dev.state, None, generations_root=gens),
+                )
+                with mock.patch.object(_DV, "_acquire_state_lock", side_effect=AssertionError("state lock taken")), \
+                        _env(TENDCF_ALLOW_SIMULATED_ANCHOR="1"):
+                    for kw in variants:
+                        with self.assertRaises(_DV.DeviceValidateError) as cm:
+                            _DV.init_device_state(**kw)
+                        self.assertEqual(cm.exception.code, "already_initialized", (volume_gone, kw))
+                self.assertEqual({k: _snapshot(v) for k, v in watched.items()}, before, "a repeated init wrote bytes")
+                self.assertFalse(gens.exists(), "a repeated init created generations/")
+
+    # -- P2: doctor merge fails closed on malformed stage results -------------------------------------------------------------
+
+    def test_doctor_fails_closed_on_malformed_or_contradictory_stage_results(self) -> None:
+        sch = _load_schema()
+        with _env():
+            dev = _Device(self.root, anchor=self.same_fs_anchor_dir / "anchor.json", same_fs=True)
+
+            class _Stage:
+                def __init__(self, result: Any) -> None:
+                    self.result = result
+
+                def __getattr__(self, name: str) -> Any:
+                    return getattr(_V11S4, name)
+
+                def run_v11_doctor(self, *a: Any, **k: Any) -> Any:
+                    return self.result
+
+            mild = [{"code": "missing_entry", "domain": "dotfiles", "path": "/x", "detail": "d"}]
+            bad_results: dict[str, dict[str, Any]] = {
+                "unknown-status-null-findings": {"status": "weird", "findings": None},
+                "ok-missing-findings": {"status": "ok"},
+                "ok-null-findings": {"status": "ok", "findings": None},
+                "ok-empty-string": {"status": "ok", "findings": ""},
+                "ok-with-findings": {"status": "ok", "findings": mild},
+                "findings-tuple": {"status": "findings", "findings": tuple(mild)},
+                "findings-empty": {"status": "findings", "findings": []},
+                "missing-status": {"findings": mild},
+                "unknown-status-with-findings": {"status": "INCONCLUSIVE", "findings": mild},
+            }
+            for label, result in bad_results.items():
+                with self.subTest(case=label), mock.patch.object(_DV, "_get_v11_stage4", return_value=_Stage(result)):
+                    rep = dev.doctor()
+                    self.assertEqual((rep["status"], rep["halt_status"]), ("findings", "integrity"), (label, rep))
+                    self.assertEqual(rep["finding_count"], len(rep["findings"]))
+                    self.assertIn("doctor_stage_result_invalid", [f.get("kind") for f in rep["findings"]])
+                    self.assertEqual(_schema_errors(sch, rep), [], label)
+            # A well-formed stage result still passes straight through.
+            with mock.patch.object(_DV, "_get_v11_stage4", return_value=_Stage({"status": "ok", "findings": []})):
+                rep = dev.doctor()
+                self.assertEqual((rep["status"], rep["halt_status"]), ("ok", None), rep)
+            with mock.patch.object(_DV, "_get_v11_stage4", return_value=_Stage({"status": "findings", "findings": mild})):
+                rep = dev.doctor()
+                self.assertEqual((rep["status"], rep["halt_status"]), ("findings", "needs-reconverge"), rep)
+
+    # -- P2: busy doctor must not mask a missing B1 volume ------------------------------------------------------------------
+
+    def test_busy_doctor_does_not_mask_a_missing_b1_volume(self) -> None:
+        sch = _load_schema()
+        anchor = self._indep_anchor()
+        with _env():
+            dev = _Device(self.root, anchor=anchor, flags={"disallow_simulated_anchor": True}, same_fs=False)
+            lock_fd = os.open(dev.state / "lock", os.O_RDWR)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                healthy = dev.doctor()
+                self.assertEqual((healthy["status"], healthy["halt_status"]), ("busy", "self-clearing"), healthy)
+                self.assertEqual(_schema_errors(sch, healthy), [])
+                stale = self.root / "Volumes" / "B1"
+                stale.mkdir(parents=True, mode=0o700)
+                dev.rewrite_config(rollback_anchor_path=os.fspath(stale / "anchor.json"))
+                before = _snapshot(dev.state)
+                with _env(TENDCF_ALLOW_SIMULATED_ANCHOR="1"):
+                    masked = dev.doctor()
+                self.assertEqual((masked["status"], masked["halt_status"]), ("busy", "integrity"), masked)
+                codes = [f["code"] for f in masked["findings"]]
+                self.assertIn("state_busy", codes)
+                self.assertIn("rollback_anchor_same_domain", codes)
+                self.assertEqual(masked["finding_count"], len(masked["findings"]))
+                self.assertEqual(_schema_errors(sch, masked), [])
+                self.assertEqual(_snapshot(dev.state), before, "busy doctor wrote bytes")
+            finally:
+                os.close(lock_fd)
+
+    # -- P2: freshness bound to the authenticated targets bytes ---------------------------------------------------------------
+
+    def test_freshness_is_bound_to_the_authenticated_targets_bytes(self) -> None:
+        sch = _load_schema()
+        with _env():
+            dev = _Device(self.root, anchor=self.same_fs_anchor_dir / "anchor.json", same_fs=True)
+            late = datetime.datetime(2027, 3, 1, tzinfo=datetime.timezone.utc)
+            honest = dev.doctor(now=late)
+            self.assertIn("tuf_expired", [f["code"] for f in honest["findings"]])
+            self.assertEqual(honest["halt_status"], "needs-release")
+            real_verify = _DV.verify_current_generation
+
+            def verify_then_swap(*a: Any, **k: Any) -> Any:
+                cur = real_verify(*a, **k)
+                tgt = dev.state / "gen" / cur[0] / "targets.json"
+                doc = json.loads(tgt.read_text(encoding="utf-8"))
+                doc["signed"]["expires"] = "2099-01-01T00:00:00Z"  # would hide the expiry if it were trusted
+                mode = stat.S_IMODE(tgt.stat().st_mode)
+                tgt.write_bytes(_TUF.jcs_bytes(doc))
+                os.chmod(tgt, mode)
+                return cur
+
+            with mock.patch.object(_DV, "verify_current_generation", side_effect=verify_then_swap):
+                rep = dev.doctor(now=late)
+            self.assertEqual((rep["status"], rep["halt_status"]), ("findings", "integrity"), rep)
+            self.assertNotIn("tuf_expired", [f["code"] for f in rep["findings"]])
+            self.assertIn("tuf_freshness_error", [f.get("kind") for f in rep["findings"]])
+            self.assertEqual(_schema_errors(sch, rep), [])
+
+    # -- P3: doctor argparse errors keep the JSON contract -------------------------------------------------------------------
+
+    def test_doctor_cli_argument_errors_are_structured_integrity_refusals(self) -> None:
+        sch = _load_schema()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("TENDCF_")}
+        for args in (("doctor",), ("doctor", "--bogus", "--state-dir", "/nonexistent"), ("doctor", "--now")):
+            with self.subTest(args=args):
+                proc = subprocess.run(
+                    [sys.executable, "-I", "-S", os.fspath(VALIDATOR_PY), *args],
+                    capture_output=True, text=True, env=env, check=False, timeout=60)
+                self.assertEqual(proc.returncode, _DV.EXIT_USAGE, proc.stdout + proc.stderr)
+                doc = json.loads(proc.stderr.strip().splitlines()[-1])
+                self.assertEqual((doc["status"], doc["code"], doc["halt_status"]), ("refused", "usage_error", "integrity"), doc)
+                self.assertEqual(_schema_errors(sch, doc), [], doc)
+        # Other subcommands keep argparse's own behaviour (no JSON envelope is promised there).
+        other = subprocess.run(
+            [sys.executable, "-I", "-S", os.fspath(VALIDATOR_PY), "status"],
+            capture_output=True, text=True, env=env, check=False, timeout=60)
+        self.assertEqual(other.returncode, _DV.EXIT_USAGE)
+        self.assertIn("required: --state-dir", other.stderr)
 
 
 if __name__ == "__main__":
