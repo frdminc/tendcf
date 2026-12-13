@@ -1345,7 +1345,7 @@ CFEngine + `tendcf-validate` (D45, below).
      never consults the variable, refuses `allow_same_fs_anchor`
      (`simulated_anchor_disallowed`, `:4310–4314`) and resolves the anchor through
      `_validate_anchor_path_and_parent_nonmutating` (`:4285`), which refuses a
-     same-`st_dev` anchor as `rollback_anchor_same_domain` (`:4365–4372`)
+     same-`st_dev` anchor as `rollback_anchor_same_domain` (`:4365–4371`)
      before any directory is created, and `_gate_device_policy` (`:8936`)
      runs that check before the state lock (the named test patches
      `_acquire_state_lock` to fail if reached, across twelve entry points).
@@ -1520,7 +1520,7 @@ CFEngine + `tendcf-validate` (D45, below).
      generation with no owner key and no Touch ID: it re-verifies the
      generation, approval parity and tombstone context against the anchor
      (`tools/tendcf_validate.py:17442–17595`, tombstone context at
-     `:17540–17546`), refuses an unavailable externally pinned anchor
+     `:17540–17552`, ending at `_verify_v11_tombstone_context_against_anchor`), refuses an unavailable externally pinned anchor
      (`_inspect_independent_witness_state`, `:8789–8846`) and never adopts
      drift. That path has no TUF expiry
      check, so if TUF metadata expires during a long absence it still
@@ -1533,10 +1533,13 @@ CFEngine + `tendcf-validate` (D45, below).
      `U1`/`U2`. *Status update (2026-12-13, `master` `4c7def0`):* still true:
      no installer, plist or `launchctl` call for a periodic user-scope
      `apply-user` exists under `tools/`, `compiler/`, `deploy/` or `policy/`
-     (`policy/tendcf_services.cf:974` `tendcf_ensure_user_launchagents` only
-     creates the `~/Library/LaunchAgents` directory; the only plist writer is
-     the VM-only root `org.tendcf.execd` LaunchDaemon,
-     `deploy/darwin/tendcf-install.sh:10,48`; the Wave 4a canary,
+     (`deploy/darwin/tendcf-install.sh:10,48–49` writes only the VM-only root
+     LaunchDaemons `org.tendcf.execd` and `org.tendcf.audit-shipper`, labels
+     at `:91–94`, shipper bootstrap `:2665–2669`; `policy/tendcf_services.cf`
+     `tendcf_services_apply` `:1111`, plist rendering `:1968–1997`, renders
+     only declared `service` plists, which `E1` excludes from the `U2` pilot,
+     and `tendcf_ensure_user_launchagents` `:974` only creates the
+     `~/Library/LaunchAgents` directory; the Wave 4a canary,
      `deploy/darwin/state1-vm/state1_vm.py --wave4a-capsule` `:7725`, invokes
      `apply-user` explicitly, `:4114`, `:4122`). The installed-job evidence is therefore listed
      in `master-implementation-plan-2026-12-10.md` `§3.1` (row `LaunchAgent`)
