@@ -963,6 +963,43 @@ def test_oracle_proxy_with_a_spoofed_class_is_refused_by_exact_type_check() -> N
         vp.register_oracle(type("S", (str,), {})("sub-id-v1"), real)  # a str subclass is not an exact-str id
 
 
+def test_constant_fingerprint_keeps_distinct_constant_types_apart() -> None:
+    def consts(fn: Any) -> list[Any]:
+        return list(fn.__code__.co_consts)
+
+    in_tuple = lambda side, goals: side in (1,)  # noqa: E731
+    in_frozenset = lambda side, goals: side in {1}  # noqa: E731
+    assert (1,) in consts(in_tuple) and frozenset({1}) in consts(in_frozenset)  # the constants really differ in type
+    assert in_tuple.__code__.co_code == in_frozenset.__code__.co_code  # ...and nothing else does
+    ret_true = lambda side, goals: True  # noqa: E731
+    ret_one = lambda side, goals: 1  # noqa: E731
+    ret_float = lambda side, goals: 1.0  # noqa: E731
+    ret_str = lambda side, goals: "x"  # noqa: E731
+    ret_bytes = lambda side, goals: b"x"  # noqa: E731
+    ret_none = lambda side, goals: None  # noqa: E731
+    ret_tuple_tag = lambda side, goals: ("tuple", (1,))  # noqa: E731  # a tuple that looks like a tag list
+    ret_frozen = lambda side, goals: side in {("tuple", (1,))}  # noqa: E731
+    ret_tuple_in = lambda side, goals: side in (("tuple", (1,)),)  # noqa: E731
+    candidates = {
+        "tuple": in_tuple, "frozenset": in_frozenset, "True": ret_true, "1": ret_one, "1.0": ret_float,
+        "str": ret_str, "bytes": ret_bytes, "None": ret_none, "tag-shaped tuple": ret_tuple_tag,
+        "frozenset of tag-shaped tuple": ret_frozen, "tuple of tag-shaped tuple": ret_tuple_in,
+    }
+    digests = {name: vp.oracle_fingerprint(fn) for name, fn in candidates.items()}
+    assert len(set(digests.values())) == len(digests), digests  # no two constant types collide
+    assert vp.oracle_fingerprint(lambda side, goals: side in (1,)) == digests["tuple"]  # and the digest is stable
+    # a pinned label cannot be re-pinned to the oracle that differs only in constant type, nor True for 1
+    for first, second in ((in_tuple, in_frozenset), (ret_true, ret_one), (ret_one, ret_float)):
+        oid = f"const-type-{len(vp._ORACLES)}-v1"
+        vp.register_oracle(oid, first)
+        try:
+            with pytest.raises(ValueError, match="already pinned to a different oracle"):
+                vp.register_oracle(oid, second)
+            assert vp._ORACLES[oid][0] is first
+        finally:
+            del vp._ORACLES[oid]
+
+
 def _fd_accounting(monkeypatch: pytest.MonkeyPatch, *, fail_close_for: Any, fail_fstat_for: Any = None) -> tuple[list[int], list[int]]:
     """Spy every os.open/os.close; `fail_close_for(fd)` closes then raises ENOSPC; `fail_fstat_for(fd)` raises EIO."""
     import errno

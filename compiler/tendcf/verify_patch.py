@@ -2227,14 +2227,16 @@ _ORACLES: dict[str, tuple[OracleFn, str]] = {}
 
 
 def _const_fingerprint(value: Any) -> Any:
+    """Type-tagged fingerprint of a code constant: no two constants of different types can share an encoding
+    (`(1,)` vs `frozenset({1})`, `True` vs `1` vs `1.0`, `'x'` vs `b'x'`, a tuple vs a tag-shaped list)."""
     kind = type(value)  # exact types throughout the oracle digest: `isinstance` honours a spoofed `__class__`
     if kind is types.CodeType:
-        return {"code": _code_fingerprint(value)}
+        return ["code", _code_fingerprint(value)]
     if kind is tuple:
-        return [_const_fingerprint(v) for v in value]
+        return ["tuple", [_const_fingerprint(v) for v in value]]
     if kind is frozenset:
-        return sorted((_const_fingerprint(v) for v in value), key=repr)
-    return f"{type(value).__name__}:{value!r}"
+        return ["frozenset", sorted((_const_fingerprint(v) for v in value), key=repr)]
+    return f"{kind.__name__}:{value!r}"  # a STRING: never equal to a tagged list; the type name keeps scalars apart
 
 
 def _code_fingerprint(code: types.CodeType) -> dict[str, Any]:
