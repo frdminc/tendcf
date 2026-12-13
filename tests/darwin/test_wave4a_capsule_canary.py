@@ -1166,7 +1166,7 @@ class Wave4aPackTests(unittest.TestCase):
 _UV_OFFLINE_MARKERS = (
     "dns error", "could not resolve", "temporary failure in name resolution", "network is unreachable",
     "connection refused", "connection reset", "connection timed out", "operation timed out",
-    "error sending request", "network connectivity is disabled", "wasn't found in the cache", "offline mode",
+    "network connectivity is disabled", "wasn't found in the cache", "offline mode",
 )
 _UV_INTEGRITY_MARKERS = ("hash", "checksum", "integrity", "digest", "mismatch", "sha256", "sha512")
 _UV_BROKEN_PROJECT_MARKERS = (
@@ -1253,6 +1253,13 @@ class Wave4aPrerequisiteProbeTests(unittest.TestCase):
         )
         self.assertEqual(_classify_uv_probe(1, "error: Failed to download `x`: checksum failed"), "fail")
         self.assertEqual(_classify_uv_probe(1, "error: Failed to download `x`"), "fail")  # no specific cause
+        # the generic request wrapper is not an offline cause by itself: only a specific cause beneath it skips
+        wrapper = "error sending request for url (https://pypi.org/simple/pyyaml/)"
+        self.assertEqual(_classify_uv_probe(1, wrapper), "fail")
+        self.assertEqual(_classify_uv_probe(1, wrapper + "\n  Caused by: invalid peer certificate: UnknownIssuer"), "fail")
+        self.assertEqual(
+            _classify_uv_probe(1, wrapper + "\n  Caused by: dns error: failed to lookup address information"), "skip"
+        )
         self.assertEqual(_classify_uv_probe(1, "ModuleNotFoundError: No module named 'tendcf'"), "fail")
         self.assertEqual(_classify_uv_probe(1, "error: The lockfile at `uv.lock` needs to be updated"), "fail")
         self.assertEqual(_classify_uv_probe(1, "Traceback ... dns error"), "fail")  # defect wins over noise
