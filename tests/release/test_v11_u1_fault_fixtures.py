@@ -21,6 +21,8 @@ import os
 import stat
 import subprocess
 import sys
+import tarfile
+import traceback
 import tempfile
 import unittest
 from pathlib import Path
@@ -83,24 +85,33 @@ def _hex(sha: str) -> str:
 
 
 def _snapshot(*roots: Path) -> dict[str, tuple[Any, ...]]:
-    """Content+metadata snapshot (no mtimes) of every path under `roots`, for exact zero-mutation checks."""
+    """Exact metadata+content snapshot (no mtimes) of each root itself and everything below it, for zero-mutation checks.
+
+    Records every root's own mode/inode, each directory's mode/inode, each regular file's mode/inode/SHA-256, and for
+    every symlink its target text AND its own inode (so a link swapped for another link to the same target differs).
+    Symlinks are never followed; callers snapshot the directories behind redirected links as ordinary roots.
+    """
     snap: dict[str, tuple[Any, ...]] = {}
+
+    def record(p: str) -> None:
+        st = os.lstat(p)
+        if stat.S_ISLNK(st.st_mode):
+            snap[p] = ("link", os.readlink(p), st.st_ino)
+        elif stat.S_ISREG(st.st_mode):
+            with open(p, "rb") as fh:
+                digest = hashlib.sha256(fh.read()).hexdigest()
+            snap[p] = ("file", stat.S_IMODE(st.st_mode), st.st_ino, digest)
+        elif stat.S_ISDIR(st.st_mode):
+            snap[p] = ("dir", stat.S_IMODE(st.st_mode), st.st_ino)
+        else:
+            snap[p] = ("other", st.st_mode)
+
     for root in roots:
+        record(os.fspath(root))
         for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
             dirnames.sort()
             for name in sorted(dirnames) + sorted(filenames):
-                p = os.path.join(dirpath, name)
-                st = os.lstat(p)
-                if stat.S_ISLNK(st.st_mode):
-                    snap[p] = ("link", os.readlink(p))
-                elif stat.S_ISREG(st.st_mode):
-                    with open(p, "rb") as fh:
-                        digest = hashlib.sha256(fh.read()).hexdigest()
-                    snap[p] = ("file", stat.S_IMODE(st.st_mode), st.st_ino, digest)
-                elif stat.S_ISDIR(st.st_mode):
-                    snap[p] = ("dir", stat.S_IMODE(st.st_mode), st.st_ino)
-                else:
-                    snap[p] = ("other", st.st_mode)
+                record(os.path.join(dirpath, name))
     return snap
 
 
@@ -308,16 +319,19 @@ class CapsuleEnv:
         return (self.state / "managed-links.tsv").read_bytes()
 
     def snap(self) -> dict[str, tuple[Any, ...]]:
-        return _snapshot(self.state, self.home)
+        # The whole fixture root: `state_dir` itself (mode/inode), the sibling rollback anchor, the home, the release
+        # directories and any external/"checkout" directory a redirected link points at.
+        return _snapshot(self.root)
 
 
 def content_view(snap: dict[str, tuple[Any, ...]], under: Path) -> dict[str, tuple[Any, ...]]:
-    """The part of a snapshot below `under`, with inode numbers dropped (a repair may legitimately re-create a file)."""
+    """The part of a snapshot at or below `under`, with inode numbers dropped (for comparing successful repairs)."""
     prefix = os.fspath(under)
     out: dict[str, tuple[Any, ...]] = {}
     for path, meta in snap.items():
         if path == prefix or path.startswith(prefix + "/"):
-            out[path] = meta[:2] + meta[3:] if meta[0] == "file" else (meta[:2] if meta[0] == "dir" else meta)
+            # Content-only: drop inode numbers (a successful repair may legitimately re-create an entry).
+            out[path] = meta[:2] + meta[3:] if meta[0] == "file" else meta[:2] if meta[0] in ("dir", "link") else meta
     return out
 
 
@@ -406,6 +420,24 @@ class _Base(unittest.TestCase):
             env={**os.environ, "TENDCF_ALLOW_SIMULATED_ANCHOR": "1"},
         )
 
+    def _doctor_outcome(self) -> tuple[Any, ...]:
+        """`("ok"|"findings", count)` or `("refused", code)`; any other exception propagates and errors the test."""
+        try:
+            doc = self.env.doctor()
+        except _DV.DeviceValidateError as exc:
+            return ("refused", exc.code)
+        return (doc["status"], doc["finding_count"])
+
+    def cli_refusal(self, code: str, *args: str) -> dict[str, Any]:
+        """Run the CLI and require the exact structured refusal: exit 1, empty stdout, one JSON object on stderr."""
+        res = self.cli(*args)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertEqual(res.stdout, "", res.stdout + res.stderr)
+        err = json.loads(res.stderr)
+        self.assertEqual((err.get("status"), err.get("code")), ("refused", code), res.stderr)
+        self.assertIsInstance(err.get("error"), str)
+        return err
+
     @staticmethod
     def flip_bit(path: Path | str) -> None:
         """Flip one bit in place, preserving size and mode (an involution: flip twice to restore)."""
@@ -451,9 +483,8 @@ class TestFixture1ManagedLinksLedgerCorruption(_Base):
                 # The corrupt ledger is neither wiped nor "repaired" behind the owner's back; HWM never moves.
                 self.assertEqual(env.ledger(), bad)
                 self.assertEqual(self.hwm_bytes(), hwm0)
-                cli = self.cli("doctor", "--state-dir", os.fspath(env.state))
-                self.assertNotEqual(cli.returncode, 0, cli.stdout + cli.stderr)
-                self.assertIn("ledger_corrupt", cli.stdout + cli.stderr)
+                err = self.cli_refusal("ledger_corrupt", "doctor", "--state-dir", os.fspath(env.state))
+                self.assertIn("managed-links.tsv", err["error"])
                 self.assert_unchanged(before, "after CLI doctor")
                 # Owner restores the pristine ledger: everything is clean again, byte-for-byte.
                 (env.state / "managed-links.tsv").write_bytes(self.pristine_ledger)
@@ -470,10 +501,10 @@ class TestFixture1ManagedLinksLedgerCorruption(_Base):
         os.symlink(decoy, ledger)
         before = env.snap()
         for fn in (env.doctor, env.apply):
-            with self.assertRaises(_DV.DeviceValidateError) as cm:
-                fn()
-            self.assertIn("symbolic links", str(cm.exception))
-            self.assert_unchanged(before, "after refused symlink ledger")
+            # The ledger is opened O_NOFOLLOW; the refusal's exact code is the generic stage-4 one.
+            self.refused(fn, "v11_stage4_error", snap=before)
+        self.cli_refusal("v11_stage4_error", "doctor", "--state-dir", os.fspath(env.state))
+        self.assert_unchanged(before, "after CLI doctor on symlink ledger")
         self.assertTrue(os.path.islink(ledger))
         self.assertEqual(decoy.read_bytes(), self.pristine_ledger)
         os.unlink(ledger)
@@ -506,15 +537,35 @@ class TestFixture1ManagedLinksLedgerCorruption(_Base):
                 self.assertEqual(env.ledger(), self.pristine_ledger)
                 self.assert_clean()
 
-    @unittest.expectedFailure
-    def test_gap_doctor_should_flag_truncated_final_ledger_row(self) -> None:
-        # KNOWN GAP (reported in u1-3-fault-fixtures-report.md): `read_managed_links_ledger` accepts 6 or 7 columns
-        # (tools/v11_device_stage4.py:2612) so a final row torn mid-`expected_target` (owner column and newline
-        # lost) parses as a valid legacy 6-column row; `doctor` neither compares ledger rows with the generation's
-        # declared links nor flags the truncation. Remove `expectedFailure` when doctor cross-checks the ledger.
+    # -- frdminc/tendcf#197 (G1): the CURRENT behavior is pinned by an ordinary test (exact outcome, exact
+    # immutability); the DESIRED behavior is a separate sentinel marked expectedFailure. A crash or a different
+    # refusal cannot hide inside the sentinel: the ordinary test then fails loudly and must be updated on purpose.
+
+    def _truncated_row_ledger(self) -> bytes:
+        torn = self.pristine_ledger[:-60]
+        rows = torn.decode("utf-8").splitlines()
+        self.assertEqual(len(rows[-1].split("\t")), 6, "setup: the torn final row must parse as a 6-column row")
+        self.assertFalse(torn.endswith(b"\n"))
+        return torn
+
+    def test_issue197_g1_truncated_final_ledger_row_is_currently_accepted_by_doctor_and_healed_by_apply_user(self) -> None:
         env = self.env
-        (env.state / "managed-links.tsv").write_bytes(self.pristine_ledger[:-60])
-        self.assertEqual(env.doctor()["status"], "findings")
+        torn = self._truncated_row_ledger()
+        (env.state / "managed-links.tsv").write_bytes(torn)
+        before = env.snap()
+        self.assertEqual(self._doctor_outcome(), ("ok", 0))  # CURRENT behavior (see #197)
+        self.assert_unchanged(before, "by read-only doctor")
+        self.assertEqual(env.ledger(), torn)
+        self.assertEqual(env.apply()["status"], "applied")
+        self.assertEqual(env.ledger(), self.pristine_ledger)
+        self.assert_clean()
+
+    @unittest.expectedFailure
+    def test_issue197_g1_sentinel_doctor_should_flag_or_refuse_truncated_final_ledger_row(self) -> None:
+        # Desired outcome once frdminc/tendcf#197 is fixed: a finding or a `ledger_corrupt` refusal. Expected to
+        # fail today ONLY because `_doctor_outcome()` is `("ok", 0)`; the ordinary test above pins that exactly.
+        (self.env.state / "managed-links.tsv").write_bytes(self._truncated_row_ledger())
+        self.assertIn(self._doctor_outcome(), (("findings", 1), ("refused", "ledger_corrupt")))
 
 
 class TestFixture2BrokenOrRedirectedManagedSymlink(_Base):
@@ -653,11 +704,12 @@ class TestFixture3OccupiedDestinationCollision(_Base):
                 self._occupy(env.extra_path, kind)
                 env.accept(self._release_with_new_entries(extra_policy="refuse"))
                 self.assertEqual(env.hwm().targets_version, 2)
+                committed_hwm = self.hwm_bytes()
                 occupied = env.snap()
                 err = self.refused(env.apply, "unmanaged_target_conflict", snap=occupied)
                 self.assertIn(env.extra_path, str(err))
                 self.assertEqual(env.ledger(), self.pristine_ledger)
-                self.assertEqual(env.hwm().targets_version, 2, "committed HWM must not rewind on an apply-user refusal")
+                self.assertEqual(self.hwm_bytes(), committed_hwm, "committed HWM must not rewind on an apply-user refusal")
                 self.doctor_codes(
                     expect_codes={"content_mismatch", "mode_mismatch"} if kind == "regular_file" else {"type_mismatch"}
                 )
@@ -766,27 +818,48 @@ class TestFixture4WrongFileOrDirectoryMode(_Base):
                         self.assertEqual(cm.exception.code, "integrity_error")
                         self.assertIn("unsafe group/world write bits", str(cm.exception))
                         self.assert_unchanged(before, "after unsafe state_dir refusal")
-                    cli = self.cli("doctor", "--state-dir", os.fspath(env.state))
-                    self.assertNotEqual(cli.returncode, 0)
-                    self.assertIn("unsafe group/world write bits", cli.stdout + cli.stderr)
+                    err = self.cli_refusal("integrity_error", "doctor", "--state-dir", os.fspath(env.state))
+                    self.assertIn("unsafe group/world write bits", err["error"])
+                    self.assert_unchanged(before, "after CLI doctor on unsafe state_dir")
                 finally:
                     os.chmod(env.state, 0o700)
                 self.assert_clean()
 
-    @unittest.expectedFailure
-    def test_gap_group_or_world_writable_destination_parent_dir_should_be_refused(self) -> None:
-        # OPEN QUESTION / KNOWN GAP (reported in u1-3-fault-fixtures-report.md): only `<state_dir>` is checked for
-        # group/world write bits. A 0777 destination parent (`~/.local/libexec/ade`) is accepted by `doctor` (ok)
-        # and `apply-user`. The brief for this slice expected a fail-closed refusal; no normative text was found
-        # that mandates it, so this is recorded as an expected failure for the lead to rule on, not as an invariant.
+    # -- frdminc/tendcf#197 (G2): same ordinary-pin + narrow-sentinel structure as G1.
+
+    def _parent_dir_outcomes(self, live_mode: int) -> tuple[Any, ...]:
+        """(doctor outcome, apply-user outcome) with the managed file's parent directory at `live_mode`."""
         env = self.env
         parent = os.path.dirname(env.file_path)
-        os.chmod(parent, 0o777)
+        os.chmod(parent, live_mode)
         try:
-            doc = env.doctor()
-            self.assertEqual(doc["status"], "findings")
+            outcomes: list[Any] = [self._doctor_outcome()]
+            try:
+                outcomes.append(("applied" if env.apply()["status"] == "applied" else "other",))
+            except _DV.DeviceValidateError as exc:
+                outcomes.append(("refused", exc.code))
+            return tuple(outcomes)
         finally:
             os.chmod(parent, 0o755)
+
+    def test_issue197_g2_writable_destination_parent_dir_is_currently_accepted_by_doctor_and_apply_user(self) -> None:
+        env = self.env
+        for live_mode in (0o777, 0o775):
+            with self.subTest(parent_mode=oct(live_mode)):
+                # CURRENT behavior (see #197): doctor ok with 0 findings AND apply-user applies; nothing else moves.
+                self.assertEqual(self._parent_dir_outcomes(live_mode), (("ok", 0), ("applied",)))
+                self.assertEqual(Path(env.file_path).read_bytes(), FILE_V1)
+                self.assertEqual(stat.S_IMODE(os.stat(env.file_path).st_mode), 0o755)
+                self.assert_clean()
+                self.assertEqual(content_view(env.snap(), env.home), content_view(self.pristine, env.home))
+
+    @unittest.expectedFailure
+    def test_issue197_g2_sentinel_writable_destination_parent_dir_should_be_flagged_and_refused(self) -> None:
+        # Desired outcome once frdminc/tendcf#197 rules on the policy: doctor flags it AND apply-user refuses.
+        # Expected to fail today ONLY because the observed pair is (("ok", 0), ("applied",)), pinned above.
+        doctor_outcome, apply_outcome = self._parent_dir_outcomes(0o777)
+        self.assertEqual(doctor_outcome[0], "findings")
+        self.assertEqual(apply_outcome[0], "refused")
 
 
 class TestFixture5StagingDigestMismatch(_Base):
@@ -796,25 +869,65 @@ class TestFixture5StagingDigestMismatch(_Base):
         env = self.env
         return env.release(2, file_bytes=FILE_V2, tree_bytes=env.tree_v2, policy="overwrite")
 
-    def test_tampered_release_source_blob_or_tree_is_refused_by_propose_and_accept(self) -> None:
+    @staticmethod
+    def flip_tar_member_payload(path: Path, member: str) -> None:
+        """Flip one bit inside the named member's payload (size, names and header checksum all stay valid)."""
+        with tarfile.open(path) as tf:
+            info = tf.getmember(member)
+            offset, size = info.offset_data, info.size
+        self_raw = bytearray(Path(path).read_bytes())
+        self_raw[offset + size // 2] ^= 0x01
+        mode = stat.S_IMODE(os.stat(path).st_mode)
+        os.chmod(path, 0o600)
+        Path(path).write_bytes(bytes(self_raw))
+        os.chmod(path, mode)
+
+    @staticmethod
+    def tar_member(raw_path: Path, member: str) -> bytes:
+        with tarfile.open(raw_path) as tf:
+            fh = tf.extractfile(member)
+            assert fh is not None
+            return fh.read()
+
+    def test_tampered_release_source_blob_or_tree_is_refused_by_propose_and_by_accept_of_a_prior_signed_record(self) -> None:
         env = self.env
         rel = self._rel2()
+        # Propose and sign while the source is still clean; only THEN tamper the source object, so the refusal below
+        # comes from `accept_release` itself (not from the `propose` that `CapsuleEnv.accept` would run first).
+        prop = env.propose(rel)
+        rec = env.record(prop)
         blob = rel / "targets" / "blobs" / f"sha256-{_hex(_sha(FILE_V2))}"
         tree = rel / "targets" / "trees" / f"sha256-{_hex(env.tsha2)}.tar"
-        for label, victim, code in (("blob", blob, "blob_digest_mismatch"), ("tree", tree, "tree_digest_mismatch")):
+        member = f"{STEPS_RELPATH}/SKILL.md"
+        variants = (
+            ("blob", blob, lambda: self.flip_bit(blob), "blob_digest_mismatch"),
+            ("tree", tree, lambda: self.flip_tar_member_payload(tree, member), "tree_digest_mismatch"),
+        )
+        for label, victim, tamper, code in variants:
             with self.subTest(tampered=label):
-                self.flip_bit(victim)
+                clean = victim.read_bytes()
+                tamper()
+                self.assertNotEqual(victim.read_bytes(), clean)
                 before = env.snap()
                 # `propose` may park already-verified siblings in `quarantine/` (untrusted staging, never active);
                 # nothing else on disk (active blobs/generations/current/HWM/ledger/live files) may move.
                 quarantine = (env.state / "quarantine",)
-                self.refused(lambda: env.propose(rel), code, snap=before, allow_under=quarantine)
-                self.refused(lambda: env.accept(rel), code, snap=before, allow_under=quarantine)
+                rejects = env.state / "rejects"
+                rejects_before = set(os.listdir(rejects))
+                # A refused `accept_release` additionally leaves exactly one audit record under `rejects/`.
+                self.refused(
+                    lambda: env.accept_prepared(rel, prop, rec), code, snap=before, allow_under=quarantine + (rejects,)
+                )
+                new_rejects = set(os.listdir(rejects)) - rejects_before
+                self.assertEqual(len(new_rejects), 1, new_rejects)
+                reject = json.loads((rejects / next(iter(new_rejects))).read_text(encoding="utf-8"))
+                self.assertIn(code, json.dumps(reject))
+                self.refused(lambda: env.propose(rel), code, snap=before, allow_under=quarantine + (rejects,))
                 self.assertEqual(self.hwm_bytes(), self.pristine_hwm)
                 self.assertEqual(env.ledger(), self.pristine_ledger)
                 self.assertEqual(content_view(env.snap(), env.home), content_view(self.pristine, env.home))
-                self.flip_bit(victim)  # restore (involution) so the other variant starts from a valid release
-        # With the release restored the very same directory proposes and accepts cleanly.
+                victim.write_bytes(clean)  # restore the exact bytes so the next variant starts from a valid release
+        # With the source restored a fresh proposal + record for the very same directory commits cleanly.
         self.assertEqual(env.accept(rel)["status"], "applied")
 
     def test_tampered_quarantine_copy_is_never_consumed_the_active_store_is_rebuilt_from_the_verified_source(self) -> None:
@@ -822,18 +935,30 @@ class TestFixture5StagingDigestMismatch(_Base):
         rel = self._rel2()
         prop = env.propose(rel)
         rec = env.record(prop)
+        member = f"{STEPS_RELPATH}/SKILL.md"
+        v2_member = TREE_FILES_V2[member][1]
         q_blob = env.state / "quarantine" / "blobs" / f"sha256-{_hex(_sha(FILE_V2))}"
         q_tree = env.state / "quarantine" / "trees" / f"sha256-{_hex(env.tsha2)}.tar"
         self.assertTrue(q_blob.is_file() and q_tree.is_file())
+        self.assertEqual(q_blob.read_bytes(), FILE_V2)
+        self.assertEqual(q_tree.read_bytes(), env.tree_v2)
         self.flip_bit(q_blob)
-        self.flip_bit(q_tree)
+        self.flip_tar_member_payload(q_tree, member)
+        # The quarantine copies are genuinely corrupt: the blob differs and a NAMED tree member's payload differs.
+        self.assertNotEqual(q_blob.read_bytes(), FILE_V2)
+        self.assertNotEqual(q_tree.read_bytes(), env.tree_v2)
+        self.assertNotEqual(self.tar_member(q_tree, member), v2_member)
         res = env.accept_prepared(rel, prop, rec)
         self.assertEqual(res["status"], "applied")
-        active_blob = env.state / "blobs" / f"sha256-{_hex(_sha(FILE_V2))}"
-        self.assertEqual(active_blob.read_bytes(), FILE_V2)
+        # The retained active objects are exactly the verified source bytes, not the corrupted quarantine copies.
+        self.assertEqual((env.state / "blobs" / f"sha256-{_hex(_sha(FILE_V2))}").read_bytes(), FILE_V2)
+        self.assertEqual((env.state / "trees" / f"sha256-{_hex(env.tsha2)}.tar").read_bytes(), env.tree_v2)
+        self.assertEqual(
+            (env.state / "generations" / f"sha256-{_hex(env.tsha2)}" / member).read_bytes(), v2_member
+        )
         self.assertEqual(env.apply()["status"], "applied")
         self.assertEqual(Path(env.file_path).read_bytes(), FILE_V2)
-        self.assertEqual(Path(env.steps_path, "SKILL.md").read_bytes(), TREE_FILES_V2[f"{STEPS_RELPATH}/SKILL.md"][1])
+        self.assertEqual(Path(env.steps_path, "SKILL.md").read_bytes(), v2_member)
         self.assert_clean()
 
     def test_tampered_active_blob_or_generation_member_after_consent_is_refused_before_any_actuation(self) -> None:
@@ -879,8 +1004,8 @@ class TestFixture5StagingDigestMismatch(_Base):
                 for fn in (env.doctor, env.apply):
                     exc = self.refused(fn, "integrity_error", snap=before)
                     self.assertIn(needle, str(exc))
-                cli = self.cli("doctor", "--state-dir", os.fspath(env.state))
-                self.assertNotEqual(cli.returncode, 0)
+                err = self.cli_refusal("integrity_error", "doctor", "--state-dir", os.fspath(env.state))
+                self.assertIn(needle, err["error"])
                 self.assert_unchanged(before, "after CLI doctor")
                 self.flip_bit(victim)
                 self.assert_clean()
@@ -982,8 +1107,105 @@ class TestN5UncommittedPreActivationVersusCommittedApplyUser(_Base):
         self.assertEqual(cm.exception.code, "stale_approval_seq")
         self.assert_still_release1()
         self.assertEqual(env.accept_prepared(rel, fresh, env.record(fresh, seq=3))["status"], "applied")
+        committed_hwm = self.hwm_bytes()
+        self.assertNotEqual(committed_hwm, self.pristine_hwm)
         self.assertEqual(env.hwm().targets_version, 2)
         self.assertEqual(env.apply()["status"], "applied")
+        self.assertEqual(self.hwm_bytes(), committed_hwm)
+        self.assert_clean()
+
+    def _accept_in_child_interrupted_before_hwm_commit(self, rel: Path, prop: dict[str, Any], rec: bytes) -> int:
+        """Fork a disposable child that runs `accept_release` and `os._exit(73)`s at the instant before the HWM commit.
+
+        The injection point is the validator's own `_assert_state_identity_unchanged(..., phase="before HWM commit")`
+        call, which runs after the prepared generation is populated (release-meta.json written) and fsynced, and
+        immediately before `_commit_root_and_hwm_at_dfd`. The child verifies those preconditions itself and exits
+        with a distinct status if they do not hold, so `73` proves the interruption hit the intended window.
+        """
+        env = self.env
+        pid = os.fork()
+        if pid == 0:  # child: never return into the unittest runner
+            code = 70
+            try:
+                real = _DV._assert_state_identity_unchanged
+
+                def hooked(*args: Any, **kwargs: Any) -> Any:
+                    out = real(*args, **kwargs)
+                    if kwargs.get("phase") == "before HWM commit":
+                        gen = env.state / "gen"
+                        staged = [
+                            d for d in os.listdir(gen) if d.startswith(".prepared-") and (gen / d / "release-meta.json").is_file()
+                        ]
+                        if not staged:
+                            os._exit(74)
+                        if (env.state / "hwm.json").read_bytes() != self.pristine_hwm:
+                            os._exit(75)
+                        os._exit(73)
+                    return out
+
+                _DV._assert_state_identity_unchanged = hooked
+                env.accept_prepared(rel, prop, rec)
+                code = 72  # the accept completed: the interruption window was never hit
+            except BaseException:  # noqa: BLE001 - the forked child must never return into the unittest runner
+                traceback.print_exc()
+                code = 71
+            os._exit(code)
+        _, status = os.waitpid(pid, 0)
+        return os.waitstatus_to_exitcode(status)
+
+    def test_interruption_after_staging_is_populated_and_before_hwm_commit_is_aborted_by_reconcile_and_retryable(self) -> None:
+        env = self.env
+        rel, prop, rec = self._rel2()
+        self.assertEqual(self._accept_in_child_interrupted_before_hwm_commit(rel, prop, rec), 73)
+        # Preconditions, observed from the parent after the child died: a populated `.prepared-*` generation exists,
+        # while the HWM bytes, `current` and the live files are still Release 1.
+        gen = env.state / "gen"
+        staged = sorted(d for d in os.listdir(gen) if d.startswith(".prepared-"))
+        self.assertEqual(len(staged), 1, os.listdir(gen))
+        self.assertTrue((gen / staged[0] / "release-meta.json").is_file())
+        self.assertTrue((gen / staged[0] / "goal.json").is_file())
+        self.assertEqual(self.hwm_bytes(), self.pristine_hwm)
+        self.assertEqual(env.current(), self.pristine_current)
+        self.assertEqual(Path(env.file_path).read_bytes(), FILE_V1)
+        # Restart: every entry point refuses until the durable intent is reconciled; nothing can rewind or advance.
+        doc = env.doctor()
+        self.assertEqual((doc["status"], codes(doc)), ("findings", {"pending_actuation_unreconciled"}), doc)
+        for fn in (env.apply, lambda: env.propose(rel)):
+            with self.assertRaises(_DV.DeviceValidateError) as cm:
+                fn()
+            self.assertEqual(cm.exception.code, "pending_actuation_unreconciled")
+        out = self.reconcile()
+        self.assertEqual((out["status"], out["applied_on_device"]), ("aborted", False), out)
+        # The populated staging directory is gone and the live generation, HWM bytes, files and links are exact.
+        self.assertEqual([d for d in os.listdir(gen) if d.startswith(".prepared-")], [])
+        self.assertEqual(sorted(os.listdir(gen)), self.pristine_store["gen"])
+        self.assertEqual(self.hwm_bytes(), self.pristine_hwm)
+        self.assertEqual(env.current(), self.pristine_current)
+        self.assertEqual(content_view(env.snap(), env.home), content_view(self.pristine, env.home))
+        self.assertEqual(env.ledger(), self.pristine_ledger)
+        # Verified-but-unreferenced Release-2 content objects MAY remain in the content-addressed stores (they were
+        # fsynced before the interruption); assert only that nothing pre-existing vanished and nothing foreign appeared.
+        allowed_extra = {
+            "blobs": {f"sha256-{_hex(_sha(FILE_V2))}"},
+            "trees": {f"sha256-{_hex(env.tsha2)}.tar"},
+            "generations": {f"sha256-{_hex(env.tsha2)}"},
+        }
+        now = self.store_listing()
+        for store, extra_ok in allowed_extra.items():
+            self.assertLessEqual(set(self.pristine_store[store]), set(now[store]), store)
+            self.assertLessEqual(set(now[store]) - set(self.pristine_store[store]), extra_ok, store)
+        self.assert_clean()
+        # The aborted attempt consumed its nonce and approval sequence; a fresh proposal at the next sequence commits.
+        with self.assertRaises(_DV.DeviceValidateError) as cm:
+            env.accept_prepared(rel, prop, rec)
+        self.assertEqual(cm.exception.code, "unknown_or_consumed_nonce")
+        fresh = env.propose(rel)
+        self.assertEqual(env.accept_prepared(rel, fresh, env.record(fresh, seq=3))["status"], "applied")
+        committed_hwm = self.hwm_bytes()
+        self.assertNotEqual(committed_hwm, self.pristine_hwm)
+        self.assertEqual(env.apply()["status"], "applied")
+        self.assertEqual(Path(env.file_path).read_bytes(), FILE_V2)
+        self.assertEqual(self.hwm_bytes(), committed_hwm)
         self.assert_clean()
 
     def test_hooks_after_the_hwm_advance_only_roll_forward_and_the_hwm_never_rewinds(self) -> None:
@@ -996,6 +1218,8 @@ class TestN5UncommittedPreActivationVersusCommittedApplyUser(_Base):
                 with self.assertRaises(Injected):
                     env.accept_prepared(rel, prop, rec, **{hook: _inject})
                 # Committed: the durable HWM is already v2, while `current` and the live files still say v1.
+                committed_hwm = self.hwm_bytes()
+                self.assertNotEqual(committed_hwm, self.pristine_hwm)
                 self.assertEqual(env.hwm().targets_version, 2)
                 self.assertEqual(env.current(), self.pristine_current)
                 self.assertEqual(Path(env.file_path).read_bytes(), FILE_V1)
@@ -1008,14 +1232,14 @@ class TestN5UncommittedPreActivationVersusCommittedApplyUser(_Base):
                 with self.assertRaises(_DV.DeviceValidateError) as cm:
                     env.propose(rel)
                 self.assertEqual(cm.exception.code, "pending_actuation_unreconciled")
-                cli = self.cli("doctor", "--state-dir", os.fspath(env.state))
-                self.assertEqual(cli.returncode, 1, cli.stdout + cli.stderr)
-                self.assertEqual(env.hwm().targets_version, 2)
+                err = self.cli_refusal("integrity_error", "doctor", "--state-dir", os.fspath(env.state))
+                self.assertIn("mismatches durable HWM v2", err["error"])
+                self.assertEqual(self.hwm_bytes(), committed_hwm, "no refusal may touch the durable HWM bytes")
                 # Recovery rolls FORWARD to the verified prepared generation (never back to Release 1).
                 rec_out = self.reconcile()
                 self.assertEqual(rec_out["status"], "promoted", rec_out)
                 self.assertTrue(rec_out["applied_on_device"])
-                self.assertEqual(env.hwm().targets_version, 2)
+                self.assertEqual(self.hwm_bytes(), committed_hwm, "reconcile rolls forward without rewriting the HWM")
                 self.assertTrue(env.current().startswith("gen/2-"), env.current())
                 # The same release can never be re-consented; apply-user then converges with no key or consent.
                 with self.assertRaises(_DV.DeviceValidateError) as cm:
@@ -1024,7 +1248,7 @@ class TestN5UncommittedPreActivationVersusCommittedApplyUser(_Base):
                 self.assertEqual(env.apply()["status"], "applied")
                 self.assertEqual(Path(env.file_path).read_bytes(), FILE_V2)
                 self.assert_clean()
-                self.assertEqual(env.hwm().targets_version, 2)
+                self.assertEqual(self.hwm_bytes(), committed_hwm)
 
     def test_hooks_after_the_current_swap_reconcile_promotes_then_apply_user_converges(self) -> None:
         for n, hook in enumerate(("after_current_swap_hook", "before_publish_hook")):
@@ -1035,6 +1259,8 @@ class TestN5UncommittedPreActivationVersusCommittedApplyUser(_Base):
                 rel, prop, rec = self._rel2()
                 with self.assertRaises(Injected):
                     env.accept_prepared(rel, prop, rec, **{hook: _inject})
+                committed_hwm = self.hwm_bytes()
+                self.assertNotEqual(committed_hwm, self.pristine_hwm)
                 self.assertEqual(env.hwm().targets_version, 2)
                 self.assertTrue(env.current().startswith("gen/2-"), env.current())
                 self.assertEqual(Path(env.file_path).read_bytes(), FILE_V1, "live files are only actuated by apply-user")
@@ -1048,12 +1274,14 @@ class TestN5UncommittedPreActivationVersusCommittedApplyUser(_Base):
                 with self.assertRaises(_DV.DeviceValidateError) as cm:
                     env.apply()
                 self.assertEqual(cm.exception.code, "pending_actuation_unreconciled")
+                self.assertEqual(self.hwm_bytes(), committed_hwm, "a refusal must not touch the durable HWM bytes")
                 rec_out = self.reconcile()
                 self.assertEqual((rec_out["status"], rec_out["applied_on_device"]), ("promoted", True), rec_out)
-                self.assertEqual(env.hwm().targets_version, 2)
+                self.assertEqual(self.hwm_bytes(), committed_hwm)
                 self.assertEqual(env.apply()["status"], "applied")
                 self.assertEqual(Path(env.file_path).read_bytes(), FILE_V2)
                 self.assert_clean()
+                self.assertEqual(self.hwm_bytes(), committed_hwm)
 
     def test_committed_apply_user_fault_never_rewinds_hwm_and_converges_without_new_consent(self) -> None:
         env = self.env
@@ -1099,6 +1327,7 @@ class TestN5UncommittedPreActivationVersusCommittedApplyUser(_Base):
         self.assertEqual(Path(env.extra_path).read_bytes(), occupant)
         self.assertEqual(os.readlink(env.steps_path), env.gen_link_target(env.tsha1, STEPS_RELPATH), "links not yet moved")
         self.assertEqual(env.hwm().targets_version, 2, "a committed release is never rewound to Release 1")
+        self.assertEqual(self.hwm_bytes(), consent_surface["hwm.json"], "full HWM bytes unchanged by the refused apply-user")
         self.assertTrue(env.current().startswith("gen/2-"))
         self.doctor_codes(expect_codes={"mode_mismatch", "content_mismatch", "target_mismatch"})
 
