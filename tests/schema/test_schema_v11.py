@@ -209,6 +209,99 @@ class SchemaV11HelpersTests(unittest.TestCase):
                 f"expected ordinary: {ordinary}",
             )
 
+    def test_e9_seven_home_paths_are_privileged_exact_descendant_case_and_link_writer(self) -> None:
+        """E9 (operator, 2026-12-13): seven more validator-held privileged home paths, schema stays v11."""
+        floor = set(self.mod.HOME_PRIVILEGED_RELPATHS_FOLDED)
+        e9 = (".config/gh", ".aws", ".npmrc", ".gnupg", ".cargo", "agents.md", "claude.md")
+        for rel in e9:
+            self.assertIn(rel, floor)
+
+        for priv in (
+            # exact entries
+            "/Users/djbclark/.config/gh",
+            "/Users/djbclark/.aws",
+            "/Users/djbclark/.npmrc",
+            "/Users/djbclark/.gnupg",
+            "/Users/djbclark/.cargo",
+            "/Users/djbclark/AGENTS.md",
+            "/Users/djbclark/CLAUDE.md",
+            # descendants of the directory entries
+            "/Users/djbclark/.config/gh/hosts.yml",
+            "/Users/djbclark/.aws/credentials",
+            "/Users/djbclark/.gnupg/private-keys-v1.d/x.key",
+            "/Users/djbclark/.cargo/bin/cargo",
+            "/Users/djbclark/.cargo/config.toml",
+            # case variants fold (canonical casefold on every platform)
+            "/Users/djbclark/agents.md",
+            "/Users/djbclark/Agents.md",
+            "/Users/djbclark/claude.md",
+            "/Users/djbclark/Claude.MD",
+            "/Users/djbclark/.NPMRC",
+            "/Users/DJBCLARK/.AWS/Credentials",
+            "/Users/djbclark/.Config/GH/hosts.yml",
+            "/Users/djbclark/.GnuPG/pubring.kbx",
+            "/Users/djbclark/.CARGO/registry",
+        ):
+            self.assertTrue(self.mod.is_privileged_path(priv, owner="djbclark"), f"expected privileged: {priv}")
+            self.assertTrue(
+                self.mod.is_privileged_path(priv, owner="djbclark", pw_dir_resolver=lambda _o: "/Users/djbclark"),
+                f"expected privileged (resolver): {priv}",
+            )
+        # The Linux home layout classifies the same way.
+        for priv in ("/home/djbclark/.aws/config", "/home/djbclark/AGENTS.md", "/home/djbclark/.config/gh/config.yml"):
+            self.assertTrue(self.mod.is_privileged_path(priv, owner="djbclark"), priv)
+
+        # Look-alikes that are NOT the floor entries stay ordinary.
+        for ordinary in (
+            "/Users/djbclark/AGENTS.md.bak",
+            "/Users/djbclark/CLAUDE.md.orig",
+            "/Users/djbclark/.npmrc.d/x",
+            "/Users/djbclark/.awsome/x",
+            "/Users/djbclark/.cargo-cache/x",
+            "/Users/djbclark/.gnupgx/x",
+            "/Users/djbclark/.config/ghx/x",
+            "/Users/djbclark/Documents/AGENTS.md",
+            "/Users/djbclark/Documents/CLAUDE.md",
+        ):
+            self.assertFalse(self.mod.is_privileged_path(ordinary, owner="djbclark"), f"expected ordinary: {ordinary}")
+
+        # link-writer exact keys and glob prefixes that can overlap an E9 path.
+        for priv_key in (
+            "/Users/djbclark/.aws",
+            "/Users/djbclark/.aws/credentials",
+            "/Users/djbclark/.config/gh/hosts.yml",
+            "/Users/djbclark/AGENTS.md",
+            "/Users/djbclark/agents.md",
+            "/Users/djbclark/CLAUDE.md",
+            "/Users/djbclark/.aw*",
+            "/Users/djbclark/.AWS*",
+            "/Users/djbclark/.npm*",
+            "/Users/djbclark/.gnu*",
+            "/Users/djbclark/.carg*",
+            "/Users/djbclark/.config/g*",
+            "/Users/djbclark/.config/gh*",
+            "/Users/djbclark/AGE*",
+            "/Users/djbclark/agents*",
+            "/Users/djbclark/CLA*",
+            "/Users/djbclark/claude.m*",
+            "/Users/djbclark/.cargo/bi*",
+            "/Users/djbclark/.aws/cred*",
+        ):
+            self.assertTrue(
+                self.mod.is_privileged_link_writer_key(priv_key),
+                f"expected privileged link-writer key: {priv_key}",
+            )
+        for ord_key in (
+            "/Users/djbclark/.config/foo*",
+            "/Users/djbclark/AGENTS.md.bak",
+            "/Users/djbclark/Documents/AGE*",
+            "/Users/djbclark/Documents/CLAUDE.md",
+        ):
+            self.assertFalse(
+                self.mod.is_privileged_link_writer_key(ord_key),
+                f"expected ordinary link-writer key: {ord_key}",
+            )
+
     def test_first_adoption_vs_present_to_absent_tombstones_and_ownerless_link_writer(self) -> None:
         base = json.loads((REPO_ROOT / "examples" / "v11" / "goal-file-baseline.json").read_text(encoding="utf-8"))
         absent = {"state": "absent"}

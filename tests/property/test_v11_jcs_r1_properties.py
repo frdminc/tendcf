@@ -825,6 +825,62 @@ def test_every_home_floor_entry_is_privileged_and_r1_carved_out(rel: str, kind: 
     assert V11C.is_v11_r1_carved_out(*args, pw_dir_resolver=_fake_users) is True, rel
 
 
+# E9 (operator ruling, 2026-12-13): seven more validator-held privileged home paths. Each is asserted
+# directly (exact, descendant where it is a directory entry, mixed case) against the oracle AND production,
+# on both the macOS (`/Users`) and Linux (`/home`) home layouts, with a matching non-root owner and a
+# non-overwrite policy so nothing but the floor itself can make the hunk privileged.
+E9_PATHS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (".config/gh", ("hosts.yml", "config.yml")),
+    (".aws", ("credentials", "config")),
+    (".npmrc", ()),
+    (".gnupg", ("pubring.kbx", "private-keys-v1.d/k.key")),
+    (".cargo", ("config.toml", "bin/cargo")),
+    ("AGENTS.md", ()),
+    ("CLAUDE.md", ()),
+)
+
+
+def _e9_variants() -> list[str]:
+    out: list[str] = []
+    for rel, kids in E9_PATHS:
+        out.append(rel)
+        out.append(rel.upper())
+        out.append(rel.lower())
+        out.append(rel.title())
+        out.extend(f"{rel}/{k}" for k in kids)
+        out.extend(f"{rel.upper()}/{k.upper()}" for k in kids)
+    return sorted(set(out))
+
+
+@pytest.mark.parametrize("resolver", [_fake_users, _fake_linux], ids=["users", "linux-home"])
+@pytest.mark.parametrize("kind", ["file", "symlink"])
+@pytest.mark.parametrize("rel", _e9_variants())
+def test_e9_seven_paths_are_privileged_and_r1_carved_out(rel: str, kind: str, resolver) -> None:
+    home = resolver("alice")
+    path = f"{home}/{rel}"
+    new = {"state": "present", "owner": "alice", "conflict_policy": "refuse"}
+    args = ("user-files", kind, path, None, new, {}, {})
+    assert ORACLE.hunk_class(*args, resolver=resolver) == "privileged", path
+    assert ORACLE.r1_carved_out(*args, resolver=resolver) is True, path
+    assert V11C.derive_v11_hunk_class(*args, pw_dir_resolver=resolver) == "privileged", path
+    assert V11C.is_v11_r1_carved_out(*args, pw_dir_resolver=resolver) is True, path
+
+
+def test_e9_seven_paths_are_in_both_tables() -> None:
+    for rel in (".config/gh", ".aws", ".npmrc", ".gnupg", ".cargo", "agents.md", "claude.md"):
+        assert rel in V11C.HOME_PRIVILEGED_RELPATHS_FOLDED, rel
+        assert rel in HOME_FLOOR_RELS, rel
+    assert len(V11C.HOME_PRIVILEGED_RELPATHS_FOLDED) == len(set(V11C.HOME_PRIVILEGED_RELPATHS_FOLDED))
+
+
+@pytest.mark.parametrize("rel", ["AGENTS.md.bak", "CLAUDE.md.orig", ".npmrc.d/x", ".awsx/y", ".cargo-cache/z", "Documents/AGENTS.md"])
+def test_e9_lookalikes_stay_ordinary(rel: str) -> None:
+    new = {"state": "present", "owner": "alice", "conflict_policy": "refuse"}
+    args = ("user-files", "file", f"/Users/alice/{rel}", None, new, {}, {})
+    assert ORACLE.hunk_class(*args, resolver=_fake_users) != "privileged", rel
+    assert V11C.derive_v11_hunk_class(*args, pw_dir_resolver=_fake_users) != "privileged", rel
+
+
 def test_production_home_floor_table_lists_exactly_the_oracle_entries() -> None:
     # Compares the two independently written tables directly; the oracle never imports production.
     assert {ORACLE.fold(rel) for rel in HOME_FLOOR_RELS} == set(V11C.HOME_PRIVILEGED_RELPATHS_FOLDED)

@@ -140,6 +140,13 @@ HOME_PRIVILEGED_RELPATHS_FOLDED: tuple[str, ...] = (
     ".config/systemd/user",
     ".local/state/tendcf",
     ".local/state/fiefd",
+    ".config/gh",
+    ".aws",
+    ".npmrc",
+    ".gnupg",
+    ".cargo",
+    "agents.md",
+    "claude.md",
 )
 
 VALIDATOR_STATE_RELPATHS_FOLDED: tuple[str, ...] = (

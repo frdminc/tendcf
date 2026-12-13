@@ -63,6 +63,13 @@ HOME_FLOOR: tuple[Segs, ...] = tuple(
         ".config/systemd/user",
         ".local/state/tendcf",
         ".local/state/fiefd",
+        ".config/gh",
+        ".aws",
+        ".npmrc",
+        ".gnupg",
+        ".cargo",
+        "agents.md",
+        "claude.md",
     )
 )
 
