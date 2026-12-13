@@ -578,9 +578,9 @@ class TestRunV11DoctorHaltStatus(unittest.TestCase):
     def _resolver(self) -> Any:
         return lambda _u: os.fspath(self.root)
 
-    def _reconcile(self) -> None:
-        """The REAL reconciliation, run against the same state (mutates: removes what it recovers)."""
-        _V11S4._reconcile_interrupted_claims(
+    def _reconcile(self) -> tuple[list[str], list[dict[str, str]]]:
+        """The REAL reconciliation, run against the same state (mutates: removes what it recovers). Returns its result."""
+        return _V11S4._reconcile_interrupted_claims(
             self.state, self.goal, tombstone_entries_map={}, prev_by_norm={}, staged_trees={}, generations_root=None,
             pw_dir_resolver=self._resolver(), allow_privileged=True,
             extra_state_dirs=(os.fspath(self.state), os.path.realpath(os.fspath(self.state))),
@@ -617,6 +617,14 @@ class TestRunV11DoctorHaltStatus(unittest.TestCase):
                     (slot / "meta.json").write_bytes(meta() if callable(meta) else meta)
                 if kw.get("tmp_meta"):
                     (slot / ".tmp-meta.json-1").write_bytes(b"{}")
+                if kw.get("extra_file"):
+                    (slot / "extra").write_bytes(b"x")
+                if kw.get("extra_dir"):
+                    (slot / "extra-dir").mkdir(mode=0o700)
+                if kw.get("meta_dir"):
+                    (slot / "meta.json").mkdir(mode=0o700)
+                if kw.get("meta_symlink"):
+                    (slot / "meta.json").symlink_to("/etc/hostname")
                 if kw.get("vacate_dest"):
                     self.dest.unlink()
             return populate
@@ -638,33 +646,43 @@ class TestRunV11DoctorHaltStatus(unittest.TestCase):
                     (pstage / stage_name).write_bytes(b"x")
             return populate
 
+        # outcome: "clean" (reconciliation recovers it with no conflict), "refused" (raises, slot preserved) or
+        # "conflict" (restores but reports an identity conflict, which aborts `apply` with `claim_identity_conflict`).
+        PCR = "pending_claim_recovery_required"
+        ICS = "interrupted_claim_slot"
         cases = [
-            # (label, populate, expected doctor code, expected halt, reconcile ok?)
-            ("claim-empty", mk_claim("claim-1-empty"), "interrupted_claim_slot", "needs-reconverge", True),
-            ("claim-preclaim", mk_claim("claim-2-pre", meta=b"{}", tmp_meta=True), "interrupted_claim_slot", "needs-reconverge", True),
+            ("claim-empty", mk_claim("claim-1-empty"), ICS, "needs-reconverge", "clean"),
+            ("claim-preclaim", mk_claim("claim-2-pre", meta=b"{}", tmp_meta=True), ICS, "needs-reconverge", "clean"),
             ("claim-restorable", mk_claim("claim-valid", entry=True, meta=restorable_meta(), vacate_dest=True),
-             "interrupted_claim_slot", "needs-reconverge", True),
-            ("claim-restorable-stale-identity", mk_claim("claim-valid", entry=True, meta=restorable_meta(expected_ino=987654321),
-                                                         vacate_dest=True),
-             "interrupted_claim_slot", "needs-reconverge", True),
-            ("claim-occupied-destination", mk_claim("claim-valid", entry=True, meta=restorable_meta()),
-             "pending_claim_recovery_required", "integrity", False),
-            ("claim-missing-meta", mk_claim("claim-3-nometa", entry=True), "pending_claim_recovery_required", "integrity", False),
-            ("claim-corrupt-meta", mk_claim("claim-4-bad", entry=True, meta=b"{not json"),
-             "pending_claim_recovery_required", "integrity", False),
-            ("claim-legacy-meta", mk_claim("claim-5-old", entry=True, meta=self._claim_meta(schema_version=1)),
-             "pending_claim_recovery_required", "integrity", False),
+             ICS, "needs-reconverge", "clean"),
+            ("claim-stale-identity", mk_claim("claim-valid", entry=True, meta=restorable_meta(expected_ino=987654321),
+                                              vacate_dest=True), PCR, "integrity", "conflict"),
+            ("claim-stale-device", mk_claim("claim-valid", entry=True, meta=restorable_meta(expected_dev=987654321),
+                                            vacate_dest=True), PCR, "integrity", "conflict"),
+            ("claim-wrong-kind", mk_claim("claim-valid", entry=True, meta=restorable_meta(expected_kind="symlink"),
+                                          vacate_dest=True), PCR, "integrity", "conflict"),
+            ("claim-occupied-destination", mk_claim("claim-valid", entry=True, meta=restorable_meta()), PCR, "integrity", "refused"),
+            ("claim-extra-file", mk_claim("claim-valid", entry=True, meta=restorable_meta(), vacate_dest=True, extra_file=True),
+             PCR, "integrity", "refused"),
+            ("claim-extra-dir", mk_claim("claim-valid", entry=True, meta=restorable_meta(), vacate_dest=True, extra_dir=True),
+             PCR, "integrity", "refused"),
+            ("claim-tmp-meta-beside-entry", mk_claim("claim-valid", entry=True, meta=restorable_meta(), vacate_dest=True,
+                                                     tmp_meta=True), PCR, "integrity", "refused"),
+            ("preclaim-meta-is-a-directory", mk_claim("claim-8-metadir", meta_dir=True), PCR, "integrity", "refused"),
+            ("preclaim-meta-is-a-symlink", mk_claim("claim-9-metalink", meta_symlink=True), PCR, "integrity", "refused"),
+            ("claimed-meta-is-a-directory", mk_claim("claim-a-metadir2", entry=True, meta_dir=True), PCR, "integrity", "refused"),
+            ("claim-missing-meta", mk_claim("claim-3-nometa", entry=True), PCR, "integrity", "refused"),
+            ("claim-corrupt-meta", mk_claim("claim-4-bad", entry=True, meta=b"{not json"), PCR, "integrity", "refused"),
+            ("claim-legacy-meta", mk_claim("claim-5-old", entry=True, meta=self._claim_meta(schema_version=1)), PCR, "integrity", "refused"),
             ("claim-bad-fields", mk_claim("claim-6-fields", entry=True, meta=self._claim_meta(expected_kind="bogus")),
-             "pending_claim_recovery_required", "integrity", False),
-            ("claim-meta-only-with-garbage", mk_claim("claim-7-junk", meta=b"{}", tmp_meta=True, entry=False)
-             , "interrupted_claim_slot", "needs-reconverge", True),
-            ("not-a-claim-name", mk_claim("not-a-claim"), "pending_claim_recovery_required", "integrity", False),
-            ("stage-empty-dir", mk_stage("empty_dir"), "interrupted_parent_stage", "needs-reconverge", True),
-            ("stage-nonempty-dir", mk_stage("nonempty_dir"), "pending_claim_recovery_required", "integrity", False),
-            ("stage-unexpected-name", mk_stage("bad_name"), "pending_claim_recovery_required", "integrity", False),
-            ("stage-regular-file", mk_stage("file"), "pending_claim_recovery_required", "integrity", False),
+             PCR, "integrity", "refused"),
+            ("not-a-claim-name", mk_claim("not-a-claim"), PCR, "integrity", "refused"),
+            ("stage-empty-dir", mk_stage("empty_dir"), "interrupted_parent_stage", "needs-reconverge", "clean"),
+            ("stage-nonempty-dir", mk_stage("nonempty_dir"), PCR, "integrity", "refused"),
+            ("stage-unexpected-name", mk_stage("bad_name"), PCR, "integrity", "refused"),
+            ("stage-regular-file", mk_stage("file"), PCR, "integrity", "refused"),
         ]
-        for label, populate, code, halt, reconciles in cases:
+        for label, populate, code, halt, outcome in cases:
             with self.subTest(case=label):
                 for d in (claims, pstage):
                     shutil.rmtree(d, ignore_errors=True)
@@ -675,21 +693,26 @@ class TestRunV11DoctorHaltStatus(unittest.TestCase):
                 interruption = [f["code"] for f in rep["findings"] if f["code"] in (
                     "interrupted_claim_slot", "interrupted_parent_stage", "pending_claim_recovery_required")]
                 self.assertEqual(interruption, [code], rep)
-                self.assertEqual(rep["halt_status"], "integrity" if halt == "integrity" else
-                                 _V11S4.classify_doctor_halt_status("findings", rep["findings"]), rep)
-                if halt == "needs-reconverge":
-                    self.assertIn(rep["halt_status"], ("needs-reconverge",), rep)
+                self.assertEqual(rep["halt_status"], halt, rep)
                 self.assertEqual(_schema_errors(sch, rep), [])
                 # The real reconciliation must agree with the diagnosis.
-                if reconciles:
-                    self._reconcile()
-                    self.assertFalse(
-                        [n for d in (claims, pstage) if d.exists() for n in os.listdir(d)],
-                        "a recoverable interruption was not cleaned up by reconciliation")
-                else:
+                leftovers_before = {d.name: _snapshot(d) for d in (claims, pstage) if d.exists()}
+                if outcome == "refused":
                     with self.assertRaises(_V11S4.V11Stage4Error) as cm:
                         self._reconcile()
-                    self.assertEqual(cm.exception.code, "pending_claim_recovery_required", label)
+                    self.assertEqual(cm.exception.code, PCR, label)
+                    leftovers_after = {d.name: _snapshot(d) for d in (claims, pstage) if d.exists()}
+                    self.assertEqual(leftovers_after, leftovers_before, "a refused interruption was not preserved byte-for-byte")
+                else:
+                    _recovered, conflicts = self._reconcile()
+                    self.assertFalse(
+                        [n for d in (claims, pstage) if d.exists() for n in os.listdir(d)],
+                        "reconciliation left the interruption behind")
+                    if outcome == "clean":
+                        self.assertEqual(conflicts, [], label)
+                    else:
+                        # `apply` aborts on this with `claim_identity_conflict` (an integrity halt), matching the diagnosis.
+                        self.assertEqual([c["reason"] for c in conflicts], ["claim_identity_mismatch"], label)
         for d in (claims, pstage):
             shutil.rmtree(d, ignore_errors=True)
 

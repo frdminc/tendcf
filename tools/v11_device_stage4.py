@@ -2995,15 +2995,31 @@ def _inspect_parent_stage_entry(
     return None
 
 
-def _classify_claim_slot_contents(contents: Sequence[str]) -> str:
-    """Shared shape rule for a `claims/claim-*` slot: `empty` | `preclaim` | `claimed` | `incomplete` (reconciliation AND `doctor`)."""
-    if not contents:
+def _classify_claim_slot_contents(slot_dfd: int, contents: Sequence[str]) -> str:
+    """Shared EXACT shape rule for a `claims/claim-*` slot: `empty` | `preclaim` | `claimed` | `incomplete`.
+
+    Used by reconciliation (BEFORE any mutation) and by read-only `doctor`. `preclaim` is only `meta.json` and/or
+    `.tmp-meta.json-*` and each of those must be a regular, non-symlink file (a directory/symlink/special file with that name
+    could not be unlinked by recovery). `claimed` is EXACTLY `{entry, meta.json}` with `meta.json` a regular non-symlink file:
+    any extra child would make the slot unremovable after the restore, so it is `incomplete` (refused, preserved).
+    """
+    names = sorted(contents)
+    if not names:
         return "empty"
-    if "entry" not in contents and all(n == "meta.json" or n.startswith(".tmp-meta.json-") for n in contents):
-        return "preclaim"
-    if "entry" not in contents or "meta.json" not in contents:
+
+    def _is_regular_file(name: str) -> bool:
+        try:
+            return stat.S_ISREG(os.lstat(name, dir_fd=slot_dfd).st_mode)
+        except OSError:
+            return False
+
+    if "entry" not in names:
+        if all(n == "meta.json" or n.startswith(".tmp-meta.json-") for n in names) and all(_is_regular_file(n) for n in names):
+            return "preclaim"
         return "incomplete"
-    return "claimed"
+    if names == ["entry", "meta.json"] and _is_regular_file("meta.json"):
+        return "claimed"
+    return "incomplete"
 
 
 def _load_claim_slot_meta(slot_dfd: int, slot_name: str) -> dict[str, Any]:
@@ -3036,6 +3052,7 @@ def _doctor_claim_slot_recoverable(
     expected_dev: int,
     expected_mnt_id: Any,
     state_dir: Path,
+    generations_root: Path | None,
     pw_dir_resolver: Callable[[str], str | None],
     extra_state_dirs: Collection[str],
     allow_privileged: bool = True,
@@ -3071,12 +3088,27 @@ def _doctor_claim_slot_recoverable(
             create=False,
         )
         try:
-            shape = _classify_claim_slot_contents(sorted(os.listdir(slot_dfd)))
+            shape = _classify_claim_slot_contents(slot_dfd, os.listdir(slot_dfd))
             if shape in ("empty", "preclaim"):
                 return True
             if shape != "claimed":
                 return False
             meta = _load_claim_slot_meta(slot_dfd, entry_name)
+            # Same identity check reconciliation applies: a claimed entry whose (dev, ino)/kind/target no longer matches
+            # `meta.json` is restored with an identity conflict and makes `apply` abort with `claim_identity_conflict`
+            # (an integrity halt), so it is NOT a routine reconvergence.
+            ok_identity, _err = _inspect_claimed_object_matches_kind(
+                slot_dfd,
+                "entry",
+                expected_kind=meta["expected_kind"],
+                state_dir=state_dir,
+                generations_root=generations_root,
+                expected_dev=meta["expected_dev"],
+                expected_ino=meta["expected_ino"],
+                expected_target=meta.get("expected_target"),
+            )
+            if not ok_identity:
+                return False
         finally:
             os.close(slot_dfd)
         owner = meta.get("owner")
@@ -3238,7 +3270,7 @@ def _reconcile_interrupted_claims(
             )
             try:
                 slot_contents = sorted(os.listdir(slot_dfd))
-                slot_shape = _classify_claim_slot_contents(slot_contents)
+                slot_shape = _classify_claim_slot_contents(slot_dfd, slot_contents)
                 # M1: Provably empty claim slot recovers idempotently!
                 if slot_shape == "empty":
                     os.rmdir(slot_name, dir_fd=claims_dfd)
@@ -5266,6 +5298,7 @@ def run_v11_doctor(
                                     expected_dev=st_st_doc.st_dev,
                                     expected_mnt_id=st_mnt_doc,
                                     state_dir=state_dir,
+                                    generations_root=generations_root,
                                     pw_dir_resolver=eff_pw,
                                     extra_state_dirs=all_extra,
                                 )
