@@ -1,0 +1,317 @@
+"""Static validator for the pilot Nix recipe subset (`E7`/`E8`, issue #206).
+
+Job A must establish, BEFORE any Nix process exists, that every file the
+evaluator can execute is in the immutable pilot recipe set. `validate_closure`
+lexes the entry recipe with a real Nix tokenizer (comments stripped, string
+literals distinguished from identifiers, paths and URIs) and follows every
+`import <static relative path>` through the staged tree, so extensionless
+imported files are checked exactly like `*.nix` files.
+
+The subset refuses what cannot be shown static, with fixed reason codes only:
+
+* `import` of anything but a static relative path literal (`dynamic_import`),
+* `builtins` used other than as `builtins.<identifier>` (bare, `with builtins`,
+  `builtins."x"`, `builtins.${...}`),
+* fetchers, `getFlake`, `importNative`, `exec`, `storePath`, `findFile`,
+  `nixPath`, `scopedImport`, `derivation` (as `builtins.<name>` or as a free
+  identifier), `__`-prefixed internals,
+* `<NIX_PATH>` lookups, unquoted URIs, absolute and `~` paths, paths with
+  interpolation, and paths escaping the tree.
+
+Ordinary string values (including URLs) and comments are not inspected.
+`restrict-eval`, an empty `allowed-uris` and an empty `NIX_PATH` remain the
+mechanical enforcement; this is the early, auditable refusal.
+"""
+
+from __future__ import annotations
+
+import posixpath
+import re
+from collections.abc import Callable
+from dataclasses import dataclass
+
+MAX_CLOSURE_FILES = 512
+MAX_NESTING = 200
+
+FOREIGN = "foreign_recipe_source"
+DYNAMIC = "recipe_dynamic_construct"
+ESCAPE = "recipe_path_escape"
+LEX = "recipe_lex_error"
+UNRESOLVED = "recipe_import_unresolved"
+TOO_BIG = "recipe_closure_too_large"
+NOT_UTF8 = "recipe_not_utf8"
+
+DENIED_NAMES = frozenset(
+    {
+        "fetchurl", "fetchTarball", "fetchGit", "fetchTree", "fetchMercurial", "fetchClosure",
+        "fetchzip", "fetchFromGitHub", "fetchFromGitLab", "getFlake", "importNative", "exec",
+        "storePath", "findFile", "nixPath", "scopedImport", "derivation", "derivationStrict", "import",
+    }
+)
+ALLOWED_DUNDER = frozenset({"__functor", "__toString", "__structuredAttrs", "__ignoreNulls"})
+
+_PATHCH = r"[a-zA-Z0-9._+\-]"
+_PATH_RE = re.compile(rf"{_PATHCH}*(?:/{_PATHCH}+)+/?")
+_HPATH_RE = re.compile(rf"~(?:/{_PATHCH}+)+/?")
+_DYNPATH_RE = re.compile(rf"(?:{_PATHCH}*/)+(?=\$\{{)")
+_SPATH_RE = re.compile(rf"<{_PATHCH}+(?:/{_PATHCH}+)*>")
+_URI_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+\-.]*:[a-zA-Z0-9%/?:@&=+$,\-_.!~*']+")
+_ID_RE = re.compile(r"[a-zA-Z_][a-zA-Z0-9_'\-]*")
+_NUM_RE = re.compile(r"[0-9]+(?:\.[0-9]*)?(?:[eE][+\-]?[0-9]+)?")
+
+
+class NixSubsetError(ValueError):
+    """The recipe set is outside the pilot subset. `reason` is a fixed code; the text is never used."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class Tok:
+    kind: str  # id | path | str | num | punct
+    text: str = ""
+
+
+def _lex_string(src: str, i: int, out_contexts: list[list[Tok]], depth: int) -> int:
+    """`src[i] == '"'`; return the index after the closing quote, lexing `${...}` as nested expressions."""
+    n = len(src)
+    i += 1
+    while i < n:
+        c = src[i]
+        if c == "\\":
+            i += 2
+        elif c == '"':
+            return i + 1
+        elif c == "$" and src.startswith("${", i):
+            i = _lex_expr(src, i + 2, out_contexts, depth + 1, until_brace=True)
+        else:
+            i += 1
+    raise NixSubsetError(LEX)
+
+
+def _lex_indented(src: str, i: int, out_contexts: list[list[Tok]], depth: int) -> int:
+    """`src[i:i+2] == "''"`; return the index after the closing `''`."""
+    n = len(src)
+    i += 2
+    while i < n:
+        if src.startswith("''", i):
+            nxt = src[i + 2 : i + 3]
+            if nxt == "$":
+                i += 3
+            elif nxt == "'":
+                i += 3
+            elif nxt == "\\":
+                i += 4
+            else:
+                return i + 2
+        elif src.startswith("${", i):
+            i = _lex_expr(src, i + 2, out_contexts, depth + 1, until_brace=True)
+        else:
+            i += 1
+    raise NixSubsetError(LEX)
+
+
+def _lex_expr(src: str, i: int, out_contexts: list[list[Tok]], depth: int, *, until_brace: bool) -> int:
+    """Lex one expression context; append its token list to `out_contexts`.
+
+    With `until_brace` the context ends at the unmatched `}` (returns the index
+    after it); otherwise it ends at the end of `src`.
+    """
+    if depth > MAX_NESTING:
+        raise NixSubsetError(LEX)
+    toks: list[Tok] = []
+    out_contexts.append(toks)
+    n = len(src)
+    braces = 0
+    while i < n:
+        c = src[i]
+        if c in " \t\r\n":
+            i += 1
+        elif c == "#":
+            j = src.find("\n", i)
+            i = n if j < 0 else j + 1
+        elif src.startswith("/*", i):
+            j = src.find("*/", i + 2)
+            if j < 0:
+                raise NixSubsetError(LEX)
+            i = j + 2
+        elif c == '"':
+            i = _lex_string(src, i, out_contexts, depth)
+            toks.append(Tok("str"))
+        elif src.startswith("''", i):
+            i = _lex_indented(src, i, out_contexts, depth)
+            toks.append(Tok("str"))
+        elif src.startswith("${", i):
+            toks.append(Tok("punct", "${"))
+            i = _lex_expr(src, i + 2, out_contexts, depth + 1, until_brace=True)
+            toks.append(Tok("punct", "}"))
+        elif (c == "/" or c in "._+-" or c.isalnum()) and _DYNPATH_RE.match(src, i):
+            raise NixSubsetError(DYNAMIC)  # path literal with `${...}` interpolation
+        elif c == "<":
+            m = _SPATH_RE.match(src, i)
+            if m:
+                raise NixSubsetError(FOREIGN)
+            toks.append(Tok("punct", "<"))
+            i += 1
+        elif c == "~":
+            raise NixSubsetError(ESCAPE)
+        elif c == "{":
+            braces += 1
+            toks.append(Tok("punct", "{"))
+            i += 1
+        elif c == "}":
+            if braces == 0:
+                if until_brace:
+                    return i + 1
+                raise NixSubsetError(LEX)
+            braces -= 1
+            toks.append(Tok("punct", "}"))
+            i += 1
+        elif c in "[]();:,=@?!+*|&>":
+            toks.append(Tok("punct", c))
+            i += 1
+        elif src.startswith("...", i):
+            toks.append(Tok("punct", "..."))
+            i += 3
+        elif c == "." and not (_PATH_RE.match(src, i)):
+            toks.append(Tok("punct", "."))
+            i += 1
+        elif c == "/" and not src.startswith("//", i) and _PATH_RE.match(src, i) is None:
+            # absolute path literal `/x/y` is matched below; a lone `/` is division
+            toks.append(Tok("punct", "/"))
+            i += 1
+        elif c == "/" and src.startswith("//", i):
+            toks.append(Tok("punct", "//"))
+            i += 2
+        elif c == "/":
+            raise NixSubsetError(ESCAPE)  # absolute path literal
+        elif c == "-" and not (_PATH_RE.match(src, i)) and not _ID_RE.match(src, i):
+            toks.append(Tok("punct", "-"))
+            i += 1
+        else:
+            m_path = _PATH_RE.match(src, i)
+            if m_path and (c.isalnum() or c in "._+-"):
+                text = m_path.group(0)
+                end = m_path.end()
+                if src.startswith("${", end):
+                    raise NixSubsetError(DYNAMIC)
+                toks.append(Tok("path", text))
+                i = end
+                continue
+            m_uri = _URI_RE.match(src, i)
+            if m_uri:
+                raise NixSubsetError(FOREIGN)
+            m_id = _ID_RE.match(src, i)
+            if m_id:
+                toks.append(Tok("id", m_id.group(0)))
+                i = m_id.end()
+                continue
+            m_num = _NUM_RE.match(src, i)
+            if m_num:
+                toks.append(Tok("num", m_num.group(0)))
+                i = m_num.end()
+                continue
+            raise NixSubsetError(LEX)
+    if until_brace:
+        raise NixSubsetError(LEX)
+    return i
+
+
+def _normalise(importer_dir: str, literal: str) -> str:
+    """Join a relative path literal against its file's directory; refuse leaving the tree."""
+    if literal.startswith("/"):
+        raise NixSubsetError(ESCAPE)
+    joined = posixpath.normpath(posixpath.join(importer_dir, literal)) if importer_dir else posixpath.normpath(literal)
+    if joined == ".." or joined.startswith("../") or joined.startswith("/"):
+        raise NixSubsetError(ESCAPE)
+    return "" if joined == "." else joined
+
+
+def _check_context(toks: list[Tok], importer_dir: str, imports: list[str]) -> None:
+    n = len(toks)
+    for idx, tok in enumerate(toks):
+        nxt = toks[idx + 1] if idx + 1 < n else None
+        prev = toks[idx - 1] if idx > 0 else None
+        if tok.kind == "path":
+            _normalise(importer_dir, tok.text)  # refuses `..` escapes and absolute paths
+            continue
+        if tok.kind != "id":
+            continue
+        name = tok.text
+        if prev == Tok("punct", "."):
+            continue  # attribute selection (`builtins.<name>` itself is checked at `builtins`)
+        if name == "builtins":
+            after = toks[idx + 2] if idx + 2 < n else None
+            if nxt is None or nxt != Tok("punct", ".") or after is None or after.kind != "id":
+                raise NixSubsetError(DYNAMIC)
+            if after.text in DENIED_NAMES or after.text == "builtins":
+                raise NixSubsetError(FOREIGN)
+            continue
+        if name.startswith("__") and name not in ALLOWED_DUNDER:
+            raise NixSubsetError(FOREIGN)
+        if name == "import":
+            if nxt == Tok("punct", "="):
+                continue  # a binding named `import`
+            target = None
+            if nxt is not None and nxt.kind == "path":
+                target = nxt.text
+            elif (
+                nxt == Tok("punct", "(")
+                and idx + 3 < n
+                and toks[idx + 2].kind == "path"
+                and toks[idx + 3] == Tok("punct", ")")
+            ):
+                target = toks[idx + 2].text
+            if target is None:
+                raise NixSubsetError(DYNAMIC)
+            imports.append(_normalise(importer_dir, target))
+            continue
+        if name in DENIED_NAMES:
+            if nxt == Tok("punct", "="):
+                continue  # binding of a user-defined name
+            raise NixSubsetError(FOREIGN)
+
+
+def _imports_of(source: str, importer_dir: str) -> list[str]:
+    contexts: list[list[Tok]] = []
+    _lex_expr(source, 0, contexts, 0, until_brace=False)
+    imports: list[str] = []
+    for toks in contexts:
+        _check_context(toks, importer_dir, imports)
+    return imports
+
+
+def validate_closure(entry: str, read: Callable[[str], bytes | None], is_dir: Callable[[str], bool]) -> dict[str, bytes]:
+    """Validate the static import closure of `entry`; return `{relpath: bytes}` of every recipe file.
+
+    `read(rel)` returns the staged bytes of a regular file (or `None`), and
+    `is_dir(rel)` tells whether `rel` is a staged directory (imported as its
+    `default.nix`). Raises `NixSubsetError` with a fixed reason.
+    """
+    closure: dict[str, bytes] = {}
+    pending = [entry]
+    while pending:
+        rel = pending.pop()
+        if rel in closure:
+            continue
+        if len(closure) >= MAX_CLOSURE_FILES:
+            raise NixSubsetError(TOO_BIG)
+        data = read(rel)
+        if data is None:
+            raise NixSubsetError(UNRESOLVED)
+        try:
+            source = data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise NixSubsetError(NOT_UTF8) from None
+        if "\x00" in source:
+            raise NixSubsetError(NOT_UTF8)
+        closure[rel] = data
+        importer_dir = posixpath.dirname(rel)
+        for target in _imports_of(source, importer_dir):
+            if is_dir(target):
+                target = posixpath.join(target, "default.nix") if target else "default.nix"
+            if target not in closure:
+                pending.append(target)
+    return closure

@@ -1433,7 +1433,7 @@ def test_r2_h3_symlinked_artifact_output_dirs_refused_before_write(tmp_path: Pat
     job_a_out = tmp_path / "job-a-bad"
     (job_a_out / "targets").mkdir(parents=True)
     (job_a_out / "targets" / "trees").symlink_to(escape_dir)
-    with pytest.raises(ReleaseJobAError, match="cannot safely write targets/trees/"):
+    with pytest.raises(ReleaseJobAError, match=r"output_write_failed \(tree, "):
         compile_fleet_job_a(
             site_dir=site,
             fleet_manifest_path=fleet_path,
@@ -1739,7 +1739,7 @@ def test_r2_m4_job_a_aggregate_v11_budget_and_dedup(tmp_path: Path) -> None:
     # Cap at 299 -> refused BEFORE writing extra_blob!
     out_fail = tmp_path / "out-fail"
     extra_sha = hashlib.sha256(extra_blob).hexdigest()
-    with pytest.raises(ReleaseJobAError, match=r"job_a_compile_failed \(v11_budget_exceeded\) host=mac2"):
+    with pytest.raises(ReleaseJobAError, match=r"job_a_compile_failed \(v11_budget_exceeded\) target_index=1"):
         compile_fleet_job_a(
             site_dir=site,
             fleet_manifest_path=fleet_path,
@@ -2220,7 +2220,7 @@ def test_r3_m2_job_a_incremental_budget_stops_reads_and_bounds_override(
 
     monkeypatch.setattr(us_mod, "read_confined_blob", _spy_read_blob)
     out_dir = tmp_path / "out-inc"
-    with pytest.raises(ReleaseJobAError, match=r"job_a_compile_failed \(v11_budget_exceeded\) host=mac2"):
+    with pytest.raises(ReleaseJobAError, match=r"job_a_compile_failed \(v11_budget_exceeded\) target_index=1"):
         compile_fleet_job_a(
             site_dir=site,
             fleet_manifest_path=fleet_path,

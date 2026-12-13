@@ -93,7 +93,7 @@ def test_deterministic_policy_tar_reproducibility_and_m2_confinement(tmp_path: P
     assert t1.read_bytes() == t2.read_bytes()
 
     os.symlink(pdir / "a.cf", pdir / "link.cf")
-    with pytest.raises(ReleaseJobAError, match="symlink forbidden"):
+    with pytest.raises(ReleaseJobAError, match=r"policy_tree_unreadable \(symlink\)"):
         build_deterministic_policy_tar(pdir, tmp_path / "p3.tar")
 
     sample_goal = json.loads((REPO / "examples" / "goal-file.json").read_text(encoding="utf-8"))
@@ -108,7 +108,7 @@ def test_deterministic_policy_tar_reproducibility_and_m2_confinement(tmp_path: P
             f"    device_trust: {bad_path}\n",
             encoding="utf-8",
         )
-        with pytest.raises(ReleaseJobAError, match="relative POSIX path confined inside site_dir|forbidden path traversal segment"):
+        with pytest.raises(ReleaseJobAError, match=r"fleet_manifest_invalid \(device_trust_path_invalid\) fleet_index=0"):
             load_fleet_manifest(bad_fleet)
 
     site_dir = tmp_path / "site-sym"
@@ -532,7 +532,7 @@ def test_nix_job_a_refuses_bad_inputs(
     if problem == "eval-error":
         script = f"import sys\nsys.exit({f'{entry}: {sentinel}'!r})\n"
     stub.write_text(f"#!{sys.executable}\n{script}", encoding="utf-8")
-    stub.chmod(0o700)
+    stub.chmod(0o500)
     if problem == "missing-pin":
         assert shutil.which("nix-instantiate") == str(stub)
 
@@ -576,7 +576,7 @@ def test_nix_job_a_refuses_evaluator_stdout_without_leaking(
         stub = tmp_path / "nix-instantiate"
         model = {"services": {}, "roles": {}, "launchd_writers": {}, private_text: {}}
         stub.write_text(f"#!{sys.executable}\nprint({json.dumps(model)!r})\n", encoding="utf-8")
-        stub.chmod(0o700)
+        stub.chmod(0o500)
         pin = str(stub)
 
     output = tmp_path / "output"
@@ -958,7 +958,7 @@ def test_end_to_end_two_releases_cli_resolve_gate_tools_and_refresh_timestamp(
                 "sys.stdout.buffer.write((root / 'model.json').read_bytes())\n",
                 encoding="utf-8",
             )
-            stub.chmod(0o700)
+            stub.chmod(0o500)
             nix_exe = str(stub)
         assert nix_exe is not None
 

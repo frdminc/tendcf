@@ -149,7 +149,7 @@ def test_yaml_job_a_schema_refusal_is_opaque(tmp_path: Path) -> None:
 def _stub_nix(tmp_path: Path, model: object) -> Path:
     stub = tmp_path / "nix-instantiate"
     stub.write_text(f"#!{sys.executable}\nprint({json.dumps(model)!r})\n", encoding="utf-8")
-    stub.chmod(0o700)
+    stub.chmod(0o500)
     return stub
 
 
@@ -315,7 +315,7 @@ def test_job_a_compile_stage_refusal_is_typed_and_opaque(
     monkeypatch.setattr(release_job_a, "compile_host", boom)
     with pytest.raises(ReleaseJobAError) as err:
         compile_fleet_job_a(**_job_a_kwargs(site, tmp_path / "out"))
-    assert str(err.value) == f"REFUSED: job_a_compile_failed ({reason}) host=mac"
+    assert str(err.value) == f"REFUSED: job_a_compile_failed ({reason}) target_index=0"
     assert err.value.__cause__ is None
     assert SENTINEL not in str(err.value)
     assert "private-host-name" not in str(err.value)
@@ -331,14 +331,14 @@ def test_job_a_compile_stage_refusal_is_typed_and_opaque(
     captured = capsys.readouterr()
     assert rc == 1
     assert captured.out == ""
-    assert captured.err == f"REFUSED: job_a_compile_failed ({reason}) host=mac\n"
+    assert captured.err == f"REFUSED: job_a_compile_failed ({reason}) target_index=0\n"
 
 
 def test_job_a_device_trust_decode_failure_is_opaque(tmp_path: Path) -> None:
     site = _valid_yaml_site(tmp_path, trust_bytes=b"\xff\xfe" + SENTINEL.encode())
     with pytest.raises(ReleaseJobAError) as err:
         compile_fleet_job_a(**_job_a_kwargs(site, tmp_path / "out"))
-    assert str(err.value) == "REFUSED: device_trust_invalid (host=mac)"
+    assert str(err.value) == "REFUSED: device_trust_invalid target_index=0"
     assert SENTINEL not in str(err.value)
     assert err.value.__cause__ is None
 
@@ -347,7 +347,7 @@ def test_job_a_device_trust_json_error_is_opaque(tmp_path: Path) -> None:
     site = _valid_yaml_site(tmp_path, trust_bytes=f"{{{SENTINEL}: nope".encode())
     with pytest.raises(ReleaseJobAError) as err:
         compile_fleet_job_a(**_job_a_kwargs(site, tmp_path / "out"))
-    assert str(err.value) == "REFUSED: device_trust_invalid (host=mac)"
+    assert str(err.value) == "REFUSED: device_trust_invalid target_index=0"
 
 
 def test_job_a_device_trust_read_failures_are_opaque(tmp_path: Path) -> None:
@@ -366,7 +366,7 @@ def test_job_a_device_trust_read_failures_are_opaque(tmp_path: Path) -> None:
             trust.mkdir()
         with pytest.raises(ReleaseJobAError) as err:
             compile_fleet_job_a(**_job_a_kwargs(site, work / "out"))
-        assert str(err.value) == "REFUSED: device_trust_invalid (host=mac)", variant
+        assert str(err.value) == "REFUSED: device_trust_invalid target_index=0", variant
         assert err.value.__cause__ is None
         assert "private-host-name" not in str(err.value)
 

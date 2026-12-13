@@ -20,11 +20,15 @@ import hashlib
 import io
 import json
 import os
+import posixpath
 import re
+import shutil
 import stat
 import sys
 import tarfile
+import tempfile
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -34,7 +38,8 @@ import yaml
 
 from .compile import SUPERVISORS, CompileError, HostSpec, compile_host
 from .input_cache import InputCacheError, assert_isolated_input_cache_path
-from .lockfile import LockfileError, load_site_lock, open_trusted_dir_fd, read_regular_file_from_dir_fd
+from .lockfile import LockfileError, load_site_lock, open_trusted_dir_fd
+from .nix_subset import NixSubsetError, validate_closure
 from .plugins import PluginError, in_tree_tendcf_for_file, load_plugin
 from .sitemodel import SITE_FILES, Document, Schemas, SiteModel, SiteModelError, validate_site_model
 from .user_scope import (
@@ -60,16 +65,8 @@ MAX_SITE_TREE_DEPTH = 32
 MAX_SITE_TREE_BYTES = 1 << 30
 MAX_RECIPE_FILE_BYTES = 4 * 1024 * 1024
 MAX_NIX_EXECUTABLE_BYTES = 1 << 30
+MAX_YAML_INPUT_BYTES = 32 * 1024 * 1024
 SITE_TREE_SKIP_ROOT_NAMES = frozenset({".git"})
-# Sources that import code from outside the site tree (E7/E8: zero foreign recipes).
-# This early lexical refusal is defence in depth only; `restrict-eval`, an empty
-# `allowed-uris` and an empty `NIX_PATH` remain the mechanical enforcement.
-_FOREIGN_RECIPE_RE = re.compile(
-    rb"\bfetch(?:url|Tarball|Git|Tree|Mercurial|Closure|zip|FromGitHub|FromGitLab|svn|Url)\b"
-    rb"|\bgetFlake\b|\bimportNative\b|\bbuiltins\s*\.\s*(?:exec|storePath|findFile|nixPath)\b"
-    rb"|<[A-Za-z_][A-Za-z0-9_./-]*>"
-    rb"|\b(?:https?|ftp|ssh|git\+[a-z]+|github|gitlab|sourcehut|flake):"
-)
 _FORBIDDEN_RECIPE_NAMES = frozenset({"flake.nix", "flake.lock"})
 # The offline policy Job A requires of the Nix evaluator argv (docs/architecture/plugin-layout.md §4 item 3).
 REQUIRED_NO_NETWORK_OPTIONS: Mapping[str, str] = {
@@ -99,10 +96,10 @@ class FleetHostEntry:
 
 def _validate_confined_relpath(raw_path: Any, *, label: str) -> str:
     if not isinstance(raw_path, str) or not raw_path or raw_path.startswith("/") or "\\" in raw_path or "\x00" in raw_path:
-        raise ReleaseJobAError(f"REFUSED: {label} must be a relative POSIX path confined inside site_dir")
+        raise ReleaseJobAError("REFUSED: relpath_invalid (not_confined)")
     parts = raw_path.split("/")
     if any(p in ("", ".", "..") for p in parts):
-        raise ReleaseJobAError(f"REFUSED: {label} contains forbidden path traversal segment")
+        raise ReleaseJobAError("REFUSED: relpath_invalid (traversal)")
     return "/".join(parts)
 
 
@@ -165,11 +162,11 @@ def _build_deterministic_policy_tar_bytes(policy_dir: Path) -> bytes:
         names = sorted(os.listdir(dir_fd))
         for name in names:
             if name in (".", "..") or "\x00" in name or "/" in name:
-                raise ReleaseJobAError(f"REFUSED: unsafe filename {name!r} under policy/")
+                raise ReleaseJobAError("REFUSED: policy_tree_unreadable (unsafe_name)")
             rel = f"{rel_prefix}/{name}" if rel_prefix else name
             st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
             if stat.S_ISLNK(st.st_mode):
-                raise ReleaseJobAError(f"REFUSED: symlink forbidden inside policy/: {rel}")
+                raise ReleaseJobAError("REFUSED: policy_tree_unreadable (symlink)")
             if stat.S_ISDIR(st.st_mode):
                 entries.append((rel, True, 0o755, None))
                 try:
@@ -188,7 +185,7 @@ def _build_deterministic_policy_tar_bytes(policy_dir: Path) -> bytes:
                 try:
                     fst = os.fstat(file_fd)
                     if not stat.S_ISREG(fst.st_mode):
-                        raise ReleaseJobAError(f"REFUSED: {rel} changed to non-regular file during tar")
+                        raise ReleaseJobAError("REFUSED: policy_tree_unreadable (changed_during_tar)")
                     mode = 0o755 if (fst.st_mode & 0o111) else 0o644
                     chunks: list[bytes] = []
                     while True:
@@ -201,7 +198,7 @@ def _build_deterministic_policy_tar_bytes(policy_dir: Path) -> bytes:
                     os.close(file_fd)
                 entries.append((rel, False, mode, data))
             else:
-                raise ReleaseJobAError(f"REFUSED: non-regular entry forbidden inside policy/: {rel}")
+                raise ReleaseJobAError("REFUSED: policy_tree_unreadable (non_regular)")
 
     try:
         _walk_fd(root_fd, "")
@@ -242,7 +239,7 @@ def build_deterministic_policy_tar(policy_dir: Path, out_path: Path) -> tuple[in
     try:
         atomic_write_rel_nofollow(out_path.parent, out_path.name, tar_bytes, mode=0o644)
     except OSError:
-        raise ReleaseJobAError("REFUSED: cannot safely write policy tarball") from None
+        raise ReleaseJobAError("REFUSED: output_write_failed (policy_tar, os_error)") from None
     return len(tar_bytes), "sha256:" + hashlib.sha256(tar_bytes).hexdigest()
 
 
@@ -266,7 +263,7 @@ def load_fleet_manifest(path: Path) -> tuple[FleetHostEntry, ...]:
     seen_slugs: set[str] = set()
     for idx, item in enumerate(doc["hosts"]):
         if not isinstance(item, dict):
-            raise ReleaseJobAError(f"REFUSED: fleet.hosts[{idx}] must be an object")
+            raise ReleaseJobAError(f"REFUSED: fleet_manifest_invalid (host_not_object) fleet_index={idx}")
         host = item.get("host")
         platform = item.get("platform")
         supervisor = item.get("supervisor")
@@ -274,17 +271,20 @@ def load_fleet_manifest(path: Path) -> tuple[FleetHostEntry, ...]:
         trust_raw = item.get("device_trust")
         slug_raw = item.get("target_slug")
         if not isinstance(host, str) or not host:
-            raise ReleaseJobAError(f"REFUSED: fleet.hosts[{idx}].host invalid")
+            raise ReleaseJobAError(f"REFUSED: fleet_manifest_invalid (host_invalid) fleet_index={idx}")
         if not isinstance(platform, str) or not platform:
-            raise ReleaseJobAError(f"REFUSED: fleet.hosts[{idx}].platform invalid")
+            raise ReleaseJobAError(f"REFUSED: fleet_manifest_invalid (platform_invalid) fleet_index={idx}")
         if supervisor not in SUPERVISORS:
-            raise ReleaseJobAError(f"REFUSED: fleet.hosts[{idx}].supervisor unsupported")
+            raise ReleaseJobAError(f"REFUSED: fleet_manifest_invalid (supervisor_unsupported) fleet_index={idx}")
         if not isinstance(host_key, str) or not ED25519_KEY_RE.match(host_key):
-            raise ReleaseJobAError(f"REFUSED: fleet.hosts[{idx}].host_key must match ed25519:<64hex>")
-        trust_rel = _validate_confined_relpath(trust_raw, label=f"fleet.hosts[{idx}].device_trust")
+            raise ReleaseJobAError(f"REFUSED: fleet_manifest_invalid (host_key_invalid) fleet_index={idx}")
+        try:
+            trust_rel = _validate_confined_relpath(trust_raw, label="device_trust")
+        except ReleaseJobAError:
+            raise ReleaseJobAError(f"REFUSED: fleet_manifest_invalid (device_trust_path_invalid) fleet_index={idx}") from None
         slug = slug_raw if isinstance(slug_raw, str) and slug_raw else host
         if not TARGET_SLUG_RE.match(slug):
-            raise ReleaseJobAError(f"REFUSED: fleet.hosts[{idx}] invalid target_slug")
+            raise ReleaseJobAError(f"REFUSED: fleet_manifest_invalid (target_slug_invalid) fleet_index={idx}")
         if host in seen_hosts or host_key in seen_keys or slug in seen_slugs:
             raise ReleaseJobAError("REFUSED: fleet_manifest_invalid (duplicate_host_key_or_slug)")
         seen_hosts.add(host)
@@ -295,7 +295,7 @@ def load_fleet_manifest(path: Path) -> tuple[FleetHostEntry, ...]:
                 item.get("users"), label=f"fleet.hosts[{idx}] ({host!r})"
             )
         except UserScopeError:
-            raise ReleaseJobAError(f"REFUSED: fleet.hosts[{idx}].users invalid (user_scope_error)") from None
+            raise ReleaseJobAError(f"REFUSED: fleet_manifest_invalid (users_invalid) fleet_index={idx}") from None
         entries.append(
             FleetHostEntry(
                 host=host,
@@ -387,122 +387,283 @@ def _compile_failure_reason(exc: BaseException) -> str:
     return "value_error"
 
 
-# --- E7/E8: pre-evaluation pilot recipe eligibility ----------------------------------------------
+# --- shared bounded, non-blocking, no-follow descriptor I/O ---------------------------------------
+
+_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+# O_NONBLOCK: opening a FIFO (or a device) must never block before `fstat` can refuse it.
+_FILE_FLAGS = (
+    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+)
+_TREE_ENTRY_BUDGET_LABEL = "recipe_set_too_large"
 
 
-@dataclass(frozen=True)
-class SiteTreeSnapshot:
-    """Immutable pre-evaluation digest of the site tree an evaluator could read (`E7`/`E8`/`E11`)."""
-
-    tree_sha256: str
-    recipe_files: Mapping[str, str]  # relpath -> "sha256:<hex>" for every recipe-bearing file
-    entry_sha256: str | None
+def _nix_recipe_refusal(reason: str) -> ReleaseJobAError:
+    return ReleaseJobAError(f"REFUSED: nix_recipe_invalid ({reason})")
 
 
-_NIX_RECIPE_INVALID = "REFUSED: nix_recipe_invalid"
+# --- E7/E8: pre-evaluation pilot recipe eligibility (immutable staged copy) ------------------------
 
 
-def _snapshot_site_tree(site_fd: int, *, entry_relpath: str) -> SiteTreeSnapshot:
-    """Walk the Nix site tree through pinned `O_NOFOLLOW` dir-fds and refuse ineligible recipe sets.
+def _walk_tree(root_fd: int, *, copy_fd: int | None = None, skip_git: bool = False) -> tuple[dict[str, str], set[str]]:
+    """Walk a tree through pinned `O_NOFOLLOW|O_NONBLOCK` descriptors; return `(file digests, dir relpaths)`.
 
-    Runs strictly before any Nix subprocess exists. Refuses (fixed reasons only):
-    symlinks and non-regular entries anywhere under the site dir (root `.git`
-    excepted), `flake.nix`/`flake.lock`, recipe files that are not UTF-8 text or
-    exceed the size bound, recipe sources that name a foreign code source
-    (fetchers, `getFlake`, `<NIX_PATH>` lookups, URL schemes), a missing entry,
-    and any bound overflow. The returned digest covers every regular file, so the
-    caller can pin it (`E11`) and re-verify it after evaluation.
+    Enumeration is incremental (`os.scandir`), so an oversized directory is
+    refused as soon as the entry budget is exceeded, before anything is sorted
+    or materialised. When `copy_fd` is given, every directory and regular file
+    is also written (owner-only, exclusive create) under it from the very bytes
+    that were hashed, so the digest names exactly what was copied.
     """
-    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     files: dict[str, str] = {}
-    recipes: dict[str, str] = {}
+    dirs: set[str] = set()
     counters = {"entries": 0, "bytes": 0}
 
-    def refuse(reason: str) -> ReleaseJobAError:
-        return ReleaseJobAError(f"{_NIX_RECIPE_INVALID} ({reason})")
-
-    def walk(dir_fd: int, prefix: str, depth: int) -> None:
+    def walk(dir_fd: int, out_fd: int | None, prefix: str, depth: int) -> None:
         if depth > MAX_SITE_TREE_DEPTH:
-            raise refuse("recipe_set_too_deep")
-        for name in sorted(os.listdir(dir_fd)):
-            if name in (".", "..") or "/" in name or "\x00" in name:
-                raise refuse("recipe_set_unsafe_name")
-            try:
-                name.encode("utf-8")
-            except UnicodeEncodeError:
-                raise refuse("recipe_set_unsafe_name") from None
-            if depth == 0 and name in SITE_TREE_SKIP_ROOT_NAMES:
-                continue
-            counters["entries"] += 1
-            if counters["entries"] > MAX_SITE_TREE_ENTRIES:
-                raise refuse("recipe_set_too_large")
-            rel = f"{prefix}/{name}" if prefix else name
-            st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-            if stat.S_ISLNK(st.st_mode):
-                raise refuse("recipe_set_symlink")
-            if stat.S_ISDIR(st.st_mode):
-                sub_fd = os.open(name, dir_flags, dir_fd=dir_fd)
-                try:
-                    walk(sub_fd, rel, depth + 1)
-                finally:
-                    os.close(sub_fd)
-                continue
-            if not stat.S_ISREG(st.st_mode):
-                raise refuse("recipe_set_special_file")
-            if name in _FORBIDDEN_RECIPE_NAMES:
-                raise refuse("foreign_recipe_flake")
-            is_recipe = name.endswith(".nix") or rel == entry_relpath
-            fd = os.open(name, file_flags, dir_fd=dir_fd)
-            try:
-                fst = os.fstat(fd)
-                if not stat.S_ISREG(fst.st_mode):
-                    raise refuse("recipe_set_special_file")
-                if is_recipe and fst.st_size > MAX_RECIPE_FILE_BYTES:
-                    raise refuse("recipe_file_too_large")
-                digest = hashlib.sha256()
-                kept: list[bytes] = []
-                total = 0
-                while True:
-                    chunk = os.read(fd, 1 << 20)
-                    if not chunk:
-                        break
-                    total += len(chunk)
-                    counters["bytes"] += len(chunk)
-                    if counters["bytes"] > MAX_SITE_TREE_BYTES or (is_recipe and total > MAX_RECIPE_FILE_BYTES):
-                        raise refuse("recipe_set_too_large")
-                    digest.update(chunk)
-                    if is_recipe:
-                        kept.append(chunk)
-            finally:
-                os.close(fd)
-            files[rel] = "sha256:" + digest.hexdigest()
-            if is_recipe:
-                data = b"".join(kept)
-                try:
-                    data.decode("utf-8")
-                except UnicodeDecodeError:
-                    raise refuse("recipe_not_utf8") from None
-                if b"\x00" in data:
-                    raise refuse("recipe_not_utf8")
-                if _FOREIGN_RECIPE_RE.search(data):
-                    raise refuse("foreign_recipe_source")
-                recipes[rel] = files[rel]
+            raise _nix_recipe_refusal("recipe_set_too_deep")
+        dup_fd = os.dup(dir_fd)
+        try:
+            with os.scandir(dup_fd) as it:
+                for entry in it:
+                    name = entry.name
+                    counters["entries"] += 1
+                    if counters["entries"] > MAX_SITE_TREE_ENTRIES:
+                        raise _nix_recipe_refusal("recipe_set_too_large")
+                    if "/" in name or "\x00" in name or name in (".", ".."):
+                        raise _nix_recipe_refusal("recipe_set_unsafe_name")
+                    try:
+                        name.encode("utf-8")
+                    except UnicodeEncodeError:
+                        raise _nix_recipe_refusal("recipe_set_unsafe_name") from None
+                    if skip_git and depth == 0 and name in SITE_TREE_SKIP_ROOT_NAMES:
+                        continue
+                    rel = f"{prefix}/{name}" if prefix else name
+                    st = entry.stat(follow_symlinks=False)
+                    if stat.S_ISLNK(st.st_mode):
+                        raise _nix_recipe_refusal("recipe_set_symlink")
+                    if stat.S_ISDIR(st.st_mode):
+                        sub_fd = os.open(name, _DIR_FLAGS, dir_fd=dir_fd)
+                        try:
+                            sub_out: int | None = None
+                            if out_fd is not None:
+                                os.mkdir(name, 0o700, dir_fd=out_fd)
+                                sub_out = os.open(name, _DIR_FLAGS, dir_fd=out_fd)
+                            try:
+                                dirs.add(rel)
+                                walk(sub_fd, sub_out, rel, depth + 1)
+                            finally:
+                                if sub_out is not None:
+                                    os.close(sub_out)
+                        finally:
+                            os.close(sub_fd)
+                        continue
+                    if not stat.S_ISREG(st.st_mode):
+                        raise _nix_recipe_refusal("recipe_set_special_file")
+                    if name in _FORBIDDEN_RECIPE_NAMES:
+                        raise _nix_recipe_refusal("foreign_recipe_flake")
+                    fd = os.open(name, _FILE_FLAGS, dir_fd=dir_fd)
+                    try:
+                        fst = os.fstat(fd)
+                        if not stat.S_ISREG(fst.st_mode):
+                            raise _nix_recipe_refusal("recipe_set_special_file")
+                        out_file = -1
+                        if out_fd is not None:
+                            out_file = os.open(
+                                name,
+                                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                                0o400,
+                                dir_fd=out_fd,
+                            )
+                        try:
+                            digest = hashlib.sha256()
+                            while True:
+                                chunk = os.read(fd, 1 << 20)
+                                if not chunk:
+                                    break
+                                counters["bytes"] += len(chunk)
+                                if counters["bytes"] > MAX_SITE_TREE_BYTES:
+                                    raise _nix_recipe_refusal("recipe_set_too_large")
+                                digest.update(chunk)
+                                if out_file >= 0:
+                                    view = memoryview(chunk)
+                                    while view:
+                                        view = view[os.write(out_file, view) :]
+                        finally:
+                            if out_file >= 0:
+                                os.close(out_file)
+                    finally:
+                        os.close(fd)
+                    files[rel] = "sha256:" + digest.hexdigest()
+        finally:
+            os.close(dup_fd)
 
     try:
-        walk(site_fd, "", 0)
+        walk(root_fd, copy_fd, "", 0)
     except ReleaseJobAError:
         raise
     except OSError:
-        raise refuse("recipe_set_unreadable") from None
-    if entry_relpath not in recipes:
-        raise refuse("entry_missing")
-    tree_sha256 = "sha256:" + hashlib.sha256(rfc8785.dumps({"files": files})).hexdigest()
-    return SiteTreeSnapshot(tree_sha256=tree_sha256, recipe_files=dict(sorted(recipes.items())), entry_sha256=recipes[entry_relpath])
+        raise _nix_recipe_refusal("recipe_set_unreadable") from None
+    return files, dirs
+
+
+def _tree_digest(files: Mapping[str, str]) -> str:
+    return "sha256:" + hashlib.sha256(rfc8785.dumps({"files": dict(files)})).hexdigest()
+
+
+@dataclass
+class StagedRecipeTree:
+    """The only tree the Nix evaluator may read: an owner-only, read-only copy of the validated bytes.
+
+    `tree_sha256` is the digest of exactly the bytes copied (`E11` pinned recipe
+    tree); `recipe_files` is the static import closure of the entry. `verify()`
+    re-hashes the staged copy, so a change between validation, launch and
+    completion is refused. The original site directory is never handed to Nix.
+    """
+
+    root: Path
+    tree_sha256: str
+    recipe_files: Mapping[str, str]
+    entry_sha256: str
+    file_count: int
+
+    def verify(self) -> None:
+        try:
+            fd = os.open(self.root, _DIR_FLAGS)
+        except OSError:
+            raise _nix_recipe_refusal("recipe_tree_changed") from None
+        try:
+            files, _ = _walk_tree(fd)
+        finally:
+            os.close(fd)
+        if _tree_digest(files) != self.tree_sha256:
+            raise ReleaseJobAError("REFUSED: recipe_tree_changed_during_evaluation")
+
+    def cleanup(self) -> None:
+        """Make the copy writable again and remove it (best effort; never raises)."""
+        root = os.fspath(self.root)
+        try:
+            os.chmod(root, 0o700)
+            for dirpath, dirnames, _ in os.walk(root):
+                for d in dirnames:
+                    with suppress(OSError):
+                        os.chmod(os.path.join(dirpath, d), 0o700)
+            shutil.rmtree(root, ignore_errors=True)
+        except OSError:
+            shutil.rmtree(root, ignore_errors=True)
+
+
+def _seal_staged_dirs(root_fd: int, dirs: set[str]) -> None:
+    for rel in sorted(dirs, key=lambda r: (-r.count("/"), r)):
+        os.chmod(rel, 0o500, dir_fd=root_fd)
+    os.fchmod(root_fd, 0o500)
+
+
+def _stage_site_tree(site_fd: int, *, entry_relpath: str) -> StagedRecipeTree:
+    """Copy the site tree (root `.git` excluded) into an immutable private staging dir and vet the recipes.
+
+    Runs strictly before any Nix subprocess exists. Refuses, with fixed
+    `nix_recipe_invalid (<reason>)` codes: symlinks and non-regular entries
+    anywhere, `flake.nix`/`flake.lock`, bound overflow, a missing entry, and any
+    recipe outside the pilot Nix subset (`nix_subset.validate_closure`: the full
+    static import closure of the entry, extensionless imports included).
+    """
+    base = tempfile.mkdtemp(prefix="tendcf-jobA-recipes.")
+    staged_ok = False
+    root_fd = -1
+    try:
+        root_fd = os.open(base, _DIR_FLAGS)
+        files, dirs = _walk_tree(site_fd, copy_fd=root_fd, skip_git=True)
+        if entry_relpath not in files:
+            raise _nix_recipe_refusal("entry_missing")
+
+        def read(rel: str) -> bytes | None:
+            if rel not in files:
+                return None
+            parts = rel.split("/")
+            cur = os.dup(root_fd)
+            try:
+                for part in parts[:-1]:
+                    nxt = os.open(part, _DIR_FLAGS, dir_fd=cur)
+                    os.close(cur)
+                    cur = nxt
+                fd = os.open(parts[-1], _FILE_FLAGS, dir_fd=cur)
+                try:
+                    if not stat.S_ISREG(os.fstat(fd).st_mode):
+                        raise _nix_recipe_refusal("recipe_set_special_file")
+                    chunks: list[bytes] = []
+                    total = 0
+                    while True:
+                        chunk = os.read(fd, 1 << 20)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > MAX_RECIPE_FILE_BYTES:
+                            raise _nix_recipe_refusal("recipe_file_too_large")
+                        chunks.append(chunk)
+                    return b"".join(chunks)
+                finally:
+                    os.close(fd)
+            finally:
+                os.close(cur)
+
+        try:
+            closure = validate_closure(entry_relpath, read, lambda rel: rel in dirs)
+        except NixSubsetError as exc:
+            raise _nix_recipe_refusal(exc.reason) from None
+        _seal_staged_dirs(root_fd, dirs)
+        staged = StagedRecipeTree(
+            root=Path(base),
+            tree_sha256=_tree_digest(files),
+            recipe_files={rel: files[rel] for rel in sorted(closure)},
+            entry_sha256=files[entry_relpath],
+            file_count=len(files),
+        )
+        staged_ok = True
+        return staged
+    except ReleaseJobAError:
+        raise
+    except OSError:
+        raise _nix_recipe_refusal("recipe_set_unreadable") from None
+    finally:
+        if root_fd >= 0:
+            os.close(root_fd)
+        if not staged_ok:
+            StagedRecipeTree(Path(base), "", {}, "", 0).cleanup()
+
+
+def _read_site_input_bytes(site_fd: int, name: str, *, max_bytes: int = MAX_YAML_INPUT_BYTES) -> bytes:
+    """Read one Site Model input straight from the pinned site fd (`O_NOFOLLOW|O_NONBLOCK`, `fstat`-checked)."""
+    code = "REFUSED: yaml_site_model_load_failed"
+    try:
+        fd = os.open(name, _FILE_FLAGS, dir_fd=site_fd)
+    except FileNotFoundError:
+        raise ReleaseJobAError(f"{code} (input_missing)") from None
+    except OSError:
+        raise ReleaseJobAError(f"{code} (input_not_regular)") from None  # ELOOP (symlink), EACCES, ...
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ReleaseJobAError(f"{code} (input_not_regular)")
+        if st.st_size > max_bytes:
+            raise ReleaseJobAError(f"{code} (input_too_large)")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ReleaseJobAError(f"{code} (input_too_large)")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    except OSError:
+        raise ReleaseJobAError(f"{code} (input_unreadable)") from None
+    finally:
+        os.close(fd)
 
 
 def _assert_yaml_inputs_eligible(site_fd: int) -> None:
-    """YAML frontend gate: the Site Model inputs must be regular non-symlink files (nothing is executed)."""
+    """Early YAML gate: Site Model inputs must be regular non-symlink files (the loader re-checks through its own fd)."""
     for filename in (*SITE_FILES.values(), "user-scope.yml"):
         try:
             st = os.stat(filename, dir_fd=site_fd, follow_symlinks=False)
@@ -514,7 +675,7 @@ def _assert_yaml_inputs_eligible(site_fd: int) -> None:
             raise ReleaseJobAError("REFUSED: yaml_site_model_load_failed (input_not_regular)")
 
 
-# --- E11: Nix executable identity and no-network evaluator policy ---------------------------------
+# --- E11: Nix executable identity and the concrete no-network launch ------------------------------
 
 
 def _check_sha256_pin(value: str | None, *, code: str) -> str | None:
@@ -525,16 +686,86 @@ def _check_sha256_pin(value: str | None, *, code: str) -> str | None:
     return value
 
 
-def _authenticate_nix_executable(path: str | os.PathLike[str], expected_sha256: str | None) -> str:
-    """Return `sha256:<hex>` of the exact bytes the pinned Nix path currently names.
+@dataclass(frozen=True)
+class NixExecutableIdentity:
+    sha256: str
+    real_path: str
 
-    The spelled path may be a symlink chain (a Nix profile, or the multicall
-    `nix-instantiate` -> `nix` link); the evaluator keeps that spelling in
-    `argv[0]`. The chain is resolved, the final file is opened `O_NOFOLLOW`,
-    `fstat`-checked (regular, executable, not group/world-writable, bounded) and
-    hashed from that descriptor, and the spelled path must still name the same
-    inode afterwards. The digest authenticates the executable file only: its
-    shared libraries are covered by the Nix store path, not by this check.
+
+def _trusted_owner_ids() -> frozenset[int]:
+    return frozenset({0, os.geteuid()}) if hasattr(os, "geteuid") else frozenset({0})
+
+
+def _check_trusted_dir(path: str, owners: frozenset[int]) -> None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        raise ReleaseJobAError("REFUSED: nix_executable_invalid (unreadable)") from None
+    if not stat.S_ISDIR(st.st_mode):
+        raise ReleaseJobAError("REFUSED: nix_executable_invalid (not_executable_regular_file)")
+    if st.st_uid not in owners or ((st.st_mode & 0o022) and not (st.st_mode & stat.S_ISVTX)):
+        raise ReleaseJobAError("REFUSED: nix_executable_invalid (untrusted_path_component)")
+
+
+def _resolve_trusted_executable_path(spelled: str) -> str:
+    """Resolve `spelled` hop by hop; every directory crossed and every symlink must be un-swappable by others.
+
+    A directory is trusted when it is owned by root or the current user and is
+    not group/world-writable (a sticky bit is accepted: `/tmp`, `/nix/store`).
+    A symlink is trusted when owned by root or the current user. Anything else
+    could let another account retarget the path between verification and exec.
+    """
+    owners = _trusted_owner_ids()
+    checked: set[str] = set()
+    pending = [p for p in spelled.split("/")[1:]][::-1]
+    cur = "/"
+    hops = 0
+    _check_trusted_dir("/", owners)
+    checked.add("/")
+    while pending:
+        name = pending.pop()
+        if name in ("", "."):
+            continue
+        if name == "..":
+            cur = posixpath.dirname(cur) or "/"
+            continue
+        if cur not in checked:
+            _check_trusted_dir(cur, owners)
+            checked.add(cur)
+        nxt = posixpath.join(cur, name)
+        try:
+            st = os.lstat(nxt)
+        except OSError:
+            raise ReleaseJobAError("REFUSED: nix_executable_invalid (unreadable)") from None
+        if stat.S_ISLNK(st.st_mode):
+            hops += 1
+            if hops > 40 or st.st_uid not in owners:
+                raise ReleaseJobAError("REFUSED: nix_executable_invalid (untrusted_path_component)")
+            try:
+                target = os.readlink(nxt)
+            except OSError:
+                raise ReleaseJobAError("REFUSED: nix_executable_invalid (unreadable)") from None
+            if target.startswith("/"):
+                cur = "/"
+            pending.extend(p for p in target.split("/")[::-1])
+            continue
+        cur = nxt
+    return cur
+
+
+def _authenticate_nix_executable(
+    path: str | os.PathLike[str], expected_sha256: str | None
+) -> NixExecutableIdentity:
+    """Authenticate the exact file the pinned Nix path names and return its digest and resolved path.
+
+    The path is resolved hop by hop (`_resolve_trusted_executable_path`); the
+    final file is opened `O_RDONLY|O_NOFOLLOW|O_NONBLOCK` (a FIFO cannot block
+    the open) and `fstat`-checked: regular, executable, owned by root or the
+    current user, and not writable by anyone (so it cannot be overwritten in
+    place: Nix store files are `0555`). The SHA-256 is computed from that
+    descriptor and the spelled path must still name the same inode. Execution is
+    then bound to the returned `real_path`, with `argv[0]` keeping the pinned
+    spelling for multicall `nix`. Shared libraries are not covered by the digest.
     """
     try:
         spelled = os.fspath(path)
@@ -544,17 +775,19 @@ def _authenticate_nix_executable(path: str | os.PathLike[str], expected_sha256: 
         raise ReleaseJobAError("REFUSED: nix_executable_invalid (not_absolute)")
     if ".." in Path(spelled).parts:
         raise ReleaseJobAError("REFUSED: nix_executable_invalid (traversal)")
+    real = _resolve_trusted_executable_path(spelled)
     try:
-        real = os.path.realpath(spelled, strict=True)
-        fd = os.open(real, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
-    except (OSError, RuntimeError):
+        fd = os.open(real, _FILE_FLAGS)
+    except OSError:
         raise ReleaseJobAError("REFUSED: nix_executable_invalid (unreadable)") from None
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or not (st.st_mode & 0o111):
             raise ReleaseJobAError("REFUSED: nix_executable_invalid (not_executable_regular_file)")
-        if st.st_mode & 0o022:
-            raise ReleaseJobAError("REFUSED: nix_executable_invalid (writable_by_others)")
+        if st.st_mode & 0o222:
+            raise ReleaseJobAError("REFUSED: nix_executable_invalid (writable)")
+        if st.st_uid not in _trusted_owner_ids():
+            raise ReleaseJobAError("REFUSED: nix_executable_invalid (untrusted_owner)")
         if st.st_size > MAX_NIX_EXECUTABLE_BYTES:
             raise ReleaseJobAError("REFUSED: nix_executable_invalid (too_large)")
         digest = hashlib.sha256()
@@ -568,10 +801,10 @@ def _authenticate_nix_executable(path: str | os.PathLike[str], expected_sha256: 
                 raise ReleaseJobAError("REFUSED: nix_executable_invalid (too_large)")
             digest.update(chunk)
         try:
-            now = os.stat(spelled)
+            now_spelled, now_real = os.stat(spelled), os.lstat(real)
         except OSError:
             raise ReleaseJobAError("REFUSED: nix_executable_invalid (changed)") from None
-        if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
+        if not (os.path.samestat(now_spelled, os.fstat(fd)) and os.path.samestat(now_real, os.fstat(fd))):
             raise ReleaseJobAError("REFUSED: nix_executable_invalid (changed)")
     except OSError:
         raise ReleaseJobAError("REFUSED: nix_executable_invalid (unreadable)") from None
@@ -580,31 +813,64 @@ def _authenticate_nix_executable(path: str | os.PathLike[str], expected_sha256: 
     actual = "sha256:" + digest.hexdigest()
     if expected_sha256 is not None and actual != expected_sha256:
         raise ReleaseJobAError("REFUSED: nix_executable_digest_mismatch")
-    return actual
+    return NixExecutableIdentity(sha256=actual, real_path=real)
 
 
-def _verify_no_network_policy(plugin: Any) -> dict[str, Any]:
-    """Verify the evaluator argv carries the offline policy and return it as provenance.
+_CHILD_ENV_KEYS = frozenset(
+    {"PATH", "HOME", "TMPDIR", "LC_ALL", "LANG", "TZ", "NIX_PATH", "NIX_CONF_DIR", "NIX_USER_CONF_FILES"}
+)
 
-    `nix-instantiate --eval` never builds or substitutes, so no builder or
-    substituter runs; offline-ness is the restricted-evaluation option set
-    (D-b, `plugin-layout.md` §4 item 3), which this reads from the plugin's own
-    argv builder, so a drifted plugin fails closed here rather than silently.
+
+def _make_launch_validator(
+    *, spelled_exe: str, staged: StagedRecipeTree, entry_relpath: str, record: dict[str, Any]
+) -> Any:
+    """Return the callback `eval_nix_file` runs on the CONCRETE argv/env just before it spawns Nix.
+
+    It re-verifies the staged tree, then requires the argv to be exactly
+    `[pinned, --eval, --strict, --json, (--option k v)*, -I <staged root>, <staged
+    entry>]` with the offline option set `REQUIRED_NO_NETWORK_OPTIONS` and nothing
+    more, and the child environment to be the private allowlist. What it verified
+    is stored in `record`, so provenance describes the launch that happened.
     """
-    try:
-        argv = list(plugin.build_nix_eval_argv("/nix/store/policy-probe", Path("/policy-probe"), Path("/policy-probe/recipe.nix")))
-    except Exception:  # noqa: BLE001
-        raise ReleaseJobAError("REFUSED: nix_no_network_policy_unverified") from None
-    options: dict[str, str] = {}
-    for idx, token in enumerate(argv):
-        if token == "--option" and idx + 2 < len(argv):
-            options[argv[idx + 1]] = argv[idx + 2]
-    if "--eval" not in argv or "--impure" in argv:
-        raise ReleaseJobAError("REFUSED: nix_no_network_policy_violated")
-    for name, value in REQUIRED_NO_NETWORK_OPTIONS.items():
-        if options.get(name) != value:
-            raise ReleaseJobAError("REFUSED: nix_no_network_policy_violated")
-    return {"id": NO_NETWORK_POLICY_ID, "eval_only": True, "options": dict(sorted(options.items()))}
+    root = os.path.realpath(staged.root)
+    entry = os.path.realpath(staged.root / entry_relpath)
+
+    def refuse() -> ReleaseJobAError:
+        return ReleaseJobAError("REFUSED: nix_no_network_policy_violated")
+
+    def validate(argv: list[str], env: dict[str, str]) -> None:
+        staged.verify()
+        if argv[:4] != [spelled_exe, "--eval", "--strict", "--json"]:
+            raise refuse()
+        tail = argv[4:]
+        options: dict[str, str] = {}
+        idx = 0
+        while idx < len(tail) and tail[idx] == "--option":
+            if idx + 2 >= len(tail) or tail[idx + 1] in options:
+                raise refuse()
+            options[tail[idx + 1]] = tail[idx + 2]
+            idx += 3
+        if tail[idx:] != ["-I", root, entry] or options != dict(REQUIRED_NO_NETWORK_OPTIONS):
+            raise refuse()
+        if set(env) != _CHILD_ENV_KEYS or env["NIX_PATH"] != "" or env["PATH"] != os.defpath:
+            raise refuse()
+        home = env["HOME"]
+        if not os.path.isabs(home) or any(
+            not env[k].startswith(home + os.sep) for k in ("NIX_CONF_DIR", "NIX_USER_CONF_FILES")
+        ):
+            raise refuse()
+        record.clear()
+        record.update(
+            {
+                "id": NO_NETWORK_POLICY_ID,
+                "eval_only": True,
+                "launch_argv_verified": True,
+                "options": dict(sorted(options.items())),
+                "child_env_keys": sorted(env),
+            }
+        )
+
+    return validate
 
 
 def _output_failure_reason(exc: BaseException) -> str:
@@ -638,41 +904,76 @@ def _opaque_boundary(fn: Any) -> Any:
     return wrapper
 
 
-_PUBLIC_DIAGNOSTIC_RE = re.compile(rf"^REFUSED: [ -~]{{1,{DIAGNOSTIC_MAX_CHARS}}}\Z")
+# The only shapes a diagnostic may take on the wire: an enumerated code with an enumerated reason list and
+# an opaque numeric index (never a host, slug, file or path), one fixed usage phrase, or the schema findings
+# that `opaque_schema_finding` already derives from the schema alone (never from recipe values or keys).
+_CODE_DIAGNOSTIC_RE = re.compile(
+    r"^REFUSED: [a-z][a-z0-9_]{0,63}(?: \([a-z0-9_]{1,48}(?:(?:, | )[a-z0-9_]{1,48}){0,5}\))?"
+    r"(?: (?:target_index|fleet_index)=[0-9]{1,6})?\Z"
+)
+_SCHEMA_DIAGNOSTIC_RE = re.compile(
+    r"^REFUSED: Site Model schema validation failed: site-model#[a-z_]{1,32}:[ -~]{0,2000}\Z"
+)
+_FIXED_DIAGNOSTICS = frozenset(
+    {
+        "REFUSED: --frontend nix requires an explicit --nix-instantiate",
+        "REFUSED: --nix-instantiate and custom --nix-entry require --frontend nix",
+        "REFUSED: Job A release compilation forbids $TENDCF_DIR override (D46 Activation step 7 / F9)",
+        "REFUSED: --site-repo must be an https:// URL",
+        "REFUSED: --head-commit and --head-tree must be 40- or 64-hex git hashes",
+        "REFUSED: invalid --job-a-run-id",
+        "REFUSED: invalid --input-cache",
+        "REFUSED: unsupported Job A frontend",
+        "REFUSED: Nix digest pins require --frontend nix",
+        "REFUSED: --provenance-out requires --frontend nix",
+        "REFUSED: site.lock missing required 'tendcf' pin",
+        "REFUSED: Job A must run from an in-tree tendcf checkout containing schema/ and policy/",
+        "REFUSED: job_a_cli_usage_error",
+    }
+)
 
 
 def public_diagnostic(exc: BaseException) -> str:
-    """The only text the Job A CLI may print for a failure (`L6`)."""
-    if isinstance(exc, ReleaseJobAError) and _PUBLIC_DIAGNOSTIC_RE.match(str(exc)):
-        return str(exc)
+    """The only text the Job A CLI may print for a failure (`L6`): grammar-checked, else a fixed code."""
     if isinstance(exc, ReleaseJobAError):
+        text = str(exc)
+        if (
+            text in _FIXED_DIAGNOSTICS
+            or _CODE_DIAGNOSTIC_RE.match(text)
+            or (len(text) <= DIAGNOSTIC_MAX_CHARS and _SCHEMA_DIAGNOSTIC_RE.match(text))
+        ):
+            return text
         return "REFUSED: job_a_diagnostic_suppressed"
     return "REFUSED: job_a_unexpected_error"
 
 
+class OpaqueArgumentParser(argparse.ArgumentParser):
+    """`argparse` that never echoes the offending argument (a private path, host or token typed as one)."""
+
+    def error(self, message: str) -> Any:  # noqa: ARG002 - the message echoes user input
+        sys.stderr.write("REFUSED: job_a_cli_usage_error\n")
+        raise SystemExit(2)
+
+
 def _load_yaml_site_model(site_resolved: Path, site_fd: int, tendcf_root: Path) -> SiteModel:
+    """Load the YAML Site Model from bytes read through the pinned site fd (the gate and the load share one open)."""
     yaml_plugin = load_plugin("frontend", "yaml", tendcf_root=tendcf_root)
     us_doc = None
     site_entries = os.listdir(site_fd)
     if "user-scope.yml" in site_entries:
         us_path = site_resolved / "user-scope.yml"
-        us_raw = read_regular_file_from_dir_fd(
-            site_fd,
-            "user-scope.yml",
-            display_path=us_path,
-            label="Site Model user-scope.yml",
-            max_bytes=None,
-        )
-        us_doc = yaml_plugin.load_document_bytes(us_path, us_raw)
+        us_doc = yaml_plugin.load_document_bytes(us_path, _read_site_input_bytes(site_fd, "user-scope.yml"))
     else:
         for dent in site_entries:
             if dent.lower() == "user-scope.yml":
                 # L6: neither the private site path nor the found name is echoed.
                 raise ReleaseJobAError("REFUSED: yaml_site_model_load_failed (user_scope_wrong_casing)")
+    documents = {
+        attr: yaml_plugin.load_document_bytes(site_resolved / name, _read_site_input_bytes(site_fd, name))
+        for attr, name in SITE_FILES.items()
+    }
     return SiteModel(
-        services=yaml_plugin.load_document(site_resolved / "services.yml"),
-        roles=yaml_plugin.load_document(site_resolved / "roles.yml"),
-        launchd_writers=yaml_plugin.load_document(site_resolved / "launchd-writers.yml"),
+        **documents,
         user_scope=us_doc,
         user_scope_root=site_resolved,
         user_scope_dir_fd=site_fd,
@@ -685,17 +986,28 @@ def _load_nix_site_model(
     tendcf_root: Path,
     nix_entry: str | Path,
     nix_instantiate: str | Path,
+    *,
+    recipe_root: Path | None = None,
+    exec_path: str | None = None,
+    argv_validator: Any = None,
 ) -> SiteModel:
+    """Evaluate the Nix entry. `recipe_root` is the immutable staged copy Nix is allowed to read (never `site_dir`)."""
     try:
         relpath = _validate_confined_relpath(
             str(nix_entry) if isinstance(nix_entry, Path) else nix_entry, label="--nix-entry"
         )
     except ReleaseJobAError:
         raise ReleaseJobAError("REFUSED: nix_entry_invalid") from None
-    entry = site_dir / relpath
+    eval_root = recipe_root if recipe_root is not None else site_dir
+    entry = eval_root / relpath
     plugin = load_plugin("frontend", "nix", tendcf_root=tendcf_root)
+    extra: dict[str, Any] = {}
+    if exec_path is not None:
+        extra["exec_path"] = exec_path
+    if argv_validator is not None:
+        extra["argv_validator"] = argv_validator
     try:
-        value = plugin.eval_nix_file(entry, recipe_dir=site_dir, nix_instantiate=nix_instantiate)
+        value = plugin.eval_nix_file(entry, recipe_dir=eval_root, nix_instantiate=nix_instantiate, **extra)
     except plugin.NixEvalError as exc:
         # L6: evaluator diagnostics can contain private paths or input bytes.
         code = exc.code if isinstance(exc.code, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", exc.code) else "nix_eval_failed"
@@ -806,6 +1118,7 @@ def compile_fleet_job_a(
             raise ReleaseJobAError("REFUSED: invalid --input-cache") from None
 
     site_fd: int | None = None
+    staged_cleanup: list[StagedRecipeTree] = []
     try:
         load_code = f"{frontend}_site_model_load_failed"
         try:
@@ -818,9 +1131,10 @@ def compile_fleet_job_a(
             ) from None
         # E7/E8/E11: establish the immutable pilot recipe set and the evaluator identity
         # BEFORE either frontend executes anything (no Nix subprocess exists yet).
-        snapshot: SiteTreeSnapshot | None = None
-        exe_sha: str | None = None
-        policy: dict[str, Any] | None = None
+        staged: StagedRecipeTree | None = None
+        identity: NixExecutableIdentity | None = None
+        launch_record: dict[str, Any] = {}
+        load_kwargs: dict[str, Any] = {}
         if frontend == "nix":
             try:
                 entry_rel = _validate_confined_relpath(
@@ -828,23 +1142,27 @@ def compile_fleet_job_a(
                 )
             except ReleaseJobAError:
                 raise ReleaseJobAError("REFUSED: nix_entry_invalid") from None
-            snapshot = _snapshot_site_tree(site_fd, entry_relpath=entry_rel)
-            if tree_pin is not None and snapshot.tree_sha256 != tree_pin:
+            staged = _stage_site_tree(site_fd, entry_relpath=entry_rel)
+            staged_cleanup.append(staged)
+            if tree_pin is not None and staged.tree_sha256 != tree_pin:
                 raise ReleaseJobAError("REFUSED: recipe_tree_digest_mismatch")
             assert nix_instantiate is not None
-            exe_sha = _authenticate_nix_executable(nix_instantiate, exe_pin)
-            try:
-                nix_plugin = load_plugin("frontend", "nix", tendcf_root=tendcf_root)
-            except PluginError:
-                raise ReleaseJobAError(f"REFUSED: {load_code} (plugin_load_failed)") from None
-            policy = _verify_no_network_policy(nix_plugin)
+            identity = _authenticate_nix_executable(nix_instantiate, exe_pin)
+            load_kwargs = {
+                "recipe_root": staged.root,
+                "exec_path": identity.real_path,
+                "argv_validator": _make_launch_validator(
+                    spelled_exe=os.fspath(nix_instantiate), staged=staged, entry_relpath=entry_rel,
+                    record=launch_record,
+                ),
+            }
         else:
             _assert_yaml_inputs_eligible(site_fd)
 
         try:
             if frontend == "nix":
                 model = _load_nix_site_model(
-                    site_resolved, site_fd, tendcf_root, nix_entry, nix_instantiate
+                    site_resolved, site_fd, tendcf_root, nix_entry, nix_instantiate, **load_kwargs
                 )
             else:
                 model = _load_yaml_site_model(site_resolved, site_fd, tendcf_root)
@@ -852,23 +1170,26 @@ def compile_fleet_job_a(
             # L6: these can carry private paths or recipe bytes; emit a fixed sub-reason.
             raise ReleaseJobAError(f"REFUSED: {load_code} ({_load_failure_reason(exc)})") from None
 
-        if snapshot is not None:
-            # The evaluator read a live tree: the tree and the executable must be unchanged.
+        if staged is not None and identity is not None:
+            # What was hashed is what ran: the staged copy and the executable must be unchanged.
+            if not launch_record:
+                raise ReleaseJobAError("REFUSED: nix_no_network_policy_unverified")
+            staged.verify()
             assert nix_instantiate is not None
-            if _snapshot_site_tree(site_fd, entry_relpath=entry_rel).tree_sha256 != snapshot.tree_sha256:
-                raise ReleaseJobAError("REFUSED: recipe_tree_changed_during_evaluation")
-            if _authenticate_nix_executable(nix_instantiate, exe_sha) != exe_sha:
-                raise ReleaseJobAError("REFUSED: nix_executable_changed_during_evaluation")
+            try:
+                _authenticate_nix_executable(nix_instantiate, identity.sha256)
+            except ReleaseJobAError:
+                raise ReleaseJobAError("REFUSED: nix_executable_changed_during_evaluation") from None
             if provenance_out is not None:
                 provenance_out.clear()
                 provenance_out.update(
                     {
                         "frontend": "nix",
-                        "nix_executable_sha256": exe_sha,
-                        "recipe_tree_sha256": snapshot.tree_sha256,
-                        "nix_entry_sha256": snapshot.entry_sha256,
-                        "recipe_files": dict(snapshot.recipe_files),
-                        "no_network_policy": policy,
+                        "nix_executable_sha256": identity.sha256,
+                        "recipe_tree_sha256": staged.tree_sha256,
+                        "nix_entry_sha256": staged.entry_sha256,
+                        "recipe_files": dict(staged.recipe_files),
+                        "no_network_policy": dict(launch_record),
                     }
                 )
 
@@ -881,20 +1202,20 @@ def compile_fleet_job_a(
         artifacts: dict[str, dict[str, Any]] = {}
         try:
             with PinnedOutputDir(output_dir) as pinned_out:
-                for entry in fleet:
+                for target_index, entry in enumerate(fleet):
                     try:
                         trust_bytes = _read_regular_file_pinned(
                             site_dir,
                             entry.device_trust_relpath,
                             max_bytes=1024 * 1024,
-                            label=f"device_trust for host {entry.host!r}",
+                            label="device_trust",
                         )
                         trust_doc = json.loads(trust_bytes.decode("utf-8"))
                     except Exception:  # noqa: BLE001
                         # L6: read errors carry private paths and the raw host name; decode
                         # and parse errors can echo private bytes. Name only the validated slug.
                         raise ReleaseJobAError(
-                            f"REFUSED: device_trust_invalid (host={entry.target_slug})"
+                            f"REFUSED: device_trust_invalid target_index={target_index}"
                         ) from None
                     host_spec = HostSpec(
                         name=entry.host,
@@ -922,7 +1243,7 @@ def compile_fleet_job_a(
                         # values. Emit a fixed reason plus the validated target slug only.
                         raise ReleaseJobAError(
                             f"REFUSED: job_a_compile_failed ({_compile_failure_reason(exc)}) "
-                            f"host={entry.target_slug}"
+                            f"target_index={target_index}"
                         ) from None
 
                     goal_bytes = result.canonical
@@ -931,7 +1252,8 @@ def compile_fleet_job_a(
                         pinned_out.write_rel(rel_path, goal_bytes, mode=0o644)
                     except OSError as exc:
                         raise ReleaseJobAError(
-                            f"REFUSED: cannot safely write {rel_path} ({_output_failure_reason(exc)})"
+                            f"REFUSED: output_write_failed (goal_file, {_output_failure_reason(exc)}) "
+                            f"target_index={target_index}"
                         ) from None
                     artifacts[rel_path] = {
                         "length": len(goal_bytes),
@@ -947,7 +1269,8 @@ def compile_fleet_job_a(
                             pinned_out.write_rel(content_rel, content_bytes, mode=0o644)
                         except OSError as exc:
                             raise ReleaseJobAError(
-                                f"REFUSED: cannot safely write {content_rel} ({_output_failure_reason(exc)})"
+                                f"REFUSED: output_write_failed ({'tree' if content_rel.startswith('targets/trees/') else 'blob'}, "
+                                f"{_output_failure_reason(exc)}) target_index={target_index}"
                             ) from None
                         artifacts[content_rel] = {
                             "length": c_len,
@@ -960,7 +1283,7 @@ def compile_fleet_job_a(
                     pinned_out.write_rel("targets/policy-tree.tar", policy_bytes, mode=0o644)
                 except OSError as exc:
                     raise ReleaseJobAError(
-                        f"REFUSED: cannot safely write targets/policy-tree.tar ({_output_failure_reason(exc)})"
+                        f"REFUSED: output_write_failed (policy_tar, {_output_failure_reason(exc)})"
                     ) from None
                 policy_len = len(policy_bytes)
                 policy_sha = "sha256:" + hashlib.sha256(policy_bytes).hexdigest()
@@ -988,28 +1311,113 @@ def compile_fleet_job_a(
                     pinned_out.verify_root_unchanged()
                 except OSError as exc:
                     raise ReleaseJobAError(
-                        f"REFUSED: cannot safely finalize job-a-manifest.json ({_output_failure_reason(exc)})"
+                        f"REFUSED: output_write_failed (manifest, {_output_failure_reason(exc)})"
                     ) from None
         except OSError as exc:
             raise ReleaseJobAError(
-                f"REFUSED: cannot safely open output directory ({_output_failure_reason(exc)})"
+                f"REFUSED: output_write_failed (output_dir, {_output_failure_reason(exc)})"
             ) from None
     finally:
+        for leftover in staged_cleanup:
+            leftover.cleanup()
         if site_fd is not None:
             os.close(site_fd)
 
     return manifest
 
 
-def _write_provenance_file(path: Path, provenance: Mapping[str, Any], manifest: Mapping[str, Any]) -> None:
-    """Write canonical Nix provenance bound to this run's manifest bytes (`E11`). Never inside `--output-dir`."""
+def _prov_refusal(reason: str) -> ReleaseJobAError:
+    return ReleaseJobAError(f"REFUSED: provenance_out_invalid ({reason})")
+
+
+def _resolve_provenance_destination(provenance_out: str | os.PathLike[str], output_dir: str | os.PathLike[str]) -> tuple[Path, str]:
+    """Validate `--provenance-out` as disjoint from `--output-dir`; return `(real parent dir, file name)`.
+
+    The sidecar must never be able to replace, or live among, the artifacts Job B
+    hashes (including `job-a-manifest.json`): the real destination may not equal
+    or sit inside the real output directory, no ancestor of its parent may be the
+    same directory (`st_dev`/`st_ino`, which also catches bind-mount or symlink
+    aliases), the parent must be an existing real directory, and an existing
+    destination must be a single-link regular file. Called before compilation and
+    again right before the write.
+    """
+    raw = os.fspath(provenance_out)
+    if not isinstance(raw, str) or not raw or "\x00" in raw:
+        raise _prov_refusal("path")
+    absolute = os.path.abspath(raw)
+    name = os.path.basename(absolute)
+    if not name or name in (".", ".."):
+        raise _prov_refusal("path")
+    try:
+        parent_real = os.path.realpath(os.path.dirname(absolute), strict=True)
+        parent_st = os.lstat(parent_real)
+    except (OSError, RuntimeError):
+        raise _prov_refusal("parent_missing") from None
+    if not stat.S_ISDIR(parent_st.st_mode):
+        raise _prov_refusal("parent_not_directory")
+    dest = os.path.join(parent_real, name)
+    try:
+        dest_st: os.stat_result | None = os.lstat(dest)
+    except FileNotFoundError:
+        dest_st = None
+    except OSError:
+        raise _prov_refusal("destination_unreadable") from None
+    if dest_st is not None:
+        if stat.S_ISLNK(dest_st.st_mode):
+            raise _prov_refusal("symlink_destination")
+        if not stat.S_ISREG(dest_st.st_mode):
+            raise _prov_refusal("destination_not_regular")
+        if dest_st.st_nlink != 1:
+            raise _prov_refusal("destination_multiply_linked")
+    out_abs = os.path.abspath(os.fspath(output_dir))
+    out_real = os.path.realpath(out_abs)
+    if dest == out_real or dest.startswith(out_real.rstrip(os.sep) + os.sep) or out_real.startswith(dest + os.sep):
+        raise _prov_refusal("inside_output_dir")
+    try:
+        out_st = os.stat(out_real)
+    except FileNotFoundError:
+        out_st = None
+    except OSError:
+        raise _prov_refusal("output_dir_unreadable") from None
+    if out_st is not None:
+        if dest_st is not None and os.path.samestat(dest_st, out_st):
+            raise _prov_refusal("inside_output_dir")
+        cur = parent_real
+        while True:
+            if os.path.samestat(os.stat(cur), out_st):
+                raise _prov_refusal("inside_output_dir")
+            nxt = os.path.dirname(cur)
+            if nxt == cur:
+                break
+            cur = nxt
+        # An existing destination hardlinked/aliased to any artifact inside the output dir.
+        if dest_st is not None:
+            for dirpath, _dirs, filenames in os.walk(out_real):
+                for fname in filenames:
+                    try:
+                        if os.path.samestat(os.lstat(os.path.join(dirpath, fname)), dest_st):
+                            raise _prov_refusal("inside_output_dir")
+                    except OSError:
+                        continue
+    return Path(parent_real), name
+
+
+def _write_provenance_file(
+    destination: tuple[Path, str],
+    provenance: Mapping[str, Any],
+    manifest: Mapping[str, Any],
+    output_dir: str | os.PathLike[str],
+) -> None:
+    """Write canonical Nix provenance bound to this run's manifest (`E11`), owner-only (`0600`), outside `--output-dir`."""
+    parent, name = destination
+    _resolve_provenance_destination(parent / name, output_dir)  # re-check: nothing aliased during the run
     record = {
         "schema_version": 1,
         "artifact_kind": "job-a-provenance",
         "job_a_manifest_sha256": "sha256:" + hashlib.sha256(rfc8785.dumps(dict(manifest))).hexdigest(),
         **provenance,
     }
-    atomic_write_rel_nofollow(path.parent, path.name, rfc8785.dumps(record), mode=0o644)
+    atomic_write_rel_nofollow(parent, name, rfc8785.dumps(record), mode=0o600)
 
 
 def cmd_release_compile_fleet(args: argparse.Namespace) -> int:
@@ -1029,6 +1437,9 @@ def _run_compile_fleet(args: argparse.Namespace) -> int:
     provenance_path = getattr(args, "provenance_out", None)
     if provenance_path is not None and args.frontend != "nix":
         raise ReleaseJobAError("REFUSED: --provenance-out requires --frontend nix")
+    destination = (
+        _resolve_provenance_destination(provenance_path, args.output_dir) if provenance_path is not None else None
+    )
     manifest = compile_fleet_job_a(
         site_dir=Path(args.site),
         fleet_manifest_path=Path(args.fleet),
@@ -1046,11 +1457,11 @@ def _run_compile_fleet(args: argparse.Namespace) -> int:
         recipe_tree_sha256=getattr(args, "recipe_tree_sha256", None),
         provenance_out=provenance,
     )
-    if provenance_path is not None:
+    if destination is not None:
         try:
-            _write_provenance_file(Path(provenance_path), provenance, manifest)
+            _write_provenance_file(destination, provenance, manifest, args.output_dir)
         except OSError:
-            raise ReleaseJobAError("REFUSED: cannot safely write --provenance-out") from None
+            raise _prov_refusal("write_failed") from None
 
     if args.as_json:
         sys.stdout.write(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
@@ -1107,3 +1518,17 @@ def _configure_compile_fleet_parser(cf: argparse.ArgumentParser) -> None:
     cf.add_argument("--input-cache", dest="input_cache", default=None, help="Offline verified input cache directory")
     cf.add_argument("--json", action="store_true", dest="as_json", help="Emit job-a-manifest JSON to stdout")
     cf.set_defaults(func=cmd_release_compile_fleet)
+
+
+def build_job_a_parser() -> argparse.ArgumentParser:
+    """Standalone Job A parser: every argument error is the fixed `job_a_cli_usage_error` (`L6`)."""
+    parser = OpaqueArgumentParser(prog="tendcf")
+    sub = parser.add_subparsers(dest="command", required=True)
+    register_release_subparser(sub)
+    register_release_job_a_subparser(sub)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_job_a_parser().parse_args(argv)
+    return int(args.func(args))

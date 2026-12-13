@@ -45,7 +45,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
@@ -436,8 +436,9 @@ def _supervise(
     stdout = bytearray()
     try:
         proc = subprocess.Popen(
-            list(cfg["argv"]), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, env=dict(cfg["env"]), cwd=cfg["cwd"], start_new_session=True,
+            list(cfg["argv"]), executable=cfg.get("exe"), stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=dict(cfg["env"]), cwd=cfg["cwd"],
+            start_new_session=True,
         )
     except (OSError, ValueError):
         header["error"] = "os_error"
@@ -760,7 +761,9 @@ def _finish_supervisor(
         proc.stdout.close()
 
 
-def _run_nix(argv: list[str], env: Mapping[str, str], cwd: str, timeout: float) -> bytearray:
+def _run_nix(
+    argv: list[str], env: Mapping[str, str], cwd: str, timeout: float, executable: str | None = None
+) -> bytearray:
     """Run `nix-instantiate` under the single-owner supervisor and return its stdout.
 
     A `SIGTERM`/`SIGHUP` delivered to the caller cancels the supervisor (control
@@ -774,7 +777,9 @@ def _run_nix(argv: list[str], env: Mapping[str, str], cwd: str, timeout: float) 
     try:
         try:
             with guard.installed():
-                return _run_nix_guarded(argv, env, cwd, timeout, guard)
+                if executable is None:
+                    return _run_nix_guarded(argv, env, cwd, timeout, guard)
+                return _run_nix_guarded(argv, env, cwd, timeout, guard, executable)
         finally:
             _replay_signals(guard, list(guard.received))
     except _CallerSignal as caught:
@@ -784,12 +789,13 @@ def _run_nix(argv: list[str], env: Mapping[str, str], cwd: str, timeout: float) 
 
 
 def _run_nix_guarded(
-    argv: list[str], env: Mapping[str, str], cwd: str, timeout: float, guard: _CallerSignalGuard
+    argv: list[str], env: Mapping[str, str], cwd: str, timeout: float, guard: _CallerSignalGuard,
+    executable: str | None = None,
 ) -> bytearray:
     guard.check()  # already signalled: do not spawn anything
     config = json.dumps(
         {
-            "v": _FRAME_VERSION, "argv": list(argv), "env": dict(env), "cwd": cwd,
+            "v": _FRAME_VERSION, "argv": list(argv), "exe": executable, "env": dict(env), "cwd": cwd,
             "timeout": timeout, "max_stdout": MAX_STDOUT_BYTES, "max_stderr": MAX_STDERR_BYTES,
             "parent_pid": os.getpid(),
         }
@@ -913,8 +919,17 @@ def eval_nix_file(
     nix_instantiate: str | os.PathLike[str] | None = None,
     env: Mapping[str, str] | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    exec_path: str | os.PathLike[str] | None = None,
+    argv_validator: Callable[[list[str], dict[str, str]], None] | None = None,
 ) -> Any:
-    """Return parsed JSON from restricted Nix. `env` supplies only the executable search PATH."""
+    """Return parsed JSON from restricted Nix. `env` supplies only the executable search PATH.
+
+    `argv_validator(argv, env)` (Job A) is called with the exact concrete argv and
+    child environment immediately before the supervisor is spawned; whatever it
+    raises propagates and nothing is spawned. `exec_path` (an absolute, already
+    authenticated path) is the file actually executed, while `argv[0]` keeps the
+    pinned spelling so a multicall `nix` still dispatches on its invoked name.
+    """
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
         raise NixEvalError(f"timeout must be a positive finite number, got {timeout!r}")
 
@@ -941,7 +956,14 @@ def eval_nix_file(
         }
 
         argv = build_nix_eval_argv(exe, allowed_dir, resolved_file)
-        stdout = _run_nix(argv, run_env, td, timeout)
+        exec_real: str | None = None
+        if exec_path is not None:
+            exec_real = os.fspath(exec_path)
+            if not isinstance(exec_real, str) or not os.path.isabs(exec_real) or "\x00" in exec_real:
+                raise NixEvalError("exec_path must be an absolute path", code="nix_executable_invalid")
+        if argv_validator is not None:
+            argv_validator(list(argv), dict(run_env))
+        stdout = _run_nix(argv, run_env, td, timeout, exec_real)
 
     try:
         return json.loads(
