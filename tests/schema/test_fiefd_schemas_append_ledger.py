@@ -31,7 +31,9 @@ failure instead, so CI cannot pass with a skip.
 
 from __future__ import annotations
 
+import datetime
 import hashlib
+import hmac
 import importlib.util
 import json
 import os
@@ -40,6 +42,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import unicodedata
 import unittest
 from pathlib import Path
 from typing import Any
@@ -307,28 +310,88 @@ class LockfileDriftTests(unittest.TestCase):
         self.assertGreaterEqual(len([v for v in vectors if "/valid/" in v]), 6)
         self.assertGreaterEqual(len([v for v in vectors if "/invalid/" in v]), 50)
 
-    def test_vendored_files_are_apache_licensed_in_reuse_toml(self) -> None:
+    def test_every_locked_path_resolves_to_apache_in_reuse_toml(self) -> None:
         try:
             import tomllib
         except ImportError:  # Python < 3.11
             _require_or_skip(self, False, "tomllib")
             return
         annotations = tomllib.loads(REUSE_TOML.read_text(encoding="utf-8"))["annotations"]
-        matching = [
-            (idx, ann)
-            for idx, ann in enumerate(annotations)
-            if VENDOR_REUSE_GLOB in ([ann["path"]] if isinstance(ann["path"], str) else ann["path"])
-        ]
-        self.assertEqual(len(matching), 1, "exactly one annotation must name the vendored tree")
-        idx, ann = matching[0]
-        self.assertEqual(ann["SPDX-License-Identifier"], "Apache-2.0")
-        self.assertNotIn("GPL", ann["SPDX-License-Identifier"])
-        self.assertTrue(ann["SPDX-FileCopyrightText"])
-        # The last matching annotation wins, so it must come after the broad GPL
-        # annotation that also matches `schema/**`.
-        broad = [i for i, a in enumerate(annotations) if "schema/**" in ([a["path"]] if isinstance(a["path"], str) else a["path"])]
-        self.assertTrue(broad and idx > max(broad))
+        rels = sorted(self.lock["files"])
+        self.assertGreaterEqual(len(rels), 62)
+        self.assertEqual(reuse_vendor_errors(annotations, rels), [])
         self.assertTrue((REPO_ROOT / "LICENSES" / "Apache-2.0.txt").is_file())
+
+
+class ReuseEvaluatorTests(unittest.TestCase):
+    """The effective-license evaluator, and that it fails on every way the vendored files could lose Apache-2.0."""
+
+    ANN_GPL_ALL = {
+        "path": ["schema/**"],
+        "SPDX-FileCopyrightText": "x",
+        "SPDX-License-Identifier": "GPL-3.0-or-later",
+    }
+    ANN_APACHE = {
+        "path": VENDOR_REUSE_GLOB,
+        "precedence": "override",
+        "SPDX-FileCopyrightText": "2026 x",
+        "SPDX-License-Identifier": "Apache-2.0",
+    }
+    RELS = [
+        "LICENSE",
+        "append-ledger/v1/README.md",
+        "append-ledger/v1/schema.json",
+        "append-ledger/v1/vectors/valid/001-genesis-heartbeat.json",
+        "append-ledger/v1/vectors/invalid/001-parse-duplicate-key.json",
+    ]
+
+    def test_glob_semantics(self) -> None:
+        cases = [
+            ("schema/**", "schema/vendor/x/y.json", True),
+            ("schema/*", "schema/vendor/x.json", False),
+            ("schema/*", "schema/x.json", True),
+            ("*", "README.md", True),
+            ("*", "docs/README.md", False),
+            ("a/**/c", "a/b/b/c", True),
+            ("a/b\\*c", "a/b*c", True),
+            ("a/b\\*c", "a/bxc", False),
+            ("tools/**", "toolsx/a", False),
+        ]
+        for pattern, path, expected in cases:
+            with self.subTest(pattern=pattern, path=path):
+                self.assertEqual(bool(reuse_glob_regex(pattern).fullmatch(path)), expected)
+
+    def test_apache_after_broad_gpl_is_accepted(self) -> None:
+        self.assertEqual(reuse_vendor_errors([self.ANN_GPL_ALL, self.ANN_APACHE], self.RELS), [])
+
+    def test_failure_modes_are_reported(self) -> None:
+        gpl_vectors = {
+            "path": [f"{VENDOR_REUSE_GLOB[:-2]}append-ledger/v1/vectors/**"],
+            "SPDX-FileCopyrightText": "x",
+            "SPDX-License-Identifier": "GPL-3.0-or-later",
+        }
+        no_override = {k: v for k, v in self.ANN_APACHE.items() if k != "precedence"}
+        closest = {**self.ANN_APACHE, "precedence": "closest"}
+        no_copyright = {**self.ANN_APACHE, "SPDX-FileCopyrightText": ""}
+        gpl_and = {**self.ANN_APACHE, "SPDX-License-Identifier": "Apache-2.0 AND GPL-3.0-or-later"}
+        later_aggregate = {**gpl_vectors, "precedence": "aggregate"}
+        cases = {
+            "apache before the broad GPL": [self.ANN_APACHE, self.ANN_GPL_ALL],
+            "later GPL annotation over vectors": [self.ANN_GPL_ALL, self.ANN_APACHE, gpl_vectors],
+            "later aggregate annotation over vectors": [self.ANN_GPL_ALL, self.ANN_APACHE, later_aggregate],
+            "only GPL": [self.ANN_GPL_ALL],
+            "no precedence": [self.ANN_GPL_ALL, no_override],
+            "precedence closest": [self.ANN_GPL_ALL, closest],
+            "empty copyright": [self.ANN_GPL_ALL, no_copyright],
+            "license expression with GPL": [self.ANN_GPL_ALL, gpl_and],
+            "narrower glob leaves vectors to GPL": [
+                self.ANN_GPL_ALL,
+                {**self.ANN_APACHE, "path": [f"{VENDOR_REUSE_GLOB[:-2]}append-ledger/v1/*.md"]},
+            ],
+        }
+        for name, case_annotations in cases.items():
+            with self.subTest(name):
+                self.assertNotEqual(reuse_vendor_errors(case_annotations, self.RELS), [])
 
 
 class DriftCheckerFailsClosedTests(unittest.TestCase):
@@ -485,6 +548,298 @@ class VectorStructureTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# REUSE.toml: effective license of the vendored paths (pure stdlib)
+# ---------------------------------------------------------------------------
+def reuse_glob_regex(pattern: str) -> "re.Pattern[str]":
+    """REUSE 3.3 path glob: `*` is any run without `/`, `**` any run including `/`, `\\` escapes."""
+    out: list[str] = []
+    i = 0
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == "\\" and i + 1 < len(pattern):
+            out.append(re.escape(pattern[i + 1]))
+            i += 2
+        elif pattern.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif ch == "*":
+            out.append("[^/]*")
+            i += 1
+        else:
+            out.append(re.escape(ch))
+            i += 1
+    return re.compile("".join(out))
+
+
+def _annotation_paths(annotation: dict[str, Any]) -> list[str]:
+    path = annotation["path"]
+    return [path] if isinstance(path, str) else list(path)
+
+
+def reuse_effective_annotation(annotations: list[dict[str, Any]], rel_path: str) -> int | None:
+    """Index of the last annotation matching rel_path (REUSE: when several match, the last one wins)."""
+    winner = None
+    for idx, annotation in enumerate(annotations):
+        if any(reuse_glob_regex(pattern).fullmatch(rel_path) for pattern in _annotation_paths(annotation)):
+            winner = idx
+    return winner
+
+
+def reuse_vendor_errors(annotations: list[dict[str, Any]], locked_rels: list[str]) -> list[str]:
+    """Every locked path must resolve to the vendored override annotation, Apache-2.0 and nothing else."""
+    errors: list[str] = []
+    for rel in locked_rels:
+        path = f"schema/vendor/fiefd-schemas/{rel}"
+        idx = reuse_effective_annotation(annotations, path)
+        if idx is None:
+            errors.append(f"{path}: no REUSE.toml annotation matches")
+            continue
+        ann = annotations[idx]
+        if VENDOR_REUSE_GLOB not in _annotation_paths(ann):
+            errors.append(f"{path}: effective annotation #{idx} is not the vendored one ({_annotation_paths(ann)})")
+            continue
+        if ann.get("precedence") != "override":
+            errors.append(f"{path}: vendored annotation must set precedence = \"override\"")
+        if ann.get("SPDX-License-Identifier") != "Apache-2.0":
+            errors.append(f"{path}: effective license is {ann.get('SPDX-License-Identifier')!r}, not Apache-2.0")
+        copyright_text = ann.get("SPDX-FileCopyrightText")
+        if not copyright_text or (isinstance(copyright_text, list) and not all(copyright_text)):
+            errors.append(f"{path}: effective annotation has no copyright text")
+    return sorted(set(errors))
+
+
+# ---------------------------------------------------------------------------
+# Independent five-layer verifier of append-ledger/v1 (README.md "Contract layers")
+#
+# Written from the vendored README, not from tools/audit_log.py, so a vector's
+# (line, layer) can be checked exactly: parse -> schema -> contract -> hash ->
+# chain.  The schema layer is delegated to a callable (jsonschema, offline) so
+# the other four layers stay pure stdlib.
+# ---------------------------------------------------------------------------
+FORBIDDEN_DATA_KEYS = frozenset(
+    {
+        "api_key", "cmdb", "cmdb_values", "command_output", "content", "contents", "env", "environment",
+        "goal_file", "host_specific", "key_material", "message", "output", "passwd", "password",
+        "private_key", "prompt", "raw_input", "reason", "reason_text", "secret", "secrets", "stderr",
+        "stdout", "token", "typed_text", "vars",
+    }
+)  # fmt: skip
+GENESIS_PREV = "sha256:" + "0" * 64
+MAX_SAFE_INTEGER = 2**53 - 1
+MAX_LINE_BYTES = 65536
+MAX_NESTING = 16
+INTEGER_TOKEN = re.compile(r"(?:0|-?[1-9][0-9]{0,15})\Z")
+TS_PARTS = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]{1,9})?Z\Z")
+
+
+class LayerReject(ValueError):
+    pass
+
+
+def _nesting_depth(text: str) -> int:
+    depth = deepest = 0
+    in_string = escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            deepest = max(deepest, depth)
+        elif ch in "}]":
+            depth -= 1
+    return deepest
+
+
+def layer_parse(raw: bytes) -> dict[str, Any]:
+    """Layer 1. Raises LayerReject; returns the record."""
+    if len(raw) > MAX_LINE_BYTES:
+        raise LayerReject("line longer than 65536 bytes")
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raise LayerReject("byte order mark")
+    for forbidden in (b"\x00", b"\r", b"\n"):
+        if forbidden in raw:
+            raise LayerReject(f"{forbidden!r} byte inside the line")
+    try:
+        text = raw.decode("utf-8")  # strict: invalid UTF-8 and encoded surrogates raise
+    except UnicodeDecodeError as exc:
+        raise LayerReject("invalid UTF-8") from exc
+    if _nesting_depth(text) > MAX_NESTING:
+        raise LayerReject("nesting deeper than 16")
+
+    def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for key, value in items:
+            if key in out:
+                raise LayerReject("duplicate object key")
+            out[key] = value
+        return out
+
+    def constant(token: str) -> Any:
+        raise LayerReject(f"non-finite constant {token}")
+
+    def integer(token: str) -> int:
+        if not INTEGER_TOKEN.match(token):  # check the token text before converting
+            raise LayerReject(f"number token {token[:24]!r} is not a plain integer")
+        value = int(token)
+        if abs(value) > MAX_SAFE_INTEGER:
+            raise LayerReject("integer outside +-(2^53 - 1)")
+        return value
+
+    def not_integer(token: str) -> Any:
+        raise LayerReject(f"number token {token[:24]!r} is not a plain integer")
+
+    try:
+        record = json.loads(
+            text, object_pairs_hook=pairs, parse_constant=constant, parse_int=integer, parse_float=not_integer
+        )
+    except (ValueError, RecursionError) as exc:  # includes JSONDecodeError (unescaped control characters, ...)
+        raise LayerReject(f"malformed JSON: {type(exc).__name__}") from exc
+    if not isinstance(record, dict):
+        raise LayerReject("top level is not an object")
+    return record
+
+
+def _jcs(value: Any) -> str:
+    """RFC 8785 for the value space of this contract: objects, strings, booleans, integers."""
+    if value is True:
+        return "true"
+    if value is False:
+        return "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, dict):
+        members = sorted(value, key=lambda key: key.encode("utf-16-be"))
+        return "{" + ",".join(f"{json.dumps(key, ensure_ascii=False)}:{_jcs(value[key])}" for key in members) + "}"
+    raise LayerReject(f"value of type {type(value).__name__} has no JCS form in this contract")
+
+
+def _strings(node: Any):
+    """Yield every string (keys and values) of a parsed tree."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            yield key
+            yield from _strings(value)
+    elif isinstance(node, str):
+        yield node
+
+
+def _ascii_lower(text: str) -> str:
+    return "".join(chr(ord(ch) + 32) if "A" <= ch <= "Z" else ch for ch in text)
+
+
+def _data_keys(node: Any):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            yield key
+            yield from _data_keys(value)
+
+
+def layer_contract(raw: bytes, record: dict[str, Any]) -> None:
+    """Layer 3: rules JSON Schema cannot express."""
+    for text in _strings(record):
+        if any(0xD800 <= ord(ch) <= 0xDFFF for ch in text):
+            raise LayerReject("lone surrogate")
+        if unicodedata.normalize("NFC", text) != text:
+            raise LayerReject("string is not NFC")
+    match = TS_PARTS.match(record["ts"])
+    if match is None:
+        raise LayerReject("ts shape")
+    year, month, day, hour, minute, second = (int(group) for group in match.groups())
+    try:
+        datetime.datetime(year, month, day, hour, minute, second)
+    except ValueError as exc:
+        raise LayerReject("ts is not a real calendar date and time") from exc
+    for key in _data_keys(record["data"]):
+        if _ascii_lower(key) in FORBIDDEN_DATA_KEYS:
+            raise LayerReject(f"forbidden key {key!r} in data")
+    if _jcs(record).encode("utf-8") != raw:
+        raise LayerReject("line is not exactly JCS(record)")
+
+
+def layer_hash(record: dict[str, Any]) -> None:
+    """Layer 4: h = sha256: + hex(SHA-256(ASCII(prev) || JCS(record without h)))."""
+    unsigned = {key: value for key, value in record.items() if key != "h"}
+    digest = hashlib.sha256(record["prev"].encode("ascii") + _jcs(unsigned).encode("utf-8")).hexdigest()
+    if not hmac.compare_digest(("sha256:" + digest).encode("ascii"), record["h"].encode("ascii")):
+        raise LayerReject("h does not match")
+
+
+def verify_stream(lines: list[bytes], schema_valid=None) -> tuple[int, str, str] | None:
+    """The first failing (line, layer, reason) of one stream, or None when every layer accepts it.
+
+    schema_valid(record) -> bool is layer 2; None means the caller guarantees it.
+    """
+    previous: dict[str, Any] | None = None
+    for index, raw in enumerate(lines):
+        try:
+            record = layer_parse(raw)
+        except LayerReject as exc:
+            return index, "parse", str(exc)
+        if schema_valid is not None and not schema_valid(record):
+            return index, "schema", "does not validate against schema.json"
+        try:
+            layer_contract(raw, record)
+        except LayerReject as exc:
+            return index, "contract", str(exc)
+        try:
+            layer_hash(record)
+        except LayerReject as exc:
+            return index, "hash", str(exc)
+        if previous is None:
+            if record["seq"] != 1:
+                return index, "chain", "stream does not start at seq 1"
+        elif (
+            record["seq"] != previous["seq"] + 1
+            or record["prev"] != previous["h"]
+            or record["host"] != previous["host"]
+            or record["src"] != previous["src"]
+        ):
+            return index, "chain", "seq, prev, host or src does not follow the previous record"
+        previous = record
+    return None
+
+
+class FiveLayerWithoutSchemaTests(unittest.TestCase):
+    """Pure stdlib: every layer but `schema` is checked exactly; schema-layer vectors need the schema (below)."""
+
+    def test_valid_streams_are_accepted(self) -> None:
+        valid = load_vectors()["valid"]
+        self.assertEqual(len(valid), 6)
+        for name, vector in valid:
+            with self.subTest(name):
+                self.assertIsNone(verify_stream(vector_lines(vector)))
+
+    def test_non_schema_invalid_vectors_fail_at_exactly_their_line_and_layer(self) -> None:
+        checked = {layer: 0 for layer in LAYERS}
+        for name, vector in load_vectors()["invalid"]:
+            expected = (vector["error"]["line"], vector["error"]["layer"])
+            if expected[1] == "schema":
+                continue
+            with self.subTest(name):
+                result = verify_stream(vector_lines(vector))
+                self.assertIsNotNone(result, "accepted an invalid vector")
+                self.assertEqual(result[:2], expected, result)
+                checked[expected[1]] += 1
+        for layer in ("parse", "contract", "hash", "chain"):
+            self.assertGreater(checked[layer], 0, layer)
+
+    def test_a_relabeled_vector_would_fail(self) -> None:
+        by_name = dict(load_vectors()["invalid"])
+        result = verify_stream(vector_lines(by_name["invalid/301-hash-tampered-data.json"]))
+        self.assertEqual(result[:2], (0, "hash"))
+        self.assertNotEqual(result[:2], (0, "chain"))
+
+
+# ---------------------------------------------------------------------------
 # 2. Offline JSON Schema validation (needs jsonschema + referencing)
 # ---------------------------------------------------------------------------
 class RemoteRetrievalRefused(Exception):
@@ -544,8 +899,7 @@ class OfflineSchemaVectorTests(unittest.TestCase):
                 self.assertNotIsInstance(ctx.exception, jsonschema.ValidationError)
                 self.assertTrue(self.refused, "the retrieve hook must have been consulted and refused")
 
-    def _schema_valid(self, line: bytes) -> bool:
-        record = strict_json_loads(line.decode("utf-8", "surrogatepass"))
+    def _schema_valid(self, record: dict[str, Any]) -> bool:
         return self.validator.is_valid(record)
 
     def test_every_valid_vector_line_passes_the_schema(self) -> None:
@@ -556,23 +910,28 @@ class OfflineSchemaVectorTests(unittest.TestCase):
                     self.assertEqual([e.message for e in errors], [])
         self.assertEqual(self.refused, [])
 
-    def test_invalid_vectors_fail_exactly_at_their_layer(self) -> None:
-        checked = {layer: 0 for layer in LAYERS}
-        for name, vector in load_vectors()["invalid"]:
-            layer, bad = vector["error"]["layer"], vector["error"]["line"]
-            lines = vector_lines(vector)
+    def test_five_layer_verifier_accepts_every_valid_stream_with_zero_retrieval(self) -> None:
+        valid = load_vectors()["valid"]
+        self.assertEqual(len(valid), 6)
+        for name, vector in valid:
             with self.subTest(name):
-                for index in range(bad):  # every line before the failing one is fully valid
-                    self.assertTrue(self._schema_valid(lines[index]), f"line {index} must pass the schema")
-                if layer == "parse":
-                    continue  # the failing line is not even a parseable record
-                if layer == "schema":
-                    self.assertFalse(self._schema_valid(lines[bad]), "the schema layer must reject this line")
-                else:  # contract, hash, chain: the schema layer is passed first
-                    self.assertTrue(self._schema_valid(lines[bad]), f"the {layer} vector must pass the schema layer")
-            checked[layer] += 1
-        self.assertGreater(checked["schema"], 10)
+                self.assertIsNone(verify_stream(vector_lines(vector), self._schema_valid))
         self.assertEqual(self.refused, [])
+
+    def test_five_layer_verifier_finds_exactly_the_named_line_and_layer_for_every_invalid_vector(self) -> None:
+        checked = {layer: 0 for layer in LAYERS}
+        invalid = load_vectors()["invalid"]
+        for name, vector in invalid:
+            expected = (vector["error"]["line"], vector["error"]["layer"])
+            with self.subTest(name):
+                result = verify_stream(vector_lines(vector), self._schema_valid)
+                self.assertIsNotNone(result, "accepted an invalid vector")
+                self.assertEqual(result[:2], expected, result)
+            checked[expected[1]] += 1
+        self.assertEqual(sum(checked.values()), len(invalid))
+        for layer in LAYERS:
+            self.assertGreater(checked[layer], 0, layer)
+        self.assertEqual(self.refused, [], "no remote retrieval may happen")
 
 
 # ---------------------------------------------------------------------------
