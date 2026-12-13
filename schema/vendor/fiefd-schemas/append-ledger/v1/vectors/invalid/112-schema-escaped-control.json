@@ -1,0 +1,10 @@
+{
+  "description": "An escaped BEL (\\u0007) in a data string. Escaping does not make a control character allowed.",
+  "lines": [
+    "{\"boot_id\":\"00000000-0000-4000-8000-000000000001\",\"data\":{\"a\":\"x\\u0007y\"},\"h\":\"sha256:22b5505b088123e85eff8e5c2c25acb25f99f631aa5395fa66f025d1b77922bc\",\"host\":\"example-host\",\"mono_ms\":1000,\"prev\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"seq\":1,\"src\":\"ade-audit\",\"ts\":\"2026-12-12T00:00:00Z\",\"type\":\"exec\",\"v\":1}"
+  ],
+  "error": {
+    "line": 0,
+    "layer": "schema"
+  }
+}

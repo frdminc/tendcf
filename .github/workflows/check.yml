@@ -49,7 +49,13 @@ jobs:
           tools/schema_lint.py
           tools/recompute_goal_hashes.py --check
           python3 -I -m unittest discover -s tests/schema -v
-          uv run --with pyyaml --with 'jsonschema>=4.21' --with rfc3339-validator --with rfc8785 python3 -m unittest discover -s tests/schema -v
+          # Vendored frdminc/fiefd-schemas append-ledger/v1 (schema/fiefd-schemas.lock):
+          # the lock drift check and the tools/audit_log.py cross-check are pure
+          # stdlib and run bare; the offline JSON Schema vector tests need the
+          # optional deps below, and TENDCF_REQUIRE_FIEFD_SCHEMA_DEPS=1 turns
+          # their skip into a failure so CI never passes them skipped.
+          python3 -B -I -S -m unittest discover -s tests/schema -p test_fiefd_schemas_append_ledger.py -v
+          TENDCF_REQUIRE_FIEFD_SCHEMA_DEPS=1 uv run --with pyyaml --with 'jsonschema>=4.21' --with referencing --with rfc3339-validator --with rfc8785 python3 -m unittest discover -s tests/schema -v
 
       # Runs the projector too: schema_lint imports tools/projector.py and gates
       # project(goal-file.json) against examples/host_specific.json, which is

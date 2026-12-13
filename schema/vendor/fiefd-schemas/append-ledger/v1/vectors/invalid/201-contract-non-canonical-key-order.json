@@ -1,0 +1,10 @@
+{
+  "description": "The record of valid vector 001, written with reversed key order and spaces. Its hash still matches, but the line is not the JCS form of the record, which v1 requires so that sinks can compare bytes exactly.",
+  "lines": [
+    "{\"h\": \"sha256:7c45b8a525f647acdf40918aa9c14c3c77c197d2a4e80ac20847aaab92ed82d5\", \"data\": {\"running_release\": \"r2026.12.12-1\", \"goal_sha256\": \"sha256:1111111111111111111111111111111111111111111111111111111111111111\", \"projection_sha256\": \"sha256:2222222222222222222222222222222222222222222222222222222222222222\", \"converged\": true}, \"type\": \"heartbeat\", \"prev\": \"sha256:0000000000000000000000000000000000000000000000000000000000000000\", \"mono_ms\": 1000, \"ts\": \"2026-12-12T00:00:00Z\", \"seq\": 1, \"boot_id\": \"00000000-0000-4000-8000-000000000001\", \"host\": \"example-host\", \"src\": \"tendcf\", \"v\": 1}"
+  ],
+  "error": {
+    "line": 0,
+    "layer": "contract"
+  }
+}

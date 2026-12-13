@@ -1,0 +1,260 @@
+{
+  "_comment": "Vendored copy of frdminc/fiefd-schemas (Apache-2.0), read-only input to tendcf; never edit files under schema/vendor/fiefd-schemas/ by hand. Bump = re-vendor from the new tag, regenerate this lock, and review (tests/schema/test_fiefd_schemas_append_ledger.py fails closed on any missing, extra, symlinked or modified file). schema_id is an identifier, never a download location.",
+  "commit": "dbea78eacb999113fabc921dd653c2f770f3bd65",
+  "files": {
+    "LICENSE": {
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+      "size": 11357
+    },
+    "append-ledger/v1/README.md": {
+      "sha256": "e73c5299bdbebb3fb1d2caafdf887cfb896021aa40fb1f76f3dac011e51173e5",
+      "size": 8232
+    },
+    "append-ledger/v1/schema.json": {
+      "sha256": "912a4af888f3759b4b7f5ed39959848d5184b7d980e2e774f588e74007e23553",
+      "size": 5861
+    },
+    "append-ledger/v1/vectors/invalid/001-parse-duplicate-key.json": {
+      "sha256": "068ddc60cb60a119ed04240bfea07bcf81c667ad0af0db7f3679bbd6b9f0b19a",
+      "size": 828
+    },
+    "append-ledger/v1/vectors/invalid/002-parse-byte-order-mark.json": {
+      "sha256": "e570ca7c7b5b2faa2b05b8db72811a5b87f4e695b9d7291abf105a54ed79c8d0",
+      "size": 768
+    },
+    "append-ledger/v1/vectors/invalid/003-parse-crlf.json": {
+      "sha256": "cf54527c829f54538b5b2621c6bcf8637c378d938c6db64627f8cc56d1fc13c6",
+      "size": 773
+    },
+    "append-ledger/v1/vectors/invalid/004-parse-nan.json": {
+      "sha256": "dd9bb14d15ec287cc1a6b05f465d9d8dcbd1272f549325788f9529fb103c971d",
+      "size": 750
+    },
+    "append-ledger/v1/vectors/invalid/005-parse-top-level-array.json": {
+      "sha256": "7efad12446acef699d845c30c79d6ffa886136613c634eeef8abfee57c62b618",
+      "size": 755
+    },
+    "append-ledger/v1/vectors/invalid/006-parse-nesting-17.json": {
+      "sha256": "fc77b65630f3fbab9be7508becaf920b9b875ea582facd086012054da75eb272",
+      "size": 678
+    },
+    "append-ledger/v1/vectors/invalid/007-parse-line-too-long.json": {
+      "sha256": "2eb1c01828fbe71d17597fe80c056429fec875db1f5347f0467a3ab16feea874",
+      "size": 72095
+    },
+    "append-ledger/v1/vectors/invalid/008-parse-unescaped-control.json": {
+      "sha256": "55fa26388895472228dfe47ab4b0600211a607ae39ed09c9d7f5bc9b241577f3",
+      "size": 803
+    },
+    "append-ledger/v1/vectors/invalid/009-parse-integer-written-as-float.json": {
+      "sha256": "a64a900d1b819cb27756705d9fae2dfdd31607ac14be4597aae9f381e4b2e19f",
+      "size": 775
+    },
+    "append-ledger/v1/vectors/invalid/010-parse-exponent.json": {
+      "sha256": "70e910d0a6372d6ec30bc6cd08cd107dd9c82c27b256369addb46b01e496a4e4",
+      "size": 739
+    },
+    "append-ledger/v1/vectors/invalid/011-parse-fraction.json": {
+      "sha256": "4a46b4d9ddbec1422c9526c88f09fbf11f5628fff275166f14b9eff4ef226696",
+      "size": 747
+    },
+    "append-ledger/v1/vectors/invalid/012-parse-fraction-rounding-to-integer.json": {
+      "sha256": "08abaae2010d1fa8a2ee308998f466ddfe2d9150bfd11d9b0b7c2e35b9cbbc65",
+      "size": 850
+    },
+    "append-ledger/v1/vectors/invalid/013-parse-integer-out-of-range.json": {
+      "sha256": "92c207021bf32e042921a5a933ef63e28a66d54596198fcadfa731058531fee2",
+      "size": 783
+    },
+    "append-ledger/v1/vectors/invalid/014-parse-very-long-integer.json": {
+      "sha256": "9bcdc170d82b0400f6862e89479b757ad0d72577eafff3d346525f562467526b",
+      "size": 5122
+    },
+    "append-ledger/v1/vectors/invalid/015-parse-negative-zero.json": {
+      "sha256": "fa5e52b0e7b18679f5e664e35add8cc27ae7ab82dcf3ea38c1035e509ff255be",
+      "size": 552
+    },
+    "append-ledger/v1/vectors/invalid/016-parse-leading-zero.json": {
+      "sha256": "0a3283dfd875b2717e4dd03e8151655f6c8cdd0310ac29abc2fad6a1836ddca0",
+      "size": 743
+    },
+    "append-ledger/v1/vectors/invalid/017-parse-invalid-utf8.json": {
+      "sha256": "38947175f2c6285b3ea2a7dd2a74ee71b11dc3fff262fe9c65c1ebd31309329b",
+      "size": 1353
+    },
+    "append-ledger/v1/vectors/invalid/018-parse-utf8-encoded-surrogate.json": {
+      "sha256": "5fd98610308c9bd0012ea88c34c5f0d0bdb5bef517f96688c06434632c605bde",
+      "size": 1342
+    },
+    "append-ledger/v1/vectors/invalid/101-schema-missing-h.json": {
+      "sha256": "645f27d6f4c366ed5fd94adb891c3a69e54591a3b2923857567848f1f80c25b0",
+      "size": 656
+    },
+    "append-ledger/v1/vectors/invalid/102-schema-extra-field.json": {
+      "sha256": "805069d4443c7d15469e5f658b5650666422b371929dd9c3a21f8741ad75ba9b",
+      "size": 782
+    },
+    "append-ledger/v1/vectors/invalid/103-schema-version-2.json": {
+      "sha256": "84b1db9f052fa58cb273de5546b28294c6a55585466ec04899ce3becfb9c7358",
+      "size": 725
+    },
+    "append-ledger/v1/vectors/invalid/104-schema-seq-zero.json": {
+      "sha256": "745aebc44976ff8de1b4672c23325981735ce27e40bb679da2fb05a92f779813",
+      "size": 747
+    },
+    "append-ledger/v1/vectors/invalid/105-schema-null-in-data.json": {
+      "sha256": "c2c2e0bebb4aaeecdaf79d7f53fe7d5ec71fbce7753b2d9a28ce0875b15e6d4c",
+      "size": 780
+    },
+    "append-ledger/v1/vectors/invalid/106-schema-array-in-data.json": {
+      "sha256": "7553f0ea45d7ae709c6590b4b7051e3843a9fd87614e46f2b78e2002003d3ed0",
+      "size": 782
+    },
+    "append-ledger/v1/vectors/invalid/107-schema-genesis-prev-after-seq-1.json": {
+      "sha256": "35a5d7f5fb11df8f1a23d3a125563c8713f5a641696e78d64bc152cb551c5a2a",
+      "size": 1370
+    },
+    "append-ledger/v1/vectors/invalid/108-schema-seq-1-without-genesis.json": {
+      "sha256": "406674791c79433bd8e1b4facd7e68fc1ff83d59ad558e2e38ea2284f7a8a3d5",
+      "size": 748
+    },
+    "append-ledger/v1/vectors/invalid/109-schema-ts-offset.json": {
+      "sha256": "085f1c4779267c89f8dd0feb30edc6feee34b9b2f90301454dd7019fffd15487",
+      "size": 751
+    },
+    "append-ledger/v1/vectors/invalid/110-schema-uppercase-hex.json": {
+      "sha256": "bfd8ad75e3e905ff8df6d2a0e5411c191fcd223530e5ccd917379e6bf9fd7c3b",
+      "size": 748
+    },
+    "append-ledger/v1/vectors/invalid/111-schema-string-too-long.json": {
+      "sha256": "9280e41b0cea66fc0414f9cee835c2b997178408f7bb4e935ef64594af791f79",
+      "size": 770
+    },
+    "append-ledger/v1/vectors/invalid/112-schema-escaped-control.json": {
+      "sha256": "62fd904c01879ba53ac24c6587e03b47a03a2aab178d521c80f9d8dc1dfd3851",
+      "size": 583
+    },
+    "append-ledger/v1/vectors/invalid/113-schema-trailing-newline-in-field.json": {
+      "sha256": "9bb912021462d7d6664dfd972dda0ba68cdbe30d3dcb5364b7b9eb558f49a502",
+      "size": 854
+    },
+    "append-ledger/v1/vectors/invalid/114-schema-data-not-object.json": {
+      "sha256": "6fe7389af17587e15267a1e686d45e4ba75bc5ac773d624abd770d7dcc7aab64",
+      "size": 500
+    },
+    "append-ledger/v1/vectors/invalid/115-schema-bad-type-syntax.json": {
+      "sha256": "ef50097ad84e0d308d0f318f7a71bbc022dff81e69741f776955816efe156971",
+      "size": 752
+    },
+    "append-ledger/v1/vectors/invalid/116-schema-line-terminator-u2028.json": {
+      "sha256": "93799317137141ca9501976d395d8fc196468f4d2d71f3b31b7d734bc23c2e08",
+      "size": 928
+    },
+    "append-ledger/v1/vectors/invalid/117-schema-line-terminator-u0085.json": {
+      "sha256": "b4713b91c959d0c0a07d49d0e5c7a304cd82c4893ce10a0bfc9afbaa7345f02e",
+      "size": 923
+    },
+    "append-ledger/v1/vectors/invalid/118-schema-line-terminator-u2029.json": {
+      "sha256": "d6f08ca394363877e6067cd77b43060578cbf07026dcd9a1936c495163be4ba9",
+      "size": 933
+    },
+    "append-ledger/v1/vectors/invalid/201-contract-non-canonical-key-order.json": {
+      "sha256": "b45ca090299197baaae2e4fc90f4d445030193a65f8b0db3f9c15d82a181c6c7",
+      "size": 954
+    },
+    "append-ledger/v1/vectors/invalid/202-contract-escaped-non-ascii.json": {
+      "sha256": "17554bb57194c8ec27109a395239bb50dbd1a02660f7411bace37142683e4021",
+      "size": 576
+    },
+    "append-ledger/v1/vectors/invalid/203-contract-not-nfc.json": {
+      "sha256": "5c63f55c3b72284a2c948db0f4123d886aa058f1f699c2e9e10c342bd5555f5c",
+      "size": 553
+    },
+    "append-ledger/v1/vectors/invalid/204-contract-lone-surrogate.json": {
+      "sha256": "e40c5f6e7e9c97d86f58ff173bb0f34e7f470c64c0b55e82c7ae08e40bb56e0e",
+      "size": 540
+    },
+    "append-ledger/v1/vectors/invalid/205-contract-calendar-date.json": {
+      "sha256": "959b4c9f17fb1e45dc8d4b077ea0fa7766104d76747450b1110c4cce9dc37ea2",
+      "size": 738
+    },
+    "append-ledger/v1/vectors/invalid/206-contract-forbidden-key.json": {
+      "sha256": "f09423282b20359c8ec94b45de95e2f0f5c5481d1fc2c4c3a88f05da70a329e4",
+      "size": 516
+    },
+    "append-ledger/v1/vectors/invalid/207-contract-forbidden-key-nested-mixed-case.json": {
+      "sha256": "4a0fef44263765e4f2f65644c603d27b3f584ba448e370ad0e3645b287a48a67",
+      "size": 581
+    },
+    "append-ledger/v1/vectors/invalid/301-hash-tampered-data.json": {
+      "sha256": "6ebdfca6da9c5af1912ae1a0c503221ff3aa2c8d88dc5d53cbec063a63182e8e",
+      "size": 763
+    },
+    "append-ledger/v1/vectors/invalid/302-hash-without-prev-prefix.json": {
+      "sha256": "e56edd1d91012414b38478c972970f24a0426ab0d3a2104d88a12d8b71f03a3d",
+      "size": 781
+    },
+    "append-ledger/v1/vectors/invalid/303-hash-over-non-canonical-bytes.json": {
+      "sha256": "0eed23dbf41973d6a5186c68e28b66e1eef1024145cd23127c5ddeb3302f8f65",
+      "size": 772
+    },
+    "append-ledger/v1/vectors/invalid/304-hash-includes-h-field.json": {
+      "sha256": "ff343ce3d04adeeb32d68edb6b81bcf7d694676b8dbef386e9be3af8b84bb951",
+      "size": 783
+    },
+    "append-ledger/v1/vectors/invalid/401-chain-seq-gap.json": {
+      "sha256": "0a8868fc53fa5273237d2c4b66b5a71ebd19ede9e71bade36b209f1af73e9a71",
+      "size": 1363
+    },
+    "append-ledger/v1/vectors/invalid/402-chain-prev-mismatch.json": {
+      "sha256": "0e6bf20ce0460c4befbdacce80f3f6882ea82402289b57796761f81aaf23932c",
+      "size": 1410
+    },
+    "append-ledger/v1/vectors/invalid/403-chain-host-change.json": {
+      "sha256": "bc80db78125f41fe7d7a90dc480a4a56cff99e67851e569173225572544750ba",
+      "size": 1368
+    },
+    "append-ledger/v1/vectors/invalid/404-chain-src-change.json": {
+      "sha256": "c49b8258481e1e0c9eaba98251868093caf58ddff9560d2b9d892bf080063df7",
+      "size": 1372
+    },
+    "append-ledger/v1/vectors/invalid/405-chain-starts-mid-stream.json": {
+      "sha256": "44ab60b1b871fd6b2ab3c6712d9299eece386c257a9481dcf7cf4d551f928843",
+      "size": 797
+    },
+    "append-ledger/v1/vectors/invalid/406-chain-replayed-record.json": {
+      "sha256": "69937d0ecf9edb2977188f843a7bca939b5e22af422d85623db8d9340e69e0b4",
+      "size": 1362
+    },
+    "append-ledger/v1/vectors/valid/001-genesis-heartbeat.json": {
+      "sha256": "2c049e1612eaeaba8f207a23893980af168fed2fb80f0d378780f4df37ef6bbb",
+      "size": 1348
+    },
+    "append-ledger/v1/vectors/valid/002-three-record-chain-with-reboot.json": {
+      "sha256": "c9654da14812b567b1ce52777502f48af8d29d0eccce9c2b9763e1c7beabfe25",
+      "size": 4042
+    },
+    "append-ledger/v1/vectors/valid/003-string-of-256-astral-code-points.json": {
+      "sha256": "e08fa00eed88a29baa9290e8f10189fa72bc2eb2fafa94221f69bebb2a4db298",
+      "size": 7018
+    },
+    "append-ledger/v1/vectors/valid/004-integer-and-time-limits.json": {
+      "sha256": "f4ace4a490339b59fc9f4ac63091de26f7670d1393cfcf31906b8d0837b4ecef",
+      "size": 1467
+    },
+    "append-ledger/v1/vectors/valid/005-generic-data-and-jcs-key-order.json": {
+      "sha256": "0a01fe6a3fcea3a9b3db0f1a0ece9a9c8ab9bab0e98605d8ae2799d7fa2dd7e7",
+      "size": 1563
+    },
+    "append-ledger/v1/vectors/valid/006-nesting-16.json": {
+      "sha256": "f16dd6643e20a2fa78b6868b6feac443d40b2e2c64d316cf58a24b6487eec545",
+      "size": 1041
+    }
+  },
+  "license": "Apache-2.0",
+  "peeled_ref": "refs/tags/v0.1.0^{}",
+  "repository": "https://github.com/frdminc/fiefd-schemas.git",
+  "schema_id": "https://fiefd.com/schemas/append-ledger/v1/schema.json",
+  "tag": "v0.1.0",
+  "tag_object": "3cfffcdfd8c2908f9d0fa14790a2c850d9645b5c"
+}

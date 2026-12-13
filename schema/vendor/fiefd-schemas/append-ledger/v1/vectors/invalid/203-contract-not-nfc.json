@@ -1,0 +1,10 @@
+{
+  "description": "A data string uses a decomposed e plus combining acute (NFD).",
+  "lines": [
+    "{\"boot_id\":\"00000000-0000-4000-8000-000000000001\",\"data\":{\"a\":\"cafe\u0301\"},\"h\":\"sha256:c2a86d8278f80e9b8e3c988b5771183d8ce3c440a235f539cf7f9a99c6f0a162\",\"host\":\"example-host\",\"mono_ms\":1000,\"prev\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"seq\":1,\"src\":\"ade-audit\",\"ts\":\"2026-12-12T00:00:00Z\",\"type\":\"exec\",\"v\":1}"
+  ],
+  "error": {
+    "line": 0,
+    "layer": "contract"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "description": "h was computed over a record that still contained an empty h field.",
+  "lines": [
+    "{\"boot_id\":\"00000000-0000-4000-8000-000000000001\",\"data\":{\"converged\":true,\"goal_sha256\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"projection_sha256\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\",\"running_release\":\"r2026.12.12-1\"},\"h\":\"sha256:ef2fbea7cda88962991a1afffb6f062ee478db33b04f870d3aa1adbe38e3f004\",\"host\":\"example-host\",\"mono_ms\":1000,\"prev\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"seq\":1,\"src\":\"tendcf\",\"ts\":\"2026-12-12T00:00:00Z\",\"type\":\"heartbeat\",\"v\":1}"
+  ],
+  "error": {
+    "line": 0,
+    "layer": "hash"
+  }
+}

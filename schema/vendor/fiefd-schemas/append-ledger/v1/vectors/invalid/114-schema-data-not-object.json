@@ -1,0 +1,10 @@
+{
+  "description": "data is a string.",
+  "lines": [
+    "{\"boot_id\":\"00000000-0000-4000-8000-000000000001\",\"data\":\"converged\",\"h\":\"sha256:47bfd94dca0169e4ab67bd51d74ad63ff8c21a41885be2846d0916bd24677f24\",\"host\":\"example-host\",\"mono_ms\":1000,\"prev\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"seq\":1,\"src\":\"tendcf\",\"ts\":\"2026-12-12T00:00:00Z\",\"type\":\"heartbeat\",\"v\":1}"
+  ],
+  "error": {
+    "line": 0,
+    "layer": "schema"
+  }
+}

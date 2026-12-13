@@ -1,0 +1,10 @@
+{
+  "description": "data has a field named token.",
+  "lines": [
+    "{\"boot_id\":\"00000000-0000-4000-8000-000000000001\",\"data\":{\"token\":\"x\"},\"h\":\"sha256:ef3412f0b105f86627aef02e50a7495a34671d708b6d0078c64b0965a35ac889\",\"host\":\"example-host\",\"mono_ms\":1000,\"prev\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"seq\":1,\"src\":\"ade-audit\",\"ts\":\"2026-12-12T00:00:00Z\",\"type\":\"exec\",\"v\":1}"
+  ],
+  "error": {
+    "line": 0,
+    "layer": "contract"
+  }
+}

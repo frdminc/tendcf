@@ -1,0 +1,9 @@
+{
+  "description": "A non-tendcf producer (src ade-audit) with nested data. Keys sort by UTF-16 code units (RFC 8785 3.2.3), so the astral key U+1F600 sorts before U+FB01 even though its code point is larger. Strings stay unescaped UTF-8 except quote and backslash.",
+  "lines": [
+    "{\"boot_id\":\"00000000-0000-4000-8000-000000000001\",\"data\":{\"agent\":\"a1\",\"argv0\":\"git\",\"cwd_sha256\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"exit\":-1,\"nested\":{\"a\\\"b\\\\c\":\"quote and backslash\",\"z\":1,\"\u00e9t\u00e9\":\"caf\u00e9\",\"\ud83d\ude00\":\"astral\",\"\ufb01\":\"bmp-high\"},\"ok\":false},\"h\":\"sha256:86a1d98bfa817fa70521fc547ae29dc7de6a8eff41ee120aaff4334ac6d258cc\",\"host\":\"example-host\",\"mono_ms\":1000,\"prev\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"seq\":1,\"src\":\"ade-audit\",\"ts\":\"2026-12-12T00:00:00Z\",\"type\":\"exec\",\"v\":1}"
+  ],
+  "canonical": [
+    "{\"boot_id\":\"00000000-0000-4000-8000-000000000001\",\"data\":{\"agent\":\"a1\",\"argv0\":\"git\",\"cwd_sha256\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"exit\":-1,\"nested\":{\"a\\\"b\\\\c\":\"quote and backslash\",\"z\":1,\"\u00e9t\u00e9\":\"caf\u00e9\",\"\ud83d\ude00\":\"astral\",\"\ufb01\":\"bmp-high\"},\"ok\":false},\"host\":\"example-host\",\"mono_ms\":1000,\"prev\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"seq\":1,\"src\":\"ade-audit\",\"ts\":\"2026-12-12T00:00:00Z\",\"type\":\"exec\",\"v\":1}"
+  ]
+}

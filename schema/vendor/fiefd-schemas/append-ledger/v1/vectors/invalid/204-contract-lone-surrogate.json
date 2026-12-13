@@ -1,0 +1,10 @@
+{
+  "description": "A data string holds an escaped lone high surrogate.",
+  "lines": [
+    "{\"boot_id\":\"00000000-0000-4000-8000-000000000001\",\"data\":{\"a\":\"\\ud800\"},\"h\":\"sha256:d8559846e499b17d1c41be3dbc95896d24b2d2f801b2a9835df3c1df332f1e42\",\"host\":\"example-host\",\"mono_ms\":1000,\"prev\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"seq\":1,\"src\":\"ade-audit\",\"ts\":\"2026-12-12T00:00:00Z\",\"type\":\"exec\",\"v\":1}"
+  ],
+  "error": {
+    "line": 0,
+    "layer": "contract"
+  }
+}

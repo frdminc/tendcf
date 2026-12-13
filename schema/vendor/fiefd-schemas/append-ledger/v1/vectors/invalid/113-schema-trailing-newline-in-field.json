@@ -1,0 +1,10 @@
+{
+  "description": "src ends with an escaped newline. Some regex engines let a final $ match before it; the unanchored control-character rule catches it.",
+  "lines": [
+    "{\"boot_id\":\"00000000-0000-4000-8000-000000000001\",\"data\":{\"converged\":true,\"goal_sha256\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"projection_sha256\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\",\"running_release\":\"r2026.12.12-1\"},\"h\":\"sha256:cc7ee2f587453200e3271b2465115d7c0605d1b034b9e2a11d1fdb92ba14730f\",\"host\":\"example-host\",\"mono_ms\":1000,\"prev\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"seq\":1,\"src\":\"tendcf\\n\",\"ts\":\"2026-12-12T00:00:00Z\",\"type\":\"heartbeat\",\"v\":1}"
+  ],
+  "error": {
+    "line": 0,
+    "layer": "schema"
+  }
+}

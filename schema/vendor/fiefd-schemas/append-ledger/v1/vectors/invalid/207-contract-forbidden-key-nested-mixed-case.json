@@ -1,0 +1,10 @@
+{
+  "description": "A nested data field named Password (keys match case-insensitively at any depth).",
+  "lines": [
+    "{\"boot_id\":\"00000000-0000-4000-8000-000000000001\",\"data\":{\"auth\":{\"Password\":\"x\"}},\"h\":\"sha256:e95e4f238cb7ba59f6664502ebac6dcfb1bf31f2626b633d0eb78667064e7fb8\",\"host\":\"example-host\",\"mono_ms\":1000,\"prev\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"seq\":1,\"src\":\"ade-audit\",\"ts\":\"2026-12-12T00:00:00Z\",\"type\":\"exec\",\"v\":1}"
+  ],
+  "error": {
+    "line": 0,
+    "layer": "contract"
+  }
+}

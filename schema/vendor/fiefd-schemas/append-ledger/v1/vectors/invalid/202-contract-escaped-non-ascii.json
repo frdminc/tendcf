@@ -1,0 +1,10 @@
+{
+  "description": "A data string written with the escape \\u00e9 where JCS writes the character itself.",
+  "lines": [
+    "{\"boot_id\":\"00000000-0000-4000-8000-000000000001\",\"data\":{\"a\":\"caf\\u00e9\"},\"h\":\"sha256:4a8a3464b940d74d008b626ba3853eb27d346c4363f3eecf1b36ff997b080cbe\",\"host\":\"example-host\",\"mono_ms\":1000,\"prev\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"seq\":1,\"src\":\"ade-audit\",\"ts\":\"2026-12-12T00:00:00Z\",\"type\":\"exec\",\"v\":1}"
+  ],
+  "error": {
+    "line": 0,
+    "layer": "contract"
+  }
+}

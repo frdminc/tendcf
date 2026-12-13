@@ -103,3 +103,13 @@ SPDX-FileCopyrightText = [
   "Northern.tech AS",
 ]
 SPDX-License-Identifier = "GPL-3.0-or-later AND LicenseRef-CFEngine-core-GPL-3.0-only-linking"
+
+# Vendored copy of frdminc/fiefd-schemas (Apache-2.0, pinned in
+# schema/fiefd-schemas.lock). This MUST stay the last annotation that matches
+# these paths: the `schema/**` entry above would otherwise stamp them
+# GPL-3.0-or-later. The lock does not need this entry; it is tendcf's own file.
+[[annotations]]
+path = "schema/vendor/fiefd-schemas/**"
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Freedom Included / Daniel Joseph Barnhart Clark"
+SPDX-License-Identifier = "Apache-2.0"

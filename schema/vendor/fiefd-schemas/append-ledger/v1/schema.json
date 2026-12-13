@@ -1,0 +1,126 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://fiefd.com/schemas/append-ledger/v1/schema.json",
+  "title": "append-ledger v1 envelope",
+  "description": "One sealed record of a tamper-evident, hash-chained, append-only ledger stream, carried as one JSON object per line. This schema is only part of the contract: the parse, contract, hash and chain rules in README.md are normative too, and JSON Schema cannot express them. A record is valid only if it passes every layer, including the rule that each line is exactly the RFC 8785 (JCS) serialization of its record. $id is an identifier, not a download location: consumers resolve it from a vendored, lock-verified copy in an offline registry with remote retrieval disabled.",
+  "type": "object",
+  "required": ["v", "src", "host", "boot_id", "seq", "ts", "mono_ms", "prev", "type", "data", "h"],
+  "additionalProperties": false,
+  "properties": {
+    "v": {
+      "description": "Envelope version. Always the integer 1 for v1.",
+      "const": 1
+    },
+    "src": {
+      "description": "Producer stream name, for example tendcf or ade-audit. Constant within a stream.",
+      "allOf": [
+        { "$ref": "#/$defs/asciiString" },
+        { "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$" }
+      ]
+    },
+    "host": {
+      "description": "Short producer host label. Constant within a stream.",
+      "allOf": [
+        { "$ref": "#/$defs/asciiString" },
+        { "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$" }
+      ]
+    },
+    "boot_id": {
+      "description": "Identifier of the producer's current boot. It may change between records of one stream (a reboot).",
+      "allOf": [
+        { "$ref": "#/$defs/asciiString" },
+        { "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$" }
+      ]
+    },
+    "seq": {
+      "description": "1-based position of the record in its stream. Each record's seq is one more than the previous record's.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "ts": {
+      "description": "Producer wall-clock time, UTC, RFC 3339 with a literal Z and 0 to 9 fractional digits. Not required to be monotonic. The date must exist on the calendar (contract layer).",
+      "allOf": [
+        { "$ref": "#/$defs/asciiString" },
+        { "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]{1,9})?Z$" }
+      ]
+    },
+    "mono_ms": {
+      "description": "Producer monotonic clock in milliseconds. It may reset when boot_id changes.",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "prev": {
+      "description": "h of the previous record in the stream. The first record (seq 1) uses the genesis value: sha256: followed by 64 zeros.",
+      "$ref": "#/$defs/sha256"
+    },
+    "type": {
+      "description": "Event type. Each producer profile defines its own closed vocabulary; v1 fixes only the syntax.",
+      "allOf": [
+        { "$ref": "#/$defs/asciiString" },
+        { "pattern": "^[a-z][a-z0-9_]{0,63}$" }
+      ]
+    },
+    "data": {
+      "description": "Event payload. Each producer profile defines a closed field set per type; v1 fixes only the value rules.",
+      "$ref": "#/$defs/dataObject"
+    },
+    "h": {
+      "description": "Record hash: sha256: followed by the lowercase hex SHA-256 of the ASCII bytes of prev concatenated with the RFC 8785 (JCS) serialization of the record without h.",
+      "$ref": "#/$defs/sha256"
+    }
+  },
+  "if": {
+    "properties": { "seq": { "const": 1 } },
+    "required": ["seq"]
+  },
+  "then": {
+    "properties": { "prev": { "const": "sha256:0000000000000000000000000000000000000000000000000000000000000000" } }
+  },
+  "else": {
+    "properties": { "prev": { "not": { "const": "sha256:0000000000000000000000000000000000000000000000000000000000000000" } } }
+  },
+  "$defs": {
+    "safeString": {
+      "description": "At most 256 code points, with no C0 control character and no DEL. The not-pattern is unanchored on purpose: it also rejects a trailing newline, which some regex engines let a final $ accept. NFC normalization and the absence of lone surrogates are contract-layer rules.",
+      "type": "string",
+      "maxLength": 256,
+      "not": { "pattern": "[\\u0000-\\u001f\\u007f]" }
+    },
+    "asciiString": {
+      "description": "A safeString of printable ASCII only (U+0020 to U+007E), for envelope fields whose pattern is ASCII. The unanchored not-pattern makes the result independent of how a regex engine treats $ before line terminators such as LF, U+0085, U+2028 or U+2029.",
+      "allOf": [
+        { "$ref": "#/$defs/safeString" },
+        { "not": { "pattern": "[^\\u0020-\\u007e]" } }
+      ]
+    },
+    "sha256": {
+      "allOf": [
+        { "$ref": "#/$defs/asciiString" },
+        { "pattern": "^sha256:[0-9a-f]{64}$" }
+      ]
+    },
+    "safeInteger": {
+      "description": "An integer in the interoperable range of RFC 8785 / I-JSON. Its token must be a plain integer, with no fraction, exponent, -0 or leading zero (parse layer).",
+      "type": "integer",
+      "minimum": -9007199254740991,
+      "maximum": 9007199254740991
+    },
+    "dataValue": {
+      "description": "Arrays, null and non-integer numbers are not allowed anywhere in data. Producers omit optional fields instead of sending null.",
+      "anyOf": [
+        { "$ref": "#/$defs/safeString" },
+        { "$ref": "#/$defs/safeInteger" },
+        { "type": "boolean" },
+        { "$ref": "#/$defs/dataObject" }
+      ]
+    },
+    "dataObject": {
+      "description": "Keys follow the same string rules as values. Nesting depth is limited by the parse layer; forbidden key names are a contract-layer rule.",
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/safeString" },
+      "additionalProperties": { "$ref": "#/$defs/dataValue" }
+    }
+  }
+}

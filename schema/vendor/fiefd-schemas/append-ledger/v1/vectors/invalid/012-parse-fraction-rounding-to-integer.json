@@ -1,0 +1,10 @@
+{
+  "description": "seq is 1.00000000000000001, which a binary64 parser rounds to 1.0. The token rule rejects it before any conversion.",
+  "lines": [
+    "{\"boot_id\":\"00000000-0000-4000-8000-000000000001\",\"data\":{\"converged\":true,\"goal_sha256\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"projection_sha256\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\",\"running_release\":\"r2026.12.12-1\"},\"h\":\"sha256:7c45b8a525f647acdf40918aa9c14c3c77c197d2a4e80ac20847aaab92ed82d5\",\"host\":\"example-host\",\"mono_ms\":1000,\"prev\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"seq\":1.00000000000000001,\"src\":\"tendcf\",\"ts\":\"2026-12-12T00:00:00Z\",\"type\":\"heartbeat\",\"v\":1}"
+  ],
+  "error": {
+    "line": 0,
+    "layer": "parse"
+  }
+}
