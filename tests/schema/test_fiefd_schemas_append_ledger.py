@@ -353,6 +353,12 @@ class ReuseEvaluatorTests(unittest.TestCase):
             ("*", "README.md", True),
             ("*", "docs/README.md", False),
             ("a/**/c", "a/b/b/c", True),
+            ("a/**/c", "a/c", True),
+            ("a/**/c", "a/xc", False),
+            ("a/**/c", "ab/c", False),
+            ("**/LICENSE", "LICENSE", True),
+            ("**/LICENSE", "x/y/LICENSE", True),
+            ("**/LICENSE", "x/NOTLICENSE", False),
             ("a/b\\*c", "a/b*c", True),
             ("a/b\\*c", "a/bxc", False),
             ("tools/**", "toolsx/a", False),
@@ -375,10 +381,20 @@ class ReuseEvaluatorTests(unittest.TestCase):
         no_copyright = {**self.ANN_APACHE, "SPDX-FileCopyrightText": ""}
         gpl_and = {**self.ANN_APACHE, "SPDX-License-Identifier": "Apache-2.0 AND GPL-3.0-or-later"}
         later_aggregate = {**gpl_vectors, "precedence": "aggregate"}
+        gpl_license_file = {
+            "path": [f"{VENDOR_REUSE_GLOB[:-2]}**/LICENSE"],
+            "SPDX-FileCopyrightText": "x",
+            "SPDX-License-Identifier": "GPL-3.0-or-later",
+        }
         cases = {
             "apache before the broad GPL": [self.ANN_APACHE, self.ANN_GPL_ALL],
             "later GPL annotation over vectors": [self.ANN_GPL_ALL, self.ANN_APACHE, gpl_vectors],
             "later aggregate annotation over vectors": [self.ANN_GPL_ALL, self.ANN_APACHE, later_aggregate],
+            "later GPL `**/LICENSE` (zero directories) over the top-level LICENSE": [
+                self.ANN_GPL_ALL,
+                self.ANN_APACHE,
+                gpl_license_file,
+            ],
             "only GPL": [self.ANN_GPL_ALL],
             "no precedence": [self.ANN_GPL_ALL, no_override],
             "precedence closest": [self.ANN_GPL_ALL, closest],
@@ -551,7 +567,7 @@ class VectorStructureTests(unittest.TestCase):
 # REUSE.toml: effective license of the vendored paths (pure stdlib)
 # ---------------------------------------------------------------------------
 def reuse_glob_regex(pattern: str) -> "re.Pattern[str]":
-    """REUSE 3.3 path glob: `*` is any run without `/`, `**` any run including `/`, `\\` escapes."""
+    """REUSE 3.3 path glob: `*` is any run without `/`, `**` any run including `/`, `**/` zero or more directories, `\\` escapes."""
     out: list[str] = []
     i = 0
     while i < len(pattern):
@@ -559,6 +575,9 @@ def reuse_glob_regex(pattern: str) -> "re.Pattern[str]":
         if ch == "\\" and i + 1 < len(pattern):
             out.append(re.escape(pattern[i + 1]))
             i += 2
+        elif pattern.startswith("**/", i):
+            out.append("(?:.*/)?")  # zero or more whole directory segments
+            i += 3
         elif pattern.startswith("**", i):
             out.append(".*")
             i += 2
