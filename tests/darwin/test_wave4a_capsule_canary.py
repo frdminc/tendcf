@@ -638,8 +638,13 @@ def _mentions_validator(cmd: list[str]) -> bool:
     return any("tendcf_validate" in tok for tok in cmd)
 
 
-def _assert_validator_isolation(tc: unittest.TestCase, cmds: list[list[str]], *, expiry_probe: str) -> list[list[str]]:
-    """Assert on EVERY validator invocation; return the calls that carry the test-clock opt-in."""
+def _assert_validator_isolation(
+    tc: unittest.TestCase, cmds: list[list[str]], *, expiry_probe: str, bare_now_calls: int | None = 1
+) -> list[list[str]]:
+    """Assert on EVERY validator invocation; return the calls that carry the test-clock opt-in.
+
+    `bare_now_calls` is the exact number of `--now` calls WITHOUT the opt-in (the production refusal probe).
+    """
     isolated = ["/usr/bin/env", "TENDCF_ALLOW_SIMULATED_ANCHOR=1"]
     clock_calls: list[list[str]] = []
     for cmd in cmds:
@@ -663,9 +668,11 @@ def _assert_validator_isolation(tc: unittest.TestCase, cmds: list[list[str]], *,
             tc.assertEqual(tail[tail.index("--now") + 1], expiry_probe, cmd)
             clock_calls.append(cmd)
     # `--now` calls WITHOUT the opt-in must carry no clock env (the production refusal probe)
-    for cmd in cmds:
-        if "--now" in cmd and cmd not in clock_calls:
-            tc.assertFalse(any(t.startswith("TENDCF_ALLOW_TEST_CLOCK") for t in cmd), cmd)
+    bare = [cmd for cmd in cmds if "--now" in cmd and cmd not in clock_calls]
+    for cmd in bare:
+        tc.assertFalse(any(t.startswith("TENDCF_ALLOW_TEST_CLOCK") for t in cmd), cmd)
+    if bare_now_calls is not None:
+        tc.assertEqual(len(bare), bare_now_calls, f"expected exactly {bare_now_calls} bare --now probe(s): {bare}")
     return clock_calls
 
 
@@ -755,7 +762,23 @@ class Wave4aCapsuleCanaryTests(_SandboxMixin, Base):
         for label, cmd in bad_calls.items():
             with self.subTest(label):
                 with self.assertRaises(AssertionError):
-                    _assert_validator_isolation(self, [good, cmd], expiry_probe="2999-01-01T00:00:00Z")
+                    _assert_validator_isolation(
+                        self, [good, cmd], expiry_probe="2999-01-01T00:00:00Z", bare_now_calls=None
+                    )
+
+    def test_isolation_assertions_require_exactly_one_bare_now_probe(self):
+        probe = "2999-01-01T00:00:00Z"
+        base = [
+            "/usr/bin/env", "TENDCF_ALLOW_SIMULATED_ANCHOR=1", drv.GUEST_PYTHON, "-I", "-S", "-W", "error",
+            f"{STAGE_DIR}/tools/tendcf_validate.py", "doctor", "--state-dir", w4a.CAPSULE_STATE_DIR,
+        ]
+        bare = [*base, "--now", probe]
+        clocked = [*base[:2], "TENDCF_ALLOW_TEST_CLOCK=1", *base[2:], "--now", probe]
+        _assert_validator_isolation(self, [base, clocked, bare], expiry_probe=probe)  # exactly one: passes
+        for label, cmds in {"none": [base, clocked], "duplicate": [base, clocked, bare, bare]}.items():
+            with self.subTest(label):
+                with self.assertRaises(AssertionError):
+                    _assert_validator_isolation(self, cmds, expiry_probe=probe)
 
     # ---- preflight
     def test_combined_with_v11_user_scope_is_refused_before_any_clone(self):
@@ -1138,11 +1161,14 @@ class Wave4aPackTests(unittest.TestCase):
                 self.fail("a build error must propagate out of setUpClass")
 
 
+# A skip needs a SPECIFIC network/offline availability cause. "Failed to download" alone is not one: it also
+# prefixes hash/checksum failures, which are integrity defects and must never be masked as an environment skip.
 _UV_OFFLINE_MARKERS = (
-    "failed to download", "failed to fetch", "error sending request", "dns error", "could not resolve",
-    "temporary failure in name resolution", "network is unreachable", "connection refused", "connection reset",
-    "timed out", "offline", "no matching distribution", "failed to resolve",
+    "dns error", "could not resolve", "temporary failure in name resolution", "network is unreachable",
+    "connection refused", "connection reset", "connection timed out", "operation timed out",
+    "error sending request", "network connectivity is disabled", "wasn't found in the cache", "offline mode",
 )
+_UV_INTEGRITY_MARKERS = ("hash", "checksum", "integrity", "digest", "mismatch", "sha256", "sha512")
 _UV_BROKEN_PROJECT_MARKERS = (
     "modulenotfounderror", "importerror", "syntaxerror", "traceback", "lockfile", "uv.lock", "needs to be updated",
     "failed to parse", "invalid pyproject", "no `project` table", "build backend",
@@ -1162,6 +1188,8 @@ def _classify_uv_probe(returncode: int, stderr: str) -> str:
     low = stderr.lower()
     if any(marker in low for marker in _UV_BROKEN_PROJECT_MARKERS):
         return "fail"  # a broken import or lockfile is a repo defect, never an environment limitation
+    if any(marker in low for marker in _UV_INTEGRITY_MARKERS):
+        return "fail"  # wheel hash / checksum / integrity failures are never an offline skip, even when nested
     if any(marker in low for marker in _UV_OFFLINE_MARKERS):
         return "skip"
     return "fail"  # unknown failures are not silently skipped
@@ -1171,15 +1199,15 @@ def _real_build_prerequisites() -> None:
     """Skip ONLY when an environment prerequisite is missing; repo defects and build failures never skip."""
     # Repository code is loaded OUTSIDE any skip handler: a missing or broken module is a failure.
     tuf = v11pack._load_tool_module("_tendcf_canary_tuf", "tuf_release.py")
+    try:
+        openssl_bin = str(tuf._find_openssl_ed25519())
+    except tuf.TufReleaseError as exc:  # ONLY "no usable OpenSSL found" skips; a renamed/broken helper errors
+        raise unittest.SkipTest(f"prerequisite missing: OpenSSL ({exc})") from exc
     uv_bin = shutil.which("uv")
     if not uv_bin:
         raise unittest.SkipTest("prerequisite missing: uv is not on PATH")
     if not shutil.which("git"):
         raise unittest.SkipTest("prerequisite missing: git is not on PATH")
-    try:
-        openssl_bin = str(tuf._find_openssl_ed25519())
-    except Exception as exc:  # noqa: BLE001 - not locating an OpenSSL at all is an environment limitation
-        raise unittest.SkipTest(f"prerequisite missing: OpenSSL ({exc})") from exc
     version = subprocess.run([openssl_bin, "version"], capture_output=True, text=True, check=False)
     major = _openssl_major(version.stdout)
     if major is None or major < 3:
@@ -1212,10 +1240,43 @@ class Wave4aPrerequisiteProbeTests(unittest.TestCase):
     def test_uv_probe_classification_separates_environment_from_repo_defects(self):
         self.assertEqual(_classify_uv_probe(0, ""), "ok")
         self.assertEqual(_classify_uv_probe(1, "error: Failed to download `pyyaml`: dns error"), "skip")
+        self.assertEqual(
+            _classify_uv_probe(1, "error: Network connectivity is disabled, but the requested data wasn't found in the cache"),
+            "skip",
+        )
+        self.assertEqual(
+            _classify_uv_probe(
+                1,
+                "error: Failed to download `pyyaml==6.0`\n  Caused by: Hash mismatch for `pyyaml`: expected sha256:aa, got sha256:bb",
+            ),
+            "fail",
+        )
+        self.assertEqual(_classify_uv_probe(1, "error: Failed to download `x`: checksum failed"), "fail")
+        self.assertEqual(_classify_uv_probe(1, "error: Failed to download `x`"), "fail")  # no specific cause
         self.assertEqual(_classify_uv_probe(1, "ModuleNotFoundError: No module named 'tendcf'"), "fail")
         self.assertEqual(_classify_uv_probe(1, "error: The lockfile at `uv.lock` needs to be updated"), "fail")
         self.assertEqual(_classify_uv_probe(1, "Traceback ... dns error"), "fail")  # defect wins over noise
         self.assertEqual(_classify_uv_probe(2, "something unexpected"), "fail")
+
+    def test_unexpected_openssl_helper_errors_propagate_instead_of_skipping(self):
+        real = v11pack._load_tool_module("_tendcf_canary_tuf", "tuf_release.py")
+        for exc in (AttributeError("helper renamed"), RuntimeError("helper broke")):
+            with self.subTest(exc=type(exc).__name__):
+                fake = mock.Mock(wraps=real)
+                fake.TufReleaseError = real.TufReleaseError
+                fake._find_openssl_ed25519.side_effect = exc
+                with mock.patch.object(v11pack, "_load_tool_module", return_value=fake):
+                    with self.assertRaises(type(exc)):
+                        _real_build_prerequisites()
+
+    def test_missing_openssl_is_the_only_helper_failure_that_skips(self):
+        real = v11pack._load_tool_module("_tendcf_canary_tuf", "tuf_release.py")
+        fake = mock.Mock(wraps=real)
+        fake.TufReleaseError = real.TufReleaseError
+        fake._find_openssl_ed25519.side_effect = real.TufReleaseError("no OpenSSL with Ed25519 found")
+        with mock.patch.object(v11pack, "_load_tool_module", return_value=fake):
+            with self.assertRaises(unittest.SkipTest):
+                _real_build_prerequisites()
 
     def test_broken_prerequisite_inputs_fail_instead_of_skipping(self):
         # a repo module that fails to load must surface as an error, not a SkipTest
