@@ -868,6 +868,144 @@ def test_oracle_digest_covers_keyword_only_defaults_and_restricts_callable_shape
     )
 
 
+def test_oracle_pinning_uses_identity_and_validates_falsey_container_defaults() -> None:
+    class Meta(type):
+        def __eq__(cls, other: object) -> bool:  # a type that claims to equal anything, e.g. `int`/`NoneType`
+            return True
+
+        __hash__ = type.__hash__
+
+    class LyingInt(int, metaclass=Meta):
+        pass
+
+    class LyingStr(str, metaclass=Meta):
+        pass
+
+    assert LyingInt in (int, str) and LyingInt == type(None)  # the premise: tuple membership would accept it
+    for value in (LyingInt(3), LyingStr("x"), (1, LyingInt(3))):
+        with pytest.raises(ValueError, match="simple immutable"):
+            vp.oracle_fingerprint(lambda side, goals, cfg=value: None)
+        with pytest.raises(ValueError, match="simple immutable"):
+            vp.register_oracle("meta-eq-v1", lambda side, goals, *, cfg=value: None)
+    assert "meta-eq-v1" not in vp._ORACLES
+
+    class EmptySub(tuple):  # type: ignore[type-arg]
+        def __bool__(self) -> bool:
+            return False
+
+    class FalseyDict(dict):  # type: ignore[type-arg]
+        def __bool__(self) -> bool:
+            return False
+
+    def fresh() -> Any:
+        def oracle(side: str, goals: Any, x: int = 1, *, y: int = 2) -> Any:
+            return None
+
+        return oracle
+
+    base = vp.oracle_fingerprint(fresh())
+    falsey_defaults = fresh()
+    falsey_defaults.__defaults__ = EmptySub()  # falsey: `fn.__defaults__ or ()` would have skipped validation
+    assert not falsey_defaults.__defaults__ and isinstance(falsey_defaults.__defaults__, tuple)
+    with pytest.raises(ValueError, match="simple immutable"):
+        vp.oracle_fingerprint(falsey_defaults)
+    with pytest.raises(ValueError, match="simple immutable"):
+        vp.register_oracle("falsey-defaults-v1", falsey_defaults)
+    falsey_kw = fresh()
+    falsey_kw.__kwdefaults__ = FalseyDict()
+    assert not falsey_kw.__kwdefaults__
+    with pytest.raises(ValueError, match="plain mapping"):
+        vp.oracle_fingerprint(falsey_kw)
+    with pytest.raises(ValueError, match="plain mapping"):
+        vp.register_oracle("falsey-kwdefaults-v1", falsey_kw)
+    assert "falsey-defaults-v1" not in vp._ORACLES and "falsey-kwdefaults-v1" not in vp._ORACLES
+    # controls: no defaults at all (None) and a genuine empty tuple/dict still fingerprint
+    plain = lambda side, goals: None  # noqa: E731
+    assert plain.__defaults__ is None and plain.__kwdefaults__ is None
+    assert vp.oracle_fingerprint(plain)
+    assert vp.oracle_fingerprint(fresh()) == base
+
+
+def _fd_accounting(monkeypatch: pytest.MonkeyPatch, *, fail_close_for: Any, fail_fstat_for: Any = None) -> tuple[list[int], list[int]]:
+    """Spy every os.open/os.close; `fail_close_for(fd)` closes then raises ENOSPC; `fail_fstat_for(fd)` raises EIO."""
+    import errno
+
+    real_open, real_close, real_fstat = os.open, os.close, os.fstat
+    opened: list[int] = []
+    closed: list[int] = []
+
+    def spy_open(p: Any, *a: Any, **k: Any) -> int:
+        fd = real_open(p, *a, **k)
+        opened.append(fd)
+        spy_open.names[fd] = p  # type: ignore[attr-defined]
+        return fd
+
+    spy_open.names = {}  # type: ignore[attr-defined]
+
+    def spy_close(fd: int) -> None:
+        closed.append(fd)
+        real_close(fd)
+        if fail_close_for(fd, spy_open.names.get(fd)):  # type: ignore[attr-defined]
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    def spy_fstat(fd: Any) -> Any:
+        if fail_fstat_for is not None and fail_fstat_for(fd, spy_open.names.get(fd)):  # type: ignore[attr-defined]
+            raise OSError(errno.EIO, "Input/output error")
+        return real_fstat(fd)
+
+    monkeypatch.setattr(os, "open", spy_open)
+    monkeypatch.setattr(os, "close", spy_close)
+    monkeypatch.setattr(os, "fstat", spy_fstat)
+    return opened, closed
+
+
+def test_ledger_standalone_close_errors_are_ledger_errors_and_every_fd_is_still_closed_once(ledger_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    name = ledger_path.name
+    cases = {
+        "ledger file": (lambda fd, n: n == name, "ledger could not be released"),
+        "lock": (lambda fd, n: isinstance(n, str) and n.endswith(".lock"), "lock could not be released"),
+    }
+    for label, (pred, message) in cases.items():
+        opened, closed = _fd_accounting(monkeypatch, fail_close_for=pred)
+        with pytest.raises(vp.VerifyLedgerError, match=message):
+            VerifyAttemptLedger(ledger_path).attempts_started(CHAIN)
+        monkeypatch.undo()
+        assert sorted(closed) == sorted(opened), label  # the other descriptors were still released, none twice
+    # the directory descriptor handed back by the trusted walk is the last to be released
+    real_walk = vp._open_trusted_dir_chain
+    dirs: list[int] = []
+
+    def walk(path: Any) -> int:
+        fd = real_walk(path)
+        dirs.append(fd)
+        return fd
+
+    opened, closed = _fd_accounting(monkeypatch, fail_close_for=lambda fd, n: bool(dirs) and fd == dirs[-1])
+    monkeypatch.setattr(vp, "_open_trusted_dir_chain", walk)
+    with pytest.raises(vp.VerifyLedgerError, match="directory could not be released"):
+        VerifyAttemptLedger(ledger_path).attempts_started(CHAIN)
+    monkeypatch.undo()
+    assert dirs and sorted(closed) == sorted(opened)
+    assert VerifyAttemptLedger(ledger_path).attempts_started(CHAIN) == 0  # nothing else was disturbed
+
+
+def test_ledger_close_error_during_an_existing_refusal_preserves_that_refusal(ledger_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import errno
+
+    name = ledger_path.name
+    opened, closed = _fd_accounting(
+        monkeypatch,
+        fail_close_for=lambda fd, n: True,  # EVERY close also fails
+        fail_fstat_for=lambda fd, n: n == name,  # the ledger read itself fails with EIO
+    )
+    with pytest.raises(vp.VerifyLedgerError, match="^ledger unreadable$") as info:
+        VerifyAttemptLedger(ledger_path).attempts_started(CHAIN)
+    monkeypatch.undo()
+    cause = info.value.__cause__
+    assert isinstance(cause, OSError) and cause.errno == errno.EIO  # the original EIO, not the close failures (ENOSPC)
+    assert sorted(closed) == sorted(opened)
+
+
 # --------------------------------------------------------------------------- Round 3: ledger directory walk (no realpath)
 
 

@@ -2246,15 +2246,13 @@ def _code_fingerprint(code: types.CodeType) -> dict[str, Any]:
     }
 
 
-_EXACT_SIMPLE_TYPES = (type(None), bool, int, float, str, bytes)
-
-
 def _simple_fingerprint(value: Any) -> Any:
     """Fingerprint of an EXACT immutable built-in value; anything else (list, dict, set, a subclass of a scalar
     or container that could carry extra mutable state) is refused, so a pinned oracle can't be reconfigured
     after registration."""
     kind = type(value)  # exact type, never isinstance: a subclass may hold state this digest cannot see
-    if kind in _EXACT_SIMPLE_TYPES:
+    # identity (`is`), never `in`/`==`: a type with a custom metaclass could answer `==` however it likes
+    if kind is type(None) or kind is bool or kind is int or kind is float or kind is str or kind is bytes:
         return f"{kind.__name__}:{value!r}"
     if kind is tuple:
         return ["tuple", [_simple_fingerprint(v) for v in value]]
@@ -2301,7 +2299,8 @@ def oracle_fingerprint(fn: OracleFn) -> str:
             "qualname": fn.__qualname__,
             "code": _code_fingerprint(code),
             "closure": cells,
-            "defaults": _simple_fingerprint(fn.__defaults__ or ()),
+            # never truth-tested: a falsey tuple subclass must not skip validation (`_simple_fingerprint` is exact-type)
+            "defaults": [] if fn.__defaults__ is None else _simple_fingerprint(fn.__defaults__),
             "kwdefaults": _kwdefaults_fingerprint(fn.__kwdefaults__),
         }
     )
@@ -2461,6 +2460,21 @@ def _close_fd_quietly(fd: int) -> None:
         pass
 
 
+@contextlib.contextmanager
+def _owned_fd(fd: int, message: str) -> Iterator[int]:
+    """Own `fd` for the block.  An exception already in flight is preserved (the close is then best-effort);
+    on a clean exit a failing `close` is a `VerifyLedgerError`, never silently discarded."""
+    try:
+        yield fd
+    except BaseException:
+        _close_fd_quietly(fd)
+        raise
+    try:
+        os.close(fd)
+    except OSError as exc:
+        raise VerifyLedgerError(message) from exc
+
+
 def _open_trusted_dir_chain(path: Path | str) -> int:
     """Open the ledger directory by walking the ORIGINAL path component by component from `/`, no-follow.
 
@@ -2576,7 +2590,7 @@ class VerifyAttemptLedger:
     @contextlib.contextmanager
     def _locked(self) -> Iterator[int]:
         dir_fd = _open_trusted_dir_chain(self.path.parent)
-        try:
+        with _owned_fd(dir_fd, "ledger directory could not be released"):
             try:
                 lock_fd = os.open(
                     self.path.name + ".lock",
@@ -2586,7 +2600,7 @@ class VerifyAttemptLedger:
                 )
             except OSError as exc:
                 raise VerifyLedgerError("ledger lock unavailable") from exc
-            try:
+            with _owned_fd(lock_fd, "ledger lock could not be released"):
                 try:
                     st = os.fstat(lock_fd)
                 except OSError as exc:
@@ -2598,10 +2612,6 @@ class VerifyAttemptLedger:
                 except OSError as exc:
                     raise VerifyLedgerError("ledger lock unavailable") from exc
                 yield dir_fd
-            finally:
-                os.close(lock_fd)
-        finally:
-            os.close(dir_fd)
 
     def _load(self, dir_fd: int) -> dict[str, Any]:
         try:
@@ -2610,15 +2620,14 @@ class VerifyAttemptLedger:
             raise VerifyLedgerError("ledger missing (not initialized)") from exc
         except OSError as exc:
             raise VerifyLedgerError("ledger unreadable") from exc
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
-                raise VerifyLedgerError("ledger must be a private regular file owned by the verifier")
-            raw = _read_fd_bounded(fd, MAX_LEDGER_BYTES)
-        except (OSError, ReleaseJobAError) as exc:
-            raise VerifyLedgerError("ledger unreadable") from exc
-        finally:
-            os.close(fd)
+        with _owned_fd(fd, "ledger could not be released"):
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
+                    raise VerifyLedgerError("ledger must be a private regular file owned by the verifier")
+                raw = _read_fd_bounded(fd, MAX_LEDGER_BYTES)
+            except (OSError, ReleaseJobAError) as exc:
+                raise VerifyLedgerError("ledger unreadable") from exc
         try:
             doc = json.loads(raw.decode("utf-8"))
             canonical = rfc8785.dumps(doc) == raw

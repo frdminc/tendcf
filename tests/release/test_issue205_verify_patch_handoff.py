@@ -2025,19 +2025,64 @@ class LedgerReaderTests(unittest.TestCase):
         self.assertTrue(file_fds)  # the fault really hit the ledger file's descriptor
         self.assertEqual(sorted(closed), sorted(opened))  # every descriptor released exactly once per open (fd numbers are reused)
 
-    def test_close_failure_during_cleanup_never_masks_the_ledger_result(self) -> None:
-        self.write(self.doc({}))
-        real_close = os.close
-        calls = {"n": 0}
+    def _accounting(self, *, fail_close: Any, fail_fstat: Any = None) -> tuple[list[int], list[int], Any]:
+        """Spy os.open/os.close; `fail_close(fd, name)` closes then raises ENOSPC, `fail_fstat(fd, name)` raises EIO."""
+        import errno
 
-        def failing_close(fd: int) -> None:
+        real_open, real_close, real_fstat = os.open, os.close, os.fstat
+        opened: list[int] = []
+        closed: list[int] = []
+        names: dict[int, Any] = {}
+
+        def spy_open(p: Any, *a: Any, **k: Any) -> int:
+            fd = real_open(p, *a, **k)
+            opened.append(fd)
+            names[fd] = p
+            return fd
+
+        def spy_close(fd: int) -> None:
+            closed.append(fd)
             real_close(fd)
-            calls["n"] += 1
-            raise OSError(5, "Input/output error")
+            if fail_close(fd, names.get(fd)):
+                raise OSError(errno.ENOSPC, "No space left on device")
 
-        with mock.patch.object(os, "close", failing_close):
-            self.assertEqual(_RP._read_verify_patch_ledger(self.path)["chains"], {})
-        self.assertGreater(calls["n"], 0)
+        def spy_fstat(fd: Any) -> Any:
+            if fail_fstat is not None and fail_fstat(fd, names.get(fd)):
+                raise OSError(errno.EIO, "Input/output error")
+            return real_fstat(fd)
+
+        patches = contextlib.ExitStack()
+        for attr, fn in (("open", spy_open), ("close", spy_close), ("fstat", spy_fstat)):
+            patches.enter_context(mock.patch.object(os, attr, fn))
+        return opened, closed, patches
+
+    def test_standalone_close_error_after_a_successful_read_is_a_pipeline_error_and_every_fd_is_closed(self) -> None:
+        self.write(self.doc({}))
+        for label, pred in (
+            ("file", lambda fd, n: n == "attempts.json"),
+            ("directory", lambda fd, n: n == "ledger"),  # the leaf directory descriptor of the walk
+        ):
+            with self.subTest(fd=label):
+                opened, closed, patches = self._accounting(fail_close=pred)
+                with patches:
+                    with self.assertRaisesRegex(_RP.ReleasePipelineError, "could not be released"):
+                        _RP._read_verify_patch_ledger(self.path)
+                self.assertEqual(sorted(closed), sorted(opened))  # the other descriptor was still closed, none twice
+        self.assertEqual(_RP._read_verify_patch_ledger(self.path)["chains"], {})  # and the ledger is undisturbed
+
+    def test_close_error_during_an_existing_eio_refusal_preserves_the_original_refusal(self) -> None:
+        import errno
+
+        self.write(self.doc({}))
+        opened, closed, patches = self._accounting(fail_close=lambda fd, n: True, fail_fstat=lambda fd, n: n == "attempts.json")
+        with patches:
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, r"attempt ledger unreadable \(OSError\)") as info:
+                _RP._read_verify_patch_ledger(self.path)
+        cause = info.exception.__cause__
+        self.assertIsInstance(cause, OSError)
+        self.assertEqual(cause.errno, errno.EIO)  # the original EIO, not a close failure (ENOSPC)
+        self.assertNotIn("released", str(info.exception))
+        self.assertEqual(sorted(closed), sorted(opened))
 
     def test_root_reopen_failure_in_an_absolute_alias_never_double_closes(self) -> None:
         import errno

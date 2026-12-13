@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import ctypes
 import dataclasses
 import datetime
@@ -67,7 +68,7 @@ import tokenize
 import tomllib
 import zipfile
 from pathlib import Path
-from typing import Any, Callable, Mapping, NamedTuple, Sequence
+from typing import Any, Callable, Iterator, Mapping, NamedTuple, Sequence
 
 
 def _load_sibling_tool(module_name: str, filename: str) -> Any:
@@ -10846,6 +10847,23 @@ def _open_verify_patch_ledger_dir(path: Path | str) -> int:
         raise ReleasePipelineError(f"REFUSED: verify_patch attempt ledger directory unavailable ({type(exc).__name__})") from exc
 
 
+@contextlib.contextmanager
+def _owned_ledger_fd(fd: int, what: str) -> Iterator[int]:
+    """Own `fd` for the block.  An exception already in flight is preserved (the close is then best-effort);
+    on a clean exit a failing `close` is a `ReleasePipelineError`, never silently discarded."""
+    try:
+        yield fd
+    except BaseException:
+        _close_fd_quietly(fd)
+        raise
+    try:
+        os.close(fd)
+    except OSError as exc:
+        raise ReleasePipelineError(
+            f"REFUSED: verify_patch attempt ledger {what} could not be released ({type(exc).__name__})"
+        ) from exc
+
+
 def _read_verify_patch_ledger(path: Path) -> dict[str, Any]:
     raw_path = os.fspath(path)
     path = Path(raw_path)
@@ -10853,7 +10871,7 @@ def _read_verify_patch_ledger(path: Path) -> dict[str, Any]:
     if name in ("", ".", "..") or "\x00" in raw_path or raw_path.endswith(os.sep) or raw_path.endswith(os.sep + "."):
         raise ReleasePipelineError("REFUSED: invalid verify_patch attempt ledger file name")
     dir_fd = _open_verify_patch_ledger_dir(path.parent)
-    try:
+    with _owned_ledger_fd(dir_fd, "directory"):
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
             fd = os.open(name, flags, dir_fd=dir_fd)
@@ -10861,7 +10879,7 @@ def _read_verify_patch_ledger(path: Path) -> dict[str, Any]:
             raise ReleasePipelineError(
                 f"REFUSED: verify_patch attempt ledger unavailable ({type(exc).__name__}); a missing ledger is never an empty one"
             ) from exc
-        try:
+        with _owned_ledger_fd(fd, "file"):
             try:
                 st = os.fstat(fd)
             except OSError as exc:
@@ -10886,10 +10904,6 @@ def _read_verify_patch_ledger(path: Path) -> dict[str, Any]:
                     raise ReleasePipelineError("REFUSED: verify_patch attempt ledger too large")
                 chunks.append(buf)
             raw = b"".join(chunks)
-        finally:
-            _close_fd_quietly(fd)
-    finally:
-        _close_fd_quietly(dir_fd)
     try:
         doc = _TUF.parse_canonical_json_bytes(raw, label="verify-patch attempt ledger")
     except _TUF.TufReleaseError as exc:
