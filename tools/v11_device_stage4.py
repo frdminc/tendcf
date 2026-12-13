@@ -2936,6 +2936,82 @@ def _resolve_tombstone_auth_from_map(
     return None, "privileged", allow_privileged
 
 
+def _claim_meta_identity_fields_valid(meta: Mapping[str, Any]) -> bool:
+    """Shared structural check of a claim slot's `meta.json` identity/intent fields (reconciliation AND read-only `doctor`)."""
+    dest_path = meta.get("dest_path")
+    expected_kind = meta.get("expected_kind")
+    removal_intent = meta.get("removal_intent")
+    domain = meta.get("domain")
+    expected_dev = meta.get("expected_dev")
+    expected_ino = meta.get("expected_ino")
+    expected_target = meta.get("expected_target")
+    return not (
+        not isinstance(dest_path, str)
+        or not _V11C.is_valid_non_root_abs_path(dest_path)
+        or expected_kind not in ("reg", "symlink", "managed_gen_symlink")
+        or removal_intent not in ("tombstone_file", "tombstone_symlink", "sweep_managed_symlink", "managed_symlink_update")
+        or not isinstance(domain, str)
+        or isinstance(expected_dev, bool)
+        or not isinstance(expected_dev, int)
+        or isinstance(expected_ino, bool)
+        or not isinstance(expected_ino, int)
+        or (expected_target is not None and not isinstance(expected_target, str))
+    )
+
+
+def _doctor_claim_slot_recoverable(
+    claims_dfd: int,
+    entry_name: str,
+    *,
+    expected_dev: int,
+    expected_mnt_id: Any,
+) -> bool:
+    """Read-only: would `_reconcile_interrupted_claims` be able to recover this `claims/` entry without refusing?
+
+    Mirrors reconciliation's shape rules: a legacy `.parent-stage-*` dir must be an empty directory; otherwise the entry must be a
+    `claim-*` slot that is empty, pre-claim metadata only (no `entry`), or holds both `entry` and a valid schema-2 `meta.json`.
+    Anything else (missing/corrupt `meta.json`, unexpected names or contents, I/O errors) is unrecoverable
+    (`pending_claim_recovery_required`, an `integrity` failure). Never mutates.
+    """
+    try:
+        if _LEGACY_PARENT_STAGE_NAME_RE.fullmatch(entry_name) is not None:
+            est = os.lstat(entry_name, dir_fd=claims_dfd)
+            if not stat.S_ISDIR(est.st_mode) or est.st_dev != expected_dev:
+                return False
+            fd = os.open(entry_name, _O_DIR_NOFOLLOW, dir_fd=claims_dfd)
+            try:
+                return not os.listdir(fd)
+            finally:
+                os.close(fd)
+        if not entry_name.startswith("claim-"):
+            return False
+        slot_dfd, _sst = _open_or_create_subdir_at_dfd(
+            claims_dfd,
+            entry_name,
+            mode=0o700,
+            expected_dev=expected_dev,
+            expected_mnt_id=expected_mnt_id,
+            label=f"claims/{entry_name}",
+            create=False,
+        )
+        try:
+            contents = sorted(os.listdir(slot_dfd))
+            if not contents:
+                return True
+            if "entry" not in contents and all(n == "meta.json" or n.startswith(".tmp-meta.json-") for n in contents):
+                return True
+            if "entry" not in contents or "meta.json" not in contents:
+                return False
+            meta = json.loads(
+                _read_regular_file_at_dfd(slot_dfd, "meta.json", max_bytes=8192, label=f"claims/{entry_name}/meta.json").decode("utf-8")
+            )
+            return isinstance(meta, dict) and meta.get("schema_version") == 2 and _claim_meta_identity_fields_valid(meta)
+        finally:
+            os.close(slot_dfd)
+    except (OSError, ValueError, V11Stage4Error):
+        return False
+
+
 def _reconcile_interrupted_claims(
     state_dir: Path,
     goal_doc: Mapping[str, Any],
@@ -3149,18 +3225,7 @@ def _reconcile_interrupted_claims(
                 owner = meta.get("owner")
                 expected_target = meta.get("expected_target")
                 auth_allow_priv = bool(meta.get("allow_privileged", False))
-                if (
-                    not isinstance(dest_path, str)
-                    or not _V11C.is_valid_non_root_abs_path(dest_path)
-                    or expected_kind not in ("reg", "symlink", "managed_gen_symlink")
-                    or removal_intent not in ("tombstone_file", "tombstone_symlink", "sweep_managed_symlink", "managed_symlink_update")
-                    or not isinstance(domain, str)
-                    or isinstance(expected_dev, bool)
-                    or not isinstance(expected_dev, int)
-                    or isinstance(expected_ino, bool)
-                    or not isinstance(expected_ino, int)
-                    or (expected_target is not None and not isinstance(expected_target, str))
-                ):
+                if not _claim_meta_identity_fields_valid(meta):
                     raise V11Stage4Error(
                         f"interrupted claim {slot_name!r} has invalid identity/intent metadata",
                         code="pending_claim_recovery_required",
@@ -4740,6 +4805,8 @@ def classify_doctor_halt_status(status: str, findings: Sequence[Mapping[str, Any
     value. With several findings the most severe class wins (`integrity` > `needs-release` > `needs-owner` >
     `needs-reconverge` > `self-clearing`).
     """
+    if status not in ("ok", "findings", "busy"):
+        return "integrity"
     items = list(findings) if isinstance(findings, (list, tuple)) else None
     if items is None:
         return "integrity"
@@ -5145,6 +5212,22 @@ def run_v11_doctor(
                     for entry_name in sorted(os.listdir(sub_dfd)):
                         epath = os.fspath(state_dir / sub_name / entry_name)
                         if failing_code is not None:
+                            if sub_name == "claims" and not _doctor_claim_slot_recoverable(
+                                sub_dfd,
+                                entry_name,
+                                expected_dev=st_st_doc.st_dev,
+                                expected_mnt_id=st_mnt_doc,
+                            ):
+                                # Reconciliation would refuse this slot (`pending_claim_recovery_required`): not self-recoverable.
+                                findings.append(
+                                    {
+                                        "code": "pending_claim_recovery_required",
+                                        "domain": "device-trust",
+                                        "path": epath,
+                                        "detail": f"unrecoverable claim slot (missing/corrupt meta.json or unexpected contents): {sub_name}/{entry_name}",
+                                    }
+                                )
+                                continue
                             findings.append(
                                 {
                                     "code": failing_code,

@@ -1143,7 +1143,7 @@ class _Device:
         return applied
 
     def doctor(self) -> dict[str, Any]:
-        return self.run("doctor", "--state-dir", os.fspath(self.state))[1]
+        return self.run("doctor", "--state-dir", os.fspath(self.state), "--now", NOW_S)[1]
 
 
 def _fresh_dirs(life: SignedLifecycle, tag: str) -> tuple[Path, Path, Path, Path, Path]:

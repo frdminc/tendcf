@@ -45,6 +45,7 @@ _DV = _load("_v11s4_test_dv", REPO / "tools" / "tendcf_validate.py")
 _V11S4 = _load("_v11s4_test_stage4", REPO / "tools" / "v11_device_stage4.py")
 
 NOW = datetime.datetime(2026, 12, 2, 16, 0, 0, tzinfo=datetime.timezone.utc)
+NOW_S = _TUF.format_utc_timestamp(NOW)  # doctor ages persisted TUF metadata; every doctor call pins this clock
 SEED_HOST = bytes([0x41] * 32)
 SEED_OWNER = bytes([0x42] * 32)
 HOST_KEY = "ed25519:" + _SIGNER.public_key_from_seed(SEED_HOST).hex()
@@ -904,9 +905,9 @@ class TestV11EndToEndLifecycleBriefingSweepAndDoctor(unittest.TestCase):
             (skills_dir / "paseo-ext").symlink_to(f"{state}/generations/sha256-{tsha1.split(':', 1)[1]}/alpha")
 
             ledger_before = (state / "managed-links.tsv").read_bytes()
-            sim_env = {**os.environ, "TENDCF_ALLOW_SIMULATED_ANCHOR": "1"}
+            sim_env = {**os.environ, "TENDCF_ALLOW_SIMULATED_ANCHOR": "1", "TENDCF_ALLOW_TEST_CLOCK": "1"}
             doc_cli_ok = subprocess.run(
-                [sys.executable, "-I", "-S", os.fspath(REPO / "tools" / "tendcf_validate.py"), "doctor", "--state-dir", os.fspath(state)],
+                [sys.executable, "-I", "-S", os.fspath(REPO / "tools" / "tendcf_validate.py"), "doctor", "--state-dir", os.fspath(state), "--now", NOW_S],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -1051,7 +1052,7 @@ class TestV11EndToEndLifecycleBriefingSweepAndDoctor(unittest.TestCase):
             ledger_snap = (state / "managed-links.tsv").read_bytes()
 
             doc_cli_fail = subprocess.run(
-                [sys.executable, "-I", "-S", os.fspath(REPO / "tools" / "tendcf_validate.py"), "doctor", "--state-dir", os.fspath(state)],
+                [sys.executable, "-I", "-S", os.fspath(REPO / "tools" / "tendcf_validate.py"), "doctor", "--state-dir", os.fspath(state), "--now", NOW_S],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -1347,7 +1348,7 @@ class TestV11EndToEndLifecycleBriefingSweepAndDoctor(unittest.TestCase):
                 "assert (gens_ext9 / '.tendcf-generations-owner.json').is_file()\n"
                 "st = mod.get_device_status(st_dir, now=now)\n"
                 "assert st['status'] == 'ok' and st['integrity_verified'] is True, st\n"
-                "doc = mod.doctor_device_state(st_dir)\n"
+                "doc = mod.doctor_device_state(st_dir, now=now)\n"
                 "assert doc['status'] == 'ok' and doc['schema_version'] == 9, doc\n"
                 "# M8: BOTH directory AND bundle v11 transports MUST return version_above_ceiling (exit 3) on a 4-file v9 install!\n"
                 "for src, is_b in ((rel11_dir, False), (bundle11, True)):\n"
@@ -1624,7 +1625,7 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
             app_pub = _DV.apply_v11_user_state(state_pub, now=NOW)
             self.assertEqual(app_pub["status"], "applied")
             self.assertEqual(os.readlink(home / "a-pub"), os.fspath(gens_pub / f"sha256-{tsha1.split(':', 1)[1]}" / "a"))
-            self.assertEqual(_DV.doctor_device_state(state_pub)["status"], "ok")
+            self.assertEqual(_DV.doctor_device_state(state_pub, now=NOW)["status"], "ok")
 
     def test_h4_h5_m1_m2_m3_m4_m5_m7_m9_hardening(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -3357,7 +3358,7 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
             self.assertEqual(ref_res["status"], "refreshed")
             # apply-user AND doctor MUST BOTH succeed after same-target refresh!
             self.assertEqual(_DV.apply_v11_user_state(st_h1, allow_same_fs_anchor=True, now=NOW)["status"], "applied")
-            self.assertEqual(_DV.doctor_device_state(st_h1, allow_same_fs_anchor=True)["status"], "ok")
+            self.assertEqual(_DV.doctor_device_state(st_h1, allow_same_fs_anchor=True, now=NOW)["status"], "ok")
 
             # Interrupted same-target refresh (version=3 snapshot/timestamp) -> reconcile -> apply-user & doctor MUST succeed!
             r1_ref3 = root / "rel1-h1-refresh3"
@@ -3375,7 +3376,7 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
                 )
             _DV.reconcile_device_actuation(st_h1, applied="auto", allow_same_fs_anchor=True)
             self.assertEqual(_DV.apply_v11_user_state(st_h1, allow_same_fs_anchor=True, now=NOW)["status"], "applied")
-            self.assertEqual(_DV.doctor_device_state(st_h1, allow_same_fs_anchor=True)["status"], "ok")
+            self.assertEqual(_DV.doctor_device_state(st_h1, allow_same_fs_anchor=True, now=NOW)["status"], "ok")
 
             # H2: Restored/tampered local generation consistent with itself but disagreeing with witness MUST NOT propagate to successor!
             gen1_h1 = st_h1 / os.readlink(st_h1 / "current")
@@ -3451,13 +3452,13 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
             # complete recovery, and verify apply-user & doctor succeed immediately!
             shutil.rmtree(st_h1 / "approval" / "replay-store")
             # M2: While store is missing, doctor MUST report a finding (NEVER return ok)!
-            doc_lost = _DV.doctor_device_state(st_h1, allow_same_fs_anchor=True)
+            doc_lost = _DV.doctor_device_state(st_h1, allow_same_fs_anchor=True, now=NOW)
             self.assertEqual(doc_lost["status"], "findings")
             self.assertTrue(any(f.get("kind") == "consent_witness_error" for f in doc_lost["findings"]), doc_lost)
             # Also verify missing/unreadable anchor reports finding!
             anc_h1_bak = anc_h1.read_bytes()
             anc_h1.unlink()
-            doc_noanc = _DV.doctor_device_state(st_h1, allow_same_fs_anchor=True)
+            doc_noanc = _DV.doctor_device_state(st_h1, allow_same_fs_anchor=True, now=NOW)
             self.assertEqual(doc_noanc["status"], "findings")
             self.assertTrue(any(f.get("kind") == "consent_witness_error" for f in doc_noanc["findings"]), doc_noanc)
             anc_h1.write_bytes(anc_h1_bak)
@@ -3485,7 +3486,7 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
             )
             _DV.recover_approval_store(st_h1, record_bytes=rec_rec, allow_same_fs_anchor=True, now=NOW)
             self.assertEqual(_DV.apply_v11_user_state(st_h1, allow_same_fs_anchor=True, now=NOW)["status"], "applied")
-            self.assertEqual(_DV.doctor_device_state(st_h1, allow_same_fs_anchor=True)["status"], "ok")
+            self.assertEqual(_DV.doctor_device_state(st_h1, allow_same_fs_anchor=True, now=NOW)["status"], "ok")
 
             # M1 (Provisioning against an already-active v11 baseline):
             st_prov = root / "st-prov"
@@ -3528,7 +3529,7 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
             _DV.propose_release(st_prov, release_source=r_cons2, allow_same_fs_anchor=True, now=NOW)
             # apply-user against the enrolled baseline MUST succeed immediately!
             self.assertEqual(_DV.apply_v11_user_state(st_prov, allow_same_fs_anchor=True, now=NOW)["status"], "applied")
-            self.assertEqual(_DV.doctor_device_state(st_prov, allow_same_fs_anchor=True)["status"], "ok")
+            self.assertEqual(_DV.doctor_device_state(st_prov, allow_same_fs_anchor=True, now=NOW)["status"], "ok")
 
             # M3: Non-file (hardware-style) RollbackAnchor backend enforces active v11 tombstone context via committed ReplayStore!
             class _MemoryHardwareAnchor(_DV._AE.RollbackAnchor):
@@ -3860,7 +3861,7 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
             app_ext = _DV.apply_v11_user_state(st_ext, allow_same_fs_anchor=True, now=NOW)
             self.assertEqual(app_ext["status"], "applied")
             self.assertFalse(stale_q.exists())
-            self.assertEqual(_DV.doctor_device_state(st_ext, allow_same_fs_anchor=True)["status"], "ok")
+            self.assertEqual(_DV.doctor_device_state(st_ext, allow_same_fs_anchor=True, now=NOW)["status"], "ok")
 
             # --- Astra R6 L1 (unconditional): Same-target metadata refresh, candidate sidecar check, uncertain GC warning (Fable L2), & size cap ---
             r2_ext_ref = root / "rel2-ext-refresh"
@@ -3917,7 +3918,7 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
             with self.assertRaises(_DV.DeviceValidateError) as cm_h1_dir:
                 _DV.apply_v11_user_state(st_clone, allow_same_fs_anchor=True, now=NOW)
             self.assertEqual(cm_h1_dir.exception.code, "anchor_authority_mismatch")
-            doc_h1_dir = _DV.doctor_device_state(st_clone, allow_same_fs_anchor=True)
+            doc_h1_dir = _DV.doctor_device_state(st_clone, allow_same_fs_anchor=True, now=NOW)
             self.assertEqual(doc_h1_dir["status"], "findings")
             self.assertTrue(
                 any(f.get("kind") == "consent_witness_error" and f.get("code") == "anchor_authority_mismatch" for f in doc_h1_dir["findings"]),
@@ -3933,7 +3934,7 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
             with self.assertRaises(_DV.DeviceValidateError) as cm_h1_inst:
                 _DV.apply_v11_user_state(st_ext, allow_same_fs_anchor=True, now=NOW)
             self.assertEqual(cm_h1_inst.exception.code, "anchor_authority_mismatch")
-            doc_h1_inst = _DV.doctor_device_state(st_ext, allow_same_fs_anchor=True)
+            doc_h1_inst = _DV.doctor_device_state(st_ext, allow_same_fs_anchor=True, now=NOW)
             self.assertEqual(doc_h1_inst["status"], "findings")
             self.assertTrue(
                 any(f.get("kind") == "consent_witness_error" and f.get("code") == "anchor_authority_mismatch" for f in doc_h1_inst["findings"]),
@@ -4045,7 +4046,7 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
                 local_yes_required=False,
             )
             (st_doc / "claims").mkdir(mode=0o700)
-            (st_doc / "claims" / "slot-1").mkdir(mode=0o700)
+            (st_doc / "claims" / "claim-1-aaaa").mkdir(mode=0o700)
             (st_doc / "backups").mkdir(mode=0o700)
             (st_doc / "backups" / "old.bak").write_bytes(b"bak")
             with mock.patch.object(_V11S4._V11C, "MAX_FILE_BLOB_BYTES", 16):

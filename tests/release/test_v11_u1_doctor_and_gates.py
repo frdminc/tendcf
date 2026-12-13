@@ -187,7 +187,11 @@ def _independent_tmp_parent(ref: Path) -> Path | None:
 @contextlib.contextmanager
 def _env(**overrides: str | None) -> Iterator[None]:
     """Hermetic env: no ambient anchor pins; `overrides` set (str) or removed (None)."""
-    with mock.patch.dict(os.environ):
+    # Host pollution guard: besides the env pins, the validator ALWAYS inspects the system locator `/etc/tendcf/rollback-anchor.path`
+    # when present, so point that default at a path that cannot exist for the duration of the block.
+    with mock.patch.dict(os.environ), mock.patch.object(
+        _DV, "DEFAULT_ANCHOR_LOCATOR_FILE", Path("/nonexistent-tendcf-u1-test/rollback-anchor.path")
+    ):
         for k in ("TENDCF_ROLLBACK_ANCHOR", "TENDCF_ANCHOR_LOCATOR_FILE", "TENDCF_ALLOW_SIMULATED_ANCHOR"):
             os.environ.pop(k, None)
         for k, v in overrides.items():
@@ -198,7 +202,10 @@ def _env(**overrides: str | None) -> Iterator[None]:
         yield
 
 
-def _per_change_record(prop: dict[str, Any], *, seq: int, briefing: bool, baseline: bool = False) -> bytes:
+def _per_change_record(
+    prop: dict[str, Any], *, seq: int, briefing: bool, baseline: bool = False, verdict: str = "accept",
+    refused: list[str] | None = None,
+) -> bytes:
     rec: dict[str, Any] = {
         "schema_version": 11,
         "record_kind": "per-change",
@@ -208,7 +215,7 @@ def _per_change_record(prop: dict[str, Any], *, seq: int, briefing: bool, baseli
         "nonce": prop["nonce"],
         "approval_seq": seq,
         "proposed_sha256": prop["proposed_sha256"],
-        "verdict": "accept",
+        "verdict": verdict,
         "ceremony_class": prop.get("ceremony_class", "baseline"),
     }
     if baseline:
@@ -217,6 +224,8 @@ def _per_change_record(prop: dict[str, Any], *, seq: int, briefing: bool, baseli
         rec["baseline_sha256"] = prop.get("baseline_sha256")
     if briefing:
         rec["briefing_sha256"] = prop["briefing_sha256"]
+    if refused is not None:
+        rec["refused"] = refused
     return _H._sign_approval_record(rec, SEED_OWNER)
 
 
@@ -408,6 +417,23 @@ class TestHaltClassifier(unittest.TestCase):
         # An unknown code mixed with a mild one still escalates.
         self.assertEqual(self.classify("findings", [{"code": "state_busy"}, {"code": "INCONCLUSIVE"}]), "integrity")
 
+    def test_unknown_status_with_mild_findings_and_a_broken_classifier_fail_closed(self) -> None:
+        mild = [{"code": "state_busy"}]
+        for bad_status in ("INCONCLUSIVE", "error", "", None, "OK", "applied"):
+            with self.subTest(status=bad_status):
+                self.assertEqual(_V11S4.classify_doctor_halt_status(bad_status, mild), "integrity")  # type: ignore[arg-type]
+        # The three real statuses still classify by finding.
+        for good in ("findings", "busy"):
+            self.assertEqual(_V11S4.classify_doctor_halt_status(good, mild), "self-clearing")
+        # `_doctor_halt_status` (tendcf_validate side): a broken/missing classifier is an integrity failure, never `None`,
+        # except for a provably clean report (which needs no classifier).
+        with mock.patch.object(_DV, "_get_v11_stage4", side_effect=RuntimeError("stage4 corrupt")):
+            self.assertEqual(_DV._doctor_halt_status("findings", mild), "integrity")
+            self.assertEqual(_DV._doctor_halt_status("ok", None), "integrity")  # type: ignore[arg-type]
+            self.assertEqual(_DV._doctor_halt_status("ok", ""), "integrity")  # type: ignore[arg-type]
+            self.assertEqual(_DV._doctor_halt_status("ok", [{"code": "state_busy"}]), "integrity")
+            self.assertIsNone(_DV._doctor_halt_status("ok", []))
+
     def test_severity_lattice_highest_wins_in_every_order(self) -> None:
         by_class = {
             "self-clearing": {"code": "state_busy"},
@@ -541,10 +567,73 @@ class TestRunV11DoctorHaltStatus(unittest.TestCase):
         self.dest.write_bytes(self.blob)
 
         (self.state / "claims").mkdir(mode=0o700)
-        (self.state / "claims" / "slot-1").mkdir(mode=0o700)
+        (self.state / "claims" / "claim-1-aaaa").mkdir(mode=0o700)
         rep = self._run()
         self.assertIn("interrupted_claim_slot", [f["code"] for f in rep["findings"]])
         self.assertEqual(rep["halt_status"], "needs-reconverge")
+
+    def _claim_meta(self, **over: Any) -> bytes:
+        meta: dict[str, Any] = {
+            "schema_version": 2, "dest_path": os.fspath(self.dest), "expected_kind": "reg",
+            "removal_intent": "tombstone_file", "domain": "dotfiles", "expected_dev": 1, "expected_ino": 2,
+            "owner": CUR_USER, "expected_target": None,
+        }
+        meta.update(over)
+        return json.dumps(meta).encode("utf-8")
+
+    def test_unrecoverable_claim_slots_are_integrity_but_recoverable_ones_stay_reconverge(self) -> None:
+        self.dest.write_bytes(self.blob)
+        os.chmod(self.dest, 0o644)
+        claims = self.state / "claims"
+        claims.mkdir(mode=0o700)
+
+        def run_with(name: str, populate: Any) -> dict[str, Any]:
+            slot = claims / name
+            slot.mkdir(mode=0o700)
+            populate(slot)
+            try:
+                return self._run()
+            finally:
+                shutil.rmtree(slot)
+
+        def entry_only(slot: Path) -> None:
+            (slot / "entry").write_bytes(b"x")
+
+        def entry_corrupt_meta(slot: Path) -> None:
+            (slot / "entry").write_bytes(b"x")
+            (slot / "meta.json").write_bytes(b"{not json")
+
+        def entry_legacy_meta(slot: Path) -> None:
+            (slot / "entry").write_bytes(b"x")
+            (slot / "meta.json").write_bytes(self._claim_meta(schema_version=1))
+
+        def entry_bad_fields(slot: Path) -> None:
+            (slot / "entry").write_bytes(b"x")
+            (slot / "meta.json").write_bytes(self._claim_meta(expected_kind="bogus"))
+
+        def entry_valid_meta(slot: Path) -> None:
+            (slot / "entry").write_bytes(b"x")
+            (slot / "meta.json").write_bytes(self._claim_meta())
+
+        def preclaim_meta_only(slot: Path) -> None:
+            (slot / "meta.json").write_bytes(b"{}")
+
+        sch = _load_schema()
+        for name, populate, code, halt in (
+            ("claim-2-missingmeta", entry_only, "pending_claim_recovery_required", "integrity"),
+            ("claim-3-corrupt", entry_corrupt_meta, "pending_claim_recovery_required", "integrity"),
+            ("claim-4-legacy", entry_legacy_meta, "pending_claim_recovery_required", "integrity"),
+            ("claim-5-badfields", entry_bad_fields, "pending_claim_recovery_required", "integrity"),
+            ("not-a-claim", lambda slot: None, "pending_claim_recovery_required", "integrity"),
+            ("claim-6-valid", entry_valid_meta, "interrupted_claim_slot", "needs-reconverge"),
+            ("claim-7-preclaim", preclaim_meta_only, "interrupted_claim_slot", "needs-reconverge"),
+            ("claim-8-empty", lambda slot: None, "interrupted_claim_slot", "needs-reconverge"),
+        ):
+            with self.subTest(slot=name):
+                rep = run_with(name, populate)
+                self.assertEqual([f["code"] for f in rep["findings"]], [code], rep)
+                self.assertEqual(rep["halt_status"], halt, rep)
+                self.assertEqual(_schema_errors(sch, rep), [])
 
     def test_legacy_quarantine_claim_and_symlink_drift_escalate_to_integrity(self) -> None:
         self.dest.write_bytes(self.blob)
@@ -575,7 +664,8 @@ class TestDoctorDeviceHaltStatus(unittest.TestCase):
         self.root = root
         anchor_dir = root / "anchor_domain"
         anchor_dir.mkdir(mode=0o700)
-        self.dev = _Device(root, anchor=anchor_dir / "anchor.json", same_fs=True)
+        with _env():  # hermetic: no ambient anchor pins / system locator while the fixture is built
+            self.dev = _Device(root, anchor=anchor_dir / "anchor.json", same_fs=True)
 
     def test_all_five_values_through_the_real_doctor(self) -> None:
         sch = _load_schema()
@@ -691,10 +781,11 @@ class TestDoctorDeviceHaltStatus(unittest.TestCase):
             self.assertEqual(err["halt_status"], "integrity")
             self.assertEqual(_schema_errors(_load_schema(), err), [])
 
-    def _cli(self, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
+    def _cli(self, *args: str, clock: bool = True, **env: str) -> subprocess.CompletedProcess[str]:
         run_env = {k: v for k, v in os.environ.items() if not k.startswith("TENDCF_")}
         run_env.update(env)
-        run_env["TENDCF_ALLOW_TEST_CLOCK"] = "1"  # gates the CLI `--now` override (test-only)
+        if clock:
+            run_env["TENDCF_ALLOW_TEST_CLOCK"] = "1"  # gates the CLI `--now` override (test-only)
         run_env["PYTHONDONTWRITEBYTECODE"] = "1"
         return subprocess.run(
             [sys.executable, "-I", "-S", os.fspath(VALIDATOR_PY), *args],
@@ -738,6 +829,18 @@ class TestDoctorDeviceHaltStatus(unittest.TestCase):
         self.assertEqual(err_doc["code"], "no_active_generation")
         self.assertEqual(err_doc["halt_status"], "integrity")
         self.assertEqual(_schema_errors(sch, err_doc), [])
+
+
+    def test_cli_now_override_without_the_test_clock_gate_is_a_usage_refusal_with_integrity(self) -> None:
+        sch = _load_schema()
+        proc = self._cli(
+            "doctor", "--state-dir", os.fspath(self.dev.state), "--now", "2026-12-02T16:00:00Z",
+            clock=False, TENDCF_ALLOW_SIMULATED_ANCHOR="1",
+        )
+        self.assertEqual(proc.returncode, _DV.EXIT_USAGE, proc.stdout + proc.stderr)
+        doc = json.loads(proc.stderr.strip().splitlines()[-1])
+        self.assertEqual((doc["code"], doc["halt_status"]), ("usage_error", "integrity"), doc)
+        self.assertEqual(_schema_errors(sch, doc), [], doc)
 
 
 # ---------------------------------------------------------------------------
@@ -865,7 +968,7 @@ class TestN1PinnedProductionAnchor(unittest.TestCase):
             before = {k: _snapshot(v) for k, v in watched.items()}
             with _env(TENDCF_ALLOW_SIMULATED_ANCHOR="1"):
                 refusals: list[str] = []
-                for call in (
+                calls = (
                     lambda: _DV.propose_release(dev.state, release_source=rel2, now=NOW),
                     lambda: _DV.preview_release(dev.state, release_source=rel2, now=NOW),
                     lambda: _DV.accept_release(
@@ -873,11 +976,23 @@ class TestN1PinnedProductionAnchor(unittest.TestCase):
                         record_bytes=_per_change_record(dev.prop1, seq=2, briefing=False), now=NOW),
                     lambda: _DV.apply_v11_user_state(dev.state, now=NOW),
                     lambda: _DV.refresh_metadata_for_device(dev.state, release_source=rel2, now=NOW),
-                ):
-                    with self.assertRaises(_DV.DeviceValidateError) as cm:
-                        call()
-                    refusals.append(cm.exception.code)
-                self.assertEqual(refusals, ["rollback_anchor_same_domain"] * 5)
+                    lambda: _DV.verify_and_apply_release(
+                        dev.state, release_source=rel2, projection_out=self.root / "proj.json",
+                        policy_symlink=self.root / "policy", now=NOW),
+                    lambda: _DV.configure_device_consent(dev.state, bootstrap_owner_keys=[OWNER_KEY]),
+                    lambda: _DV.invalidate_nonces_for_device(dev.state, all_nonces=True, now=NOW),
+                    lambda: _DV.issue_recovery_nonce_for_device(dev.state, now=NOW),
+                    lambda: _DV.recover_approval_store(dev.state, record_bytes=b"{}", now=NOW),
+                    lambda: _DV.reconcile_device_actuation(dev.state),
+                    lambda: _DV.run_converge(dev.state, projection_out=self.root / "proj.json", command=["/bin/true"]),
+                )
+                # The refusal must come BEFORE the state lock (which creates/fchmods `<state_dir>/lock`) is ever taken.
+                with mock.patch.object(_DV, "_acquire_state_lock", side_effect=AssertionError("state lock taken before N1 refusal")):
+                    for call in calls:
+                        with self.assertRaises(_DV.DeviceValidateError) as cm:
+                            call()
+                        refusals.append(cm.exception.code)
+                self.assertEqual(refusals, ["rollback_anchor_same_domain"] * len(calls))
                 after = {k: _snapshot(v) for k, v in watched.items()}
                 self.assertEqual(after, before, "a refusal wrote bytes")
                 # doctor: integrity finding, not an exception and not a pass.
@@ -962,10 +1077,12 @@ class TestE4StandingGrantRefusal(unittest.TestCase):
                     dev.state, release_source=rel2, briefing_sha256="sha256:" + "0" * 64, hold_id="h" * 8, **kw),
                 "hold-complete": lambda: _DV.complete_hold_for_device(dev.state, release_source=rel2, **kw),
             }
-            for label, call in calls.items():
-                with self.assertRaises(_DV.DeviceValidateError, msg=label) as cm:
-                    call()
-                self.assertEqual(cm.exception.code, "standing_grants_disallowed", label)
+            # The refusal must come BEFORE the approval store is opened (no anchor/witness/store I/O at all).
+            with mock.patch.object(_DV, "_open_approval_store", side_effect=AssertionError("approval store opened before E4 refusal")):
+                for label, call in calls.items():
+                    with self.assertRaises(_DV.DeviceValidateError, msg=label) as cm:
+                        call()
+                    self.assertEqual(cm.exception.code, "standing_grants_disallowed", label)
             after = {"state": _snapshot(dev.state), "anchor": _snapshot(self.anchor.parent), "home": _snapshot(dev.home)}
             self.assertEqual(after, before, "a standing/hold refusal mutated state")
             # Per-change consent still works end to end on the same device.
@@ -1045,6 +1162,18 @@ class TestN2RequireBriefingSha256(unittest.TestCase):
                 dev.state, release_source=rel2, record_bytes=_per_change_record(prop2, seq=2, briefing=True), **kw)
             self.assertEqual(res["decision"], "applied", res)
 
+    def test_reject_verdict_without_briefing_is_not_blocked_by_the_pin(self) -> None:
+        dev = self._device({"require_briefing_sha256": True})
+        with _env():
+            rel2 = dev.release2()
+            prop2 = _DV.propose_release(dev.state, release_source=rel2, allow_same_fs_anchor=True, now=NOW)
+            res = _DV.accept_release(
+                dev.state, release_source=rel2,
+                record_bytes=_per_change_record(prop2, seq=2, briefing=False, verdict="reject", refused=["dotfiles"]),
+                allow_same_fs_anchor=True, now=NOW)
+            self.assertNotEqual(res.get("decision"), "applied", res)
+            self.assertEqual(res.get("decision"), "rejected", res)
+
     def test_unpinned_device_still_treats_briefing_as_optional_for_ordinary(self) -> None:
         dev = self._device(None)
         with _env():
@@ -1055,6 +1184,254 @@ class TestN2RequireBriefingSha256(unittest.TestCase):
                 dev.state, release_source=rel2, record_bytes=_per_change_record(prop2, seq=2, briefing=False),
                 allow_same_fs_anchor=True, now=NOW)
             self.assertEqual(res["decision"], "applied", res)
+
+
+# ---------------------------------------------------------------------------
+# 5. Seat 1 / CodeRabbit round-2 regressions
+# ---------------------------------------------------------------------------
+
+def _force_schema_version(version: int) -> Any:
+    """Patch `verify_current_generation` so the active generation reports `schema_version=version` (simulates a v9/v10 install)."""
+    real = _DV.verify_current_generation
+
+    class _Forced(dict):  # type: ignore[type-arg]
+        """Real content/hash (so baseline parity still matches) but `.get("schema_version")` reports the forced version."""
+
+        def get(self, key: Any, default: Any = None) -> Any:
+            return version if key == "schema_version" else super().get(key, default)
+
+    def wrapped(*a: Any, **k: Any) -> Any:
+        cur = real(*a, **k)
+        if cur is None:
+            return cur
+        name, meta, goal_doc, gb, pb = cur
+        return name, meta, _Forced(goal_doc), gb, pb
+
+    return mock.patch.object(_DV, "verify_current_generation", side_effect=wrapped)
+
+
+class TestRound2Regressions(unittest.TestCase):
+    def setUp(self) -> None:
+        td, root = _tmp_root()
+        self.addCleanup(td.cleanup)
+        self.root = root
+        self.kr = _H._make_tuf_keyring()
+        self.indep_parent = _independent_tmp_parent(root)
+        anchor_dir = root / "anchor_domain"
+        anchor_dir.mkdir(mode=0o700)
+        self.same_fs_anchor = anchor_dir / "anchor.json"
+
+    def _indep_dir(self) -> Path:
+        if self.indep_parent is None:
+            self.skipTest("no writable directory on an independent filesystem on this host")
+        d = Path(tempfile.mkdtemp(prefix="tendcf-u1-anchor-", dir=self.indep_parent))
+        self.addCleanup(lambda: shutil.rmtree(d, ignore_errors=True))
+        os.chmod(d, 0o700)
+        return d
+
+    def _init(self, state: Path, anchor: Path | None, **flags: bool) -> dict[str, Any]:
+        return _DV.init_device_state(
+            state, bootstrap_root_bytes=self.kr["root_v1"], host_id=HOST_ID, host_key=HOST_KEY, max_schema_version=11,
+            expected_supervisor="launchd", bootstrap_owner_keys=(OWNER_KEY,), rollback_anchor_path=anchor, now=NOW, **flags,
+        )
+
+    # -- P1-2: configure_device_consent ------------------------------------------------------------------------------
+
+    def test_configure_consent_preserves_all_pinned_flags_and_provisions_on_an_independent_anchor(self) -> None:
+        anchor = self._indep_dir() / "anchor.json"
+        with _env():
+            state = self.root / "state"
+            self._init(state, anchor, disallow_simulated_anchor=True, disallow_standing_grants=True, require_briefing_sha256=True)
+            rep = _DV.configure_device_consent(state, bootstrap_owner_keys=[OWNER_KEY])
+            self.assertEqual(rep["status"], "configured", rep)
+            doc = json.loads((state / "device-config.json").read_text(encoding="utf-8"))
+            for flag in ("disallow_simulated_anchor", "disallow_standing_grants", "require_briefing_sha256"):
+                self.assertIs(doc.get(flag), True, (flag, doc))
+
+    def test_configure_consent_enforces_n1_with_zero_writes_including_the_external_pin_removed_path(self) -> None:
+        indep = self._indep_dir() / "anchor.json"
+        state = self.root / "state"
+        with _env(TENDCF_ROLLBACK_ANCHOR=os.fspath(indep)):
+            # Initialised against an EXTERNALLY pinned anchor: device-config.json carries no rollback_anchor_path.
+            self._init(state, None, disallow_simulated_anchor=True)
+        self.assertNotIn("rollback_anchor_path", json.loads((state / "device-config.json").read_text(encoding="utf-8")))
+        with _env():  # the external pin is now gone
+            before = _snapshot(state)
+            with mock.patch.object(_DV, "_acquire_state_lock", side_effect=AssertionError("state lock taken before N1 refusal")):
+                for kwargs, code in (
+                    ({"bootstrap_owner_keys": [OWNER_KEY], "allow_same_fs_anchor": True}, "simulated_anchor_disallowed"),
+                    ({"bootstrap_owner_keys": [OWNER_KEY]}, "rollback_anchor_unavailable"),
+                    ({"rollback_anchor_path": self.same_fs_anchor, "allow_same_fs_anchor": True}, "simulated_anchor_disallowed"),
+                    ({"rollback_anchor_path": self.same_fs_anchor}, "rollback_anchor_same_domain"),
+                ):
+                    with self.assertRaises(_DV.DeviceValidateError, msg=str(kwargs)) as cm:
+                        _DV.configure_device_consent(state, **kwargs)
+                    self.assertEqual(cm.exception.code, code, kwargs)
+            self.assertEqual(_snapshot(state), before, "a configure-consent refusal wrote bytes")
+            # Defence in depth: even if the pre-lock gate were bypassed, the under-lock path must STILL enforce N1
+            # (it used to skip the anchor resolution entirely when neither a configured path nor an external pin existed).
+            cfg_before = (state / "device-config.json").read_bytes()
+            with mock.patch.object(_DV, "_gate_device_policy", return_value=None):
+                with self.assertRaises(_DV.DeviceValidateError) as cm:
+                    _DV.configure_device_consent(state, bootstrap_owner_keys=[OWNER_KEY], allow_same_fs_anchor=True)
+                self.assertEqual(cm.exception.code, "simulated_anchor_disallowed")
+                with self.assertRaises(_DV.DeviceValidateError) as cm:
+                    _DV.configure_device_consent(state, bootstrap_owner_keys=[OWNER_KEY])
+                self.assertEqual(cm.exception.code, "rollback_anchor_unavailable")
+            self.assertEqual((state / "device-config.json").read_bytes(), cfg_before)
+
+    # -- CodeRabbit 1: private anchor directory vanished while its volume stayed mounted ----------------------------------
+
+    def test_vanished_private_anchor_dir_fails_closed_before_any_write_but_configure_consent_can_provision_it(self) -> None:
+        indep = self._indep_dir()
+        anchor = indep / "private" / "anchor.json"  # the private directory does not exist yet (fresh B1 volume)
+        state = self.root / "state"
+        with _env():
+            self._init(state, anchor, disallow_simulated_anchor=True)
+            before = _snapshot(state)
+            with mock.patch.object(_DV, "_acquire_state_lock", side_effect=AssertionError("state lock taken")):
+                with self.assertRaises(_DV.DeviceValidateError) as cm:
+                    _DV._gate_device_policy(state)
+                self.assertEqual(cm.exception.code, "rollback_anchor_unavailable")
+            self.assertEqual(_snapshot(state), before)
+            # `configure-consent` is the step that creates the private directory: it must still work from this state.
+            rep = _DV.configure_device_consent(state, bootstrap_owner_keys=[OWNER_KEY])
+            self.assertEqual(rep["status"], "configured", rep)
+            self.assertTrue(anchor.parent.is_dir())
+            self.assertEqual(stat.S_IMODE(anchor.parent.stat().st_mode), 0o700)
+            _DV._gate_device_policy(state)  # now accepted
+            # ... and when the private directory later vanishes (volume still mounted) every protected entrypoint refuses.
+            shutil.rmtree(anchor.parent)
+            before = _snapshot(state)
+            with mock.patch.object(_DV, "_acquire_state_lock", side_effect=AssertionError("state lock taken")):
+                for call in (
+                    lambda: _DV.propose_release(state, release_source=self.root / "nope", now=NOW),
+                    lambda: _DV.apply_v11_user_state(state, now=NOW),
+                    lambda: _DV.reconcile_device_actuation(state),
+                ):
+                    with self.assertRaises(_DV.DeviceValidateError) as cm:
+                        call()
+                    self.assertEqual(cm.exception.code, "rollback_anchor_unavailable")
+            self.assertEqual(_snapshot(state), before, "a refusal wrote bytes")
+
+    # -- P1-3: doctor on pre-v11 generations ------------------------------------------------------------------------------
+
+    def test_doctor_on_a_pre_v11_generation_still_enforces_n1_and_e4(self) -> None:
+        # N1: the independent volume disappears (config now points at a stale same-filesystem mountpoint).
+        anchor = self._indep_dir() / "anchor.json"
+        with _env():
+            dev = _Device(self.root, anchor=anchor, flags={"disallow_simulated_anchor": True}, same_fs=False)
+            with _force_schema_version(10):
+                clean = dev.doctor()
+                self.assertEqual((clean["status"], clean["halt_status"], clean["schema_version"]), ("ok", None, 10), clean)
+                stale = self.root / "Volumes" / "B1"
+                stale.mkdir(parents=True, mode=0o700)
+                dev.rewrite_config(rollback_anchor_path=os.fspath(stale / "anchor.json"))
+                with _env(TENDCF_ALLOW_SIMULATED_ANCHOR="1"):
+                    rep = dev.doctor()
+                self.assertEqual((rep["status"], rep["halt_status"]), ("findings", "integrity"), rep)
+                self.assertIn("rollback_anchor_same_domain", [f["code"] for f in rep["findings"]])
+                self.assertEqual(_schema_errors(_load_schema(), rep), [])
+        # E4: a live standing grant in the store of an E4-pinned pre-v11 device.
+        td2, root2 = _tmp_root()
+        self.addCleanup(td2.cleanup)
+        adir = root2 / "anchor_domain"
+        adir.mkdir(mode=0o700)
+        with _env():
+            dev2 = _Device(root2, anchor=adir / "anchor.json", same_fs=True)
+            nonce = _DV.issue_enrollment_nonce_for_device(
+                dev2.state, grant_id="g-e4", mode="hold-window", covered_signers=[ADVISOR_KEY], grant_class="ordinary",
+                developer_mode=False, ceremony_level="ordinary", hold_seconds=30, not_after="2027-06-01T00:00:00Z",
+                allow_same_fs_anchor=True, now=NOW)
+            _DV.enroll_standing_grant(
+                dev2.state, record_bytes=_enrollment_record(nonce["nonce"]), allow_same_fs_anchor=True, now=NOW)
+            with _force_schema_version(10):
+                self.assertEqual(dev2.doctor()["halt_status"], None)
+                dev2.rewrite_config(disallow_standing_grants=True)
+                rep2 = dev2.doctor()
+            self.assertEqual((rep2["status"], rep2["halt_status"]), ("findings", "integrity"), rep2)
+            self.assertIn("standing_grant_present", [f["code"] for f in rep2["findings"]])
+
+    # -- P2-2 / P3: E4 store-state enforcement ----------------------------------------------------------------------------
+
+    def _device_with_active_grant_then_pinned(self) -> _Device:
+        with _env():
+            dev = _Device(self.root, anchor=self.same_fs_anchor, same_fs=True)
+            nonce = _DV.issue_enrollment_nonce_for_device(
+                dev.state, grant_id="g-e4", mode="hold-window", covered_signers=[ADVISOR_KEY], grant_class="ordinary",
+                developer_mode=False, ceremony_level="ordinary", hold_seconds=30, not_after="2027-06-01T00:00:00Z",
+                allow_same_fs_anchor=True, now=NOW)
+            _DV.enroll_standing_grant(
+                dev.state, record_bytes=_enrollment_record(nonce["nonce"]), allow_same_fs_anchor=True, now=NOW)
+        return dev
+
+    def test_apply_status_and_reconcile_refuse_or_flag_standing_state_on_an_e4_pinned_device(self) -> None:
+        dev = self._device_with_active_grant_then_pinned()
+        with _env():
+            # Legitimate on a device that does not pin E4.
+            self.assertEqual(_DV.get_device_status(dev.state, now=NOW, allow_same_fs_anchor=True)["status"], "ok")
+            dev.rewrite_config(disallow_standing_grants=True)
+            home_before = _snapshot(dev.home)
+            with self.assertRaises(_DV.DeviceValidateError) as cm:
+                _DV.apply_v11_user_state(dev.state, now=NOW, allow_same_fs_anchor=True)
+            self.assertEqual(cm.exception.code, "standing_grant_present")
+            self.assertEqual(_snapshot(dev.home), home_before, "apply-user actuated despite tampered standing state")
+            with self.assertRaises(_DV.DeviceValidateError) as cm2:
+                _DV.reconcile_device_actuation(dev.state, allow_same_fs_anchor=True)
+            self.assertEqual(cm2.exception.code, "standing_grant_present")
+            st = _DV.get_device_status(dev.state, now=NOW, allow_same_fs_anchor=True)
+            self.assertEqual(st["status"], "standing_grant_present", st)
+            self.assertIs(st["integrity_verified"], False)
+            self.assertTrue(st["approval_store"]["standing_state_problems"])
+
+    def test_doctor_flags_pending_holds_alone_as_standing_grant_present_integrity(self) -> None:
+        with _env():
+            dev = _Device(self.root, anchor=self.same_fs_anchor, flags={"disallow_standing_grants": True}, same_fs=True)
+            self.assertEqual((dev.doctor()["status"], dev.doctor()["halt_status"]), ("ok", None))
+            real = _DV._check_approval_parity
+
+            def with_hold(*a: Any, **k: Any) -> Any:
+                snap = dict(real(*a, **k))
+                snap["pending_holds"] = {"hold-1": {"grant_id": "g-e4"}}
+                return snap
+
+            with mock.patch.object(_DV, "_check_approval_parity", side_effect=with_hold):
+                rep = dev.doctor()
+            self.assertEqual((rep["status"], rep["halt_status"]), ("findings", "integrity"), rep)
+            codes = [f["code"] for f in rep["findings"]]
+            self.assertIn("standing_grant_present", codes)
+            self.assertIn("pending hold", " ".join(f["detail"] for f in rep["findings"]))
+            self.assertEqual(_schema_errors(_load_schema(), rep), [])
+
+    def test_standing_hold_entrypoints_recheck_e4_under_the_lock(self) -> None:
+        # Simulate the TOCTOU window: the pre-lock gate sees an unpinned device, the pin lands before the config is loaded.
+        with _env():
+            dev = _Device(self.root, anchor=self.same_fs_anchor, same_fs=True)
+            rel2 = dev.release2()
+            real_gate = _DV._gate_device_policy
+
+            def gate_then_pin(*a: Any, **k: Any) -> Any:
+                out = real_gate(*a, **k)
+                dev.rewrite_config(disallow_standing_grants=True)
+                return out
+
+            kw: dict[str, Any] = {"allow_same_fs_anchor": True, "now": NOW}
+            calls = {
+                "enroll-nonce": lambda: _DV.issue_enrollment_nonce_for_device(
+                    dev.state, grant_id="g-e4", mode="hold-window", covered_signers=[ADVISOR_KEY], grant_class="ordinary",
+                    developer_mode=False, ceremony_level="ordinary", hold_seconds=30, not_after="2027-06-01T00:00:00Z", **kw),
+                "enroll": lambda: _DV.enroll_standing_grant(dev.state, record_bytes=_enrollment_record("n" * 32), **kw),
+                "hold-show": lambda: _DV.render_hold_briefing_for_device(dev.state, release_source=rel2, **kw),
+                "hold-confirm": lambda: _DV.confirm_hold_display_for_device(
+                    dev.state, release_source=rel2, briefing_sha256="sha256:" + "0" * 64, hold_id="h" * 8, **kw),
+                "hold-complete": lambda: _DV.complete_hold_for_device(dev.state, release_source=rel2, **kw),
+            }
+            for label, call in calls.items():
+                dev.rewrite_config(disallow_standing_grants=None)  # reset to unpinned before each racing call
+                with mock.patch.object(_DV, "_gate_device_policy", side_effect=gate_then_pin):
+                    with self.assertRaises(_DV.DeviceValidateError, msg=label) as cm:
+                        call()
+                self.assertEqual(cm.exception.code, "standing_grants_disallowed", label)
 
 
 if __name__ == "__main__":

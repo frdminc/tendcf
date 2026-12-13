@@ -8893,6 +8893,7 @@ def _gate_device_policy(
     allow_same_fs_anchor: bool = False,
     allow_absent_state: bool = False,
     standing: str | None = None,
+    anchor_dir_may_be_absent: bool = False,
 ) -> DeviceConfig | None:
     """Device-pinned production gate (`N1` + `E4`) run BEFORE the state lock, staging, quarantine or any store/anchor write.
 
@@ -8907,7 +8908,7 @@ def _gate_device_policy(
     if standing is not None:
         _require_standing_grants_allowed(eff_cfg, what=standing)
     if eff_cfg.disallow_simulated_anchor:
-        _resolve_rollback_anchor(
+        gate_anchor = _resolve_rollback_anchor(
             abs_state,
             eff_cfg,
             rollback_anchor=rollback_anchor,
@@ -8916,6 +8917,19 @@ def _gate_device_policy(
             allow_absent_state=allow_absent_state,
             create_parent=False,
         )
+        # The non-mutating path validator only probes the nearest EXISTING ancestor's `st_dev`; if the private anchor directory
+        # itself vanished while its independent volume stayed mounted that probe passes. Protected operations must not proceed
+        # (and so must not create/chmod lock, staging or quarantine state) without the accessible private anchor directory.
+        if (
+            isinstance(gate_anchor, _StrictFileRollbackAnchor)
+            and not (anchor_dir_may_be_absent or allow_absent_state)
+            and not os.path.isdir(os.fspath(gate_anchor.path.parent))
+        ):
+            raise DeviceValidateError(
+                f"REFUSED: this device pins disallow_simulated_anchor but the private rollback anchor directory "
+                f"{gate_anchor.path.parent} is missing or inaccessible",
+                code="rollback_anchor_unavailable",
+            )
     return eff_cfg
 
 
@@ -9898,6 +9912,13 @@ def configure_device_consent(
 ) -> dict[str, Any]:
     """Upgrade an existing Step 6 installation with Step 9 consent configuration and authorize initial anchor provisioning (R9 M4 + R8 M1)."""
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
+    # N1: refuse BEFORE the state lock (which creates/fchmods `<state_dir>/lock`) on a device that pins `disallow_simulated_anchor`.
+    _gate_device_policy(
+        abs_state,
+        rollback_anchor_path=rollback_anchor_path,
+        allow_same_fs_anchor=allow_same_fs_anchor,
+        anchor_dir_may_be_absent=True,  # `configure-consent` is the step that provisions the private anchor directory
+    )
     with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
         cfg = _load_device_config(abs_state)
         pinned_external = _discover_pinned_anchor_paths(abs_state, cfg)
@@ -9989,7 +10010,9 @@ def configure_device_consent(
         # with exact baseline & HWM checks while keeping non-empty pending intents strictly immutable!
         provisioning_authorized = False
         migrated_empty_owner_intent = False
-        if new_cfg.rollback_anchor_path is not None or pinned_external:
+        # N1: a device that pins `disallow_simulated_anchor` ALWAYS proves an independent anchor here, even when neither a
+        # configured path nor an external pin exists (the resolver then refuses with `rollback_anchor_unavailable`).
+        if new_cfg.rollback_anchor_path is not None or pinned_external or new_cfg.disallow_simulated_anchor:
             anchor = _resolve_rollback_anchor(
                 abs_state,
                 new_cfg,
@@ -12481,6 +12504,8 @@ def issue_enrollment_nonce_for_device(
     )
     with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
         cfg = _load_device_config(abs_state)
+        # E4 re-check under the lock against the freshly loaded config (closes the pre-lock TOCTOU window).
+        _require_standing_grants_allowed(cfg, what="standing-enrollment nonce issuance")
         hwm_path = abs_state / "hwm.json"
         if not os.path.lexists(os.fspath(hwm_path)):
             raise DeviceValidateError("REFUSED: standing-enrollment requires an applied baseline", code="no_applied_baseline")
@@ -12582,6 +12607,8 @@ def enroll_standing_grant(
         current_time = _sample_utc(now, clock_fn)
         try:
             cfg = _load_device_config(abs_state)
+            # E4 re-check under the lock against the freshly loaded config (closes the pre-lock TOCTOU window).
+            _require_standing_grants_allowed(cfg, what="standing-grant enrollment")
             hwm_path = abs_state / "hwm.json"
             if not os.path.lexists(os.fspath(hwm_path)):
                 raise DeviceValidateError("REFUSED: standing-enrollment requires an applied baseline", code="no_applied_baseline")
@@ -12675,6 +12702,8 @@ def render_hold_briefing_for_device(
                 enforce_push_only_consent=False,
                 write_quarantine=False,
             )
+            # E4 re-check under the lock against the config the verified release actually loaded (closes the pre-lock TOCTOU window).
+            _require_standing_grants_allowed(vc.cfg, what="hold-window briefing")
             store = _open_approval_store(
                 abs_state,
                 vc.cfg,
@@ -12780,6 +12809,8 @@ def confirm_hold_display_for_device(
                 current_time=verify_time,
                 enforce_push_only_consent=False,
             )
+            # E4 re-check under the lock against the config the verified release actually loaded (closes the pre-lock TOCTOU window).
+            _require_standing_grants_allowed(vc.cfg, what="hold-window display confirmation")
             store = _open_approval_store(
                 abs_state,
                 vc.cfg,
@@ -12907,6 +12938,8 @@ def complete_hold_for_device(
                     current_time=verify_time,
                     enforce_push_only_consent=False,
                 )
+                # E4 re-check under the lock against the config the verified release actually loaded (closes the pre-lock TOCTOU window).
+                _require_standing_grants_allowed(vc.cfg, what="hold-window completion")
                 store = _open_approval_store(
                     abs_state,
                     vc.cfg,
@@ -15971,6 +16004,7 @@ def reconcile_device_actuation(
             snap = store.snapshot(allow_voided=False)
         except _AE.EnforcementError as exc:
             raise _map_enforcement_error(exc) from exc
+        _enforce_no_standing_state(cfg, snap, what="actuation reconciliation")
         pa = snap.get("pending_actuation")
         if pa is None:
             return {
@@ -16819,6 +16853,12 @@ def get_device_status(
                             integrity_ok = False
                     except _AE.EnforcementError as exc:
                         raise _map_enforcement_error(exc) from exc
+            standing_problems_status = _standing_grant_state_findings(snap) if cfg.disallow_standing_grants else []
+            if standing_problems_status:
+                # E4: a pinned device must never hold standing state; report it as an integrity failure (never "ok").
+                if overall_status == "ok":
+                    overall_status = "standing_grant_present"
+                integrity_ok = False
             pa = snap.get("pending_actuation")
             active_live, tombstoned_cnt, total_grants = _count_live_grants(snap, now=current_time)
             approval_summary = {
@@ -16836,6 +16876,8 @@ def get_device_status(
                 "pending_holds": len(snap.get("pending_holds", {})),
                 "persisted_rejects": len(snap.get("persisted_rejects", {})),
             }
+            if standing_problems_status:
+                approval_summary["standing_state_problems"] = standing_problems_status
         return {
             "status": overall_status,
             "state_dir": str(abs_state),
@@ -17301,6 +17343,7 @@ def apply_v11_user_state(
                 read_only=True,
             )
             snap_apply = _check_approval_parity(store_apply, goal_doc, current_hwm=hwm, allow_pending=False, read_only=True)
+            _enforce_no_standing_state(cfg, snap_apply, what="actuation of v11 user state")
             if isinstance(snap_apply, Mapping):
                 if isinstance(snap_apply.get("pending_actuation"), Mapping):
                     pending_act_apply = snap_apply["pending_actuation"]
@@ -17370,10 +17413,14 @@ def apply_v11_user_state(
 
 def _doctor_halt_status(status: str, findings: Sequence[Mapping[str, Any]]) -> str | None:
     """Classify a `doctor` report into the 5-value display halt enum, failing closed to `integrity` if the classifier is unavailable."""
+    if status == "ok" and isinstance(findings, (list, tuple)) and not findings:
+        # A clean report needs no classifier (so a legitimate 4-file standalone v9 install, which ships no `v11_device_stage4.py`,
+        # still reports `None`); EVERYTHING else below fails closed.
+        return None
     try:
         return _get_v11_stage4().classify_doctor_halt_status(status, findings)
     except Exception:  # noqa: BLE001  fail closed: an unloadable/broken classifier is itself an integrity failure
-        return None if (status == "ok" and not findings) else "integrity"
+        return "integrity"
 
 
 def _doctor_tuf_freshness_findings(
@@ -17444,6 +17491,23 @@ def _standing_grant_state_findings(snap: Mapping[str, Any]) -> list[str]:
     return problems
 
 
+def _enforce_no_standing_state(cfg: DeviceConfig, snap: Any, *, what: str) -> None:
+    """E4: on a device that pins `disallow_standing_grants`, refuse to proceed while the approval store holds standing state."""
+    if not cfg.disallow_standing_grants:
+        return
+    problems = (
+        _standing_grant_state_findings(snap)
+        if isinstance(snap, Mapping)
+        else ["approval-store snapshot is not a mapping"]
+    )
+    if problems:
+        raise DeviceValidateError(
+            f"REFUSED: device pins disallow_standing_grants but the approval store holds standing state; {what} refused: "
+            + "; ".join(problems),
+            code="standing_grant_present",
+        )
+
+
 def doctor_device_state(
     state_dir: Path,
     *,
@@ -17489,31 +17553,22 @@ def doctor_device_state(
         gen_name, meta, goal_doc, _goal_bytes, _proj_bytes = current
         sv = int(goal_doc.get("schema_version", 0))
         freshness_findings = _doctor_tuf_freshness_findings(abs_state, gen_name, hwm, _sample_utc(now))
-        if sv < 11:
-            return {
-                "status": "findings" if freshness_findings else "ok",
-                "halt_status": _doctor_halt_status("findings" if freshness_findings else "ok", freshness_findings),
-                "state_dir": str(abs_state),
-                "host_id": cfg.host_id,
-                "generation": gen_name,
-                "schema_version": sv,
-                "finding_count": len(freshness_findings),
-                "findings": freshness_findings,
-            }
         eff_gens = Path(cfg.generations_root) if cfg.generations_root is not None else None
         eff_pw_doc = pw_dir_resolver if pw_dir_resolver is not None else _default_pw_dir_resolver
         extra_dirs_doc = _state_dir_extra_paths(abs_state, cfg)
-        tombstone_ctx = _read_v11_tombstone_context_locked(
-            abs_state,
-            gen_name=gen_name,
-            goal_doc=goal_doc,
-            expected_goal_sha256=meta.goal_sha256,
-            expected_ctx_sha256=meta.v11_tombstone_context_sha256,
-            pw_dir_resolver=eff_pw_doc,
-            extra_state_dirs=extra_dirs_doc,
-            required=True,
-        )
-        assert tombstone_ctx is not None
+        tombstone_ctx: Any | None = None
+        if sv >= 11:
+            tombstone_ctx = _read_v11_tombstone_context_locked(
+                abs_state,
+                gen_name=gen_name,
+                goal_doc=goal_doc,
+                expected_goal_sha256=meta.goal_sha256,
+                expected_ctx_sha256=meta.v11_tombstone_context_sha256,
+                pw_dir_resolver=eff_pw_doc,
+                extra_state_dirs=extra_dirs_doc,
+                required=True,
+            )
+            assert tombstone_ctx is not None
         # R5 M2: Run the exact same read-only enrollment, consent, parity, & witness checks as `apply_v11_user_state`;
         # NEVER swallow store/witness unavailability — surface any failure as a finding (so doctor exits 1)!
         consent_findings: list[dict[str, Any]] = []
@@ -17550,7 +17605,8 @@ def doctor_device_state(
                     read_only=True,
                 )
                 snap_doc = _check_approval_parity(store_doc, goal_doc, current_hwm=hwm, allow_pending=False, read_only=True)
-                _verify_v11_tombstone_context_against_anchor(store_doc, meta=meta, tombstone_ctx=tombstone_ctx)
+                if tombstone_ctx is not None:
+                    _verify_v11_tombstone_context_against_anchor(store_doc, meta=meta, tombstone_ctx=tombstone_ctx)
                 if cfg.disallow_standing_grants:
                     # E4: a device that pins `disallow_standing_grants` must NEVER hold a live standing grant or pending hold;
                     # finding one means the store was tampered with or populated out of band.
@@ -17570,6 +17626,21 @@ def doctor_device_state(
                     "detail": str(exc),
                 }
             )
+        if sv < 11:
+            # Pre-v11 generations have no v11 user-scope state: skip ONLY the tombstone-context anchor check and `run_v11_doctor`.
+            # The `N1` anchor/witness and `E4`/parity approval-store checks above ran for every schema version.
+            legacy_findings = [*consent_findings, *freshness_findings]
+            legacy_status = "findings" if legacy_findings else "ok"
+            return {
+                "status": legacy_status,
+                "halt_status": _doctor_halt_status(legacy_status, legacy_findings),
+                "state_dir": str(abs_state),
+                "host_id": cfg.host_id,
+                "generation": gen_name,
+                "schema_version": sv,
+                "finding_count": len(legacy_findings),
+                "findings": legacy_findings,
+            }
         v11s4 = _get_v11_stage4()
         try:
             rep = v11s4.run_v11_doctor(
