@@ -831,13 +831,24 @@ class TestFixture4WrongFileOrDirectoryMode(_Base):
         """(doctor outcome, apply-user outcome) with the managed file's parent directory at `live_mode`."""
         env = self.env
         parent = os.path.dirname(env.file_path)
+
+        def parent_mode() -> int:
+            return stat.S_IMODE(os.stat(parent).st_mode)
+
         os.chmod(parent, live_mode)
         try:
+            planted = env.snap()
+            self.assertEqual(parent_mode(), live_mode)
             outcomes: list[Any] = [self._doctor_outcome()]
+            # Read-only doctor must leave the planted fault (and everything else) exactly as planted, so that
+            # `apply-user` below genuinely runs against the group/world-writable parent.
+            self.assert_unchanged(planted, "by read-only doctor with the writable parent planted")
+            self.assertEqual(parent_mode(), live_mode, "doctor must not repair the parent mode")
             try:
                 outcomes.append(("applied" if env.apply()["status"] == "applied" else "other",))
             except _DV.DeviceValidateError as exc:
                 outcomes.append(("refused", exc.code))
+            self.assertEqual(parent_mode(), live_mode, "apply-user's observed outcome is for the planted mode")
             return tuple(outcomes)
         finally:
             os.chmod(parent, 0o755)
@@ -913,16 +924,22 @@ class TestFixture5StagingDigestMismatch(_Base):
                 # nothing else on disk (active blobs/generations/current/HWM/ledger/live files) may move.
                 quarantine = (env.state / "quarantine",)
                 rejects = env.state / "rejects"
-                rejects_before = set(os.listdir(rejects))
+                rejects_before = {n: (rejects / n).read_bytes() for n in os.listdir(rejects)}
                 # A refused `accept_release` additionally leaves exactly one audit record under `rejects/`.
                 self.refused(
                     lambda: env.accept_prepared(rel, prop, rec), code, snap=before, allow_under=quarantine + (rejects,)
                 )
-                new_rejects = set(os.listdir(rejects)) - rejects_before
+                # Reject history is append-only: every pre-existing record is byte-identical, exactly one is added.
+                for name, raw in rejects_before.items():
+                    self.assertEqual((rejects / name).read_bytes(), raw, f"existing reject {name} changed")
+                new_rejects = set(os.listdir(rejects)) - set(rejects_before)
                 self.assertEqual(len(new_rejects), 1, new_rejects)
                 reject = json.loads((rejects / next(iter(new_rejects))).read_text(encoding="utf-8"))
                 self.assertIn(code, json.dumps(reject))
-                self.refused(lambda: env.propose(rel), code, snap=before, allow_under=quarantine + (rejects,))
+                # Fresh snapshot after the accept refusal: the refused `propose` may only touch `quarantine/`
+                # (zero changes anywhere under `rejects/`).
+                after_accept = env.snap()
+                self.refused(lambda: env.propose(rel), code, snap=after_accept, allow_under=quarantine)
                 self.assertEqual(self.hwm_bytes(), self.pristine_hwm)
                 self.assertEqual(env.ledger(), self.pristine_ledger)
                 self.assertEqual(content_view(env.snap(), env.home), content_view(self.pristine, env.home))
@@ -1156,6 +1173,10 @@ class TestN5UncommittedPreActivationVersusCommittedApplyUser(_Base):
     def test_interruption_after_staging_is_populated_and_before_hwm_commit_is_aborted_by_reconcile_and_retryable(self) -> None:
         env = self.env
         rel, prop, rec = self._rel2()
+        # Exact recursive snapshot (modes, inodes, SHA-256, symlink identity) of the ACTIVE Release-1 generation.
+        active_gen = env.state / env.current()
+        active_gen_before = _snapshot(active_gen)
+        self.assertGreater(len(active_gen_before), 1)
         self.assertEqual(self._accept_in_child_interrupted_before_hwm_commit(rel, prop, rec), 73)
         # Preconditions, observed from the parent after the child died: a populated `.prepared-*` generation exists,
         # while the HWM bytes, `current` and the live files are still Release 1.
@@ -1181,6 +1202,7 @@ class TestN5UncommittedPreActivationVersusCommittedApplyUser(_Base):
         self.assertEqual(sorted(os.listdir(gen)), self.pristine_store["gen"])
         self.assertEqual(self.hwm_bytes(), self.pristine_hwm)
         self.assertEqual(env.current(), self.pristine_current)
+        self.assertEqual(_snapshot(active_gen), active_gen_before, "recovery must not touch the active generation")
         self.assertEqual(content_view(env.snap(), env.home), content_view(self.pristine, env.home))
         self.assertEqual(env.ledger(), self.pristine_ledger)
         # Verified-but-unreferenced Release-2 content objects MAY remain in the content-addressed stores (they were
