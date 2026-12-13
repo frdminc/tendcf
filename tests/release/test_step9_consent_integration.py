@@ -26503,6 +26503,104 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         # Outside any call nothing is tracked: the process never carries a sticky downgrade flag.
         self.assertFalse(ae.fullfsync_downgraded())
 
+    def test_issue151_fullfsync_probe_covers_externally_pinned_anchor_volumes(self) -> None:
+        """Round 3 (Astra M): anchors chosen ONLY via `TENDCF_ROLLBACK_ANCHOR` or a locator file are probed too.
+
+        device-config carries no anchor path here, so only the real resolver's external sources can name the anchor
+        volume; with a healthy state volume and `ENOTSUP` on the anchor volume both `status` and `run` must report
+        `fullfsync_downgraded: True` (and a clean call afterwards False).
+        """
+        if not os.path.isdir("/proc/self/fd"):
+            self.skipTest("needs /proc/self/fd to attribute F_FULLFSYNC calls to a volume")
+        for kind in ("env", "locator"):
+            with self.subTest(kind=kind):
+                self._i151_external_anchor_probe_case(kind)
+
+    def _i151_external_anchor_probe_case(self, kind: str) -> None:
+        import errno as _errno
+        from unittest import mock
+
+        ae = _DV._AE
+        real_fcntl = ae.fcntl.fcntl
+        fullsync_op = 51
+        name = f"state_i151_ext_{kind}"
+        anc_dir = self.td / f"{name}_anchor_domain"
+        anc_dir.mkdir(mode=0o700)
+        os.chmod(os.fspath(anc_dir), 0o700)
+        anc_path = anc_dir / "anchor.json"
+        env_patch: dict[str, str] = {}
+        if kind == "env":
+            env_patch["TENDCF_ROLLBACK_ANCHOR"] = os.fspath(anc_path)
+        else:
+            loc_file = self.td / f"{name}-rollback-anchor.path"
+            loc_file.write_text(os.fspath(anc_path) + "\n", encoding="utf-8")
+            os.chmod(os.fspath(loc_file), 0o600)
+            env_patch["TENDCF_ANCHOR_LOCATOR_FILE"] = os.fspath(loc_file)
+        with mock.patch.dict(os.environ, env_patch, clear=False):
+            if kind == "locator":
+                os.environ.pop("TENDCF_ROLLBACK_ANCHOR", None)
+            st, none_anchor = self._init_consented_device(name, with_anchor=False)
+            self.assertIsNone(none_anchor)
+            # Provision the independent anchor through the external pin alone (no `--rollback-anchor`).
+            _DV.configure_device_consent(st, allow_same_fs_anchor=True)
+            self.assertIsNone(_DV._load_device_config(st).rollback_anchor_path, "anchor must be external-only")
+            self.assertTrue(anc_dir.is_dir())
+            pt = _policy_tar(b"# i151 ext anchor policy\n")
+            g1 = _goal_bytes(policy_tar_bytes=pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+            r1 = _cut_release(
+                self.td / f"i151_ext_{kind}_r1", kr=self.kr, release_version=1, policy_tar_bytes=pt, goal_bytes=g1
+            )
+            proj = self.td / f"i151_ext_{kind}_wd" / "host_specific.json"
+            proj.parent.mkdir(mode=0o700)
+            pol_link = self.td / f"i151_ext_{kind}_wd" / "inputs"
+            self._adopt_v1(st, rel_dir=r1, proj_out=proj, pol_link=pol_link)
+
+            state_real = os.path.realpath(st)
+            anchor_real = os.path.realpath(anc_dir)
+            fail_dirs: set[str] = set()
+
+            def _fake_fcntl(fd: int, op: int, *args: Any) -> Any:
+                if op != fullsync_op:
+                    return real_fcntl(fd, op, *args)
+                try:
+                    where = os.path.realpath(os.readlink(f"/proc/self/fd/{fd}"))
+                except OSError:
+                    where = "?"
+                if where in fail_dirs:
+                    raise OSError(_errno.ENOTSUP, "F_FULLFSYNC unsupported on this volume")
+                return 0
+
+            def _run() -> tuple[int, dict]:
+                return _DV.run_converge(
+                    st,
+                    projection_out=proj,
+                    policy_symlink=pol_link,
+                    command=[sys.executable, "-I", "-S", "-c", "pass"],
+                    verified_policy_env_contract=True,
+                    allow_same_fs_anchor=True,
+                )
+
+            def _status() -> dict:
+                return _DV.get_device_status(st, allow_same_fs_anchor=True, now=NOW)
+
+            self.assertNotEqual(state_real, anchor_real)
+            with (
+                mock.patch.object(ae.fcntl, "F_FULLFSYNC", fullsync_op, create=True),
+                mock.patch.object(ae.fcntl, "fcntl", side_effect=_fake_fcntl),
+            ):
+                self.assertIs(_status()["fullfsync_downgraded"], False)
+                rc_c, rep_c = _run()
+                self.assertEqual(rc_c, 0)
+                self.assertIs(rep_c["fullfsync_downgraded"], False)
+                fail_dirs.add(anchor_real)  # healthy state volume, ENOTSUP only on the external anchor volume
+                self.assertIs(_status()["fullfsync_downgraded"], True)
+                rc_b, rep_b = _run()
+                self.assertEqual(rc_b, 0)
+                self.assertIs(rep_b["fullfsync_downgraded"], True)
+                fail_dirs.clear()
+                self.assertIs(_status()["fullfsync_downgraded"], False)
+
+
     def test_open_dir_walk_fd_refuses_untrusted_privileged_ancestor_when_euid_is_root(self) -> None:
         """Issue #151 / PR #155 R2 L2: the privileged-ancestor walk that backs the Darwin canonical-workdir fallback.
 

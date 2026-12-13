@@ -16828,20 +16828,30 @@ def _probe_fullfsync_volumes(
     if not hasattr(fcntl, "F_FULLFSYNC"):
         return
     targets: list[Path] = [abs_state]
-    anchor_path: Path | None = rollback_anchor_path
-    if anchor_path is None and rollback_anchor is not None:
+    # Every anchor source `_resolve_rollback_anchor` considers: the explicit argument, an injected file anchor,
+    # device-config, and the externally pinned ones (`TENDCF_ROLLBACK_ANCHOR`, locator files incl. the default one).
+    anchor_paths: list[Path] = []
+    if rollback_anchor_path is not None:
+        anchor_paths.append(Path(rollback_anchor_path))
+    if rollback_anchor is not None:
         cand = getattr(rollback_anchor, "path", None)
         if isinstance(cand, (str, os.PathLike)):
-            anchor_path = Path(os.fspath(cand))
-    if anchor_path is None:
+            anchor_paths.append(Path(os.fspath(cand)))
+    try:  # best-effort diagnostic: never turn a probe into a failure
+        cfg = _load_device_config(abs_state)
+    except (DeviceValidateError, OSError, ValueError):
+        cfg = None
+    if cfg is not None:
+        if cfg.rollback_anchor_path:
+            anchor_paths.append(Path(cfg.rollback_anchor_path))
         try:
-            cfg_path = _load_device_config(abs_state).rollback_anchor_path
-        except (DeviceValidateError, OSError, ValueError):  # best-effort diagnostic: never turn a probe into a failure
-            cfg_path = None
-        if cfg_path:
-            anchor_path = Path(cfg_path)
-    if anchor_path is not None:
-        targets.append(Path(os.path.abspath(os.fspath(anchor_path))).parent)
+            anchor_paths.extend(p for _src, p in _discover_pinned_anchor_paths(abs_state, cfg))
+        except (DeviceValidateError, OSError, ValueError):
+            pass
+    for anchor_path in anchor_paths:
+        parent = Path(os.path.abspath(os.fspath(anchor_path))).parent
+        if parent not in targets:
+            targets.append(parent)
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     for target in targets:
         try:

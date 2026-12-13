@@ -3914,6 +3914,76 @@ class TestSectionHIssue151Followups(_EnforcerTestBase):
             )
         self.assertEqual(cm_file.exception.code, "anchor_parent_unsafe")
 
+    def test_dotdot_after_a_symlink_is_refused_on_both_write_and_read(self) -> None:
+        """Round 3 (Astra H): `A/link/../private` must never be lexically collapsed to `A/private`."""
+        base = self.tmp / "dd-A"
+        base.mkdir(mode=0o700)
+        os.chmod(base, 0o700)
+        (base / "private").mkdir(mode=0o700)
+        os.chmod(base / "private", 0o700)
+        elsewhere = self.tmp / "dd-elsewhere"
+        elsewhere.mkdir(mode=0o700)
+        os.chmod(elsewhere, 0o700)
+        (elsewhere / "private").mkdir(mode=0o700)
+        os.chmod(elsewhere / "private", 0o700)
+        os.symlink(elsewhere, base / "link")
+        tricky = base / "link" / ".." / "private" / "hw.anchor"
+        anchor = AE.FileRollbackAnchor(tricky, require_private=True)
+        with self.assertRaises(AE.StoreRollbackError) as cm_w:
+            anchor.write(self._anchor_state(1))
+        self.assertEqual(cm_w.exception.code, "anchor_parent_unsafe")
+        self.assertEqual(os.listdir(base / "private"), [])
+        self.assertEqual(os.listdir(elsewhere / "private"), [])
+        # A legitimately-written anchor in the lexically-collapsed directory must NOT be readable through the tricky path
+        # (the kernel would resolve `A/link/../private` to `dd-elsewhere/..`'s sibling, i.e. a different directory).
+        AE.FileRollbackAnchor(base / "private" / "hw.anchor", require_private=True).write(self._anchor_state(7))
+        with self.assertRaises(AE.StoreRollbackError) as cm_r:
+            anchor.read()
+        self.assertEqual(cm_r.exception.code, "anchor_corrupt")
+        # Plain `..` anywhere is refused too (no normalisation), on write and read alike.
+        plain = AE.FileRollbackAnchor(base / "x" / ".." / "private" / "hw.anchor", require_private=True)
+        with self.assertRaises(AE.StoreRollbackError):
+            plain.write(self._anchor_state(2))
+        with self.assertRaises(AE.StoreRollbackError):
+            plain.read()
+        # The honest path still round-trips, and a missing anchor / missing ancestor reads as None.
+        honest = AE.FileRollbackAnchor(base / "private" / "hw.anchor", require_private=True)
+        self.assertEqual(honest.read(), self._anchor_state(7))
+        self.assertIsNone(AE.FileRollbackAnchor(base / "nope" / "deeper" / "hw.anchor", require_private=True).read())
+        self.assertFalse((base / "nope").exists())
+
+    def test_failed_first_parent_flush_is_retried_to_full_ancestor_durability(self) -> None:
+        """Round 3 (Astra M): the mkdir-success path alone must not be the only place parents are flushed."""
+        root = self.tmp / "retry-root"
+        root.mkdir(mode=0o700)
+        os.chmod(root, 0o700)
+        anchor_path = root / "a" / "b" / "hw.anchor"
+        anchor = AE.FileRollbackAnchor(anchor_path, require_private=True)
+        real_fsync_fd = AE._durable_fsync_fd
+        state = {"failed": False}
+        flushed: list[int] = []
+
+        def _fail_first_parent_flush(fd: int) -> None:
+            ino = os.fstat(fd).st_ino
+            if not state["failed"] and ino == os.stat(root).st_ino:
+                state["failed"] = True
+                raise OSError(5, "injected parent flush failure")
+            flushed.append(ino)
+            real_fsync_fd(fd)
+
+        with mock.patch.object(AE, "_durable_fsync_fd", side_effect=_fail_first_parent_flush):
+            with self.assertRaises(AE.StoreRollbackError) as cm:
+                anchor.write(self._anchor_state(1))
+        self.assertEqual(cm.exception.code, "anchor_parent_unsafe")
+        self.assertTrue((root / "a").is_dir(), "the new entry is visible even though its flush failed")
+        self.assertFalse(anchor_path.exists())
+        flushed.clear()
+        with mock.patch.object(AE, "_durable_fsync_fd", side_effect=_fail_first_parent_flush):
+            anchor.write(self._anchor_state(1))  # retry: `a` now pre-exists, but its parent must still be flushed
+        self.assertIn(os.stat(root).st_ino, flushed, "retry must flush the containing ancestor before acknowledging")
+        self.assertIn(os.stat(root / "a").st_ino, flushed)
+        self.assertEqual(anchor.read(), self._anchor_state(1))
+
     def test_private_dir_walk_follows_only_the_exact_os_alias_and_never_leaks_fds(self) -> None:
         real = self.tmp / "alias-real"
         real.mkdir(mode=0o700)
@@ -3977,15 +4047,24 @@ class TestSectionHIssue151Followups(_EnforcerTestBase):
             fsynced.append(os.fstat(fd).st_ino)
             real_fsync_fd(fd)
 
-        # Every created directory entry is made durable in its CONTAINING directory (root, then root/a).
+        # Every effective-user-owned component's CONTAINING directory is flushed (the chain ends root, then root/a).
         with mock.patch.object(AE, "_durable_fsync_fd", side_effect=_spy_fsync):
             os.close(AE._open_or_create_private_dir_fd(root / "a" / "b"))
-        self.assertEqual(fsynced, [os.stat(root).st_ino, os.stat(root / "a").st_ino])
-        # Re-walking existing directories fsyncs nothing (no entry was created).
+        self.assertEqual(fsynced[-2:], [os.stat(root).st_ino, os.stat(root / "a").st_ino])
+        # Re-walking EXISTING directories flushes the same chain again (retry/overlapping-creator durability) ...
+        first_chain = list(fsynced)
         fsynced.clear()
         with mock.patch.object(AE, "_durable_fsync_fd", side_effect=_spy_fsync):
             os.close(AE._open_or_create_private_dir_fd(root / "a" / "b"))
+        self.assertEqual(fsynced, first_chain)
+        # ... while the existing-only (read) walk never fsyncs or creates anything.
+        fsynced.clear()
+        with mock.patch.object(AE, "_durable_fsync_fd", side_effect=_spy_fsync):
+            os.close(AE._open_or_create_private_dir_fd(root / "a" / "b", create=False))
+            with self.assertRaises(FileNotFoundError):
+                AE._open_or_create_private_dir_fd(root / "a" / "missing" / "c", create=False)
         self.assertEqual(fsynced, [])
+        self.assertFalse((root / "a" / "missing").exists())
 
         # A freshly created directory that is NOT owned by the effective user is refused BEFORE any fchmod.
         real_fstat = os.fstat
@@ -4458,6 +4537,19 @@ class TestSectionHIssue151Followups(_EnforcerTestBase):
         self.assertEqual(
             self.store.snapshot()["outstanding_nonces"][nonce]["expires_at"], "2026-11-26T12:10:00Z"
         )
+
+    def test_looser_cap_never_expires_a_live_nonce_issued_near_datetime_max(self) -> None:
+        """Round 3 (Astra L): `issued_at + cap` past `datetime.max` must not be read as "expired"."""
+        issued = datetime.datetime(9999, 12, 31, 12, 0, 0, tzinfo=datetime.timezone.utc)
+        nonce = self._issue_enroll_nonce(self.enforcer, 3600, now=issued)  # expires 13:00 the same day
+        now = issued + datetime.timedelta(minutes=5)
+        self.assertEqual(self.enforcer.invalidate_outstanding_nonces(now_utc=now, ttl_seconds=AE.MAX_NONCE_TTL_SECONDS), 0)
+        entry = self.store.snapshot()["outstanding_nonces"][nonce]
+        self.assertEqual(entry["expires_at"], "9999-12-31T13:00:00Z")
+        self.assertFalse(AE.ApprovalEnforcer._is_nonce_expired(entry, now, cap_ttl_seconds=AE.MAX_NONCE_TTL_SECONDS))
+        # A tighter cap that is representable still tightens (never extends).
+        self.assertEqual(self.enforcer.invalidate_outstanding_nonces(now_utc=now, ttl_seconds=600), 0)
+        self.assertEqual(self.store.snapshot()["outstanding_nonces"][nonce]["expires_at"], "9999-12-31T12:10:00Z")
 
 
 if __name__ == "__main__":

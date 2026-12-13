@@ -1220,12 +1220,19 @@ class FileRollbackAnchor(RollbackAnchor):
         self.require_private = bool(require_private)
 
     def read(self) -> AnchorState | None:
-        if not os.path.lexists(os.fspath(self.path)):
-            return None
+        if not self.require_private:
+            if not os.path.lexists(os.fspath(self.path)):
+                return None
         try:
-            pfd = _open_dir_fd_nofollow(
-                self.path.parent, require_owned=True, require_private=self.require_private
-            )
+            if self.require_private:
+                # Same pinned no-follow walk `write()` uses (existing-only): `read()` and `write()` can never resolve
+                # a different directory (e.g. through `symlink/..`). A missing ancestor means "no anchor yet".
+                try:
+                    pfd = _open_or_create_private_dir_fd(self.path.parent, create=False)
+                except FileNotFoundError:
+                    return None
+            else:
+                pfd = _open_dir_fd_nofollow(self.path.parent, require_owned=True, require_private=False)
             try:
                 raw = _read_regular_file_at(
                     pfd,
@@ -1299,7 +1306,9 @@ _DARWIN_TOP_LEVEL_ALIASES: dict[str, str] = {
 }
 
 
-def _open_or_create_private_dir_fd(directory: Path, *, os_aliases: Mapping[str, str] | None = None) -> int:
+def _open_or_create_private_dir_fd(
+    directory: Path, *, os_aliases: Mapping[str, str] | None = None, create: bool = True
+) -> int:
     """Open `directory` as an owned, private (`0o700`) dir fd, creating missing parents, via a no-follow walk from `/`.
 
     Issue #151 item 2 (Round 2 hardening). Every component is opened component-by-component with
@@ -1311,20 +1320,31 @@ def _open_or_create_private_dir_fd(directory: Path, *, os_aliases: Mapping[str, 
       unless sticky (so `/tmp` and `/dev/shm` keep working); `/` itself is the trusted root (writability only).
     - The pre-existing final directory is never chmod-ed: it must be owned by the effective user with no `0o077` bit.
     - A directory created here is `mkdir(0o700)`; its pinned fd is `fstat`-checked (directory, owned by the effective
-      user) BEFORE `fchmod(0o700)`, then re-checked for `(mode & 0o077) == 0`, and the containing directory is
-      `fsync`ed so the new entry is crash-durable.
+      user) BEFORE `fchmod(0o700)` and then re-checked for `(mode & 0o077) == 0`.
+    - With `create=True` the containing directory of EVERY effective-user-owned component on the walk is `fsync`ed on
+      every call (not only when this call created the entry), so a retry after a failed flush, or an overlapping
+      creator that won the `mkdir` race, still establishes ancestor durability before success is reported.
+    - `create=False` is the existing-only variant used by `FileRollbackAnchor.read()`: same walk, never creates or
+      fsyncs, raises `FileNotFoundError` for a missing component.
+    - Any `..` component is refused BEFORE any normalisation (lexical collapsing of `symlink/..` would name a
+      different directory than the kernel resolves).
     - Any refusal raises `OSError` (callers map it to `anchor_parent_unsafe`); no fd is leaked or double-closed.
     """
     aliases = (_DARWIN_TOP_LEVEL_ALIASES if sys.platform == "darwin" else {}) if os_aliases is None else os_aliases
     euid = os.geteuid()
-    directory = Path(os.path.abspath(os.fspath(directory)))
-    if not directory.is_absolute():
-        raise OSError(f"{directory} is not absolute")
+    raw_dir = os.fspath(directory)
+    if "\x00" in raw_dir:
+        raise OSError("path contains a NUL byte")
+    if not raw_dir.startswith("/"):
+        raw_dir = os.getcwd() + "/" + raw_dir
+    if ".." in raw_dir.split("/"):
+        raise OSError(f"{directory} contains a '..' component; refusing to normalise it")
+    directory = Path(raw_dir)
     dir_flags = (
         os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     )
     root_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
-    parts = [p for p in os.fspath(directory).split("/") if p]
+    parts = [p for p in os.fspath(directory).split("/") if p and p != "."]
     cur_fd = os.open("/", root_flags)
     try:
         st = os.fstat(cur_fd)
@@ -1339,6 +1359,8 @@ def _open_or_create_private_dir_fd(directory: Path, *, os_aliases: Mapping[str, 
             try:
                 nxt_fd = os.open(name, dir_flags, dir_fd=cur_fd)
             except FileNotFoundError:
+                if not create:
+                    raise
                 try:
                     os.mkdir(name, 0o700, dir_fd=cur_fd)
                     created = True
@@ -1373,7 +1395,6 @@ def _open_or_create_private_dir_fd(directory: Path, *, os_aliases: Mapping[str, 
                     nst = os.fstat(nxt_fd)
                     if nst.st_uid != euid or (nst.st_mode & 0o077):
                         raise OSError(f"{walked}/{name} is not an owned private directory")
-                    _durable_fsync_fd(cur_fd)  # make the new directory entry crash-durable in its parent
                 elif is_final:
                     if nst.st_uid != euid:
                         raise OSError(f"{walked}/{name} owned by uid {nst.st_uid} != expected uid {euid}")
@@ -1384,6 +1405,10 @@ def _open_or_create_private_dir_fd(directory: Path, *, os_aliases: Mapping[str, 
                         raise OSError(f"ancestor {walked}/{name} owned by untrusted uid {nst.st_uid}")
                     if (nst.st_mode & 0o022) and not (nst.st_mode & stat.S_ISVTX):
                         raise OSError(f"ancestor {walked}/{name} is group/world-writable and not sticky")
+                if create and nst.st_uid == euid:
+                    # Flush the containing directory on EVERY write, not only on the mkdir-success path: a failed
+                    # earlier flush leaves the entry visible, and a retry must still make it durable before success.
+                    _durable_fsync_fd(cur_fd)
             except BaseException:
                 os.close(nxt_fd)
                 raise
@@ -3556,10 +3581,15 @@ class ApprovalEnforcer:
                 deadline = _parse_internal_utc_timestamp(expires_raw, field="expires_at")
             else:
                 deadline = issued_dt + datetime.timedelta(seconds=DEFAULT_NONCE_TTL_SECONDS)
-            if cap_ttl_seconds is not None:
-                deadline = min(deadline, issued_dt + datetime.timedelta(seconds=cap_ttl_seconds))
         except (MalformedRecordError, OverflowError):
             return None
+        if cap_ttl_seconds is not None:
+            try:
+                deadline = min(deadline, issued_dt + datetime.timedelta(seconds=cap_ttl_seconds))
+            except OverflowError:
+                # `issued_at + cap` is past `datetime.max`, so it can never be earlier than a representable deadline:
+                # a looser cap must not turn a live nonce into an expired one.
+                pass
         return deadline
 
     @staticmethod
