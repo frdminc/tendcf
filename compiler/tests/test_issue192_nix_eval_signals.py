@@ -14,6 +14,7 @@ import sys
 import textwrap
 import threading
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -522,3 +523,207 @@ def test_signal_recorded_before_handler_restore_is_forwarded_on_normal_return(
         assert seen == [signal.SIGHUP]
     finally:
         signal.signal(signal.SIGHUP, previous)
+
+
+# --- Round 4: exclusive reap ownership, wake-pipe descriptor ownership, replay under a raising handler ---
+
+_HAS_SIGCHLD = hasattr(signal, "SIGCHLD")
+
+
+@pytest.mark.skipif(not _HAS_SIGCHLD, reason="needs SIGCHLD")
+def test_sigchld_ignored_by_caller_still_reports_the_real_exit_status(
+    tmp_path: Path, recipe: tuple[Path, Path]
+) -> None:
+    """With `SIGCHLD=SIG_IGN` the kernel would discard the status and `Popen` would report 0."""
+    site, entry = recipe
+    stub = tmp_path / "exit3-nix"
+    stub.write_text(f"#!{sys.executable}\nimport sys\nsys.exit(3)\n", encoding="utf-8")
+    stub.chmod(0o700)
+    previous = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    try:
+        with pytest.raises(nix.NixEvalError) as err:
+            nix.eval_nix_file(entry, recipe_dir=site, nix_instantiate=stub, timeout=30)
+        assert err.value.code == "nix_eval_failed"
+        assert err.value.returncode == 3
+        assert signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN, "caller disposition not restored"
+    finally:
+        signal.signal(signal.SIGCHLD, previous)
+
+
+@pytest.mark.skipif(not _HAS_SIGCHLD, reason="needs SIGCHLD")
+def test_caller_sigchld_reaper_cannot_steal_the_child_status(
+    tmp_path: Path, recipe: tuple[Path, Path]
+) -> None:
+    site, entry = recipe
+    stub = tmp_path / "slow-exit3-nix"
+    stub.write_text(
+        f"#!{sys.executable}\nimport sys, time\ntime.sleep(0.3)\nsys.exit(3)\n", encoding="utf-8"
+    )
+    stub.chmod(0o700)
+    reaped: list[tuple[int, int]] = []
+
+    def reaper(_signum: int, _frame: Any) -> None:
+        while True:
+            try:
+                pid, status = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                return
+            if pid == 0:
+                return
+            reaped.append((pid, status))
+
+    previous = signal.signal(signal.SIGCHLD, reaper)
+    try:
+        with pytest.raises(nix.NixEvalError) as err:
+            nix.eval_nix_file(entry, recipe_dir=site, nix_instantiate=stub, timeout=30)
+        assert err.value.code == "nix_eval_failed"
+        assert err.value.returncode == 3, "the caller's reaper stole the child's exit status"
+        assert not reaped, "the caller's SIGCHLD handler ran while the evaluator owned the child"
+        assert signal.getsignal(signal.SIGCHLD) is reaper, "caller handler not restored"
+    finally:
+        signal.signal(signal.SIGCHLD, previous)
+
+
+@pytest.mark.skipif(not _HAS_SIGCHLD, reason="needs SIGCHLD")
+def test_output_limit_with_ignored_sigchld_never_signals_a_stale_group(
+    tmp_path: Path, recipe: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Buffered output after the leader exited: the zombie keeps the group id reserved."""
+    site, entry = recipe
+    monkeypatch.setattr(nix, "MAX_STDOUT_BYTES", 1024)
+    stub = _fake_nix(tmp_path, 'import sys\nsys.stdout.write("x" * 200000)\n')
+    unreaped = _spy_killpg(monkeypatch)
+    previous = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    try:
+        with pytest.raises(nix.NixEvalError) as err:
+            nix.eval_nix_file(entry, recipe_dir=site, nix_instantiate=stub, timeout=30)
+        assert err.value.code == "nix_eval_output_limit"
+        assert all(unreaped), "killpg ran after the leader had already been reaped"
+    finally:
+        signal.signal(signal.SIGCHLD, previous)
+
+
+@pytest.mark.skipif(not _HAS_SIGCHLD, reason="needs SIGCHLD")
+def test_ignored_sigchld_off_the_main_thread_fails_closed(
+    tmp_path: Path, recipe: tuple[Path, Path]
+) -> None:
+    site, entry = recipe
+    stub = _fake_nix(tmp_path, 'print("{}")\n')
+    previous = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    box: dict[str, Any] = {}
+
+    def work() -> None:
+        try:
+            box["value"] = nix.eval_nix_file(entry, recipe_dir=site, nix_instantiate=stub)
+        except BaseException as exc:  # noqa: BLE001
+            box["error"] = exc
+
+    try:
+        thread = threading.Thread(target=work)
+        thread.start()
+        thread.join(30)
+    finally:
+        signal.signal(signal.SIGCHLD, previous)
+    assert "value" not in box
+    assert isinstance(box["error"], nix.NixEvalError)
+    assert box["error"].code == "nix_eval_failed"
+
+
+def _fd_closed(fd: int) -> bool:
+    try:
+        os.fstat(fd)
+    except OSError as exc:
+        return exc.errno == errno.EBADF
+    return False
+
+
+@pytest.mark.parametrize("failing_call", [1, 2])
+def test_wake_pipe_descriptors_are_closed_when_set_blocking_fails(
+    tmp_path: Path, recipe: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, failing_call: int
+) -> None:
+    site, entry = recipe
+    ran = tmp_path / "ran"
+    stub = _fake_nix(tmp_path, f"open({str(ran)!r}, 'w').close()\nprint('{{}}')\n")
+    real_pipe, real_set_blocking = os.pipe, os.set_blocking
+    made: list[tuple[int, int]] = []
+    calls: list[int] = []
+
+    def spy_pipe() -> tuple[int, int]:
+        pair = real_pipe()
+        made.append(pair)
+        return pair
+
+    def failing_set_blocking(fd: int, blocking: bool) -> None:
+        calls.append(fd)
+        if len(calls) == failing_call:
+            raise OSError(errno.EMFILE, "injected")
+        real_set_blocking(fd, blocking)
+
+    monkeypatch.setattr(nix.os, "pipe", spy_pipe)
+    monkeypatch.setattr(nix.os, "set_blocking", failing_set_blocking)
+    before = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGHUP)}
+    try:
+        with pytest.raises(nix.NixEvalError) as err:
+            nix.eval_nix_file(entry, recipe_dir=site, nix_instantiate=stub)
+        assert err.value.code == "nix_eval_failed", "must fail closed, not run with cancellation disabled"
+        assert len(made) == 1
+        read_fd, write_fd = made[0]
+        assert _fd_closed(read_fd) and _fd_closed(write_fd), "wake pipe descriptor leaked"
+        assert not ran.exists(), "the evaluator must not start without signal handling"
+        assert {s: signal.getsignal(s) for s in before} == before
+    finally:
+        for fd in made[0] if made else ():
+            with suppress(OSError):
+                os.close(fd)
+
+
+def test_replay_continues_after_a_restored_handler_raises(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, recipe: tuple[Path, Path]
+) -> None:
+    site, entry = recipe
+    seen: list[int] = []
+
+    def raising(signum: int, _frame: Any) -> None:
+        seen.append(signum)
+        raise RuntimeError("application handler failed")
+
+    prev_hup = signal.signal(signal.SIGHUP, raising)
+    prev_term = signal.signal(signal.SIGTERM, lambda signum, _frame: seen.append(signum))
+
+    def guarded(argv: Any, env: Any, cwd: Any, timeout: Any, guard: Any) -> Any:
+        guard._handler(signal.SIGHUP, None)
+        guard._handler(signal.SIGTERM, None)
+        guard.check()
+
+    monkeypatch.setattr(nix, "_run_nix_guarded", guarded)
+    try:
+        with pytest.raises(RuntimeError, match="application handler failed"):
+            nix.eval_nix_file(entry, recipe_dir=site, nix_instantiate=_fake_nix(tmp_path, "pass\n"))
+        assert seen == [signal.SIGHUP, signal.SIGTERM], "a queued signal was dropped"
+    finally:
+        signal.signal(signal.SIGHUP, prev_hup)
+        signal.signal(signal.SIGTERM, prev_term)
+
+
+def test_replay_continues_to_a_terminating_signal_after_a_raising_handler(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, recipe: tuple[Path, Path]
+) -> None:
+    """Mocked delivery: the first redelivery raises; the queued second one must still be issued."""
+    site, entry = recipe
+    delivered: list[int] = []
+
+    def fake_raise_signal(signum: int) -> None:
+        delivered.append(signum)
+        if len(delivered) == 1:
+            raise RuntimeError("first handler raised")
+
+    def guarded(argv: Any, env: Any, cwd: Any, timeout: Any, guard: Any) -> Any:
+        guard._handler(signal.SIGHUP, None)
+        guard._handler(signal.SIGTERM, None)
+        guard.check()
+
+    monkeypatch.setattr(nix, "_run_nix_guarded", guarded)
+    monkeypatch.setattr(nix.signal, "raise_signal", fake_raise_signal)
+    with pytest.raises(RuntimeError, match="first handler raised"):
+        nix.eval_nix_file(entry, recipe_dir=site, nix_instantiate=_fake_nix(tmp_path, "pass\n"))
+    assert delivered == [signal.SIGHUP, signal.SIGTERM]

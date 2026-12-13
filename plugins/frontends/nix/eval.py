@@ -327,21 +327,24 @@ class _CallerSignalGuard:
         if threading.current_thread() is not threading.main_thread():
             yield self
             return
-        read_fd = write_fd = None
         try:
             read_fd, write_fd = os.pipe()
+            # Record ownership at once: if either `set_blocking` raises, both
+            # descriptors are still closed below.
+            self.wake_fd, self._wake_w = read_fd, write_fd
             os.set_blocking(read_fd, False)
             os.set_blocking(write_fd, False)
-            self.wake_fd, self._wake_w = read_fd, write_fd
             for signum in _CALLER_SIGNALS:
                 if signal.getsignal(signum) == signal.SIG_IGN:
                     continue  # the caller ignores it (nohup): nothing to propagate
                 self._previous[signum] = signal.signal(signum, self._handler)
         except (ValueError, OSError):
+            # Never run the evaluator with cancellation silently disabled.
             self._restore()
             self._close_wake()
-            yield self
-            return
+            raise NixEvalError(
+                "failed to prepare caller-signal handling", code="nix_eval_failed"
+            ) from None
         try:
             yield self
         finally:
@@ -370,6 +373,53 @@ class _CallerSignalGuard:
         signal.raise_signal(signum)
 
 
+def _replay_signals(guard: _CallerSignalGuard, pending: list[int]) -> None:
+    """Replay `pending` in order; a handler that raises must not drop the later ones."""
+    if not pending:
+        return
+    try:
+        guard.redeliver(pending[0])
+    finally:
+        _replay_signals(guard, pending[1:])
+
+
+@contextmanager
+def _exclusive_child_reaping() -> Iterator[None]:
+    """Keep `SIGCHLD` at `SIG_DFL` while the child runs, so only `Popen` reaps it.
+
+    Same rule as `compiler/tendcf/_probe_supervisor.py`: the disposition is set,
+    never assumed. An inherited `SIGCHLD=SIG_IGN` makes the kernel discard the
+    child's status (`Popen.wait` then reports exit 0 after `ECHILD`), and a
+    caller `SIGCHLD` reaper can steal it the same way; either also leaves the
+    process-group id free for reuse while `returncode` is still `None`. A
+    caller handler is restored afterwards and nudged once, so it can collect
+    any of its own children that exited meanwhile. Off the main thread the
+    disposition cannot be changed, so an ignored `SIGCHLD` fails closed.
+    """
+    chld = getattr(signal, "SIGCHLD", None)
+    if chld is None:
+        yield
+        return
+    if threading.current_thread() is not threading.main_thread():
+        if signal.getsignal(chld) == signal.SIG_IGN:
+            raise NixEvalError(
+                "SIGCHLD is ignored and cannot be reset off the main thread", code="nix_eval_failed"
+            )
+        yield
+        return
+    previous = signal.getsignal(chld)
+    if previous == signal.SIG_DFL:
+        yield
+        return
+    signal.signal(chld, signal.SIG_DFL)
+    try:
+        yield
+    finally:
+        signal.signal(chld, previous if previous is not None else signal.SIG_DFL)
+        if callable(previous):
+            signal.raise_signal(chld)
+
+
 def _run_nix(argv: list[str], env: Mapping[str, str], cwd: str, timeout: float) -> bytearray:
     """Drain both POSIX pipes under one deadline, retaining only bounded stdout.
 
@@ -383,11 +433,10 @@ def _run_nix(argv: list[str], env: Mapping[str, str], cwd: str, timeout: float) 
     guard = _CallerSignalGuard()
     try:
         try:
-            with guard.installed():
+            with _exclusive_child_reaping(), guard.installed():
                 return _run_nix_guarded(argv, env, cwd, timeout, guard)
         finally:
-            for signum in list(guard.received):
-                guard.redeliver(signum)
+            _replay_signals(guard, list(guard.received))
     except _CallerSignal as caught:
         raise NixEvalError(
             f"nix-instantiate interrupted by signal {caught.signum}", code="nix_eval_interrupted"
