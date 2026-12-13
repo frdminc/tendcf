@@ -3926,6 +3926,41 @@ def wave4a_hwm_version(ctx: Ctx, t: vmssh.Target, state_dir: str) -> int:
     return version
 
 
+def wave4a_tracked_paths(pack: wave4a_capsule_pack.Wave4aCapsulePack) -> list[str]:
+    """Every capsule path whose bytes/links/modes the read-only checks must prove unchanged (w1-w6 share this).
+
+    Live destinations (helper, managed + legacy links, neighbors, unmanaged file), the ledger, HWM and rollback
+    anchor, plus the read-only inputs `doctor` consumes: persisted TUF metadata (trusted root, persisted root,
+    the active generation's signed targets.json via `current`), both releases' staged blobs and staged tree
+    members. Paths a release has not created (yet) snapshot as `None`.
+    """
+    wp = wave4a_capsule_pack
+    state = wp.CAPSULE_STATE_DIR
+    tree_hexes = (pack.rel1_tree_sha256.split(":", 1)[1], pack.rel2_tree_sha256.split(":", 1)[1])
+    return [
+        wp.CAPSULE_HELPER_PATH,
+        *wp.CAPSULE_MANAGED_LINKS,
+        *wp.CAPSULE_LEGACY_LINKS,
+        wp.CAPSULE_PASEO_LINK,
+        wp.CAPSULE_STILL_IMPERATIVE_LINK,
+        wp.CAPSULE_UNMANAGED_FILE,
+        f"{state}/managed-links.tsv",
+        f"{state}/hwm.json",
+        wp.CAPSULE_ANCHOR_PATH,
+        f"{state}/current",
+        f"{state}/trusted-root.json",
+        f"{state}/roots/1.root.json",
+        f"{state}/current/targets.json",
+        f"{state}/blobs/sha256-{pack.rel1_blob_sha256.split(':', 1)[1]}",
+        f"{state}/blobs/sha256-{pack.rel2_blob_sha256.split(':', 1)[1]}",
+        *(
+            f"{state}/generations/sha256-{hexd}/{member}"
+            for hexd in tree_hexes
+            for member in (wp.SKILL_MEMBER, wp.HOOK_RELPATH)
+        ),
+    ]
+
+
 def run_wave4a_capsule_steps(
     ctx: Ctx,
     summary: Summary,
@@ -3960,30 +3995,7 @@ def run_wave4a_capsule_steps(
     confirmed: list[str] = []
     for dom in pack.rel_confirmed_domains:
         confirmed.extend(["--confirmed-domain", dom])
-    tracked = [
-        helper,
-        *managed_links,
-        *wp.CAPSULE_LEGACY_LINKS,
-        *neighbors,
-        unmanaged,
-        ledger_path,
-        hwm_path,
-        anchor,
-        f"{state}/current",
-        # Read-only inputs `doctor` must never touch: persisted TUF metadata (trusted root, the active
-        # generation's signed targets.json via `current`), the staged content-addressed blobs, and the staged
-        # tree members behind the managed links.
-        f"{state}/trusted-root.json",
-        f"{state}/roots/1.root.json",
-        f"{state}/current/targets.json",
-        f"{state}/blobs/sha256-{pack.rel1_blob_sha256.split(':', 1)[1]}",
-        f"{state}/blobs/sha256-{pack.rel2_blob_sha256.split(':', 1)[1]}",
-        *(
-            f"{state}/generations/sha256-{hexd}/{member}"
-            for hexd in (tree1_hex, tree2_hex)
-            for member in (wp.SKILL_MEMBER, wp.HOOK_RELPATH)
-        ),
-    ]
+    tracked = wave4a_tracked_paths(pack)
 
     def doctor_clean(label: str) -> None:
         """Read-only `doctor` that must be clean AND leave every tracked live/state input byte-identical."""
@@ -4397,10 +4409,16 @@ def run_wave4a_capsule_steps(
         # The rollback anchor legitimately records the in-flight intent of a pending accept, so the
         # "live files untouched" comparisons across the interruption cover every tracked path except it;
         # the HWM file (the commit point) and the doctor findings below are what prove nothing committed.
-        # Content staged ahead of activation (the next release's blob, its tree members) may legitimately
-        # appear while an accept is in flight; every input that already existed must stay byte-identical.
+        # Only the rollback anchor and the NEXT release's own staging (its blob, its tree members) may
+        # legitimately change while an accept is in flight. Every other tracked path, initially absent ones
+        # (retired legacy links, the other release's objects) included, must stay exactly as it was.
         base = wave4a_snapshot(ctx, t, tracked)
-        live_paths = [p for p in tracked if p != anchor and base[p] is not None]
+        permitted_staging = {
+            anchor,
+            f"{state}/blobs/sha256-{pack.rel2_blob_sha256.split(':', 1)[1]}",
+            *(f"{gen_dir(tree2_hex)}/{member}" for member in (wp.SKILL_MEMBER, wp.HOOK_RELPATH)),
+        }
+        live_paths = [p for p in tracked if p not in permitted_staging]
         hwm_sha_before = base[hwm_path]
 
         def live(snap: dict[str, dict[str, object] | None]) -> dict[str, dict[str, object] | None]:
@@ -4747,11 +4765,11 @@ def run_wave4a_post_reboot_step(
     neighbors = [wp.CAPSULE_PASEO_LINK, wp.CAPSULE_STILL_IMPERATIVE_LINK]
 
     def step_w6() -> str:
-        watched = [*gone, *neighbors, wp.CAPSULE_UNMANAGED_FILE, f"{state}/hwm.json", f"{state}/managed-links.tsv"]
+        watched = wave4a_tracked_paths(pack)
         before = wave4a_snapshot(ctx, t, watched)
         wave4a_expect_clean(wave4a_doctor(ctx, t, stage, state), label="post-reboot doctor")
         snap = wave4a_snapshot(ctx, t, watched)
-        wave4a_assert_same(before, snap, label="post-reboot doctor (read-only)")
+        wave4a_assert_same(before, snap, label="post-reboot doctor (read-only: TUF metadata and staged objects too)")
         left = [p for p in gone if snap[p] is not None]
         if left:
             raise StepFail(f"post-reboot removed capsule paths reappeared: {left!r}")
