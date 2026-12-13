@@ -2224,7 +2224,6 @@ def _canonical_sha(doc: Any) -> str:
 # ---- oracle registry: the trusted process pins which callable an `oracle_id` names -------------------------
 
 _ORACLES: dict[str, tuple[OracleFn, str]] = {}
-_SIMPLE_CELL_TYPES = (str, bytes, int, bool, type(None))
 
 
 def _const_fingerprint(value: Any) -> Any:
@@ -2247,14 +2246,35 @@ def _code_fingerprint(code: types.CodeType) -> dict[str, Any]:
     }
 
 
+_EXACT_SIMPLE_TYPES = (type(None), bool, int, float, str, bytes)
+
+
 def _simple_fingerprint(value: Any) -> Any:
-    if isinstance(value, _SIMPLE_CELL_TYPES + (float,)):
-        return f"{type(value).__name__}:{value!r}"
-    if isinstance(value, (tuple, list)):
-        return [type(value).__name__, [_simple_fingerprint(v) for v in value]]
-    if isinstance(value, frozenset):
+    """Fingerprint of an EXACT immutable built-in value; anything else (list, dict, set, a subclass of a scalar
+    or container that could carry extra mutable state) is refused, so a pinned oracle can't be reconfigured
+    after registration."""
+    kind = type(value)  # exact type, never isinstance: a subclass may hold state this digest cannot see
+    if kind in _EXACT_SIMPLE_TYPES:
+        return f"{kind.__name__}:{value!r}"
+    if kind is tuple:
+        return ["tuple", [_simple_fingerprint(v) for v in value]]
+    if kind is frozenset:
         return ["frozenset", sorted((_simple_fingerprint(v) for v in value), key=repr)]
     raise ValueError("an oracle may only capture or default to simple immutable values")
+
+
+def _kwdefaults_fingerprint(kwdefaults: Any) -> Any:
+    """`__kwdefaults__` is a dict by construction; it is encoded here, never accepted as a value."""
+    if kwdefaults is None:
+        return []
+    if type(kwdefaults) is not dict:
+        raise ValueError("an oracle's keyword-only defaults must be a plain mapping")
+    items = []
+    for key, value in kwdefaults.items():
+        if type(key) is not str:
+            raise ValueError("an oracle's keyword-only default names must be exact strings")
+        items.append([key, _simple_fingerprint(value)])
+    return sorted(items, key=lambda kv: kv[0])
 
 
 def oracle_fingerprint(fn: OracleFn) -> str:
@@ -2282,7 +2302,7 @@ def oracle_fingerprint(fn: OracleFn) -> str:
             "code": _code_fingerprint(code),
             "closure": cells,
             "defaults": _simple_fingerprint(fn.__defaults__ or ()),
-            "kwdefaults": _simple_fingerprint(sorted((fn.__kwdefaults__ or {}).items())),
+            "kwdefaults": _kwdefaults_fingerprint(fn.__kwdefaults__),
         }
     )
 
@@ -2433,6 +2453,14 @@ class TrustedVerifyPatchCustody:
 _LEDGER_ALIAS_MAX_HOPS = 8
 
 
+def _close_fd_quietly(fd: int) -> None:
+    """Release a descriptor on a cleanup path; a failing close never masks the original outcome."""
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
 def _open_trusted_dir_chain(path: Path | str) -> int:
     """Open the ledger directory by walking the ORIGINAL path component by component from `/`, no-follow.
 
@@ -2484,11 +2512,14 @@ def _open_trusted_dir_chain(path: Path | str) -> int:
                     raise VerifyLedgerError("ledger path alias is not acceptable") from exc
                 pending.extend(reversed(tparts))
                 if target.startswith(os.sep):
-                    os.close(fd)
-                    fd = os.open(os.sep, _DIR_FLAGS)
+                    # Open the replacement BEFORE releasing the current descriptor: if this open fails the handlers
+                    # below still own exactly one live `fd`, never a stale (possibly reused) number.
+                    root_fd = os.open(os.sep, _DIR_FLAGS)
+                    stale, fd = fd, root_fd
+                    _close_fd_quietly(stale)
                 continue
-            os.close(fd)
-            fd = nxt
+            stale, fd = fd, nxt
+            _close_fd_quietly(stale)
             st = os.fstat(fd)
             if not stat.S_ISDIR(st.st_mode):
                 raise VerifyLedgerError("ledger path component is not a directory")
@@ -2499,10 +2530,10 @@ def _open_trusted_dir_chain(path: Path | str) -> int:
                 check_ancestor(st)
         return fd
     except VerifyLedgerError:
-        os.close(fd)
+        _close_fd_quietly(fd)
         raise
     except OSError as exc:
-        os.close(fd)
+        _close_fd_quietly(fd)
         raise VerifyLedgerError("ledger directory unavailable") from exc
 
 

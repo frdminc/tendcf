@@ -1315,6 +1315,81 @@ class VerifyPatchHandoffTests(unittest.TestCase):
         ver, _ = self.job_b(policy, eval_res, bdir, **kw)
         self.assertEqual(ver.targets.version, 2)
 
+    def _origin_world(self) -> tuple[Any, str, Path]:
+        """A distinct, ENROLLED attestation key (`org_k`) that signs only the change-origin attestation."""
+        w = self.world
+        org_s, org_k = _mk_signer(0x34)
+        doc = copy.deepcopy(w.base_tr_doc)
+        doc["attestation_keys"] = [*doc["attestation_keys"], org_k]
+        return org_s, org_k, w.write(f"tr-origin-{self.tag}.json", _TUF.jcs_bytes(doc))
+
+    def test_origin_signer_enrolled_as_covered_signer_is_refused_at_both_jobs(self) -> None:
+        w = self.world
+        org_s, org_k, tr = self._origin_world()
+        for role in ("covered-signer", "owner"):
+            with self.subTest(role=role):
+                self.tag = f"{self.tag}-{role[:3]}"
+                _, cand, prev = self._advisor_world(org_k, role)
+                out, custody, ledger = self._issue_in(cand, prev)
+                policy = self.policy(out, custody, ledger)
+                gen = self.attest("generated", cand=cand, signer=org_s, name="-org")
+                ok = self.attest("generated", cand=cand, name="-ok")  # the ordinary enrolled attestation key
+                kw: dict[str, Any] = {"cand": cand, "prev": prev, "tr_path": tr, "require_attestation": True, "no_origin_flag": True}
+                self.refused_at_b_prime(policy, "Schema v11 owner/covered-signer", attestation=gen, tag="-org", **kw)
+                # control: identical evidence with an origin attestation from a non-device key passes B' ...
+                eval_res, bdir = self.b_prime(policy, attestation=ok, tag="-ok", **kw)
+                # ... and Job B refuses the origin signer on its own, with the approval otherwise valid
+                with self.assertRaisesRegex(_RP.ReleasePipelineError, "Schema v11 owner/covered-signer"):
+                    self.job_b(policy, eval_res, bdir, attestation=gen, tag="-ok", **kw)
+                self.assert_nothing_signed(w.root / f"rel-{self.tag}-ok")
+                ver, _ = self.job_b(policy, eval_res, bdir, attestation=ok, tag="-ok", **kw)  # the control signs
+                self.assertEqual(ver.targets.version, 2)
+
+    def test_origin_signer_that_is_also_a_proposer_is_refused_at_both_jobs(self) -> None:
+        w = self.world
+        org_s, org_k, tr = self._origin_world()
+        (out, custody), ledger = self.issue(proposers=(org_k,))
+        policy = self.policy(out, custody, ledger)
+        gen = self.attest("generated", signer=org_s, name="-org")
+        kw: dict[str, Any] = {"require_attestation": True, "no_origin_flag": True}
+        self.refused_at_b_prime(policy, "proposer key is enrolled as, or acts as", tr_path=tr, attestation=gen, tag="-org", **kw)
+        # Job B: the approval comes from a root that does NOT enroll the proposer; the origin signer is still refused
+        ok = self.attest("generated", name="-ok")
+        eval_res, bdir = self.b_prime(policy, attestation=ok, tag="-ok", **kw)
+        with self.assertRaisesRegex(_RP.ReleasePipelineError, "proposer key is enrolled as, or acts as"):
+            self.job_b(policy, eval_res, bdir, tr_path=tr, attestation=gen, tag="-ok", **kw)
+        self.assert_nothing_signed(w.root / f"rel-{self.tag}-ok")
+
+    def test_the_gate_receives_the_verified_origin_signer_from_both_jobs(self) -> None:
+        org_s, org_k, tr = self._origin_world()
+        (out, custody), ledger = self.issue()
+        policy = self.policy(out, custody, ledger)
+        gen = self.attest("generated", signer=org_s, name="-org")
+        kw: dict[str, Any] = {"tr_path": tr, "attestation": gen, "require_attestation": True, "no_origin_flag": True}
+        real = _RP.enforce_verify_patch_gate
+        seen: list[Any] = []
+
+        def spy(*a: Any, **k: Any) -> Any:
+            seen.append(k.get("origin_signer"))
+            return real(*a, **k)
+
+        with mock.patch.object(_RP, "enforce_verify_patch_gate", spy):
+            eval_res, bdir = self.b_prime(policy, **kw)
+            self.job_b(policy, eval_res, bdir, **kw)
+        self.assertEqual(seen, [org_k, org_k])
+        _, signer = _RP.resolve_change_origin(
+            explicit=None, origin_attestation_path=gen, require_origin_attestation=True, base_trust_root=_RP.load_trust_root_plugin_free(tr)[0],
+            site_repo=SITE_REPO, head_commit=self.cand.head, head_tree=self.cand.site.tree, job_a_run_id=self.cand.run_id,
+            policy=policy, break_glass=False,
+        )
+        self.assertEqual(signer, org_k)
+        _, none_signer = _RP.resolve_change_origin(  # no attestation: no verified signer to carry
+            explicit="generated", origin_attestation_path=None, require_origin_attestation=False, base_trust_root={},
+            site_repo=SITE_REPO, head_commit=self.cand.head, head_tree=self.cand.site.tree, job_a_run_id=None,
+            policy=policy, break_glass=False,
+        )
+        self.assertIsNone(none_signer)
+
     def test_required_origin_attestation_that_is_omitted_is_refused_at_both_jobs_even_for_break_glass(self) -> None:
         w = self.world
         (out, custody), ledger = self.issue()
@@ -1468,6 +1543,22 @@ class VerifyPatchHandoffTests(unittest.TestCase):
             _RP._resolve_clock(naive, None)
         with self.assertRaisesRegex(_RP.ReleasePipelineError, "timezone-aware"):
             _RP._resolve_clock(None, lambda: naive)()
+        with self.assertRaisesRegex(_RP.ReleasePipelineError, "timezone-aware"):
+            _RP._resolve_clock(naive, lambda: NOW)  # a naive `now` is refused even beside a valid `now_fn`
+
+    def test_naive_now_beside_a_valid_now_fn_is_refused_at_both_jobs(self) -> None:
+        (out, custody), ledger = self.issue()
+        policy = self.policy(out, custody, ledger)
+        naive = datetime.datetime(2026, 12, 13, 16, 0, 0)
+        for pol in (None, policy):
+            with self.subTest(job="b-prime", policy=pol is not None):
+                with self.assertRaisesRegex(_RP.ReleasePipelineError, "timezone-aware"):
+                    self.b_prime(pol, fixed_now=naive, now_fn=lambda: NOW, tag=f"-n{pol is not None}")
+                self.assert_no_approval(self.world.root / f"jbp-{self.tag}-n{pol is not None}")
+        eval_res, bdir = self.b_prime(policy, tag="-ok")
+        with self.assertRaisesRegex(_RP.ReleasePipelineError, "timezone-aware"):
+            self.job_b(policy, eval_res, bdir, fixed_now=naive, now_fn=lambda: NOW, tag="-ok")
+        self.assertFalse((self.world.root / f"rel-{self.tag}-ok").exists())
 
     def test_unset_now_makes_job_b_prime_and_job_b_read_the_live_clock(self) -> None:
         (out, custody), ledger = self.issue()
@@ -1904,6 +1995,87 @@ class LedgerReaderTests(unittest.TestCase):
                     _RP._read_verify_patch_ledger(bad)
         with self.assertRaises(_RP.ReleasePipelineError):
             _RP._read_verify_patch_ledger(Path(str(self.path) + "\0x"))
+
+    def test_fstat_oserror_on_the_ledger_file_is_a_pipeline_error_and_every_fd_is_closed_once(self) -> None:
+        self.write(self.doc({}))
+        real_open, real_fstat, real_close = os.open, os.fstat, os.close
+        file_fds: set[int] = set()
+        opened: list[int] = []
+        closed: list[int] = []
+
+        def spy_open(p: Any, *a: Any, **k: Any) -> int:
+            fd = real_open(p, *a, **k)
+            opened.append(fd)
+            if p == "attempts.json":
+                file_fds.add(fd)
+            return fd
+
+        def flaky_fstat(fd: Any) -> Any:
+            if fd in file_fds:
+                raise OSError(5, "Input/output error")
+            return real_fstat(fd)
+
+        def spy_close(fd: int) -> None:
+            closed.append(fd)
+            real_close(fd)
+
+        with mock.patch.object(os, "open", spy_open), mock.patch.object(os, "fstat", flaky_fstat), mock.patch.object(os, "close", spy_close):
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "unreadable"):
+                _RP._read_verify_patch_ledger(self.path)
+        self.assertTrue(file_fds)  # the fault really hit the ledger file's descriptor
+        self.assertEqual(sorted(closed), sorted(opened))  # every descriptor released exactly once per open (fd numbers are reused)
+
+    def test_close_failure_during_cleanup_never_masks_the_ledger_result(self) -> None:
+        self.write(self.doc({}))
+        real_close = os.close
+        calls = {"n": 0}
+
+        def failing_close(fd: int) -> None:
+            real_close(fd)
+            calls["n"] += 1
+            raise OSError(5, "Input/output error")
+
+        with mock.patch.object(os, "close", failing_close):
+            self.assertEqual(_RP._read_verify_patch_ledger(self.path)["chains"], {})
+        self.assertGreater(calls["n"], 0)
+
+    def test_root_reopen_failure_in_an_absolute_alias_never_double_closes(self) -> None:
+        import errno
+        import stat as _stat
+
+        real_open, real_close, real_lstat, real_readlink = os.open, os.close, os.lstat, os.readlink
+        root_opens: list[int] = []
+        closed: list[int] = []
+
+        def fake_open(p: Any, flags: int, *a: Any, **k: Any) -> int:
+            if p == "fakealias" and k.get("dir_fd") is not None:
+                raise OSError(errno.ELOOP, "Too many levels of symbolic links")
+            if p == os.sep:
+                if root_opens:
+                    raise OSError(errno.EMFILE, "Too many open files")  # the SECOND `/` open (the alias reopen) fails
+                root_opens.append(real_open(p, flags))
+                return root_opens[0]
+            return real_open(p, flags, *a, **k)
+
+        def fake_lstat(p: Any, *a: Any, **k: Any) -> Any:
+            if p == "fakealias":
+                return os.stat_result((_stat.S_IFLNK | 0o777, 0, 0, 1, 0, 0, 0, 0, 0, 0))  # root-owned symlink
+            return real_lstat(p, *a, **k)
+
+        def fake_readlink(p: Any, *a: Any, **k: Any) -> str:
+            return "/elsewhere" if p == "fakealias" else real_readlink(p, *a, **k)
+
+        def spy_close(fd: int) -> None:
+            closed.append(fd)
+            real_close(fd)
+
+        with mock.patch.object(os, "open", fake_open), mock.patch.object(os, "lstat", fake_lstat), \
+                mock.patch.object(os, "readlink", fake_readlink), mock.patch.object(os, "close", spy_close):
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "unavailable"):
+                _RP._open_verify_patch_ledger_dir("/fakealias/ledger")
+        if not root_opens:
+            self.skipTest("the walk never opened `/` here")
+        self.assertEqual(closed, root_opens)  # the one live descriptor was closed exactly once
 
     def test_boolean_schema_version_is_refused(self) -> None:
         raw = _TUF.jcs_bytes({"schema_version": True, "ledger_kind": _RP.VERIFY_PATCH_LEDGER_KIND, "chains": {}})

@@ -786,17 +786,86 @@ def test_oracle_digest_covers_keyword_only_defaults_and_restricts_callable_shape
     opaque = object()
     with pytest.raises(ValueError, match="simple immutable"):
         vp.oracle_fingerprint(lambda side, goals, cfg=opaque: None)
-    # a list default is digested by value, so mutating it after pinning is caught by the per-use re-check
+    # mutable defaults/captures are refused at registration: a list (or any container whose contents can change
+    # between the base and candidate oracle calls) is never accepted, however deeply it is nested
     shared = [1, 2]
-    mutable = lambda side, goals, *, cfg=shared: None  # noqa: E731
-    vp.register_oracle("kwdef-list-v1", mutable)
-    pinned = vp._pinned_oracle("kwdef-list-v1")
-    shared.append(3)
-    with pytest.raises(ValueError, match="no longer matches"):
-        vp._pinned_oracle("kwdef-list-v1")
-    shared.pop()
-    assert vp._pinned_oracle("kwdef-list-v1") == pinned
-    monkeypatch.delitem(vp._ORACLES, "kwdef-list-v1")
+    for _label, bad_fn in (
+        ("list kwdefault", lambda side, goals, *, cfg=shared: None),
+        ("list default", lambda side, goals, cfg=shared: None),
+        ("list in tuple", lambda side, goals, cfg=(1, shared): None),
+    ):
+        with pytest.raises(ValueError, match="simple immutable"):
+            vp.oracle_fingerprint(bad_fn)
+        with pytest.raises(ValueError, match="simple immutable"):
+            vp.register_oracle("kwdef-list-v1", bad_fn)
+    assert "kwdef-list-v1" not in vp._ORACLES
+
+    def closure_over(value: Any) -> Any:
+        return lambda side, goals: value
+
+    with pytest.raises(ValueError, match="simple immutable"):
+        vp.oracle_fingerprint(closure_over(shared))
+    with pytest.raises(ValueError, match="simple immutable"):
+        vp.oracle_fingerprint(closure_over({"k": 1}))
+    # a subclass of a built-in scalar/container can carry mutable state the digest cannot see: refused by exact type
+    class StatefulInt(int):
+        pass
+
+    class StatefulStr(str):
+        pass
+
+    class StatefulBytes(bytes):
+        pass
+
+    class StatefulTuple(tuple):  # type: ignore[type-arg]
+        pass
+
+    class StatefulFrozenSet(frozenset):  # type: ignore[type-arg]
+        pass
+
+    class StatefulFloat(float):
+        pass
+
+    class StatefulDict(dict):  # type: ignore[type-arg]
+        pass
+
+    def stateful(cls: Any, *args: Any) -> Any:
+        obj = cls(*args)
+        obj.extra = [1]  # state invisible to repr()/value
+        return obj
+
+    subclass_values = [
+        stateful(StatefulInt, 7),
+        stateful(StatefulStr, "x"),
+        stateful(StatefulBytes, b"x"),
+        stateful(StatefulTuple, (1, 2)),
+        stateful(StatefulFrozenSet, [1]),
+        stateful(StatefulFloat, 1.5),
+        (1, stateful(StatefulInt, 7)),  # nested inside an exact tuple
+        frozenset({stateful(StatefulStr, "x")}),
+    ]
+    for value in subclass_values:
+        with pytest.raises(ValueError, match="simple immutable"):
+            vp.oracle_fingerprint(lambda side, goals, cfg=value: None)
+        with pytest.raises(ValueError, match="simple immutable"):
+            vp.oracle_fingerprint(lambda side, goals, *, cfg=value: None)
+        with pytest.raises(ValueError, match="simple immutable"):
+            vp.oracle_fingerprint(closure_over(value))
+    # the keyword-default mapping itself is encoded, never accepted as a value; non-string names are refused
+    def odd_names(side: str, goals: Any) -> Any:
+        return None
+
+    odd_names.__kwdefaults__ = {1: "x"}  # type: ignore[assignment]
+    with pytest.raises(ValueError, match="exact strings"):
+        vp.oracle_fingerprint(odd_names)
+    odd_names.__kwdefaults__ = StatefulDict(cfg=1)  # type: ignore[assignment]
+    with pytest.raises(ValueError, match="plain mapping"):
+        vp.oracle_fingerprint(odd_names)
+    # exact immutable built-ins (nested tuples/frozensets of them) are still accepted and stable
+    exact = lambda side, goals, a=(1, "x", b"y", None, True, 2.5, (3, (4,))), *, f=frozenset({1, "z"}): None  # noqa: E731
+    assert vp.oracle_fingerprint(exact) == vp.oracle_fingerprint(
+        lambda side, goals, a=(1, "x", b"y", None, True, 2.5, (3, (4,))), *, f=frozenset({"z", 1}): None
+    )
 
 
 # --------------------------------------------------------------------------- Round 3: ledger directory walk (no realpath)
@@ -882,6 +951,59 @@ def test_ledger_alias_hop_cap_and_non_alias_targets_are_refused(tmp_path: Path, 
     ours.symlink_to(tmp_path)
     with pytest.raises(vp.VerifyLedgerError):
         vp._open_trusted_dir_chain(str(ours / "ledger"))
+
+
+def test_ledger_root_reopen_failure_in_an_absolute_alias_never_double_closes(monkeypatch: pytest.MonkeyPatch) -> None:
+    import errno
+    import stat as _stat
+
+    real_open, real_close, real_lstat, real_readlink = os.open, os.close, os.lstat, os.readlink
+    root_opens: list[int] = []
+    closed: list[int] = []
+
+    def fake_open(p: Any, flags: int, *a: Any, **k: Any) -> int:
+        if p == "fakealias" and k.get("dir_fd") is not None:
+            raise OSError(errno.ELOOP, "Too many levels of symbolic links")
+        if p == os.sep:
+            if root_opens:
+                raise OSError(errno.EMFILE, "Too many open files")  # the alias's replacement `/` open fails
+            root_opens.append(real_open(p, flags))
+            return root_opens[0]
+        return real_open(p, flags, *a, **k)
+
+    def fake_lstat(p: Any, *a: Any, **k: Any) -> Any:
+        if p == "fakealias":
+            return os.stat_result((_stat.S_IFLNK | 0o777, 0, 0, 1, 0, 0, 0, 0, 0, 0))  # a root-owned symlink
+        return real_lstat(p, *a, **k)
+
+    def fake_readlink(p: Any, *a: Any, **k: Any) -> str:
+        return "/elsewhere" if p == "fakealias" else real_readlink(p, *a, **k)
+
+    def spy_close(fd: int) -> None:
+        closed.append(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(os, "open", fake_open)
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+    monkeypatch.setattr(os, "readlink", fake_readlink)
+    monkeypatch.setattr(os, "close", spy_close)
+    with pytest.raises(vp.VerifyLedgerError, match="unavailable"):
+        vp._open_trusted_dir_chain("/fakealias/ledger")
+    monkeypatch.undo()
+    assert root_opens, "the walk never reached the alias"
+    assert closed == root_opens  # the one live descriptor was released exactly once, never a stale number
+
+
+def test_ledger_cleanup_close_failure_never_masks_the_original_refusal(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    real_close = os.close
+
+    def failing_close(fd: int) -> None:
+        real_close(fd)
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(os, "close", failing_close)
+    with pytest.raises(vp.VerifyLedgerError, match="ancestor|directory"):  # the path rule, not an EIO from close
+        vp._open_trusted_dir_chain(tmp_path / "missing" / "ledger")
 
 
 def test_ledger_lock_fstat_oserror_is_a_ledger_error_and_the_runner_is_inconclusive(env: Env, ledger_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
