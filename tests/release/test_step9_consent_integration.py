@@ -26512,7 +26512,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         """
         if not os.path.isdir("/proc/self/fd"):
             self.skipTest("needs /proc/self/fd to attribute F_FULLFSYNC calls to a volume")
-        for kind in ("env", "locator"):
+        for kind in ("env", "locator", "env_dotdot", "locator_dotdot"):
             with self.subTest(kind=kind):
                 self._i151_external_anchor_probe_case(kind)
 
@@ -26524,12 +26524,29 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         real_fcntl = ae.fcntl.fcntl
         fullsync_op = 51
         name = f"state_i151_ext_{kind}"
-        anc_dir = self.td / f"{name}_anchor_domain"
-        anc_dir.mkdir(mode=0o700)
-        os.chmod(os.fspath(anc_dir), 0o700)
-        anc_path = anc_dir / "anchor.json"
+        dotdot = kind.endswith("_dotdot")
+        if dotdot:
+            # Pin spelled `<td>/<n>_link/../anchor_domain/anchor.json`: `<n>_link` is a symlink into `<td>/<n>_real/sub`,
+            # so the kernel resolves it to `<td>/<n>_real/anchor_domain` (the REAL anchor volume), while lexically
+            # collapsing `link/..` (os.path.abspath) names the healthy decoy `<td>/anchor_domain` instead.
+            real_root = self.td / f"{name}_real"
+            (real_root / "sub").mkdir(parents=True, mode=0o700)
+            os.chmod(os.fspath(real_root), 0o700)
+            anc_dir = real_root / "anchor_domain"
+            decoy = self.td / "anchor_domain"
+            for d in (anc_dir, decoy):
+                d.mkdir(mode=0o700, exist_ok=True)
+                os.chmod(os.fspath(d), 0o700)
+            os.symlink(os.fspath(real_root / "sub"), os.fspath(self.td / f"{name}_link"))
+            anc_path = self.td / f"{name}_link" / ".." / "anchor_domain" / "anchor.json"
+            self.assertNotEqual(os.path.realpath(anc_path.parent), os.path.abspath(anc_path.parent))
+        else:
+            anc_dir = self.td / f"{name}_anchor_domain"
+            anc_dir.mkdir(mode=0o700)
+            os.chmod(os.fspath(anc_dir), 0o700)
+            anc_path = anc_dir / "anchor.json"
         env_patch: dict[str, str] = {}
-        if kind == "env":
+        if kind.startswith("env"):
             env_patch["TENDCF_ROLLBACK_ANCHOR"] = os.fspath(anc_path)
         else:
             loc_file = self.td / f"{name}-rollback-anchor.path"
@@ -26537,7 +26554,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             os.chmod(os.fspath(loc_file), 0o600)
             env_patch["TENDCF_ANCHOR_LOCATOR_FILE"] = os.fspath(loc_file)
         with mock.patch.dict(os.environ, env_patch, clear=False):
-            if kind == "locator":
+            if kind.startswith("locator"):
                 os.environ.pop("TENDCF_ROLLBACK_ANCHOR", None)
             st, none_anchor = self._init_consented_device(name, with_anchor=False)
             self.assertIsNone(none_anchor)
@@ -26597,9 +26614,21 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                 rc_b, rep_b = _run()
                 self.assertEqual(rc_b, 0)
                 self.assertIs(rep_b["fullfsync_downgraded"], True)
+                # The busy-status path probes the same resolved anchor volume.
+                lock_fd = os.open(os.fspath(st / "lock"), os.O_RDWR)
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    busy_bad = _status()
+                    self.assertEqual(busy_bad["status"], "busy")
+                    self.assertIs(busy_bad["fullfsync_downgraded"], True)
+                    fail_dirs.clear()
+                    busy_ok = _status()
+                    self.assertEqual(busy_ok["status"], "busy")
+                    self.assertIs(busy_ok["fullfsync_downgraded"], False)
+                finally:
+                    os.close(lock_fd)
                 fail_dirs.clear()
                 self.assertIs(_status()["fullfsync_downgraded"], False)
-
 
     def test_open_dir_walk_fd_refuses_untrusted_privileged_ancestor_when_euid_is_root(self) -> None:
         """Issue #151 / PR #155 R2 L2: the privileged-ancestor walk that backs the Darwin canonical-workdir fallback.

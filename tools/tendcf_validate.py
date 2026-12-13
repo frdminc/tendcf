@@ -16849,7 +16849,16 @@ def _probe_fullfsync_volumes(
         except (DeviceValidateError, OSError, ValueError):
             pass
     for anchor_path in anchor_paths:
-        parent = Path(os.path.abspath(os.fspath(anchor_path))).parent
+        # Same path semantics as `_validate_anchor_path_and_parent_nonmutating`: take the LEXICAL parent (`Path.parent`
+        # keeps `symlink/..` spellings intact) and `realpath` it so the kernel resolves symlinks before `..`. Never
+        # `os.path.abspath` (it would collapse `symlink/..` to a different directory than the resolver validated).
+        anc_parent = anchor_path.parent
+        if not anc_parent.is_absolute():
+            continue
+        try:
+            parent = Path(os.path.realpath(os.fspath(anc_parent)))
+        except (OSError, ValueError):
+            continue
         if parent not in targets:
             targets.append(parent)
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
