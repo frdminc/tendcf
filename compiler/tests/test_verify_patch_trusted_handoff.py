@@ -13,6 +13,7 @@ import fcntl
 import json
 import os
 import threading
+import types
 from pathlib import Path
 from typing import Any
 
@@ -924,6 +925,42 @@ def test_oracle_pinning_uses_identity_and_validates_falsey_container_defaults() 
     assert plain.__defaults__ is None and plain.__kwdefaults__ is None
     assert vp.oracle_fingerprint(plain)
     assert vp.oracle_fingerprint(fresh()) == base
+
+
+def test_oracle_proxy_with_a_spoofed_class_is_refused_by_exact_type_check() -> None:
+    def real(side: str, goals: Any, x: int = 1, *, y: int = 2) -> Any:
+        return None
+
+    class Proxy:
+        """Looks like `real` through every delegated attribute, claims `__class__` is FunctionType, hides state."""
+
+        def __init__(self, target: Any) -> None:
+            self._target = target
+            self.hidden = [0]  # mutable state the digest cannot see
+
+        @property
+        def __class__(self) -> type:  # type: ignore[override]
+            return types.FunctionType
+
+        def __getattr__(self, name: str) -> Any:  # delegate everything a function exposes to the real one
+            return getattr(self._target, name)
+
+        def __call__(self, side: str, goals: Any) -> Any:
+            self.hidden[0] += 1
+            return None
+
+    proxy = Proxy(real)
+    assert isinstance(proxy, types.FunctionType)  # the premise: isinstance is fooled
+    assert type(proxy) is Proxy
+    before = dict(vp._ORACLES)
+    with pytest.raises(ValueError, match="plain function"):
+        vp.oracle_fingerprint(proxy)
+    with pytest.raises(ValueError, match="plain function"):
+        vp.register_oracle("spoofed-class-v1", proxy)
+    assert "spoofed-class-v1" not in vp._ORACLES and vp._ORACLES == before
+    assert vp.oracle_fingerprint(real)  # the genuine function is still fine
+    with pytest.raises(ValueError, match="short identifier"):
+        vp.register_oracle(type("S", (str,), {})("sub-id-v1"), real)  # a str subclass is not an exact-str id
 
 
 def _fd_accounting(monkeypatch: pytest.MonkeyPatch, *, fail_close_for: Any, fail_fstat_for: Any = None) -> tuple[list[int], list[int]]:

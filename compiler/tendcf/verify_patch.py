@@ -2227,11 +2227,12 @@ _ORACLES: dict[str, tuple[OracleFn, str]] = {}
 
 
 def _const_fingerprint(value: Any) -> Any:
-    if isinstance(value, types.CodeType):
+    kind = type(value)  # exact types throughout the oracle digest: `isinstance` honours a spoofed `__class__`
+    if kind is types.CodeType:
         return {"code": _code_fingerprint(value)}
-    if isinstance(value, tuple):
+    if kind is tuple:
         return [_const_fingerprint(v) for v in value]
-    if isinstance(value, frozenset):
+    if kind is frozenset:
         return sorted((_const_fingerprint(v) for v in value), key=repr)
     return f"{type(value).__name__}:{value!r}"
 
@@ -2284,7 +2285,9 @@ def oracle_fingerprint(fn: OracleFn) -> str:
     trusted caller pinned (or an oracle that changed since it was pinned).  It does not cover helper
     functions or globals the oracle calls, and it is interpreter-version specific; it is not a defence
     against in-process monkeypatching by code that already runs inside the trusted caller."""
-    if not isinstance(fn, types.FunctionType) or hasattr(fn, "__wrapped__"):
+    # exact type, not `isinstance`: a proxy whose `__class__` property claims to be a function passes `isinstance`
+    # while keeping hidden mutable state behind the attributes it delegates
+    if type(fn) is not types.FunctionType or hasattr(fn, "__wrapped__"):
         raise ValueError("an oracle must be a plain function")
     code = fn.__code__
     cells = []
@@ -2308,7 +2311,7 @@ def oracle_fingerprint(fn: OracleFn) -> str:
 
 def register_oracle(oracle_id: str, fn: OracleFn) -> str:
     """Pin `oracle_id` to `fn` in the trusted process; returns its fingerprint.  Ids are immutable."""
-    if not isinstance(oracle_id, str) or not _RULE_ID_RE.match(oracle_id):
+    if type(oracle_id) is not str or not _RULE_ID_RE.match(oracle_id):
         raise ValueError("oracle_id must be a short identifier")
     digest = oracle_fingerprint(fn)
     existing = _ORACLES.get(oracle_id)
