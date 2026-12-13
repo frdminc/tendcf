@@ -4613,6 +4613,145 @@ def gc_v11_content_store(
 # 7. Read-Only `doctor` (Zero Mutation, Exit 0 / 1)
 # ---------------------------------------------------------------------------
 
+# Five-value display halt enum (`map §12` item 6; master plan Phase 1 `U1`). Ordered LEAST to MOST severe:
+# the highest-precedence class present among all findings wins (`integrity` > `needs-release` > `needs-owner`
+# > `needs-reconverge` > `self-clearing`). The enum is display-only: it never gates, repairs or clears anything.
+DOCTOR_HALT_STATUSES: tuple[str, ...] = (
+    "self-clearing",
+    "needs-reconverge",
+    "needs-owner",
+    "needs-release",
+    "integrity",
+)
+_DOCTOR_HALT_RANK: dict[str, int] = {name: rank for rank, name in enumerate(DOCTOR_HALT_STATUSES)}
+
+# `self-clearing`: transient; the next `doctor` run re-checks with no action (state lock held by a live apply/run).
+_DOCTOR_SELF_CLEARING_CODES: frozenset[str] = frozenset({"state_busy"})
+# `needs-reconverge`: live filesystem drift or an interrupted staging slot on an INTACT committed generation;
+# re-running `apply-user` (re-convergence from the verified generation) resolves it.
+_DOCTOR_RECONVERGE_CODES: frozenset[str] = frozenset(
+    {
+        "missing_entry",
+        "content_mismatch",
+        "mode_mismatch",
+        "ownership_mismatch",
+        "type_mismatch",
+        "hardlinked_entry",
+        "target_mismatch",
+        "tombstone_present",
+        "extra_managed_link",
+        "orphaned_managed_link",
+        "missing_parent",
+        "interrupted_claim_slot",
+        "interrupted_parent_stage",
+    }
+)
+# `needs-owner`: an owner decision is required (unapproved or pending consent); nothing on disk is inconsistent.
+_DOCTOR_OWNER_CODES: frozenset[str] = frozenset(
+    {
+        "consent_required",
+        "approval_required",
+        "pending_owner_consent",
+        "pending_release_needs_owner",
+    }
+)
+# `needs-release`: the verified TUF metadata on the device is expired; only a fresh signed release resolves it.
+_DOCTOR_RELEASE_CODES: frozenset[str] = frozenset({"tuf_expired", "metadata_expired"})
+# `integrity`: trust-root, rollback-anchor, approval-store, witness, parity, tombstone-context, generation,
+# ledger, quarantine, I/O, permission, symlink-escape and standing-grant-policy failures. This explicit list is
+# documentation plus an exhaustiveness anchor for tests; any code NOT listed anywhere ALSO maps to `integrity`.
+_DOCTOR_INTEGRITY_CODES: frozenset[str] = frozenset(
+    {
+        "aliased_privileged_path",
+        "backup_failed",
+        "blob_digest_mismatch",
+        "blob_read_error",
+        "blob_size_mismatch",
+        "briefing_content_unavailable",
+        "claim_identity_conflict",
+        "cross_device_unsupported",
+        "f_getpath_failed",
+        "generation_not_traversable",
+        "generation_tampered",
+        "generations_root_owner_mismatch",
+        "identity_mismatch",
+        "integrity_error",
+        "invalid_file_mode",
+        "invalid_path",
+        "invalid_tree_sha256",
+        "io_error",
+        "ledger_corrupt",
+        "legacy_quarantine_claim",
+        "missing_generation_target",
+        "missing_sibling",
+        "missing_tree_relpath",
+        "noreplace_unsupported",
+        "overwrite_refuses_directory",
+        "ownership_apply_failed",
+        "parent_symlink_escape",
+        "pending_actuation_unreconciled",
+        "pending_claim_recovery_required",
+        "privileged_tombstone_refused",
+        "rollback_anchor_same_domain",
+        "rollback_anchor_unavailable",
+        "simulated_anchor_disallowed",
+        "size_cap_exceeded",
+        "standing_grant_present",
+        "symlink_repointed",
+        "tar_unsafe",
+        "tombstone_context_incomplete",
+        "tombstone_context_mismatch",
+        "tombstone_refuses_non_file",
+        "tombstone_refuses_non_symlink",
+        "tree_digest_mismatch",
+        "tree_file_count_mismatch",
+        "tree_metadata_conflict",
+        "tree_read_error",
+        "tree_size_mismatch",
+        "tuf_v11_target_error",
+        "unknown_artifact_tree",
+        "unknown_owner_or_group",
+        "unmanaged_target_conflict",
+        "validator_state_protected",
+    }
+)
+
+
+def classify_doctor_finding_code(code: Any) -> str:
+    """Map ONE finding `code` to a display halt class; anything unknown, empty, non-string or `INCONCLUSIVE` is `integrity`."""
+    if not isinstance(code, str) or not code:
+        return "integrity"
+    if code in _DOCTOR_SELF_CLEARING_CODES:
+        return "self-clearing"
+    if code in _DOCTOR_RECONVERGE_CODES:
+        return "needs-reconverge"
+    if code in _DOCTOR_OWNER_CODES:
+        return "needs-owner"
+    if code in _DOCTOR_RELEASE_CODES:
+        return "needs-release"
+    return "integrity"
+
+
+def classify_doctor_halt_status(status: str, findings: Sequence[Mapping[str, Any]]) -> str | None:
+    """Return the single display halt class for a `doctor` report (`None` ONLY for a clean `ok` report).
+
+    Fail closed: an unknown status, a non-`ok` status with no findings, a non-mapping finding, or a finding with
+    a missing, non-string, unmapped or `INCONCLUSIVE` code is `integrity`; it is never `None` and never a passing
+    value. With several findings the most severe class wins (`integrity` > `needs-release` > `needs-owner` >
+    `needs-reconverge` > `self-clearing`).
+    """
+    items = list(findings) if isinstance(findings, (list, tuple)) else None
+    if items is None:
+        return "integrity"
+    if not items:
+        return None if status == "ok" else "integrity"
+    worst = "self-clearing"
+    for item in items:
+        cls = classify_doctor_finding_code(item.get("code") if isinstance(item, Mapping) else None)
+        if _DOCTOR_HALT_RANK[cls] > _DOCTOR_HALT_RANK[worst]:
+            worst = cls
+    return worst
+
 
 def run_v11_doctor(
     state_dir: Path,
@@ -4628,7 +4767,8 @@ def run_v11_doctor(
     """Strictly read-only audit of live disk state vs active v11 goal, `managed-links.tsv`, and `link-writer` claims.
 
     NEVER mutates disk, NEVER modifies `managed-links.tsv`, NEVER invokes secrets.
-    Returns `{"status": "ok" | "findings", "findings": [...]}` (caller maps to exit 0 / 1).
+    Returns `{"status": "ok" | "findings", "halt_status": None | <5-value display halt enum>, "findings": [...]}`
+    (caller maps to exit 0 / 1; `halt_status` is `None` only when `status == "ok"`).
     """
     findings: list[dict[str, str]] = []
     eff_pw = pw_dir_resolver if pw_dir_resolver is not None else default_pw_dir_resolver
@@ -5187,8 +5327,10 @@ def run_v11_doctor(
         finally:
             os.close(dfd)
 
+    doctor_status = "ok" if not findings else "findings"
     return {
-        "status": "ok" if not findings else "findings",
+        "status": doctor_status,
+        "halt_status": classify_doctor_halt_status(doctor_status, findings),
         "finding_count": len(findings),
         "findings": findings,
         "backup_count": len(backups_info),

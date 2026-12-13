@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/frdminc/tendcf/schema/doctor-report.schema.json",
+  "title": "Device `doctor` report (`tendcf-validate doctor`, `tools/tendcf_validate.py:doctor_device_state`, `tools/v11_device_stage4.py:run_v11_doctor`)",
+  "description": "Machine-readable contract for the strictly read-only device `doctor` report and for its top-level CLI refusal document (`map §12` operator-absent item 6; master plan Phase 1 `U1`). Every report carries ONE `halt_status` display value: `null` exactly when `status` is `ok` (no findings), otherwise exactly one of `self-clearing | needs-reconverge | needs-owner | needs-release | integrity`. The display value is NEVER a gate and never clears, repairs or approves anything. Fail-closed rule: any unknown, unmapped, missing-code or `INCONCLUSIVE` finding, and any non-`ok` report without findings, is `integrity`; with several findings the highest severity wins (`integrity` > `needs-release` > `needs-owner` > `needs-reconverge` > `self-clearing`). Class meanings: `self-clearing` = transient (state lock held; re-run `doctor`); `needs-reconverge` = live drift or an interrupted staging slot on an intact committed generation (re-run `apply-user`); `needs-owner` = an owner decision (consent) is required; `needs-release` = the persisted TUF root or targets metadata is expired and only a fresh signed release resolves it; `integrity` = any trust-root, rollback-anchor (missing, stale, same-filesystem or simulated), approval-store, witness, parity, tombstone-context, generation, ledger, quarantine, I/O, permission, symlink-escape or standing-grant-policy failure.",
+  "oneOf": [
+    { "$ref": "#/$defs/report" },
+    { "$ref": "#/$defs/cli_refusal" }
+  ],
+  "$defs": {
+    "halt_status_value": {
+      "description": "The five display halt values, exact lowercase hyphenated spellings, in ascending severity.",
+      "type": "string",
+      "enum": ["self-clearing", "needs-reconverge", "needs-owner", "needs-release", "integrity"]
+    },
+    "finding": {
+      "description": "One `doctor` finding. `code` is the only field the halt classification reads; a finding without a string `code` classifies as `integrity`. Consent/witness and TUF-freshness findings carry `kind`; filesystem findings carry `domain`.",
+      "type": "object",
+      "required": ["code"],
+      "properties": {
+        "code": { "type": "string", "minLength": 1 },
+        "kind": { "type": "string" },
+        "domain": { "type": "string" },
+        "path": { "type": "string" },
+        "detail": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "report": {
+      "description": "A `doctor_device_state` / `run_v11_doctor` result (printed to stdout by `tendcf-validate doctor`; exit 0 only when `status` is `ok`).",
+      "type": "object",
+      "required": ["status", "halt_status", "finding_count", "findings"],
+      "properties": {
+        "status": { "type": "string", "enum": ["ok", "findings", "busy"] },
+        "halt_status": {
+          "description": "`null` only for a clean `ok` report; otherwise one of the five display values.",
+          "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/halt_status_value" }]
+        },
+        "state_dir": { "type": "string" },
+        "host_id": { "type": "string" },
+        "generation": { "type": "string" },
+        "schema_version": { "type": "integer", "minimum": 0 },
+        "finding_count": { "type": "integer", "minimum": 0 },
+        "findings": { "type": "array", "items": { "$ref": "#/$defs/finding" } },
+        "backup_count": { "type": "integer", "minimum": 0 },
+        "backups": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "path"],
+            "properties": { "name": { "type": "string" }, "path": { "type": "string" } },
+            "additionalProperties": false
+          }
+        }
+      },
+      "if": { "properties": { "status": { "const": "ok" } }, "required": ["status"] },
+      "then": {
+        "properties": {
+          "halt_status": { "type": "null" },
+          "finding_count": { "const": 0 },
+          "findings": { "maxItems": 0 }
+        }
+      },
+      "else": {
+        "properties": {
+          "halt_status": { "$ref": "#/$defs/halt_status_value" },
+          "finding_count": { "minimum": 1 },
+          "findings": { "minItems": 1 }
+        }
+      },
+      "additionalProperties": false
+    },
+    "cli_refusal": {
+      "description": "A top-level `doctor` CLI refusal (a `DeviceValidateError` or internal error, printed to stderr). It still carries the display halt value, which is never absent and never a passing value.",
+      "type": "object",
+      "required": ["status", "code", "error", "halt_status"],
+      "properties": {
+        "status": { "const": "refused" },
+        "code": { "type": "string", "minLength": 1 },
+        "error": { "type": "string" },
+        "halt_status": { "$ref": "#/$defs/halt_status_value" },
+        "details": { "type": "object" }
+      },
+      "additionalProperties": false
+    }
+  }
+}

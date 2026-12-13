@@ -116,6 +116,7 @@ EXAMPLES: dict[str, tuple[str, bool]] = {
     "tuf-targets.json": ("tuf-targets.schema.json", False),
     "tuf-snapshot.json": ("tuf-snapshot.schema.json", False),
     "tuf-timestamp.json": ("tuf-timestamp.schema.json", False),
+    "doctor-report.yml": ("doctor-report.schema.json", False),
     "report-rows.yml": ("report-row.schema.json", True),
     "audit-envelopes.yml": ("audit-envelope.schema.json", True),
     "goal-file.json": ("goal-file.schema.json", False),

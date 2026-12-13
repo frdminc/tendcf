@@ -1,0 +1,1061 @@
+"""Hermetic pure-stdlib tests (`python3 -I -S -W error`) for slice U1-2.
+
+Covers, against the real validator code (no mocks of the code under test):
+  * the read-only `doctor` 5-value display halt enum (`halt_status`) and `schema/doctor-report.schema.json`;
+  * `N1`: device-pinned production refusal of `TENDCF_ALLOW_SIMULATED_ANCHOR` / `allow_same_fs_anchor`;
+  * `E4`: device-side refusal of every `standing-*` and hold path;
+  * `N2`: device-pinned mandatory `briefing_sha256` on every v11 per-change accept (including `ordinary`).
+
+Fixtures (TUF keyring, v11 goal/release builders, signer) are reused from `test_v11_device_stage4.py`.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import datetime
+import fcntl
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, Iterator
+from unittest import mock
+
+REPO = Path(__file__).resolve().parents[2]
+
+
+def _load(name: str, path: Path) -> Any:
+    existing = sys.modules.get(name)
+    if existing is not None:
+        return existing
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# Reuse the shared fixture helpers (and the exact same module instances of tendcf_validate/stage4/TUF/approval_enforce).
+_H = _load("_u1_doctor_gates_helpers", REPO / "tests" / "release" / "test_v11_device_stage4.py")
+_DV = _H._DV
+_V11S4 = _H._V11S4
+_TUF = _H._TUF
+_AE = _H._AE
+_SIGNER = _H._SIGNER
+NOW = _H.NOW
+HOST_KEY = _H.HOST_KEY
+OWNER_KEY = _H.OWNER_KEY
+SEED_OWNER = _H.SEED_OWNER
+SEED_ADVISOR = bytes([0x53] * 32)
+ADVISOR_KEY = "ed25519:" + _SIGNER.public_key_from_seed(SEED_ADVISOR).hex()
+CUR_USER = _H.CUR_USER
+CUR_GROUP = _H.CUR_GROUP
+
+SCHEMA_PATH = REPO / "schema" / "doctor-report.schema.json"
+VALIDATOR_PY = REPO / "tools" / "tendcf_validate.py"
+EXPECTED_HALT = ("self-clearing", "needs-reconverge", "needs-owner", "needs-release", "integrity")
+HOST_ID = "mac-u1"
+DOMAINS = ["device-trust", "dotfiles"]
+
+
+# ---------------------------------------------------------------------------
+# Tiny JSON-Schema (draft 2020-12 subset) validator: stdlib only, enough for schema/doctor-report.schema.json.
+# ---------------------------------------------------------------------------
+
+
+def _schema_errors(root: dict[str, Any], inst: Any, schema: dict[str, Any] | None = None, at: str = "$") -> list[str]:
+    sch = root if schema is None else schema
+    errs: list[str] = []
+    if "$ref" in sch:
+        ref = sch["$ref"]
+        assert ref.startswith("#/"), ref
+        node: Any = root
+        for part in ref[2:].split("/"):
+            node = node[part]
+        errs += _schema_errors(root, inst, node, at)
+    types = {
+        "object": dict,
+        "array": list,
+        "string": str,
+        "null": type(None),
+        "integer": int,
+        "boolean": bool,
+    }
+
+    def _is(t: str, v: Any) -> bool:
+        if t == "integer":
+            return isinstance(v, int) and not isinstance(v, bool)
+        if t == "boolean":
+            return isinstance(v, bool)
+        return isinstance(v, types[t]) and not (t in ("object", "array", "string") and isinstance(v, bool))
+
+    if "type" in sch:
+        wanted = sch["type"] if isinstance(sch["type"], list) else [sch["type"]]
+        if not any(_is(t, inst) for t in wanted):
+            return errs + [f"{at}: type {type(inst).__name__} not in {wanted}"]
+    if "const" in sch and inst != sch["const"]:
+        errs.append(f"{at}: {inst!r} != const {sch['const']!r}")
+    if "enum" in sch and inst not in sch["enum"]:
+        errs.append(f"{at}: {inst!r} not in enum")
+    if isinstance(inst, str) and "minLength" in sch and len(inst) < sch["minLength"]:
+        errs.append(f"{at}: shorter than minLength")
+    if isinstance(inst, int) and not isinstance(inst, bool) and "minimum" in sch and inst < sch["minimum"]:
+        errs.append(f"{at}: below minimum")
+    if isinstance(inst, list):
+        if "minItems" in sch and len(inst) < sch["minItems"]:
+            errs.append(f"{at}: fewer than minItems")
+        if "maxItems" in sch and len(inst) > sch["maxItems"]:
+            errs.append(f"{at}: more than maxItems")
+        if "items" in sch:
+            for i, item in enumerate(inst):
+                errs += _schema_errors(root, item, sch["items"], f"{at}[{i}]")
+    if isinstance(inst, dict):
+        for req in sch.get("required", []):
+            if req not in inst:
+                errs.append(f"{at}: missing required {req!r}")
+        props = sch.get("properties", {})
+        for k, sub in props.items():
+            if k in inst:
+                errs += _schema_errors(root, inst[k], sub, f"{at}.{k}")
+        if sch.get("additionalProperties") is False:
+            for k in inst:
+                if k not in props:
+                    errs.append(f"{at}: unexpected property {k!r}")
+    if "oneOf" in sch:
+        ok = sum(1 for sub in sch["oneOf"] if not _schema_errors(root, inst, sub, at))
+        if ok != 1:
+            errs.append(f"{at}: matched {ok} oneOf branches (need exactly 1)")
+    if "allOf" in sch:
+        for sub in sch["allOf"]:
+            errs += _schema_errors(root, inst, sub, at)
+    if "if" in sch:
+        if not _schema_errors(root, inst, sch["if"], at):
+            if "then" in sch:
+                errs += _schema_errors(root, inst, sch["then"], at)
+        elif "else" in sch:
+            errs += _schema_errors(root, inst, sch["else"], at)
+    return errs
+
+
+def _load_schema() -> dict[str, Any]:
+    return json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+
+
+# ---------------------------------------------------------------------------
+# Shared fixtures
+# ---------------------------------------------------------------------------
+
+
+def _snapshot(root: Path) -> dict[str, tuple[Any, ...]]:
+    """Byte-exact structural snapshot (kind, mode, size, content digest / link target); excludes mtimes."""
+    out: dict[str, tuple[Any, ...]] = {}
+    if not os.path.lexists(root):
+        return out
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        for name in sorted(dirnames) + sorted(filenames):
+            p = Path(dirpath) / name
+            rel = str(p.relative_to(root))
+            st = os.lstat(p)
+            if stat.S_ISLNK(st.st_mode):
+                out[rel] = ("link", os.readlink(p))
+            elif stat.S_ISDIR(st.st_mode):
+                out[rel] = ("dir", stat.S_IMODE(st.st_mode))
+            else:
+                out[rel] = ("file", stat.S_IMODE(st.st_mode), st.st_size, hashlib.sha256(p.read_bytes()).hexdigest())
+    return out
+
+
+def _independent_tmp_parent(ref: Path) -> Path | None:
+    """A writable directory on a DIFFERENT filesystem (`st_dev`) than `ref`, or `None` if the host has none."""
+    ref_dev = os.stat(ref).st_dev
+    for cand in ("/dev/shm", f"/run/user/{os.getuid()}", "/var/tmp", "/tmp"):
+        if os.path.isdir(cand) and os.access(cand, os.W_OK | os.X_OK) and os.stat(cand).st_dev != ref_dev:
+            return Path(cand)
+    return None
+
+
+@contextlib.contextmanager
+def _env(**overrides: str | None) -> Iterator[None]:
+    """Hermetic env: no ambient anchor pins; `overrides` set (str) or removed (None)."""
+    with mock.patch.dict(os.environ):
+        for k in ("TENDCF_ROLLBACK_ANCHOR", "TENDCF_ANCHOR_LOCATOR_FILE", "TENDCF_ALLOW_SIMULATED_ANCHOR"):
+            os.environ.pop(k, None)
+        for k, v in overrides.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        yield
+
+
+def _per_change_record(prop: dict[str, Any], *, seq: int, briefing: bool, baseline: bool = False) -> bytes:
+    rec: dict[str, Any] = {
+        "schema_version": 11,
+        "record_kind": "per-change",
+        "host": HOST_KEY,
+        "signer": OWNER_KEY,
+        "sig_alg": "ed25519",
+        "nonce": prop["nonce"],
+        "approval_seq": seq,
+        "proposed_sha256": prop["proposed_sha256"],
+        "verdict": "accept",
+        "ceremony_class": prop.get("ceremony_class", "baseline"),
+    }
+    if baseline:
+        rec["ceremony_class"] = "baseline"
+    else:
+        rec["baseline_sha256"] = prop.get("baseline_sha256")
+    if briefing:
+        rec["briefing_sha256"] = prop["briefing_sha256"]
+    return _H._sign_approval_record(rec, SEED_OWNER)
+
+
+class _Device:
+    """A committed (init -> propose -> accept -> apply-user) v11 device in a private temp root."""
+
+    def __init__(
+        self,
+        root: Path,
+        *,
+        anchor: Path,
+        flags: dict[str, bool] | None = None,
+        same_fs: bool,
+        apply: bool = True,
+    ) -> None:
+        self.root = root
+        self.same_fs = same_fs
+        self.kr = _H._make_tuf_keyring()
+        self.pol = _H._build_tar({"promises.cf": (0o644, b"# policy v1\n")}, prefix="policy/")
+        self.state = root / "state"
+        self.home = root / "home"
+        self.home.mkdir(mode=0o755)
+        self.anchor = anchor
+        self.dest = self.home / "config.txt"
+        self.flags = dict(flags or {})
+        _DV.init_device_state(
+            self.state,
+            bootstrap_root_bytes=self.kr["root_v1"],
+            host_id=HOST_ID,
+            host_key=HOST_KEY,
+            max_schema_version=11,
+            expected_supervisor="launchd",
+            bootstrap_owner_keys=(OWNER_KEY,),
+            rollback_anchor_path=anchor,
+            now=NOW,
+            **self.flags,
+        )
+        self.content_v1 = b"line1\nline2\n"
+        self.rel1 = self._release(root / "rel1", 1, self.content_v1)
+        self.prop1 = _DV.propose_release(
+            self.state, release_source=self.rel1, confirmed_domains=DOMAINS, now=NOW, **self._anc_kw()
+        )
+        _DV.accept_release(
+            self.state,
+            release_source=self.rel1,
+            record_bytes=_per_change_record(self.prop1, seq=1, briefing=True, baseline=True),
+            confirmed_domains=DOMAINS,
+            now=NOW,
+            **self._anc_kw(),
+        )
+        if apply:
+            self.apply()
+
+    def _anc_kw(self) -> dict[str, Any]:
+        return {"allow_same_fs_anchor": True} if self.same_fs else {}
+
+    def goal(self, content: bytes) -> dict[str, Any]:
+        sha = _H._sha256_pref(content)
+        goal = _H._build_v11_goal(
+            policy_tar_bytes=self.pol,
+            files={
+                os.fspath(self.dest): {
+                    "state": "present",
+                    "bundle": "dotfiles",
+                    "owner": CUR_USER,
+                    "group": CUR_GROUP,
+                    "mode": "0644",
+                    "conflict_policy": "refuse",
+                    "content": {"blob": {"sha256": sha, "size_bytes": len(content)}},
+                }
+            },
+        )
+        # A covered signer (for standing/hold tests); a per-change fixture never uses it.
+        goal["domains"]["device-trust"]["entries"]["advisor-key"][ADVISOR_KEY] = {
+            "role": "covered-signer",
+            "state": "present",
+        }
+        return goal
+
+    def _release(self, rel_dir: Path, version: int, content: bytes) -> Path:
+        _H._write_v11_release_dir(
+            rel_dir,
+            kr=self.kr,
+            version=version,
+            host_id=HOST_ID,
+            policy_tar_bytes=self.pol,
+            goal_doc=self.goal(content),
+            blobs={_H._sha256_pref(content): content},
+        )
+        return rel_dir
+
+    def release2(self, content: bytes = b"line1\nline2\nline3\n") -> Path:
+        return self._release(self.root / "rel2", 2, content)
+
+    def apply(self) -> dict[str, Any]:
+        return _DV.apply_v11_user_state(self.state, now=NOW, **self._anc_kw())
+
+    def doctor(self, **kw: Any) -> dict[str, Any]:
+        kw.setdefault("now", NOW)
+        return _DV.doctor_device_state(self.state, **self._anc_kw(), **kw)
+
+    def rewrite_config(self, **changes: Any) -> None:
+        """Rewrite `device-config.json` (simulating an out-of-band/volume change) in canonical form, mode 0600."""
+        cfg_path = self.state / "device-config.json"
+        doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+        for k, v in changes.items():
+            if v is None:
+                doc.pop(k, None)
+            else:
+                doc[k] = v
+        cfg_path.write_bytes(_TUF.jcs_bytes(doc))
+        os.chmod(cfg_path, 0o600)
+
+
+def _tmp_root() -> tuple[tempfile.TemporaryDirectory[str], Path]:
+    td = tempfile.TemporaryDirectory(prefix="tendcf-u1-doctor-")
+    root = Path(td.name).resolve()
+    os.chmod(root, 0o700)
+    return td, root
+
+
+# ---------------------------------------------------------------------------
+# 1a. Pure classifier
+# ---------------------------------------------------------------------------
+
+
+class TestHaltClassifier(unittest.TestCase):
+    classify = staticmethod(_V11S4.classify_doctor_halt_status)
+
+    def test_constant_is_exactly_the_five_values_in_severity_order(self) -> None:
+        self.assertEqual(_V11S4.DOCTOR_HALT_STATUSES, EXPECTED_HALT)
+        self.assertEqual(len(set(EXPECTED_HALT)), 5)
+        for v in EXPECTED_HALT:
+            self.assertEqual(v, v.lower())
+            self.assertNotIn("_", v)
+
+    def test_clean_ok_is_none_and_only_then(self) -> None:
+        self.assertIsNone(self.classify("ok", []))
+        self.assertIsNone(self.classify("ok", ()))
+        # Non-ok without findings is inconsistent -> fail closed, never None.
+        for status in ("findings", "busy", "refused", "", "weird"):
+            self.assertEqual(self.classify(status, []), "integrity", status)
+        # `ok` WITH findings never passes: the findings decide.
+        self.assertEqual(self.classify("ok", [{"code": "missing_entry"}]), "needs-reconverge")
+
+    def test_each_code_class(self) -> None:
+        cases = {
+            "self-clearing": ["state_busy"],
+            "needs-reconverge": [
+                "missing_entry", "content_mismatch", "mode_mismatch", "ownership_mismatch", "type_mismatch",
+                "hardlinked_entry", "target_mismatch", "tombstone_present", "extra_managed_link",
+                "orphaned_managed_link", "missing_parent", "interrupted_claim_slot", "interrupted_parent_stage",
+            ],
+            "needs-owner": ["consent_required", "approval_required", "pending_owner_consent", "pending_release_needs_owner"],
+            "needs-release": ["tuf_expired", "metadata_expired"],
+            "integrity": [
+                "missing_generation_target", "generation_not_traversable", "legacy_quarantine_claim", "io_error",
+                "parent_symlink_escape", "ledger_corrupt", "approval_store_lost", "rollback_anchor_unavailable",
+                "rollback_anchor_same_domain", "simulated_anchor_disallowed", "standing_grant_present",
+                "approval_baseline_mismatch", "approval_hwm_mismatch", "pending_actuation_unreconciled",
+                "approval_provisioning_incomplete", "tombstone_context_mismatch", "integrity_error",
+            ],
+        }
+        for want, codes in cases.items():
+            for code in codes:
+                self.assertEqual(self.classify("findings", [{"code": code}]), want, code)
+
+    def test_fail_closed_for_unknown_inconclusive_missing_and_malformed(self) -> None:
+        bad_items: list[Any] = [
+            {"code": "INCONCLUSIVE"},
+            {"code": "inconclusive"},
+            {"code": "totally_new_code"},
+            {"code": ""},
+            {"code": None},
+            {"code": 7},
+            {"code": ["missing_entry"]},
+            {"detail": "no code at all"},
+            {},
+            "missing_entry",
+            None,
+            ["code"],
+        ]
+        for item in bad_items:
+            self.assertEqual(self.classify("findings", [item]), "integrity", repr(item))
+            self.assertEqual(self.classify("ok", [item]), "integrity", repr(item))
+        # A non-sequence findings value is itself an integrity failure.
+        self.assertEqual(self.classify("findings", None), "integrity")  # type: ignore[arg-type]
+        self.assertEqual(self.classify("ok", "x"), "integrity")  # type: ignore[arg-type]
+        # An unknown code mixed with a mild one still escalates.
+        self.assertEqual(self.classify("findings", [{"code": "state_busy"}, {"code": "INCONCLUSIVE"}]), "integrity")
+
+    def test_severity_lattice_highest_wins_in_every_order(self) -> None:
+        by_class = {
+            "self-clearing": {"code": "state_busy"},
+            "needs-reconverge": {"code": "missing_entry"},
+            "needs-owner": {"code": "consent_required"},
+            "needs-release": {"code": "tuf_expired"},
+            "integrity": {"code": "io_error"},
+        }
+        import itertools
+
+        for r in range(1, 6):
+            for combo in itertools.combinations(EXPECTED_HALT, r):
+                expect = max(combo, key=EXPECTED_HALT.index)
+                for perm in itertools.permutations(combo):
+                    self.assertEqual(self.classify("findings", [by_class[c] for c in perm]), expect, perm)
+
+    def test_every_stage4_code_is_explicitly_mapped_not_defaulted(self) -> None:
+        src = (REPO / "tools" / "v11_device_stage4.py").read_text(encoding="utf-8")
+        emitted = set(re.findall(r'code="([a-z_0-9]+)"', src)) | set(re.findall(r'"code": "([a-z_0-9]+)"', src))
+        explicit = (
+            _V11S4._DOCTOR_SELF_CLEARING_CODES
+            | _V11S4._DOCTOR_RECONVERGE_CODES
+            | _V11S4._DOCTOR_OWNER_CODES
+            | _V11S4._DOCTOR_RELEASE_CODES
+            | _V11S4._DOCTOR_INTEGRITY_CODES
+        )
+        self.assertTrue(emitted)
+        self.assertEqual(sorted(emitted - explicit), [], "stage4 emits codes with no explicit halt class")
+        # The five sets are pairwise disjoint (no code can be silently double-classified).
+        sets = [
+            _V11S4._DOCTOR_SELF_CLEARING_CODES, _V11S4._DOCTOR_RECONVERGE_CODES, _V11S4._DOCTOR_OWNER_CODES,
+            _V11S4._DOCTOR_RELEASE_CODES, _V11S4._DOCTOR_INTEGRITY_CODES,
+        ]
+        for i, a in enumerate(sets):
+            for b in sets[i + 1:]:
+                self.assertEqual(a & b, frozenset())
+
+
+# ---------------------------------------------------------------------------
+# 1b. Schema contract
+# ---------------------------------------------------------------------------
+
+
+class TestDoctorReportSchema(unittest.TestCase):
+    def test_enum_in_schema_matches_code(self) -> None:
+        sch = _load_schema()
+        self.assertEqual(tuple(sch["$defs"]["halt_status_value"]["enum"]), _V11S4.DOCTOR_HALT_STATUSES)
+
+    def test_validator_accepts_and_rejects_the_contract(self) -> None:
+        sch = _load_schema()
+        ok = {"status": "ok", "halt_status": None, "finding_count": 0, "findings": []}
+        self.assertEqual(_schema_errors(sch, ok), [])
+        busy = {
+            "status": "busy", "halt_status": "self-clearing", "finding_count": 1,
+            "findings": [{"code": "state_busy", "domain": "device-trust", "path": "/s", "detail": "x"}],
+        }
+        self.assertEqual(_schema_errors(sch, busy), [])
+        refusal = {"status": "refused", "code": "no_active_generation", "error": "REFUSED", "halt_status": "integrity"}
+        self.assertEqual(_schema_errors(sch, refusal), [])
+        bad = [
+            {**ok, "halt_status": "integrity"},  # ok must be null
+            {**ok, "halt_status": "ok"},
+            {**busy, "halt_status": None},  # non-ok must not be null
+            {**busy, "halt_status": "self_clearing"},  # wrong spelling
+            {**busy, "halt_status": "Needs-Owner"},
+            {**busy, "findings": [], "finding_count": 0},  # non-ok without findings
+            {k: v for k, v in busy.items() if k != "halt_status"},
+            {**ok, "extra": 1},
+            {**refusal, "halt_status": None},
+            {k: v for k, v in refusal.items() if k != "halt_status"},
+            {**busy, "findings": [{"detail": "no code"}]},
+        ]
+        for inst in bad:
+            self.assertNotEqual(_schema_errors(sch, inst), [], inst)
+
+
+# ---------------------------------------------------------------------------
+# 1c. run_v11_doctor (real filesystem, minimal state)
+# ---------------------------------------------------------------------------
+
+
+class TestRunV11DoctorHaltStatus(unittest.TestCase):
+    def setUp(self) -> None:
+        td, root = _tmp_root()
+        self.addCleanup(td.cleanup)
+        self.root = root
+        self.state = root / "state"
+        self.state.mkdir(mode=0o700)
+        self.home = root / "home"
+        self.home.mkdir(mode=0o755)
+        self.blob = b"hello\n"
+        self.dest = self.home / "a.txt"
+        pol = _H._build_tar({"promises.cf": (0o644, b"# ok\n")}, prefix="policy/")
+        self.goal = _H._build_v11_goal(
+            policy_tar_bytes=pol,
+            files={
+                os.fspath(self.dest): {
+                    "state": "present", "bundle": "dotfiles", "owner": CUR_USER, "group": CUR_GROUP, "mode": "0644",
+                    "conflict_policy": "refuse",
+                    "content": {"blob": {"sha256": _H._sha256_pref(self.blob), "size_bytes": len(self.blob)}},
+                }
+            },
+        )
+
+    def _run(self) -> dict[str, Any]:
+        return _V11S4.run_v11_doctor(self.state, goal_doc=self.goal)
+
+    def test_ok_missing_drift_and_interrupted_slot(self) -> None:
+        sch = _load_schema()
+        rep = self._run()
+        self.assertEqual((rep["status"], rep["halt_status"]), ("findings", "needs-reconverge"), rep)
+        self.assertEqual([f["code"] for f in rep["findings"]], ["missing_entry"])
+        self.assertEqual(_schema_errors(sch, rep), [])
+
+        self.dest.write_bytes(self.blob)
+        os.chmod(self.dest, 0o644)
+        rep = self._run()
+        self.assertEqual((rep["status"], rep["halt_status"], rep["finding_count"]), ("ok", None, 0), rep)
+        self.assertEqual(_schema_errors(sch, rep), [])
+
+        os.chmod(self.dest, 0o600)
+        rep = self._run()
+        self.assertEqual(rep["halt_status"], "needs-reconverge")
+        self.assertIn("mode_mismatch", [f["code"] for f in rep["findings"]])
+        os.chmod(self.dest, 0o644)
+        self.dest.write_bytes(b"tampered\n")
+        os.chmod(self.dest, 0o644)
+        rep = self._run()
+        self.assertIn("content_mismatch", [f["code"] for f in rep["findings"]])
+        self.assertEqual(rep["halt_status"], "needs-reconverge")
+        self.dest.write_bytes(self.blob)
+
+        (self.state / "claims").mkdir(mode=0o700)
+        (self.state / "claims" / "slot-1").mkdir(mode=0o700)
+        rep = self._run()
+        self.assertIn("interrupted_claim_slot", [f["code"] for f in rep["findings"]])
+        self.assertEqual(rep["halt_status"], "needs-reconverge")
+
+    def test_legacy_quarantine_claim_and_symlink_drift_escalate_to_integrity(self) -> None:
+        self.dest.write_bytes(self.blob)
+        os.chmod(self.dest, 0o644)
+        qdir = self.state / "quarantine" / "blobs"
+        qdir.mkdir(parents=True, mode=0o700)
+        os.chmod(self.state / "quarantine", 0o700)
+        (qdir / ".qclaim-12345-0123456789ab").write_bytes(b"")
+        rep = self._run()
+        self.assertIn("legacy_quarantine_claim", [f["code"] for f in rep["findings"]])
+        self.assertEqual(rep["halt_status"], "integrity", rep)
+        # integrity outranks a simultaneous reconverge finding.
+        self.dest.unlink()
+        rep = self._run()
+        self.assertEqual({f["code"] for f in rep["findings"]} >= {"missing_entry", "legacy_quarantine_claim"}, True)
+        self.assertEqual(rep["halt_status"], "integrity")
+
+
+# ---------------------------------------------------------------------------
+# 1d. doctor_device_state end to end (all five values) + CLI
+# ---------------------------------------------------------------------------
+
+
+class TestDoctorDeviceHaltStatus(unittest.TestCase):
+    def setUp(self) -> None:
+        td, root = _tmp_root()
+        self.addCleanup(td.cleanup)
+        self.root = root
+        anchor_dir = root / "anchor_domain"
+        anchor_dir.mkdir(mode=0o700)
+        self.dev = _Device(root, anchor=anchor_dir / "anchor.json", same_fs=True)
+
+    def test_all_five_values_through_the_real_doctor(self) -> None:
+        sch = _load_schema()
+        dev = self.dev
+        with _env():
+            # ok
+            rep = dev.doctor()
+            self.assertEqual((rep["status"], rep["halt_status"], rep["finding_count"]), ("ok", None, 0), rep)
+            self.assertEqual(_schema_errors(sch, rep), [])
+
+            # self-clearing: the state lock is held by someone else.
+            lock_fd = os.open(dev.state / "lock", os.O_RDWR)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                busy = dev.doctor()
+            finally:
+                os.close(lock_fd)
+            self.assertEqual((busy["status"], busy["halt_status"]), ("busy", "self-clearing"), busy)
+            self.assertEqual(_schema_errors(sch, busy), [])
+            self.assertEqual(dev.doctor()["status"], "ok")  # self-clearing: next run is clean again
+
+            # needs-reconverge: live drift on an intact committed generation.
+            good = dev.dest.read_bytes()
+            dev.dest.write_bytes(b"drifted\n")
+            os.chmod(dev.dest, 0o644)
+            drift = dev.doctor()
+            self.assertEqual((drift["status"], drift["halt_status"]), ("findings", "needs-reconverge"), drift)
+            self.assertEqual(_schema_errors(sch, drift), [])
+            dev.dest.write_bytes(good)
+            os.chmod(dev.dest, 0o644)
+            self.assertEqual(dev.doctor()["status"], "ok")
+            os.chmod(dev.dest, 0o600)
+            self.assertEqual(dev.doctor()["halt_status"], "needs-reconverge")  # mode drift
+            os.chmod(dev.dest, 0o644)
+            dev.dest.unlink()
+            self.assertEqual(dev.doctor()["halt_status"], "needs-reconverge")  # missing entry
+            self.assertEqual(dev.apply()["status"], "applied")  # re-convergence clears it
+            self.assertEqual(dev.doctor()["halt_status"], None)
+
+            # needs-release: persisted TUF targets metadata expired (targets valid 30d, root 365d).
+            expired = dev.doctor(now=NOW + datetime.timedelta(days=31))
+            self.assertEqual((expired["status"], expired["halt_status"]), ("findings", "needs-release"), expired)
+            self.assertEqual([f["code"] for f in expired["findings"]], ["tuf_expired"])
+            self.assertEqual(_schema_errors(sch, expired), [])
+            both = dev.doctor(now=NOW + datetime.timedelta(days=400))
+            self.assertEqual([f["code"] for f in both["findings"]], ["tuf_expired", "tuf_expired"])
+            self.assertEqual(both["halt_status"], "needs-release")
+            # Not yet expired one second before the targets expiry.
+            edge = dev.doctor(now=NOW + datetime.timedelta(days=30, seconds=-1))
+            self.assertEqual(edge["halt_status"], None, edge)
+
+            # lattice on a real report: needs-release outranks needs-reconverge.
+            dev.dest.write_bytes(b"drifted again\n")
+            os.chmod(dev.dest, 0o644)
+            mixed = dev.doctor(now=NOW + datetime.timedelta(days=31))
+            self.assertEqual({f["code"] for f in mixed["findings"]}, {"tuf_expired", "content_mismatch"})
+            self.assertEqual(mixed["halt_status"], "needs-release")
+            dev.dest.write_bytes(good)
+            os.chmod(dev.dest, 0o644)
+
+            # integrity: approval replay-store lost (witness still enrolled) -> consent_witness_error finding.
+            shutil.rmtree(dev.state / "approval" / "replay-store")
+            lost = dev.doctor()
+            self.assertEqual((lost["status"], lost["halt_status"]), ("findings", "integrity"), lost)
+            self.assertTrue(any(f.get("kind") == "consent_witness_error" for f in lost["findings"]), lost)
+            self.assertEqual(_schema_errors(sch, lost), [])
+            # integrity outranks every other class even when they co-occur.
+            dev.dest.write_bytes(b"drift under lost store\n")
+            os.chmod(dev.dest, 0o644)
+            combo = dev.doctor(now=NOW + datetime.timedelta(days=31))
+            codes = {f["code"] for f in combo["findings"]}
+            self.assertTrue({"tuf_expired", "content_mismatch"} <= codes, codes)
+            self.assertEqual(combo["halt_status"], "integrity")
+
+    def test_needs_owner_when_consent_required_but_no_store_or_witness(self) -> None:
+        dev = self.dev
+        with _env():
+            self.assertEqual(dev.doctor()["halt_status"], None)
+            shutil.rmtree(dev.state / "approval")
+            (dev.state / "consent-enrolled.json").unlink()
+            dev.anchor.unlink()
+            rep = dev.doctor()
+            self.assertEqual((rep["status"], rep["halt_status"]), ("findings", "needs-owner"), rep)
+            self.assertEqual([f["code"] for f in rep["findings"]], ["consent_required"])
+            self.assertEqual(_schema_errors(_load_schema(), rep), [])
+
+    def test_missing_witness_anchor_is_integrity_not_a_pass(self) -> None:
+        dev = self.dev
+        with _env():
+            saved = dev.anchor.read_bytes()
+            dev.anchor.unlink()
+            rep = dev.doctor()
+            self.assertEqual((rep["status"], rep["halt_status"]), ("findings", "integrity"), rep)
+            dev.anchor.write_bytes(saved)
+            os.chmod(dev.anchor, 0o600)
+            self.assertEqual(dev.doctor()["halt_status"], None)
+
+    def test_corrupt_ledger_is_a_top_level_error_that_still_maps_to_integrity(self) -> None:
+        dev = self.dev
+        with _env():
+            (dev.state / "managed-links.tsv").write_bytes(b"\x00not a ledger\n")
+            os.chmod(dev.state / "managed-links.tsv", 0o600)
+            with self.assertRaises(_DV.DeviceValidateError) as cm:
+                dev.doctor()
+            self.assertEqual(_V11S4.classify_doctor_halt_status("findings", [{"code": cm.exception.code}]), "integrity")
+            cli = self._cli(
+                "doctor", "--state-dir", os.fspath(dev.state), "--now", "2026-12-02T16:00:00Z",
+                TENDCF_ALLOW_SIMULATED_ANCHOR="1",
+            )
+            self.assertNotEqual(cli.returncode, 0)
+            err = json.loads(cli.stderr.strip().splitlines()[-1])
+            self.assertEqual(err["status"], "refused")
+            self.assertEqual(err["halt_status"], "integrity")
+            self.assertEqual(_schema_errors(_load_schema(), err), [])
+
+    def _cli(self, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
+        run_env = {k: v for k, v in os.environ.items() if not k.startswith("TENDCF_")}
+        run_env.update(env)
+        run_env["TENDCF_ALLOW_TEST_CLOCK"] = "1"  # gates the CLI `--now` override (test-only)
+        run_env["PYTHONDONTWRITEBYTECODE"] = "1"
+        return subprocess.run(
+            [sys.executable, "-I", "-S", os.fspath(VALIDATOR_PY), *args],
+            capture_output=True, text=True, env=run_env, check=False, timeout=120,
+        )
+
+    def test_cli_json_carries_halt_status_on_success_failure_and_refusal(self) -> None:
+        sch = _load_schema()
+        dev = self.dev
+        sim = {"TENDCF_ALLOW_SIMULATED_ANCHOR": "1"}
+        ok = self._cli("doctor", "--state-dir", os.fspath(dev.state), "--now", "2026-12-02T16:00:00Z", **sim)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        ok_doc = json.loads(ok.stdout)
+        self.assertIsNone(ok_doc["halt_status"])
+        self.assertEqual(_schema_errors(sch, ok_doc), [])
+
+        late = self._cli("doctor", "--state-dir", os.fspath(dev.state), "--now", "2027-02-01T00:00:00Z", **sim)
+        self.assertEqual(late.returncode, _DV.EXIT_REFUSED, late.stderr)
+        late_doc = json.loads(late.stdout)
+        self.assertEqual(late_doc["halt_status"], "needs-release")
+        self.assertEqual(_schema_errors(sch, late_doc), [])
+
+        # Without the simulation opt-in the same-filesystem anchor makes doctor itself report integrity (a finding).
+        no_sim = self._cli("doctor", "--state-dir", os.fspath(dev.state), "--now", "2026-12-02T16:00:00Z")
+        self.assertEqual(no_sim.returncode, _DV.EXIT_REFUSED, no_sim.stderr)
+        no_sim_doc = json.loads(no_sim.stdout)
+        self.assertEqual(no_sim_doc["halt_status"], "integrity")
+        self.assertIn("rollback_anchor_same_domain", [f["code"] for f in no_sim_doc["findings"]])
+
+        # Top-level refusal (no active committed generation) still carries the enum on stderr JSON.
+        fresh_td, fresh_root = _tmp_root()
+        self.addCleanup(fresh_td.cleanup)
+        kr = _H._make_tuf_keyring()
+        _DV.init_device_state(
+            fresh_root / "state", bootstrap_root_bytes=kr["root_v1"], host_id=HOST_ID, host_key=HOST_KEY,
+            max_schema_version=11, expected_supervisor="launchd", bootstrap_owner_keys=(OWNER_KEY,), now=NOW,
+        )
+        refused = self._cli("doctor", "--state-dir", os.fspath(fresh_root / "state"))
+        self.assertNotEqual(refused.returncode, 0)
+        err_doc = json.loads(refused.stderr.strip().splitlines()[-1])
+        self.assertEqual(err_doc["code"], "no_active_generation")
+        self.assertEqual(err_doc["halt_status"], "integrity")
+        self.assertEqual(_schema_errors(sch, err_doc), [])
+
+
+# ---------------------------------------------------------------------------
+# 2. N1: device-pinned refusal of the simulated anchor
+# ---------------------------------------------------------------------------
+
+
+class TestN1PinnedProductionAnchor(unittest.TestCase):
+    def setUp(self) -> None:
+        td, root = _tmp_root()
+        self.addCleanup(td.cleanup)
+        self.root = root
+        self.kr = _H._make_tuf_keyring()
+        self.indep_parent = _independent_tmp_parent(root)
+
+    def _init_kw(self, state: Path, anchor: Path | None, **flags: bool) -> dict[str, Any]:
+        return dict(
+            state_dir=state, bootstrap_root_bytes=self.kr["root_v1"], host_id=HOST_ID, host_key=HOST_KEY,
+            max_schema_version=11, expected_supervisor="launchd", bootstrap_owner_keys=(OWNER_KEY,),
+            rollback_anchor_path=anchor, now=NOW, **flags,
+        )
+
+    def _indep_anchor(self) -> Path:
+        if self.indep_parent is None:
+            self.skipTest("no writable directory on an independent filesystem on this host")
+        d = Path(tempfile.mkdtemp(prefix="tendcf-u1-anchor-", dir=self.indep_parent))
+        self.addCleanup(lambda: shutil.rmtree(d, ignore_errors=True))
+        os.chmod(d, 0o700)
+        return d / "anchor.json"
+
+    def test_init_refuses_unmounted_missing_or_same_fs_anchor_before_any_write_even_with_env_opt_in(self) -> None:
+        dom = self.root / "anchor_domain"
+        dom.mkdir(mode=0o700)
+        mnt = self.root / "Volumes" / "B1"  # stale, unmounted mountpoint directory on the SAME filesystem
+        mnt.mkdir(parents=True, mode=0o700)
+        cases = {
+            "same_fs_dir": dom / "anchor.json",
+            "stale_mountpoint": mnt / "tendcf" / "anchor.json",
+            "missing_volume": self.root / "Volumes" / "B2" / "anchor.json",
+        }
+        before_root = _snapshot(self.root)
+        for label, anchor in cases.items():
+            state = self.root / f"state_{label}"
+            with _env(TENDCF_ALLOW_SIMULATED_ANCHOR="1"):
+                with self.assertRaises(_DV.DeviceValidateError, msg=label) as cm:
+                    _DV.init_device_state(**self._init_kw(state, anchor, disallow_simulated_anchor=True))
+            self.assertEqual(cm.exception.code, "rollback_anchor_same_domain", label)
+            self.assertFalse(os.path.lexists(state), f"{label}: state_dir created before refusal")
+            self.assertEqual(_snapshot(self.root), before_root, f"{label}: bytes written before refusal")
+
+    def test_init_with_pin_but_no_anchor_configured_is_refused_before_any_write(self) -> None:
+        state = self.root / "state_noanchor"
+        with _env():
+            with self.assertRaises(_DV.DeviceValidateError) as cm:
+                _DV.init_device_state(**self._init_kw(state, None, disallow_simulated_anchor=True))
+        self.assertEqual(cm.exception.code, "rollback_anchor_unavailable")
+        self.assertFalse(os.path.lexists(state))
+
+    def test_init_persists_flags_and_config_parsing_is_strict(self) -> None:
+        anchor = self._indep_anchor()
+        state = self.root / "state_flags"
+        with _env():
+            rep = _DV.init_device_state(
+                **self._init_kw(
+                    state, anchor, disallow_simulated_anchor=True, disallow_standing_grants=True,
+                    require_briefing_sha256=True,
+                )
+            )
+        self.assertEqual(rep["status"], "initialized")
+        raw = (state / "device-config.json").read_bytes()
+        doc = json.loads(raw)
+        for k in ("disallow_simulated_anchor", "disallow_standing_grants", "require_briefing_sha256"):
+            self.assertIs(doc[k], True)
+            self.assertIs(rep[k], True)
+        cfg = _DV.DeviceConfig.from_bytes(raw)
+        self.assertTrue(cfg.disallow_simulated_anchor and cfg.disallow_standing_grants and cfg.require_briefing_sha256)
+        self.assertEqual(cfg.to_dict(), doc)  # canonical round trip
+
+        # A plain device omits the keys entirely (legacy v1 configs stay valid) and defaults every flag to False.
+        plain = {k: v for k, v in doc.items() if not k.startswith(("disallow_", "require_"))}
+        plain_cfg = _DV.DeviceConfig.from_bytes(_TUF.jcs_bytes(plain))
+        self.assertFalse(plain_cfg.disallow_simulated_anchor or plain_cfg.disallow_standing_grants or plain_cfg.require_briefing_sha256)
+        self.assertNotIn("disallow_simulated_anchor", plain_cfg.to_dict())
+        # Non-bool values (including truthy ints/strings) are refused as integrity_error, never coerced.
+        for flag in ("disallow_simulated_anchor", "disallow_standing_grants", "require_briefing_sha256"):
+            for bad in (1, 0, "true", "false", None, [], {}):
+                with self.assertRaises(_DV.DeviceValidateError, msg=(flag, bad)) as cm:
+                    _DV.DeviceConfig.from_bytes(_TUF.jcs_bytes({**doc, flag: bad}))
+                self.assertEqual(cm.exception.code, "integrity_error")
+        # Unknown keys remain refused.
+        with self.assertRaises(_DV.DeviceValidateError):
+            _DV.DeviceConfig.from_bytes(_TUF.jcs_bytes({**doc, "disallow_everything": True}))
+
+    def test_pinned_device_works_on_independent_anchor_and_refuses_the_simulation_kwarg(self) -> None:
+        anchor = self._indep_anchor()
+        with _env():
+            dev = _Device(self.root, anchor=anchor, flags={"disallow_simulated_anchor": True}, same_fs=False)
+            rep = dev.doctor()
+            self.assertEqual((rep["status"], rep["halt_status"]), ("ok", None), rep)
+            rel2 = dev.release2()
+            before = _snapshot(dev.state)
+            for call in (
+                lambda: _DV.propose_release(dev.state, release_source=rel2, allow_same_fs_anchor=True, now=NOW),
+                lambda: _DV.preview_release(dev.state, release_source=rel2, allow_same_fs_anchor=True, now=NOW),
+                lambda: _DV.apply_v11_user_state(dev.state, allow_same_fs_anchor=True, now=NOW),
+            ):
+                with self.assertRaises(_DV.DeviceValidateError) as cm:
+                    call()
+                self.assertEqual(cm.exception.code, "simulated_anchor_disallowed")
+            self.assertEqual(_snapshot(dev.state), before)
+            # doctor with the kwarg surfaces it as an integrity finding rather than passing.
+            doc = _DV.doctor_device_state(dev.state, allow_same_fs_anchor=True, now=NOW)
+            self.assertEqual((doc["status"], doc["halt_status"]), ("findings", "integrity"), doc)
+            self.assertIn("simulated_anchor_disallowed", [f["code"] for f in doc["findings"]])
+
+    def test_missing_b1_volume_with_env_opt_in_is_integrity_before_any_write(self) -> None:
+        anchor = self._indep_anchor()
+        with _env():
+            dev = _Device(self.root, anchor=anchor, flags={"disallow_simulated_anchor": True}, same_fs=False)
+            rel2 = dev.release2()
+            stale = self.root / "Volumes" / "B1"  # the volume vanished: its mountpoint dir is on the state volume
+            stale.mkdir(parents=True, mode=0o700)
+            dev.rewrite_config(rollback_anchor_path=os.fspath(stale / "anchor.json"))
+            watched = {"state": dev.state, "home": dev.home, "volumes": self.root / "Volumes"}
+            before = {k: _snapshot(v) for k, v in watched.items()}
+            with _env(TENDCF_ALLOW_SIMULATED_ANCHOR="1"):
+                refusals: list[str] = []
+                for call in (
+                    lambda: _DV.propose_release(dev.state, release_source=rel2, now=NOW),
+                    lambda: _DV.preview_release(dev.state, release_source=rel2, now=NOW),
+                    lambda: _DV.accept_release(
+                        dev.state, release_source=rel2,
+                        record_bytes=_per_change_record(dev.prop1, seq=2, briefing=False), now=NOW),
+                    lambda: _DV.apply_v11_user_state(dev.state, now=NOW),
+                    lambda: _DV.refresh_metadata_for_device(dev.state, release_source=rel2, now=NOW),
+                ):
+                    with self.assertRaises(_DV.DeviceValidateError) as cm:
+                        call()
+                    refusals.append(cm.exception.code)
+                self.assertEqual(refusals, ["rollback_anchor_same_domain"] * 5)
+                after = {k: _snapshot(v) for k, v in watched.items()}
+                self.assertEqual(after, before, "a refusal wrote bytes")
+                # doctor: integrity finding, not an exception and not a pass.
+                rep = dev.doctor()
+                self.assertEqual((rep["status"], rep["halt_status"]), ("findings", "integrity"), rep)
+                self.assertIn("rollback_anchor_same_domain", [f["code"] for f in rep["findings"]])
+                self.assertEqual(_schema_errors(_load_schema(), rep), [])
+
+    def test_unpinned_test_device_keeps_the_simulation_opt_in(self) -> None:
+        dom = self.root / "anchor_domain"
+        dom.mkdir(mode=0o700)
+        with _env():
+            # same-fs anchor, no kwarg, no env -> refused (baseline behavior).
+            dev = _Device(self.root, anchor=dom / "anchor.json", same_fs=True)
+            with self.assertRaises(_DV.DeviceValidateError) as cm:
+                _DV.apply_v11_user_state(dev.state, now=NOW)
+            self.assertEqual(cm.exception.code, "rollback_anchor_same_domain")
+        with _env(TENDCF_ALLOW_SIMULATED_ANCHOR="1"):
+            # env opt-in alone is honored on a non-pinned (test) device.
+            self.assertEqual(_DV.apply_v11_user_state(dev.state, now=NOW)["status"], "applied")
+            rep = _DV.doctor_device_state(dev.state, now=NOW)
+            self.assertEqual((rep["status"], rep["halt_status"]), ("ok", None), rep)
+
+
+# ---------------------------------------------------------------------------
+# 3. E4: device-side standing-* refusal
+# ---------------------------------------------------------------------------
+
+
+def _enrollment_record(nonce: str, *, grant_id: str = "g-e4", state: str = "active", generation: int = 1) -> bytes:
+    rec: dict[str, Any] = {
+        "schema_version": 11, "record_kind": "standing-enrollment", "host": HOST_KEY, "signer": OWNER_KEY,
+        "sig_alg": "ed25519", "grant_id": grant_id, "generation": generation, "grant_state": state,
+    }
+    if state == "active":
+        rec.update(
+            {
+                "nonce": nonce, "mode": "hold-window", "covered_signers": [ADVISOR_KEY], "class": "ordinary",
+                "developer_mode": False, "hold_seconds": 30, "not_after": "2027-06-01T00:00:00Z",
+            }
+        )
+    return _H._sign_approval_record(rec, SEED_OWNER)
+
+
+class TestE4StandingGrantRefusal(unittest.TestCase):
+    def setUp(self) -> None:
+        td, root = _tmp_root()
+        self.addCleanup(td.cleanup)
+        self.root = root
+        anchor_dir = root / "anchor_domain"
+        anchor_dir.mkdir(mode=0o700)
+        self.anchor = anchor_dir / "anchor.json"
+
+    def _standing_application_record(self) -> bytes:
+        return _H._sign_approval_record(
+            {
+                "schema_version": 9, "record_kind": "standing-application", "host": HOST_KEY, "signer": ADVISOR_KEY,
+                "sig_alg": "ed25519", "grant_id": "g-e4", "generation": 1, "application_seq": 1,
+                "enrollment_nonce": "n" * 32, "baseline_sha256": _AE.canonical_sha256({"a": 1}),
+                "proposed_sha256": _AE.canonical_sha256({"b": 2}), "ceremony_class": "ordinary",
+            },
+            SEED_ADVISOR,
+        )
+
+    def test_every_standing_and_hold_path_is_refused_before_the_store_is_touched(self) -> None:
+        with _env():
+            dev = _Device(self.root, anchor=self.anchor, flags={"disallow_standing_grants": True}, same_fs=True)
+            rel2 = dev.release2()
+            kw: dict[str, Any] = {"allow_same_fs_anchor": True, "now": NOW}
+            before = {"state": _snapshot(dev.state), "anchor": _snapshot(self.anchor.parent), "home": _snapshot(dev.home)}
+            calls = {
+                "enroll-nonce": lambda: _DV.issue_enrollment_nonce_for_device(
+                    dev.state, grant_id="g-e4", mode="hold-window", covered_signers=[ADVISOR_KEY], grant_class="ordinary",
+                    developer_mode=False, ceremony_level="ordinary", hold_seconds=30, not_after="2027-06-01T00:00:00Z", **kw),
+                "enroll": lambda: _DV.enroll_standing_grant(dev.state, record_bytes=_enrollment_record("n" * 32), **kw),
+                "enroll-revoke": lambda: _DV.enroll_standing_grant(
+                    dev.state, record_bytes=_enrollment_record("", state="revoked"), **kw),
+                "accept-standing-application": lambda: _DV.accept_release(
+                    dev.state, release_source=rel2, record_bytes=self._standing_application_record(), **kw),
+                "hold-show": lambda: _DV.render_hold_briefing_for_device(dev.state, release_source=rel2, **kw),
+                "hold-confirm": lambda: _DV.confirm_hold_display_for_device(
+                    dev.state, release_source=rel2, briefing_sha256="sha256:" + "0" * 64, hold_id="h" * 8, **kw),
+                "hold-complete": lambda: _DV.complete_hold_for_device(dev.state, release_source=rel2, **kw),
+            }
+            for label, call in calls.items():
+                with self.assertRaises(_DV.DeviceValidateError, msg=label) as cm:
+                    call()
+                self.assertEqual(cm.exception.code, "standing_grants_disallowed", label)
+            after = {"state": _snapshot(dev.state), "anchor": _snapshot(self.anchor.parent), "home": _snapshot(dev.home)}
+            self.assertEqual(after, before, "a standing/hold refusal mutated state")
+            # Per-change consent still works end to end on the same device.
+            prop2 = _DV.propose_release(dev.state, release_source=rel2, allow_same_fs_anchor=True, now=NOW)
+            res = _DV.accept_release(
+                dev.state, release_source=rel2, record_bytes=_per_change_record(prop2, seq=2, briefing=True), **kw)
+            self.assertEqual(res["decision"], "applied", res)
+
+    def test_unpinned_device_is_not_blocked_by_the_e4_gate(self) -> None:
+        with _env():
+            dev = _Device(self.root, anchor=self.anchor, same_fs=True)
+            nonce = _DV.issue_enrollment_nonce_for_device(
+                dev.state, grant_id="g-e4", mode="hold-window", covered_signers=[ADVISOR_KEY], grant_class="ordinary",
+                developer_mode=False, ceremony_level="ordinary", hold_seconds=30, not_after="2027-06-01T00:00:00Z",
+                allow_same_fs_anchor=True, now=NOW)
+            self.assertTrue(nonce["nonce"])
+
+    def test_tampered_store_with_an_active_standing_grant_is_integrity_in_doctor(self) -> None:
+        with _env():
+            dev = _Device(self.root, anchor=self.anchor, same_fs=True)
+            self.assertEqual(dev.doctor()["halt_status"], None)
+            n = _DV.issue_enrollment_nonce_for_device(
+                dev.state, grant_id="g-e4", mode="hold-window", covered_signers=[ADVISOR_KEY], grant_class="ordinary",
+                developer_mode=False, ceremony_level="ordinary", hold_seconds=30, not_after="2027-06-01T00:00:00Z",
+                allow_same_fs_anchor=True, now=NOW)
+            _DV.enroll_standing_grant(
+                dev.state, record_bytes=_enrollment_record(n["nonce"]), allow_same_fs_anchor=True, now=NOW)
+            # Still clean on a device that does not pin E4 (the grant is legitimate there).
+            self.assertEqual(dev.doctor()["halt_status"], None)
+            # The device is now pinned to E4 (the store was populated out of band relative to that policy).
+            dev.rewrite_config(disallow_standing_grants=True)
+            rep = dev.doctor()
+            self.assertEqual((rep["status"], rep["halt_status"]), ("findings", "integrity"), rep)
+            self.assertIn("standing_grant_present", [f["code"] for f in rep["findings"]])
+            self.assertEqual(_schema_errors(_load_schema(), rep), [])
+
+
+# ---------------------------------------------------------------------------
+# 4. N2: device-pinned mandatory briefing_sha256
+# ---------------------------------------------------------------------------
+
+
+class TestN2RequireBriefingSha256(unittest.TestCase):
+    def _device(self, flags: dict[str, bool] | None) -> _Device:
+        td, root = _tmp_root()
+        self.addCleanup(td.cleanup)
+        # `ordinary` classification requires the destination under the owner's REAL `/Users/<u>` or `/home/<u>` home, which a
+        # hermetic temp dir can never be (the stage-4 suite only exercises `ordinary` on macOS, so it is skipped here). The
+        # N2 requirement under test depends only on the record kind, the device pin and the missing digest, not on how the
+        # class was derived, so pin the device validator's classifier to `ordinary` for the whole test.
+        patcher = mock.patch.object(_DV._AE, "analyze_diff_classes", return_value=("ordinary", {"ordinary"}))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        anchor_dir = root / "anchor_domain"
+        anchor_dir.mkdir(mode=0o700)
+        with _env():
+            return _Device(root, anchor=anchor_dir / "anchor.json", flags=flags, same_fs=True)
+
+    def test_pinned_device_requires_briefing_on_ordinary_accepts(self) -> None:
+        dev = self._device({"require_briefing_sha256": True})
+        with _env():
+            rel2 = dev.release2()
+            prop2 = _DV.propose_release(dev.state, release_source=rel2, allow_same_fs_anchor=True, now=NOW)
+            self.assertEqual(prop2["ceremony_class"], "ordinary")
+            kw: dict[str, Any] = {"allow_same_fs_anchor": True, "now": NOW}
+            with self.assertRaises(_DV.DeviceValidateError) as cm:
+                _DV.accept_release(
+                    dev.state, release_source=rel2, record_bytes=_per_change_record(prop2, seq=2, briefing=False), **kw)
+            self.assertEqual(cm.exception.code, "missing_briefing_sha256")
+            # A wrong digest is still refused by the shared verification path.
+            wrong = dict(prop2, briefing_sha256="sha256:" + "0" * 64)
+            with self.assertRaises(_DV.DeviceValidateError) as cm2:
+                _DV.accept_release(
+                    dev.state, release_source=rel2, record_bytes=_per_change_record(wrong, seq=2, briefing=True), **kw)
+            self.assertEqual(cm2.exception.code, "briefing_sha256_mismatch")
+            res = _DV.accept_release(
+                dev.state, release_source=rel2, record_bytes=_per_change_record(prop2, seq=2, briefing=True), **kw)
+            self.assertEqual(res["decision"], "applied", res)
+
+    def test_unpinned_device_still_treats_briefing_as_optional_for_ordinary(self) -> None:
+        dev = self._device(None)
+        with _env():
+            rel2 = dev.release2()
+            prop2 = _DV.propose_release(dev.state, release_source=rel2, allow_same_fs_anchor=True, now=NOW)
+            self.assertEqual(prop2["ceremony_class"], "ordinary")
+            res = _DV.accept_release(
+                dev.state, release_source=rel2, record_bytes=_per_change_record(prop2, seq=2, briefing=False),
+                allow_same_fs_anchor=True, now=NOW)
+            self.assertEqual(res["decision"], "applied", res)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,22 @@
+# Example `tendcf-validate doctor` report (schema/doctor-report.schema.json): a device whose persisted TUF targets
+# metadata has expired AND whose live file has drifted. Two findings of different classes; the single `halt_status`
+# is the highest-severity class present (`needs-release` outranks `needs-reconverge`).
+status: findings
+halt_status: needs-release
+state_dir: /Users/example/.local/state/tendcf
+host_id: example-mac
+generation: 1-0123456789abcdef
+schema_version: 11
+finding_count: 2
+findings:
+  - code: tuf_expired
+    kind: tuf_freshness
+    domain: device-trust
+    path: /Users/example/.local/state/tendcf/gen/1-0123456789abcdef/targets.json
+    detail: TUF targets.json expired at 2026-12-31T16:00:00Z (now 2027-01-05T09:30:00Z)
+  - code: content_mismatch
+    domain: dotfiles
+    path: /Users/example/.config/example/config.txt
+    detail: live file SHA-256 differs
+backup_count: 0
+backups: []
