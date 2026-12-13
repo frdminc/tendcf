@@ -147,12 +147,23 @@ def _opaque_token(raw: Any) -> str:
     return _OPAQUE_SAFE_TOKEN.sub("?", str(raw))[:_OPAQUE_MAX_TOKEN]
 
 
-def opaque_schema_finding(err: Any) -> str:
+def _path_sort_key(err: Any) -> list[tuple[int, Any]]:
+    """Type-safe ordering: YAML permits `int`/`bool` mapping keys beside `str` keys."""
+    return [
+        (0, p) if isinstance(p, int) and not isinstance(p, bool) else (1, str(p))
+        for p in err.absolute_path
+    ]
+
+
+def opaque_schema_finding(err: Any, root: Any = None) -> str:
     """Render one jsonschema `ValidationError` without any instance-derived text.
 
     Never reads `err.instance` or `err.message` (which echo values). Instance
     mapping keys are shown only when the schema itself declares them under
-    `properties`; every other key becomes `*`, and array indices stay numeric.
+    `properties`; every other key becomes `*` (including YAML `int`/`bool`
+    mapping keys, which are recipe data). A numeric step is shown only when it
+    indexes an actual array in `root` (the instance that was validated); without
+    `root` every non-declared step is `*`.
     """
     schema_path = list(err.absolute_schema_path)
     declared = {
@@ -161,11 +172,18 @@ def opaque_schema_finding(err: Any) -> str:
         if part == "properties"
     }
     pointer_parts = []
+    node = root
     for part in err.absolute_path:
-        if isinstance(part, int):
+        if isinstance(part, str):
+            pointer_parts.append(_opaque_token(part) if part in declared else "*")
+        elif isinstance(part, int) and not isinstance(part, bool) and isinstance(node, list):
             pointer_parts.append(str(part))
         else:
-            pointer_parts.append(_opaque_token(part) if str(part) in declared else "*")
+            pointer_parts.append("*")
+        try:
+            node = node[part]
+        except (TypeError, KeyError, IndexError):
+            node = None
     pointer = "/" + "/".join(pointer_parts)
     schema_pointer = "/" + "/".join(_opaque_token(p) for p in schema_path)
     keyword = _opaque_token(err.validator)
@@ -182,8 +200,9 @@ def opaque_schema_finding(err: Any) -> str:
     return out[:_OPAQUE_MAX_FINDING]
 
 
-def _opaque_label(doc: Document) -> str:
-    return _opaque_token(doc.path.name)
+def _opaque_label(section: str) -> str:
+    """Logical Site Model section label; never the file or `--nix-entry` name."""
+    return f"site-model#{section}"
 
 
 class Schemas:
@@ -251,15 +270,15 @@ class Schemas:
         """Every validation error as a bounded, instance-free (`L6`) diagnostic."""
         validator = self.validator(name)
         return [
-            opaque_schema_finding(err)
-            for err in sorted(validator.iter_errors(instance), key=lambda e: list(e.absolute_path))
+            opaque_schema_finding(err, instance)
+            for err in sorted(validator.iter_errors(instance), key=_path_sort_key)
         ]
 
     def errors(self, name: str, instance: Any) -> list[str]:
         """Every validation error as `pointer: message`, best-first."""
         validator = self.validator(name)
         found = []
-        for err in sorted(validator.iter_errors(instance), key=lambda e: list(e.absolute_path)):
+        for err in sorted(validator.iter_errors(instance), key=_path_sort_key):
             pointer = "/" + "/".join(str(p) for p in err.absolute_path)
             found.append(f"{pointer}: {err.message}")
         return found
@@ -272,12 +291,12 @@ def validate_site_model(model: SiteModel, schemas: Schemas, *, opaque: bool = Fa
     never echo recipe-derived values, keys or filesystem paths.
     """
     findings: list[str] = []
-    checks = [(getattr(model, attr), schema_name) for attr, schema_name in SCHEMA_FOR.items()]
+    checks = [(section, getattr(model, section), name) for section, name in SCHEMA_FOR.items()]
     if model.user_scope is not None:
-        checks.append((model.user_scope, USER_SCOPE_SCHEMA))
-    for doc, schema_name in checks:
+        checks.append(("user_scope", model.user_scope, USER_SCOPE_SCHEMA))
+    for section, doc, schema_name in checks:
         if opaque:
-            label = _opaque_label(doc)
+            label = _opaque_label(section)
             errs = schemas.opaque_errors(schema_name, doc.data)
         else:
             label = str(doc.path)

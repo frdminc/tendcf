@@ -180,8 +180,9 @@ def test_killpg_eperm_on_successful_run_is_not_an_error(
     site, entry = recipe
     stub = _fake_nix(tmp_path, 'print("{}")\n')
     # A clean exit reaps the leader first, so no killpg is attempted at all.
-    _killpg_always_eperm(monkeypatch)
+    calls = _killpg_always_eperm(monkeypatch)
     assert nix.eval_nix_file(entry, recipe_dir=site, nix_instantiate=stub, timeout=30.0) == {}
+    assert not calls, "a reaped leader must never trigger killpg"
 
 
 def test_handlers_restored_after_normal_and_failed_runs(
@@ -282,7 +283,7 @@ def test_caller_signal_honours_existing_handler_and_fails_closed(
     previous = signal.signal(signal.SIGTERM, caller_handler)
 
     def deliver() -> None:
-        _wait_for(child_pid)
+        _wait_for(leader_pid)  # published after child.pid: both pids exist before we signal
         os.kill(os.getpid(), signal.SIGTERM)
 
     sender = threading.Thread(target=deliver, daemon=True)
@@ -300,3 +301,117 @@ def test_caller_signal_honours_existing_handler_and_fails_closed(
         sender.join(5)
         if child_pid.exists():
             _reap_if_alive(int(child_pid.read_text()))
+
+
+def test_handler_kills_registered_group_even_when_disarmed() -> None:
+    """A signal landing on entry to `finally:` (guard disarmed) must still kill the group itself."""
+    guard = nix._CallerSignalGuard()
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(300)"], start_new_session=True
+    )
+    try:
+        guard.proc = child
+        guard.armed = False
+        guard._handler(signal.SIGTERM, None)  # records only: no raise while disarmed
+        assert guard.received == signal.SIGTERM
+        assert child.wait(timeout=15) == -signal.SIGKILL
+        guard._handler(signal.SIGHUP, None)  # reaped leader: no killpg on a recycled pid
+        assert guard.received == signal.SIGTERM
+    finally:
+        _reap_if_alive(child.pid)
+        child.wait()
+
+
+def test_already_signalled_guard_never_spawns_the_child(tmp_path: Path) -> None:
+    ran = tmp_path / "ran"
+    stub = _fake_nix(tmp_path, f"open({str(ran)!r}, 'w').close()\n")
+    guard = nix._CallerSignalGuard()
+    guard.received = signal.SIGTERM
+    with pytest.raises(nix._CallerSignal):
+        nix._run_nix_guarded([str(stub)], {}, str(tmp_path), 30.0, guard)
+    assert not ran.exists()
+
+
+def test_signal_during_timeout_cleanup_is_not_lost_and_does_not_hang(
+    tmp_path: Path, recipe: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Signal after `TimeoutExpired`, inside the `finally:` kill: group still dies, signal reaches the caller."""
+    site, entry = recipe
+    stub, leader_pid, child_pid = _sleeper_with_descendant(tmp_path)
+    seen: list[int] = []
+    previous = signal.signal(signal.SIGTERM, lambda signum, _frame: seen.append(signum))
+    real_killpg = os.killpg
+    fired: list[bool] = []
+
+    def killpg_with_signal(pgid: int, sig: int) -> None:
+        if not fired:
+            fired.append(True)
+            os.kill(os.getpid(), signal.SIGTERM)  # handler runs here, guard disarmed
+        real_killpg(pgid, sig)
+
+    monkeypatch.setattr(nix.os, "killpg", killpg_with_signal)
+    try:
+        with pytest.raises(nix.NixEvalError) as err:
+            nix.eval_nix_file(entry, recipe_dir=site, nix_instantiate=stub, timeout=3.0)
+        assert err.value.code == "nix_eval_timeout", "the original error must survive"
+        assert seen == [signal.SIGTERM], "a signal absorbed while disarmed must still reach the caller"
+        assert _wait_dead(int(leader_pid.read_text()))
+        assert _wait_dead(int(child_pid.read_text()))
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+        if child_pid.exists():
+            _reap_if_alive(int(child_pid.read_text()))
+
+
+def test_ignored_sighup_is_left_ignored_and_does_not_abort_evaluation(
+    tmp_path: Path, recipe: tuple[Path, Path]
+) -> None:
+    """`nohup` semantics: a caller that ignores SIGHUP keeps ignoring it and the evaluation completes."""
+    site, entry = recipe
+    started = tmp_path / "started"
+    stub = _fake_nix(
+        tmp_path,
+        f"""
+        import time
+        open({str(started)!r}, "w").write("1")
+        time.sleep(1.5)
+        print("{{}}")
+        """,
+    )
+    previous = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+
+    def deliver() -> None:
+        _wait_for(started)
+        os.kill(os.getpid(), signal.SIGHUP)
+
+    sender = threading.Thread(target=deliver, daemon=True)
+    sender.start()
+    try:
+        assert nix.eval_nix_file(entry, recipe_dir=site, nix_instantiate=stub, timeout=60) == {}
+        assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGHUP, previous)
+        sender.join(5)
+
+
+def test_signal_recorded_before_handler_restore_is_forwarded_on_normal_return(
+    tmp_path: Path, recipe: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A signal recorded after a successful run (before restore) still reaches the caller's disposition."""
+    site, entry = recipe
+    stub = _fake_nix(tmp_path, 'print("{}")\n')
+    seen: list[int] = []
+    previous = signal.signal(signal.SIGHUP, lambda signum, _frame: seen.append(signum))
+    real_guarded = nix._run_nix_guarded
+
+    def guarded_then_signal(argv: Any, env: Any, cwd: Any, timeout: Any, guard: Any) -> Any:
+        out = real_guarded(argv, env, cwd, timeout, guard)
+        guard.received = signal.SIGHUP  # as if it landed between disarm and restore
+        return out
+
+    monkeypatch.setattr(nix, "_run_nix_guarded", guarded_then_signal)
+    try:
+        assert nix.eval_nix_file(entry, recipe_dir=site, nix_instantiate=stub) == {}
+        assert seen == [signal.SIGHUP]
+    finally:
+        signal.signal(signal.SIGHUP, previous)

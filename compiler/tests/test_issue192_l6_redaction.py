@@ -70,8 +70,11 @@ def test_opaque_findings_never_echo_values_keys_or_paths(schemas: Schemas) -> No
     # Typed, schema-derived detail only.
     assert any("(type)" in f and "expected=" in f for f in findings)
     assert any("(required)" in f and "missing=" in f for f in findings)
-    # The label is the document's bare name, not its directory.
-    assert all(f.startswith("site.nix#") for f in findings)
+    # The label is the logical section, never the file, directory or --nix-entry name.
+    assert all(f.startswith("site-model#") for f in findings)
+    assert {f.split(":", 1)[0] for f in findings} == {
+        "site-model#services", "site-model#roles", "site-model#launchd_writers", "site-model#user_scope",
+    }
 
 
 def test_non_opaque_mode_is_unchanged_for_local_cli(schemas: Schemas) -> None:
@@ -136,7 +139,7 @@ def test_yaml_job_a_schema_refusal_is_opaque(tmp_path: Path) -> None:
         compile_fleet_job_a(**_job_a_kwargs(site, tmp_path / "out"))
     text = str(err.value)
     assert "Site Model schema validation failed:" in text
-    assert "services.yml:" in text
+    assert "site-model#services:" in text
     assert SENTINEL not in text
     assert str(tmp_path) not in text
     assert err.value.__cause__ is None
@@ -169,7 +172,7 @@ def test_nix_job_a_schema_refusal_is_opaque(tmp_path: Path) -> None:
             **_job_a_kwargs(site, tmp_path / "out", frontend="nix", nix_instantiate=_stub_nix(tmp_path, model))
         )
     text = str(err.value)
-    assert "Site Model schema validation failed: site.nix#services:" in text
+    assert "Site Model schema validation failed: site-model#services:" in text
     assert SENTINEL not in text
     assert str(tmp_path) not in text
 
@@ -229,8 +232,7 @@ def test_nix_load_failure_sub_reason_site_dir_is_a_file(tmp_path: Path) -> None:
     not_a_dir.write_text("x", encoding="utf-8")
     stub = _stub_nix(tmp_path, {})
     text = _load_failure(tmp_path, not_a_dir, frontend="nix", nix_instantiate=stub)
-    assert text.startswith("REFUSED: nix_site_model_load_failed (")
-    assert text.endswith(("(site_dir_not_directory)", "(os_error)", "(site_dir_open_failed)"))
+    assert text == "REFUSED: nix_site_model_load_failed (site_dir_not_directory)"
 
 
 @pytest.mark.parametrize(
@@ -346,3 +348,131 @@ def test_job_a_device_trust_json_error_is_opaque(tmp_path: Path) -> None:
     with pytest.raises(ReleaseJobAError) as err:
         compile_fleet_job_a(**_job_a_kwargs(site, tmp_path / "out"))
     assert str(err.value) == "REFUSED: device_trust_invalid (host=mac)"
+
+
+def test_job_a_device_trust_read_failures_are_opaque(tmp_path: Path) -> None:
+    """Missing, symlinked and non-regular device_trust files never echo host, site_dir or OSError text."""
+    for variant in ("missing", "symlink", "directory"):
+        work = tmp_path / variant
+        work.mkdir()
+        site = _valid_yaml_site(work)
+        trust = site / "trust.json"
+        trust.unlink()
+        if variant == "symlink":
+            outside = work / f"{SENTINEL}-outside.json"
+            outside.write_text("{}", encoding="utf-8")
+            trust.symlink_to(outside)
+        elif variant == "directory":
+            trust.mkdir()
+        with pytest.raises(ReleaseJobAError) as err:
+            compile_fleet_job_a(**_job_a_kwargs(site, work / "out"))
+        assert str(err.value) == "REFUSED: device_trust_invalid (host=mac)", variant
+        assert err.value.__cause__ is None
+        assert "private-host-name" not in str(err.value)
+
+
+def test_yaml_user_scope_wrong_casing_refusal_is_opaque(tmp_path: Path) -> None:
+    site = _valid_yaml_site(tmp_path)
+    (site / "User-Scope.yml").write_text("contract_version: 1\n", encoding="utf-8")
+    with pytest.raises(ReleaseJobAError) as err:
+        compile_fleet_job_a(**_job_a_kwargs(site, tmp_path / "out"))
+    assert str(err.value) == "REFUSED: yaml_site_model_load_failed (user_scope_wrong_casing)"
+    assert str(tmp_path) not in str(err.value)
+    assert "User-Scope" not in str(err.value)
+
+
+@pytest.mark.skipif(
+    not hasattr(__import__("os"), "geteuid") or __import__("os").geteuid() == 0,
+    reason="needs a non-root user to make a directory unreadable",
+)
+def test_nix_load_failure_sub_reason_permission_denied(tmp_path: Path) -> None:
+    site = _nix_site(tmp_path)
+    site.chmod(0)
+    try:
+        text = _load_failure(tmp_path, site, frontend="nix", nix_instantiate=_stub_nix(tmp_path, {}))
+    finally:
+        site.chmod(0o700)
+    assert text == "REFUSED: nix_site_model_load_failed (permission_denied)"
+
+
+def test_v11_budget_reason_is_found_through_compile_error_cause() -> None:
+    inner = release_job_a.UserScopeError(f"{SENTINEL}: aggregate v11 content size 9 bytes exceeds 1")
+    outer = CompileError(f"wrapped {SENTINEL}")
+    outer.__cause__ = inner
+    assert release_job_a._compile_failure_reason(outer) == "v11_budget_exceeded"
+    other = CompileError(SENTINEL)
+    other.__cause__ = release_job_a.UserScopeError(SENTINEL)
+    assert release_job_a._compile_failure_reason(other) == "user_scope_error"
+    assert release_job_a._compile_failure_reason(CompileError(SENTINEL)) == "compile_error"
+
+
+# --- YAML int/bool mapping keys and mixed-key ordering --------------------------------------------
+
+
+def test_opaque_findings_redact_yaml_int_and_bool_keys_and_survive_mixed_keys(schemas: Schemas) -> None:
+    secret_int = 987654321098765
+    data = {
+        "contract_version": 1,
+        "domains": {secret_int: "bad", True: "bad", SENTINEL: "bad", 12: "bad"},
+        "bundles": {},
+        "services": {},
+    }
+    findings = schemas.opaque_errors("services.schema.json", data)  # must not raise TypeError
+    assert findings
+    joined = "\n".join(findings)
+    assert str(secret_int) not in joined
+    assert SENTINEL not in joined
+    assert "/domains/*" in joined
+    assert "/domains/987654321098765" not in joined and "/domains/True" not in joined
+    # The verbose mode must not crash on mixed keys either.
+    assert schemas.errors("services.schema.json", data)
+
+
+def test_opaque_findings_keep_array_indices_and_hide_mapping_ints(schemas: Schemas) -> None:
+    class Err:
+        absolute_schema_path = ["properties", "list", "properties", "map", "type"]
+        validator = "type"
+        validator_value = "string"
+
+        def __init__(self, path: list[object]) -> None:
+            self.absolute_path = path
+            self.instance = SENTINEL
+
+    root = {"list": [1, 2], "map": {5: 1}}
+    assert "/list/1:" in opaque_schema_finding(Err(["list", 1]), root)
+    assert "/map/*:" in opaque_schema_finding(Err(["map", 5]), root)
+    assert "/list/*:" in opaque_schema_finding(Err(["list", True]), root)
+    assert "/list/*:" in opaque_schema_finding(Err(["list", 1]))  # no root: nothing numeric is trusted
+
+
+def test_job_a_mixed_key_schema_refusal_fails_closed_not_with_typeerror(tmp_path: Path) -> None:
+    site = tmp_path / "site"
+    site.mkdir()
+    (site / "services.yml").write_text(
+        f"contract_version: 1\ndomains:\n  12345: bad\n  true: bad\n  {SENTINEL}: bad\nbundles: {{}}\nservices: {{}}\n",
+        encoding="utf-8",
+    )
+    (site / "roles.yml").write_text("{}\n", encoding="utf-8")
+    (site / "launchd-writers.yml").write_text("{}\n", encoding="utf-8")
+    with pytest.raises(ReleaseJobAError) as err:
+        compile_fleet_job_a(**_job_a_kwargs(site, tmp_path / "out"))
+    assert "Site Model schema validation failed:" in str(err.value)
+    assert SENTINEL not in str(err.value)
+    assert "12345" not in str(err.value)
+
+
+def test_custom_nix_entry_name_is_not_echoed_in_schema_refusal(tmp_path: Path) -> None:
+    site = tmp_path / "site"
+    site.mkdir()
+    entry_name = "AlphaSecret192.nix"
+    (site / entry_name).write_text("{}\n", encoding="utf-8")
+    model = {"services": {}, "roles": {}, "launchd_writers": {}}
+    with pytest.raises(ReleaseJobAError) as err:
+        compile_fleet_job_a(
+            **_job_a_kwargs(
+                site, tmp_path / "out", frontend="nix", nix_entry=entry_name,
+                nix_instantiate=_stub_nix(tmp_path, model),
+            )
+        )
+    assert "Site Model schema validation failed: site-model#services:" in str(err.value)
+    assert "AlphaSecret192" not in str(err.value)

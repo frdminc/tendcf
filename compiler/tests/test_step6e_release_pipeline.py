@@ -465,7 +465,7 @@ def test_c1_h1_to_h9_m1_m3_workflow_templates_parsed_yaml_security_invariants() 
     ("unknown-section", r"nix_site_model_invalid \(unknown_sections\)"),
     ("missing-section", r"nix_site_model_invalid \(missing_sections\)"),
     ("wrong-section-type", r"nix_site_model_invalid \(expected_section_object\)"),
-    ("bad-schema", "Site Model schema validation failed: site.nix#services:"),
+    ("bad-schema", "Site Model schema validation failed: site-model#services:"),
     ("symlink-site-dir", "nix_site_model_load_failed"),
     ("symlink-entry", "nix_recipe_invalid"),
     ("symlink-entry-parent", "nix_recipe_invalid"),

@@ -281,24 +281,38 @@ class _CallerSignalGuard:
 
     The child runs with `start_new_session=True`, so a `SIGTERM`/`SIGHUP` aimed at
     the caller's own process group (`timeout(1)`, a job runner) never reaches it.
-    While armed, the handler raises `_CallerSignal` in the main thread, which
-    unwinds through `_run_nix`'s `finally` (`os.killpg`). Disarmed (before the
-    child exists, after cleanup, or after the first delivery) it only records the
-    signal, so cleanup is never interrupted by a second raise.
+
+    While a child is registered (`proc`), the handler itself SIGKILLs its process
+    group first, so cleanup never depends on where the interpreter happens to
+    unwind (a signal landing on entry to a `finally:` can no longer skip the kill
+    and leave `Popen.__exit__` waiting on a live group). While `armed`, it then
+    raises `_CallerSignal` in the main thread; disarmed (before the child exists,
+    during cleanup, or after the first delivery) it only records the signal, and
+    `_run_nix` passes the recorded signal on once the handlers are restored.
 
     Handlers can only be installed from the main thread (`signal.signal` raises
-    `ValueError` elsewhere); there the guard is inert and signals behave as before.
+    `ValueError` elsewhere), and a signal the caller already ignores (`nohup`
+    `SIGHUP`) is left ignored; there the guard is inert for that signal.
     """
 
     def __init__(self) -> None:
         self.armed = False
         self.received: int | None = None
+        self.proc: subprocess.Popen[bytes] | None = None
         self._previous: dict[int, Any] = {}
-        self._restored: dict[int, Any] = {}
+
+    def _kill_group(self) -> None:
+        proc = self.proc
+        # `returncode is None` means the leader is unreaped, so its PID (the
+        # group id) cannot have been recycled.
+        if proc is not None and proc.returncode is None:
+            with suppress(ProcessLookupError, PermissionError):
+                os.killpg(proc.pid, signal.SIGKILL)
 
     def _handler(self, signum: int, _frame: Any) -> None:
         if self.received is None:
             self.received = signum
+        self._kill_group()
         if self.armed:
             self.armed = False
             raise _CallerSignal(signum)
@@ -310,6 +324,8 @@ class _CallerSignalGuard:
             return
         try:
             for signum in _CALLER_SIGNALS:
+                if signal.getsignal(signum) == signal.SIG_IGN:
+                    continue  # the caller ignores it (nohup): nothing to propagate
                 self._previous[signum] = signal.signal(signum, self._handler)
         except (ValueError, OSError):
             self._restore()
@@ -325,38 +341,38 @@ class _CallerSignalGuard:
         for signum, previous in self._previous.items():
             with suppress(ValueError, OSError):
                 signal.signal(signum, previous if previous is not None else signal.SIG_DFL)
-        self._restored = dict(self._previous)
         self._previous = {}
 
     def redeliver(self, signum: int) -> None:
-        """After handlers are restored: let the caller's own disposition see the signal."""
-        previous = self._restored.get(signum, signal.SIG_DFL)
-        if callable(previous):
-            previous(signum, None)
-        elif previous == signal.SIG_DFL:
-            # Default action terminates the process, as it would have without us.
-            signal.raise_signal(signum)
+        """After handlers are restored: let the caller's own disposition see the signal.
+
+        `raise_signal` runs a Python handler with a real stack frame, and the
+        default action terminates the process as it would have without us.
+        """
+        signal.raise_signal(signum)
 
 
 def _run_nix(argv: list[str], env: Mapping[str, str], cwd: str, timeout: float) -> bytearray:
     """Drain both POSIX pipes under one deadline, retaining only bounded stdout.
 
     A `SIGTERM`/`SIGHUP` delivered to the caller kills the child's process group
-    (the child sits in its own session) and is then passed on to whatever
-    disposition the caller had; if that does not terminate it, the evaluation
-    still fails closed with `nix_eval_interrupted`.
+    (the child sits in its own session). Once the handlers are restored, on every
+    exit path (success, `NixEvalError`, interruption), the recorded signal is
+    passed on to the caller's own disposition; if that does not terminate the
+    process, an interrupted evaluation still fails closed with `nix_eval_interrupted`.
     """
     guard = _CallerSignalGuard()
     try:
-        with guard.installed():
-            return _run_nix_guarded(argv, env, cwd, timeout, guard)
-    except _CallerSignal as caught:
-        signum = caught.signum
-    # Handlers are restored and the process group is already dead here.
-    guard.redeliver(signum)
-    raise NixEvalError(
-        f"nix-instantiate interrupted by signal {signum}", code="nix_eval_interrupted"
-    )
+        try:
+            with guard.installed():
+                return _run_nix_guarded(argv, env, cwd, timeout, guard)
+        finally:
+            if guard.received is not None:
+                guard.redeliver(guard.received)
+    except _CallerSignal:
+        raise NixEvalError(
+            f"nix-instantiate interrupted by signal {guard.received}", code="nix_eval_interrupted"
+        ) from None
 
 
 def _run_nix_guarded(
@@ -365,12 +381,15 @@ def _run_nix_guarded(
     deadline = time.monotonic() + timeout
     stdout = bytearray()
     sizes = {"stdout": 0, "stderr": 0}
+    if guard.received is not None:
+        raise _CallerSignal(guard.received)  # already signalled: do not spawn a child
     try:
         with subprocess.Popen(
             argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=env, cwd=cwd, start_new_session=True,
         ) as proc:
             try:
+                guard.proc = proc
                 guard.armed = True
                 if guard.received is not None:
                     # Delivered between spawn and arming: unwind into the cleanup below.
@@ -399,6 +418,7 @@ def _run_nix_guarded(
                                 stdout.extend(chunk)
                 returncode = proc.wait(timeout=max(0, deadline - time.monotonic()))
             finally:
+                guard.armed = False  # first: a signal here must not skip the kill below
                 # The leader may already have exited while descendants hold
                 # the pipes. Check without polling so its PID stays reserved
                 # until Popen reaps it. XNU `killpg` can return EPERM when only

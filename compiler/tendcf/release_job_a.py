@@ -284,11 +284,23 @@ def load_fleet_manifest(path: Path) -> tuple[FleetHostEntry, ...]:
     return tuple(entries)
 
 
-def _site_dir_failure_reason(site_dir: Path) -> str:
-    """Classify why `site_dir` could not be opened, from `lstat` alone (`L6`).
+def _exception_chain(exc: BaseException | None) -> list[BaseException]:
+    """`exc` plus its `__cause__`/`__context__` ancestors (bounded, cycle-safe)."""
+    chain: list[BaseException] = []
+    while exc is not None and exc not in chain and len(chain) < 8:
+        chain.append(exc)
+        exc = exc.__cause__ or exc.__context__
+    return chain
 
-    Returns a fixed opaque sub-reason; never the path or any exception text.
+
+def _site_dir_failure_reason(site_dir: Path, exc: BaseException | None = None) -> str:
+    """Classify why `site_dir` could not be opened (`L6`).
+
+    Reads only exception classes and `lstat` results; returns a fixed opaque
+    sub-reason, never the path or any exception text.
     """
+    if any(isinstance(e, PermissionError) for e in _exception_chain(exc)):
+        return "permission_denied"
     try:
         st = os.lstat(site_dir)
     except FileNotFoundError:
@@ -322,17 +334,29 @@ def _load_failure_reason(exc: BaseException) -> str:
 
 
 def _compile_failure_reason(exc: BaseException) -> str:
-    """Fixed opaque `L6` reason for a per-host compile-stage failure."""
-    if isinstance(exc, CompileError):
-        return "compile_error"
-    if isinstance(exc, SiteModelError):
-        return "site_model_error"
-    if isinstance(exc, InputCacheError):  # subclass of LockfileError: test first
-        return "input_cache_error"
-    if isinstance(exc, LockfileError):
-        return "lockfile_error"
-    if isinstance(exc, UserScopeError):
+    """Fixed opaque `L6` reason for a per-host compile-stage failure.
+
+    The whole `__cause__`/`__context__` chain is classified by class and, for
+    the v11 aggregate budget only, by the fixed phrase tendcf itself raises
+    (`compile_host` flattens that error into a `CompileError` message). Messages
+    are inspected, never echoed.
+    """
+    chain = _exception_chain(exc)
+    # `CompileError` carries only message strings (no chained cause), so the v11
+    # budget phrase is matched in every link; a recipe that forges the phrase can
+    # only pick between two fixed reason codes.
+    if any("aggregate v11 content size" in str(err) for err in chain):
+        return "v11_budget_exceeded"
+    if any(isinstance(err, UserScopeError) for err in chain):
         return "user_scope_error"
+    if any(isinstance(err, InputCacheError) for err in chain):
+        return "input_cache_error"
+    if any(isinstance(err, LockfileError) for err in chain):
+        return "lockfile_error"
+    if any(isinstance(err, SiteModelError) for err in chain):
+        return "site_model_error"
+    if any(isinstance(err, CompileError) for err in chain):
+        return "compile_error"
     return "value_error"
 
 
@@ -353,10 +377,8 @@ def _load_yaml_site_model(site_resolved: Path, site_fd: int, tendcf_root: Path) 
     else:
         for dent in site_entries:
             if dent.lower() == "user-scope.yml":
-                raise ReleaseJobAError(
-                    f"REFUSED: user-scope file under {site_resolved} has wrong casing: "
-                    f"found {dent!r}, expected exact 'user-scope.yml'"
-                )
+                # L6: neither the private site path nor the found name is echoed.
+                raise ReleaseJobAError("REFUSED: yaml_site_model_load_failed (user_scope_wrong_casing)")
     return SiteModel(
         services=yaml_plugin.load_document(site_resolved / "services.yml"),
         roles=yaml_plugin.load_document(site_resolved / "roles.yml"),
@@ -476,9 +498,9 @@ def compile_fleet_job_a(
             site_fd, site_resolved = open_trusted_dir_fd(
                 site_dir, label="Job A site_dir", nofollow=(frontend == "nix")
             )
-        except (PluginError, SiteModelError, LockfileError, OSError):
+        except (PluginError, SiteModelError, LockfileError, OSError) as open_exc:
             raise ReleaseJobAError(
-                f"REFUSED: {load_code} ({_site_dir_failure_reason(site_dir)})"
+                f"REFUSED: {load_code} ({_site_dir_failure_reason(site_dir, open_exc)})"
             ) from None
         try:
             if frontend == "nix":
@@ -509,10 +531,9 @@ def compile_fleet_job_a(
                             label=f"device_trust for host {entry.host!r}",
                         )
                         trust_doc = json.loads(trust_bytes.decode("utf-8"))
-                    except ReleaseJobAError:
-                        raise
                     except Exception:  # noqa: BLE001
-                        # L6: decode/parse errors can echo private bytes.
+                        # L6: read errors carry private paths and the raw host name; decode
+                        # and parse errors can echo private bytes. Name only the validated slug.
                         raise ReleaseJobAError(
                             f"REFUSED: device_trust_invalid (host={entry.target_slug})"
                         ) from None
