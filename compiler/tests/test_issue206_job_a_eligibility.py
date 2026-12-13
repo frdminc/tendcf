@@ -2155,6 +2155,19 @@ def test_a_darwin_sidecar_parent_without_acl_entries_is_accepted(
     assert libc.freed == ([fake["handle"]] * 2 if fake["handle"] else [])
 
 
+@pytest.mark.parametrize(("rc", "err"), [(-1, 0), (1, errno.EINVAL), (1, 0), (2, errno.EIO), (-1, errno.EIO), (-1, errno.ENOENT)])
+def test_a_darwin_acl_entry_lookup_other_than_minus_one_einval_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rc: int, err: int
+) -> None:
+    from tendcf import input_cache  # noqa: PLC0415
+
+    libc = _FakeDarwinLibc(handle=0xACE, entry_rc=rc, entry_errno=err)
+    _as_platform(monkeypatch, "darwin")
+    monkeypatch.setattr(input_cache, "_get_darwin_acl_libc", lambda: libc)
+    _assert_refused_before_any_write(tmp_path)
+    assert libc.freed == [0xACE], "the ACL handle is freed on every refusal"
+
+
 def test_a_darwin_acl_probe_error_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from tendcf import input_cache  # noqa: PLC0415
 

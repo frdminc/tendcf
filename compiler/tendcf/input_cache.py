@@ -1426,9 +1426,12 @@ def _assert_no_darwin_fd_acls(fd: int, display_path: Path) -> None:
                 "remove ACLs (e.g. chmod -N) so only the current user can access the cache"
             )
         err = ctypes.get_errno()
-        if err not in (0, errno.EINVAL):
+        # Apple's acl_get_entry: 0 = an entry exists; -1 with EINVAL = the first entry is absent (an empty ACL).
+        # Every other (rc, errno) pair, including -1 with errno 0, is an inspection failure and fails closed.
+        if not (rc == -1 and err == errno.EINVAL):
             raise InputCacheError(
-                f"cannot inspect macOS ACL entries on {display_path}: errno {err} ({os.strerror(err)})"
+                f"cannot inspect macOS ACL entries on {display_path}: acl_get_entry returned {rc}, "
+                f"errno {err} ({os.strerror(err)})"
             )
     finally:
         libc.acl_free(acl)
