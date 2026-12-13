@@ -2342,7 +2342,7 @@ def test_r3_m3_pinned_output_dir_refuses_split_package_on_swap(
             job_a_out.mkdir()
 
     monkeypatch.setattr(PinnedOutputDir, "write_rel", _swap_job_a)
-    with pytest.raises(ReleaseJobAError, match="changed identity"):
+    with pytest.raises(ReleaseJobAError, match="output_dir_changed_identity"):
         compile_fleet_job_a(
             site_dir=site,
             fleet_manifest_path=fleet_path,
@@ -2712,7 +2712,7 @@ def test_r4_m2_pinned_output_dir_refuses_subdir_rotation(
             (job_a_out / "targets").mkdir()
 
     monkeypatch.setattr(PinnedOutputDir, "write_rel", _rotate_targets)
-    with pytest.raises(ReleaseJobAError, match="output subdirectory 'targets'.*changed identity"):
+    with pytest.raises(ReleaseJobAError, match="output_subdir_changed_identity"):
         compile_fleet_job_a(
             site_dir=site,
             fleet_manifest_path=fleet_path,
