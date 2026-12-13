@@ -144,12 +144,17 @@ _DERIVED_PATH_FORBIDDEN_RE = re.compile("[\x00-\x1f\x7f\x85\u2028\u2029]")
 
 
 def _is_valid_derived_abs_path(path: Any) -> bool:
-    """Shared reader/writer rule for a DERIVED absolute path (`expected_target`): non-root, normalized, no controls."""
+    """Shared reader/writer rule for a DERIVED absolute path (`expected_target`): non-root, normalized, no controls,
+    strict UTF-8, and the contract's safe Unicode repertoire (only the 1,024-char input cap is relaxed)."""
     if not isinstance(path, str) or len(path) < 2 or not path.startswith("/"):
         return False
-    if len(path.encode("utf-8", errors="surrogatepass")) > MAX_DERIVED_PATH_BYTES:
+    try:
+        raw = path.encode("utf-8")  # strict: a lone surrogate is not a valid on-disk path
+    except UnicodeEncodeError:
         return False
-    if _DERIVED_PATH_FORBIDDEN_RE.search(path):
+    if len(raw) > MAX_DERIVED_PATH_BYTES:
+        return False
+    if _DERIVED_PATH_FORBIDDEN_RE.search(path) or _V11C.find_unsafe_path_char(path) is not None:
         return False
     segs = path[1:].split("/")
     return all(seg and seg not in (".", "..") for seg in segs)
@@ -3921,8 +3926,9 @@ def _backup_displaced_entry(
 def _preflight_unsafe_parent_chain(dest_path: str, checked: set[str]) -> None:
     """READ-ONLY: raise `unsafe_parent_mode` if any EXISTING directory on `dest_path`'s parent chain (`/` included) is unsafe.
 
-    Walks with `O_NOFOLLOW` and stops quietly at the first missing, non-directory or unreadable component (the real
-    `open_parent_nofollow_verified` at the point of use reports every other failure with its own code). Never mutates.
+    Walks with `O_NOFOLLOW`. Only a VERIFIED absence, non-directory or symlink component (`ENOENT`/`ENOTDIR`/`ELOOP`,
+    which `open_parent_nofollow_verified` handles with its own codes at the point of use) ends the walk quietly. Any other
+    inspection failure (`EIO`, `EACCES`, ...) is `io_error` BEFORE any mutation, and such a chain is never cached as checked.
     """
     if not _V11C.is_valid_non_root_abs_path(dest_path):
         return
@@ -3930,11 +3936,17 @@ def _preflight_unsafe_parent_chain(dest_path: str, checked: set[str]) -> None:
     key = "/" + "/".join(parent_parts)
     if key in checked:
         return
-    fd = os.open("/", _O_DIR_NOFOLLOW)
+    try:
+        fd = os.open("/", _O_DIR_NOFOLLOW)
+    except OSError as exc:
+        raise V11Stage4Error(f"preflight cannot open /: {exc}", code="io_error") from exc
     try:
         trail: list[str] = []
         while True:
-            st = os.fstat(fd)
+            try:
+                st = os.fstat(fd)
+            except OSError as exc:
+                raise V11Stage4Error(f"preflight cannot inspect /{'/'.join(trail)}: {exc}", code="io_error") from exc
             if _is_unsafe_writable_dir_mode(st.st_mode):
                 raise V11Stage4Error(
                     f"parent directory /{'/'.join(trail)} (of {dest_path!r}) has mode {stat.S_IMODE(st.st_mode):04o}: "
@@ -3946,8 +3958,12 @@ def _preflight_unsafe_parent_chain(dest_path: str, checked: set[str]) -> None:
             comp = parent_parts[len(trail)]
             try:
                 nxt = os.open(comp, _O_DIR_NOFOLLOW, dir_fd=fd)
-            except OSError:
-                break
+            except OSError as exc:
+                if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                    break
+                raise V11Stage4Error(
+                    f"preflight cannot open /{'/'.join([*trail, comp])}: {exc}", code="io_error"
+                ) from exc
             os.close(fd)
             fd = nxt
             trail.append(comp)
@@ -3957,41 +3973,47 @@ def _preflight_unsafe_parent_chain(dest_path: str, checked: set[str]) -> None:
 
 
 def _preflight_pending_claim_dests(state_dir: Path) -> list[str]:
-    """READ-ONLY best-effort list of `dest_path`s recorded in `<state_dir>/claims/claim-*/meta.json` (claimed slots only)."""
+    """READ-ONLY list of `dest_path`s recorded in `<state_dir>/claims/claim-*/meta.json` (claimed slots only).
+
+    Empty ONLY when `claims/` is verifiably absent (`ENOENT`) or a slot is not in the `claimed` shape. Every other
+    inspection failure (I/O error, untrusted directory, unreadable or corrupt `meta.json`) fails closed BEFORE any
+    mutation, exactly as claim reconciliation itself would later.
+    """
     dests: list[str] = []
-    try:
-        state_dfd, state_st, state_mnt = _open_trusted_root_dfd(state_dir, label="state_dir")
-    except V11Stage4Error:
-        return dests
+    state_dfd, state_st, state_mnt = _open_trusted_root_dfd(state_dir, label="state_dir")
     claims_dfd: int | None = None
     try:
         try:
             os.lstat("claims", dir_fd=state_dfd)
-            claims_dfd, _cst = _open_or_create_subdir_at_dfd(
-                state_dfd, "claims", mode=0o700, expected_dev=state_st.st_dev, expected_mnt_id=state_mnt,
-                label="claims", create=False,
-            )
-            names = sorted(os.listdir(claims_dfd))
-        except (OSError, V11Stage4Error):
+        except FileNotFoundError:
             return dests
+        except OSError as exc:
+            raise V11Stage4Error(f"preflight cannot inspect claims directory: {exc}", code="io_error") from exc
+        claims_dfd, _cst = _open_or_create_subdir_at_dfd(
+            state_dfd, "claims", mode=0o700, expected_dev=state_st.st_dev, expected_mnt_id=state_mnt,
+            label="claims", create=False,
+        )
+        try:
+            names = sorted(os.listdir(claims_dfd))
+        except OSError as exc:
+            raise V11Stage4Error(f"preflight cannot list claims directory: {exc}", code="io_error") from exc
         for name in names:
             if not name.startswith("claim-"):
                 continue
+            slot_dfd, _sst = _open_or_create_subdir_at_dfd(
+                claims_dfd, name, mode=0o700, expected_dev=state_st.st_dev, expected_mnt_id=state_mnt,
+                label=f"claims/{name}", create=False,
+            )
             try:
-                slot_dfd, _sst = _open_or_create_subdir_at_dfd(
-                    claims_dfd, name, mode=0o700, expected_dev=state_st.st_dev, expected_mnt_id=state_mnt,
-                    label=f"claims/{name}", create=False,
-                )
-            except (OSError, V11Stage4Error):
-                continue
-            try:
-                if _classify_claim_slot_contents(slot_dfd, sorted(os.listdir(slot_dfd))) != "claimed":
+                try:
+                    contents = sorted(os.listdir(slot_dfd))
+                except OSError as exc:
+                    raise V11Stage4Error(f"preflight cannot list claims/{name}: {exc}", code="io_error") from exc
+                if _classify_claim_slot_contents(slot_dfd, contents) != "claimed":
                     continue
                 dest = _load_claim_slot_meta(slot_dfd, name).get("dest_path")
                 if isinstance(dest, str):
                     dests.append(dest)
-            except (OSError, V11Stage4Error):
-                continue
             finally:
                 os.close(slot_dfd)
     finally:

@@ -14,6 +14,7 @@ Hermetic: ephemeral Ed25519 test keys, synthetic goals, a throwaway state dir an
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import importlib.util
 import json
@@ -1029,6 +1030,11 @@ class TestIssue197Round2ParentPreflightAndDerivedPaths(_Base):
         for bad in ("", "/", "rel/x", "/a//b", "/a/./b", "/a/../b", "/a/b/", "/a\x00b", "/a\nb", "/a\tb", "/a\x7fb", None, 5):
             with self.subTest(bad=bad):
                 self.assertFalse(ok(bad))
+        # Contract Unicode repertoire and strict UTF-8 are retained (only the 1,024-char input cap is relaxed).
+        self.assertTrue(ok("/g/caf\u00e9/" + "a" * 1500))
+        for bad in ("/g/\uffff", "/g/\ufffe", "/g/\ud800", "/g/a\udfffb", "/g/\u2028x", "/g/\x85x"):
+            with self.subTest(bad=repr(bad)):
+                self.assertFalse(ok(bad))
         row = _S4._V11S4.ManagedLinkRow("/d/x", "dotfiles", "t", "sha256:" + "0" * 64, "a", "/g/" + "a" * limit, "u")
         with self.assertRaises(_S4._V11S4.V11Stage4Error) as cm:
             _S4._V11S4.write_managed_links_ledger(self.env.state, [row])
@@ -1079,6 +1085,94 @@ class TestIssue197Round2ParentPreflightAndDerivedPaths(_Base):
             self.assertFalse(os.path.lexists(env.file_path))
         finally:
             os.chmod(stale_parent, 0o755)
+
+    def test_issue197_r3_p2_unicode_repertoire_and_surrogates_are_rejected_by_ledger_writer_and_reader(self) -> None:
+        env = self.env
+        rows = _S4._V11S4.read_managed_links_ledger(env.state)
+        before = env.snap()
+        for name, bad in (("U+FFFF", "\uffff"), ("U+FFFE", "\ufffe"), ("lone surrogate", "\ud800")):
+            with self.subTest(writer=name):
+                row = _S4._V11S4.ManagedLinkRow(
+                    rows[0].dest_path, rows[0].domain, rows[0].tree_id, rows[0].tree_sha256, rows[0].relpath,
+                    rows[0].expected_target + bad, rows[0].owner,
+                )
+                with self.assertRaises(_S4._V11S4.V11Stage4Error) as cm:
+                    _S4._V11S4.write_managed_links_ledger(env.state, [row])
+                self.assertEqual(cm.exception.code, "ledger_corrupt")
+        self.assert_unchanged(before, "after rejected ledger writes")
+        # Reader: U+FFFF (valid UTF-8 on disk) in expected_target is `ledger_corrupt` for doctor and apply-user.
+        lines = self.pristine_ledger.decode("utf-8").splitlines()
+        cols = lines[1].split("\t")
+        cols[5] += "\uffff"
+        bad_ledger = ("\n".join([lines[0], "\t".join(cols), *lines[2:]]) + "\n").encode("utf-8")
+        (env.state / "managed-links.tsv").write_bytes(bad_ledger)
+        planted = env.snap()
+        self.refused(env.doctor, "ledger_corrupt", snap=planted)
+        self.refused(env.apply, "ledger_corrupt", snap=planted)
+        (env.state / "managed-links.tsv").write_bytes(self.pristine_ledger)
+        self.assert_clean()
+
+    @staticmethod
+    def _inside_preflight() -> bool:
+        frame = sys._getframe(2)
+        while frame is not None:
+            if frame.f_code.co_name.startswith("_preflight_"):
+                return True
+            frame = frame.f_back
+        return False
+
+    def _one_shot_eio(self, target: str, matcher: Any) -> dict[str, int]:
+        """Patch `os.<target>` so the FIRST call made from a `_preflight_*` function that matches raises a transient EIO."""
+        real = getattr(os, target)
+        state = {"fired": 0}
+
+        def wrapper(*a: Any, **k: Any) -> Any:
+            if not state["fired"] and matcher(*a, **k) and self._inside_preflight():
+                state["fired"] = 1
+                raise OSError(errno.EIO, "transient I/O error")
+            return real(*a, **k)
+
+        patcher = mock.patch.object(os, target, wrapper)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return state
+
+    def test_issue197_r3_p2_transient_eio_opening_a_later_parent_fails_closed_before_any_mutation(self) -> None:
+        env = self.env
+        os.unlink(env.file_path)  # an earlier entry that apply-user would repair
+        planted = env.snap()
+        state = self._one_shot_eio("open", lambda *a, **k: a and a[0] == "skills" and k.get("dir_fd") is not None)
+        exc = self.refused(env.apply, "io_error", snap=planted)
+        self.assertEqual(state["fired"], 1)
+        self.assertIn("preflight", str(exc))
+        self.assertFalse(os.path.lexists(env.file_path), "the earlier file must NOT have been repaired")
+        self.assertEqual(env.ledger(), self.pristine_ledger)
+        # The failure was transient: the next apply-user converges.
+        self.assertEqual(env.apply()["status"], "applied")
+        self.assertEqual(Path(env.file_path).read_bytes(), FILE_V1)
+        self.assert_clean()
+
+    def test_issue197_r3_p2_transient_eio_listing_the_claims_directory_fails_closed_before_any_mutation(self) -> None:
+        env = self.env
+        claims = env.state / "claims"
+        claims.mkdir(mode=0o700)
+        os.chmod(claims, 0o700)
+        os.unlink(env.file_path)
+        planted = env.snap()
+        state = self._one_shot_eio("listdir", lambda *a, **k: bool(a) and isinstance(a[0], int))
+        exc = self.refused(env.apply, "io_error", snap=planted)
+        self.assertEqual(state["fired"], 1)
+        self.assertIn("claims", str(exc))
+        self.assertFalse(os.path.lexists(env.file_path))
+        self.assertEqual(env.apply()["status"], "applied")
+        self.assert_clean()
+
+    def test_issue197_r3_p2_absent_claims_directory_and_missing_parents_still_proceed(self) -> None:
+        env = self.env
+        self.assertFalse(os.path.lexists(env.state / "claims"))
+        os.unlink(env.file_path)
+        self.assertEqual(env.apply()["status"], "applied")
+        self.assert_clean()
 
     def _call_with_fake_root_mode(self, fake_mode: int, dest: str, **kw: Any) -> None:
         """Run `open_parent_nofollow_verified` with ONLY the initial `/` descriptor's `fstat` mode faked (never chmods `/`)."""
