@@ -1334,12 +1334,31 @@ CFEngine + `tendcf-validate` (D45, below).
      bootstrap (`diskutil apfs addVolume`, `tmutil addexclusion`,
      `.metadata_never_index`), then unprivileged owner runtime writes,
      verified by the existing `_StrictFileRollbackAnchor`. No new backend.
-     **Simulated-anchor status:** today `tools/tendcf_validate.py:4225`
-     still honors `TENDCF_ALLOW_SIMULATED_ANCHOR` with no real-host check
-     (spike note §3.1). The device-pinned production entry point **must**
-     refuse it (`N1`); that is required behavior, not yet shown. Evidence
-     pending: a test that a missing B1 volume combined with that
-     environment variable yields `integrity` before any write. A missing,
+     **Simulated-anchor status:** an *unpinned* device still honors
+     `TENDCF_ALLOW_SIMULATED_ANCHOR` with no real-host check
+     (`tools/tendcf_validate.py:4361–4365`; spike note §3.1). The
+     device-pinned production entry point **must** refuse it (`N1`).
+     *Status update (2026-12-13, PR `#199`, `b31df05`, on `master`
+     `4c7def0`):* `tendcf-validate init --disallow-simulated-anchor`
+     persists `disallow_simulated_anchor` in `device-config.json`
+     (`tools/tendcf_validate.py:289`, flag `:23447–23451`); a pinned device
+     never consults the variable, refuses `allow_same_fs_anchor`
+     (`simulated_anchor_disallowed`, `:4310–4314`) and resolves the anchor through
+     `_validate_anchor_path_and_parent_nonmutating` (`:4285`), which refuses a
+     same-`st_dev` anchor as `rollback_anchor_same_domain` (`:4365–4372`)
+     before any directory is created, and `_gate_device_policy` (`:8936`)
+     runs that check before the state lock (the named test patches
+     `_acquire_state_lock` to fail if reached, across twelve entry points).
+     The named test is
+     `test_missing_b1_volume_with_env_opt_in_is_integrity_before_any_write`
+     (`tests/release/test_v11_u1_doctor_and_gates.py:1107`, class
+     `TestN1PinnedProductionAnchor` `:999`): a vanished B1 volume plus the
+     variable refuses before the lock, with a byte-identical state, home and
+     volume snapshot, and `doctor` reports `integrity`. **That is a
+     hermetic-fixture result only.** It leaves `N1`/`N4` open: no installed
+     pilot profile yet enables all three device pins (`N1`, `E4`, `N2`) across
+     bootstrap, restart and scheduled invocation, and nothing has run against
+     the physical second APFS volume (`N4` drills). A missing,
      unmounted or stale volume halts the affected actuation as `integrity`
      and never falls back to a local anchor. The spike's
      snapshot, offline and reboot properties are still a hypothesis; the
@@ -1500,9 +1519,10 @@ CFEngine + `tendcf-validate` (D45, below).
      `apply_v11_user_state` verifies and actuates the committed
      generation with no owner key and no Touch ID: it re-verifies the
      generation, approval parity and tombstone context against the anchor
-     (`tools/tendcf_validate.py:16676–16768`), refuses an unavailable
-     externally pinned anchor (`_inspect_independent_witness_state`,
-     `:8632–8679`) and never adopts drift. That path has no TUF expiry
+     (`tools/tendcf_validate.py:17442–17595`, tombstone context at
+     `:17540–17546`), refuses an unavailable externally pinned anchor
+     (`_inspect_independent_witness_state`, `:8789–8846`) and never adopts
+     drift. That path has no TUF expiry
      check, so if TUF metadata expires during a long absence it still
      converges that generation (consistent with `§9.6`).
      *Required behavior, pending:* periodic, unattended scheduling of
@@ -1510,20 +1530,37 @@ CFEngine + `tendcf-validate` (D45, below).
      periodic caller provides it today (the Darwin VM harness invokes
      `apply-user` explicitly, `deploy/darwin/state1-vm/state1_vm.py`);
      the evidence is the installed job and its invocation record, pending
-     `U1`/`U2`. Also required, pending `U1`/`U2` evidence: the `doctor`
-     display values `needs-owner`, `needs-release` and `integrity` (none
-     exists under `tools/`, `compiler/`, `schema/` or `deploy/` today),
-     so an expired TUF metadata surfaces as `needs-release`, a missing or
-     stale B1 anchor halts as `integrity`, and the device-pinned
-     production entry point refuses the simulated anchor (`N1`, item 1).
+     `U1`/`U2`. *Status update (2026-12-13, `master` `4c7def0`):* still true:
+     no installer, plist or `launchctl` call for a periodic user-scope
+     `apply-user` exists under `tools/`, `compiler/`, `deploy/` or `policy/`
+     (`policy/tendcf_services.cf:974` `tendcf_ensure_user_launchagents` only
+     creates the `~/Library/LaunchAgents` directory; the only plist writer is
+     the VM-only root `org.tendcf.execd` LaunchDaemon,
+     `deploy/darwin/tendcf-install.sh:10,48`; the Wave 4a canary,
+     `deploy/darwin/state1-vm/state1_vm.py --wave4a-capsule` `:7725`, invokes
+     `apply-user` explicitly, `:4114`, `:4122`). The installed-job evidence is therefore listed
+     in `master-implementation-plan-2026-12-10.md` `§3.1` (row `LaunchAgent`)
+     as a `U2a` pre-first-write item plus a `U2b` observed-invocation item,
+     so unattended scheduling cannot be skipped when that checklist is ticked.
+     The `doctor` display values `needs-owner`, `needs-release` and
+     `integrity` were *Required, pending* here and now exist (PR `#199`,
+     `b31df05`: `classify_doctor_halt_status`
+     `tools/v11_device_stage4.py:5108`, `_doctor_halt_status`
+     `tools/tendcf_validate.py:17598`, `schema/doctor-report.schema.json`);
+     they are display labels only, never a gate (the schema's own text). An
+     expired TUF metadata surfaces as `needs-release`, a missing or stale B1
+     anchor halts as `integrity`, and the device-pinned production entry
+     point refuses the simulated anchor (`N1`, item 1, status update there).
      *New release while absent (SSH, clamshell):* verify and stage as
      permitted, render the non-persisting Step-9 preview, then halt at
-     `needs-owner`. That preview is the pending `U0` non-persisting
-     Step-9 preview deliverable (PR `#183`, not yet merged); no such
-     preview exists on `master`, where `propose_release` persists a
-     nonce. Once it exists: no nonce issued, no background Touch ID
-     prompt, no consent by SSH, timeout or reboot, and no standing grants
-     (`E4`).
+     `needs-owner`. That preview is the `U0` non-persisting Step-9
+     preview deliverable: PR `#183` merged as `7195c96` (2026-12-13) and
+     the `preview` command (`preview_release`,
+     `tools/tendcf_validate.py:11609`; CLI `:23491`) is on `master`, while
+     `propose_release` (`:11543`) still persists a nonce. The preview
+     issues no nonce. Still required (not shown by `#183` or `#199`): no
+     background Touch ID prompt, no consent by SSH, timeout or reboot, and
+     no standing grants (`E4`).
   7. **Headless or non-Touch-ID Macs (`mac`).** Out of scope for `U2`
      (dry-run and `doctor` only). Enforcement there needs a separate
      per-host `§12` ruling: a detached per-change accept signed on an
