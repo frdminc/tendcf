@@ -13917,6 +13917,9 @@ def issue_recovery_nonce_for_device(
         rollback_anchor=rollback_anchor,
         rollback_anchor_path=rollback_anchor_path,
         allow_same_fs_anchor=allow_same_fs_anchor,
+        # `--reestablish-anchor` is the step that recreates a vanished private anchor directory (the independent-volume and
+        # no-simulation checks still apply in full).
+        anchor_dir_may_be_absent=bool(reestablish_anchor),
     )
     with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
       # R24 H3: Pin the verified issuing `state_dfd` matching the held state lock from verification through pending-token persistence!
@@ -14401,6 +14404,9 @@ def recover_approval_store(
         rollback_anchor=rollback_anchor,
         rollback_anchor_path=rollback_anchor_path,
         allow_same_fs_anchor=allow_same_fs_anchor,
+        # `--reestablish-anchor` is the step that recreates a vanished private anchor directory (the independent-volume and
+        # no-simulation checks still apply in full).
+        anchor_dir_may_be_absent=bool(reestablish_anchor),
     )
     with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
       state_dfd, pinned_state_st = _open_state_dir_matching_lock(abs_state)
@@ -17685,6 +17691,15 @@ def doctor_device_state(
         # NEVER swallow store/witness unavailability — surface any failure as a finding (so doctor exits 1)!
         consent_findings: list[dict[str, Any]] = []
         try:
+            # Same read-only N1 gate every protected entrypoint (and the `busy` branch above) runs: a vanished private anchor
+            # directory, a same-domain/simulated anchor or a missing pin must surface here too, not only under a held lock.
+            _gate_device_policy(
+                abs_state,
+                cfg=cfg,
+                rollback_anchor=rollback_anchor,
+                rollback_anchor_path=rollback_anchor_path,
+                allow_same_fs_anchor=allow_same_fs_anchor,
+            )
             witness_state_doc = _inspect_independent_witness_state(
                 abs_state,
                 cfg,
@@ -17706,6 +17721,10 @@ def doctor_device_state(
                     "REFUSED: active consented/enrolled device is missing its Step 9 approval store",
                     code="approval_store_lost" if consent_enrolled_doc else "consent_required",
                 )
+            # N1: parity with `apply-user` / `run`: an N1-pinned device needs a provisioned AND enrolled approval store.
+            _require_n1_consent_provisioned(
+                cfg, approval_present=approval_present_doc, consent_enrolled=consent_enrolled_doc, what="device state"
+            )
             if approval_present_doc:
                 store_doc = _open_approval_store(
                     abs_state,
@@ -21522,11 +21541,19 @@ def run_converge(
         raise DeviceValidateError("REFUSED: --timeout must be > 0", code="usage_error", exit_code=EXIT_USAGE)
 
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
-    _gate_device_policy(
+    gate_cfg_run = _gate_device_policy(
         abs_state,
         rollback_anchor=rollback_anchor,
         rollback_anchor_path=rollback_anchor_path,
         allow_same_fs_anchor=allow_same_fs_anchor,
+    )
+    _preflight_no_standing_state_readonly(
+        abs_state,
+        gate_cfg_run,
+        rollback_anchor=rollback_anchor,
+        rollback_anchor_path=rollback_anchor_path,
+        allow_same_fs_anchor=allow_same_fs_anchor,
+        what="running cf-agent",
     )
     abs_proj = _resolve_output_abs_path(projection_out, label="projection_out")
     assert abs_proj is not None
@@ -22667,6 +22694,7 @@ def run_converge(
                                         code="anchor_authority_mismatch",
                                     )
                             snap_launch = store_for_launch.load_verified_unlocked(allow_voided=False)
+                            _enforce_no_standing_state(cfg, snap_launch, what="running cf-agent")
                             if snap_launch.get("pending_actuation") is not None:
                                 raise DeviceValidateError(
                                     "REFUSED: unreconciled pending_actuation exists; run `tendcf-validate reconcile` first",

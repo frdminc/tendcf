@@ -716,6 +716,49 @@ class TestRunV11DoctorHaltStatus(unittest.TestCase):
         for d in (claims, pstage):
             shutil.rmtree(d, ignore_errors=True)
 
+    def test_claim_whose_destination_parent_is_on_another_device_is_unrecoverable(self) -> None:
+        """`renameat` cannot restore across devices (EXDEV), so doctor must not call such a claim a routine reconvergence."""
+        self.dest.write_bytes(self.blob)
+        os.chmod(self.dest, 0o644)
+        slot = self.state / "claims" / "claim-valid"
+        slot.mkdir(parents=True, mode=0o700)
+        (slot / "entry").write_bytes(b"x")
+        (slot / "meta.json").write_bytes(self._claim_meta(slot / "entry"))
+        self.dest.unlink()
+        self.assertEqual(self._run()["halt_status"], "needs-reconverge")  # baseline: same device is recoverable
+        real_open, real_fstat, real_rec = _V11S4.open_parent_nofollow_verified, os.fstat, _V11S4._doctor_claim_slot_recoverable
+        opened: list[int] = []
+        inside = [False]
+
+        def recording_open(*a: Any, **kw: Any) -> Any:
+            ph = real_open(*a, **kw)
+            if inside[0]:
+                opened.append(ph.dir_fd)
+            return ph
+
+        def other_device_fstat(fd: Any, *a: Any, **kw: Any) -> Any:
+            st = real_fstat(fd, *a, **kw)
+            if inside[0] and fd in opened:
+                vals = list(st)
+                vals[2] = st.st_dev + 1  # st_dev index in the os.stat_result sequence
+                return os.stat_result(vals)
+            return st
+
+        def scoped_recoverable(*a: Any, **kw: Any) -> bool:
+            inside[0] = True
+            try:
+                return real_rec(*a, **kw)
+            finally:
+                inside[0] = False
+
+        with mock.patch.object(_V11S4, "open_parent_nofollow_verified", recording_open), \
+                mock.patch.object(_V11S4, "_doctor_claim_slot_recoverable", scoped_recoverable), \
+                mock.patch.object(_V11S4.os, "fstat", other_device_fstat):
+            rep = self._run()
+        self.assertEqual(rep["halt_status"], "integrity", rep)
+        self.assertIn("pending_claim_recovery_required", [f["code"] for f in rep["findings"]])
+        shutil.rmtree(self.state / "claims", ignore_errors=True)
+
     def test_legacy_quarantine_claim_and_symlink_drift_escalate_to_integrity(self) -> None:
         self.dest.write_bytes(self.blob)
         os.chmod(self.dest, 0o644)
@@ -1768,6 +1811,157 @@ class TestRound3Regressions(unittest.TestCase):
             capture_output=True, text=True, env=env, check=False, timeout=60)
         self.assertEqual(other.returncode, _DV.EXIT_USAGE)
         self.assertIn("required: --state-dir", other.stderr)
+
+
+# ---------------------------------------------------------------------------
+# 7. Seat 1 round-2 (Neon) regressions
+# ---------------------------------------------------------------------------
+
+class TestRound5Regressions(unittest.TestCase):
+    def setUp(self) -> None:
+        td, root = _tmp_root()
+        self.addCleanup(td.cleanup)
+        self.root = root
+        self.kr = _H._make_tuf_keyring()
+        self.indep_parent = _independent_tmp_parent(root)
+
+    def _indep_anchor(self) -> Path:
+        if self.indep_parent is None:
+            self.skipTest("no writable directory on an independent filesystem on this host")
+        d = Path(tempfile.mkdtemp(prefix="tendcf-u1-anchor-", dir=self.indep_parent))
+        self.addCleanup(lambda: shutil.rmtree(d, ignore_errors=True))
+        os.chmod(d, 0o700)
+        return d / "anchor.json"
+
+    def _pinned_device(self, sub: str) -> tuple[_Device, Path]:
+        """A committed N1-pinned device in its own sub-root with an independent-volume anchor."""
+        anchor = self._indep_anchor()
+        root = self.root / sub
+        root.mkdir(mode=0o700)
+        return _Device(root, anchor=anchor, flags={"disallow_simulated_anchor": True}, same_fs=False), anchor
+
+    # -- P1: recover-nonce --reestablish-anchor must not deadlock on a vanished private anchor directory -----------------
+
+    def test_recovery_nonce_reestablish_anchor_can_recreate_the_private_dir_but_only_on_a_real_independent_volume(self) -> None:
+        with _env():
+            dev, anchor = self._pinned_device("vanished")
+            shutil.rmtree(anchor.parent)  # the private dir vanished; its independent volume (the parent) is still mounted
+            before = _snapshot(dev.state)
+            with mock.patch.object(_DV, "_acquire_state_lock", side_effect=AssertionError("state lock taken")):
+                with self.assertRaises(_DV.DeviceValidateError) as cm:
+                    _DV.issue_recovery_nonce_for_device(dev.state, now=NOW)
+                self.assertEqual(cm.exception.code, "rollback_anchor_unavailable")
+            self.assertEqual(_snapshot(dev.state), before, "a refused recovery nonce wrote bytes")
+            self.assertFalse(anchor.parent.exists())
+            rep = _DV.issue_recovery_nonce_for_device(
+                dev.state, reestablish_anchor=True, recovery_owner_keys=[OWNER_KEY], now=NOW)
+            self.assertTrue(rep.get("nonce"), rep)
+            self.assertTrue(anchor.parent.is_dir())
+            self.assertEqual(stat.S_IMODE(anchor.parent.stat().st_mode), 0o700)
+
+        with _env():
+            dev2, anchor2 = self._pinned_device("unmounted")
+            stale = self.root / "unmounted" / "Volumes" / "B1"  # unmounted: the mountpoint dir lives on the state volume
+            stale.mkdir(parents=True, mode=0o700)
+            dev2.rewrite_config(rollback_anchor_path=os.fspath(stale / "anchor.json"))
+            before2 = {"state": _snapshot(dev2.state), "volumes": _snapshot(stale.parent)}
+            with _env(TENDCF_ALLOW_SIMULATED_ANCHOR="1"), \
+                    mock.patch.object(_DV, "_acquire_state_lock", side_effect=AssertionError("state lock taken")):
+                for call in (
+                    lambda: _DV.issue_recovery_nonce_for_device(
+                        dev2.state, reestablish_anchor=True, recovery_owner_keys=[OWNER_KEY], now=NOW),
+                    lambda: _DV.issue_recovery_nonce_for_device(
+                        dev2.state, reestablish_anchor=True, recovery_owner_keys=[OWNER_KEY],
+                        allow_same_fs_anchor=True, now=NOW),
+                ):
+                    with self.assertRaises(_DV.DeviceValidateError) as cm2:
+                        call()
+                    self.assertIn(cm2.exception.code, ("rollback_anchor_same_domain", "simulated_anchor_disallowed"))
+            self.assertEqual({"state": _snapshot(dev2.state), "volumes": _snapshot(stale.parent)}, before2)
+
+    # -- P2: run_converge enforces E4 store state -----------------------------------------------------------------------------
+
+    def _device_with_grant_then_e4_pinned(self) -> _Device:
+        anchor_dir = self.root / "anchor_domain"
+        anchor_dir.mkdir(mode=0o700)
+        dev = _Device(self.root, anchor=anchor_dir / "anchor.json", same_fs=True)
+        nonce = _DV.issue_enrollment_nonce_for_device(
+            dev.state, grant_id="g-e4", mode="hold-window", covered_signers=[ADVISOR_KEY], grant_class="ordinary",
+            developer_mode=False, ceremony_level="ordinary", hold_seconds=30, not_after="2027-06-01T00:00:00Z",
+            allow_same_fs_anchor=True, now=NOW)
+        _DV.enroll_standing_grant(
+            dev.state, record_bytes=_enrollment_record(nonce["nonce"]), allow_same_fs_anchor=True, now=NOW)
+        dev.rewrite_config(disallow_standing_grants=True)
+        return dev
+
+    def test_run_converge_refuses_standing_state_on_an_e4_pinned_device_with_zero_writes_and_under_the_lock(self) -> None:
+        with _env():
+            dev = self._device_with_grant_then_e4_pinned()
+            kw: dict[str, Any] = {
+                "projection_out": self.root / "proj.json", "command": ["/bin/true"], "allow_same_fs_anchor": True}
+            before = _snapshot(dev.state)
+            with mock.patch.object(_DV, "_acquire_state_lock", side_effect=AssertionError("writable state lock taken")), \
+                    mock.patch.object(_AE.ReplayStore, "locked", side_effect=AssertionError("writable store lock taken")):
+                with self.assertRaises(_DV.DeviceValidateError) as cm:
+                    _DV.run_converge(dev.state, **kw)
+                self.assertEqual(cm.exception.code, "standing_grant_present")
+            self.assertEqual(_snapshot(dev.state), before, "run refusal wrote bytes")
+            self.assertFalse((self.root / "proj.json").exists())
+            # Defence in depth: with the read-only preflight bypassed the under-lock check must still refuse.
+            with mock.patch.object(_DV, "_preflight_no_standing_state_readonly", return_value=None):
+                with self.assertRaises(_DV.DeviceValidateError) as cm2:
+                    _DV.run_converge(dev.state, **kw)
+                self.assertEqual(cm2.exception.code, "standing_grant_present")
+            self.assertFalse((self.root / "proj.json").exists())
+
+    # -- P2: unlocked doctor parity with apply-user / run / busy doctor ---------------------------------------------------------
+
+    def test_unlocked_doctor_surfaces_vanished_anchor_dir_and_missing_consent_provisioning_on_n1_devices(self) -> None:
+        sch = _load_schema()
+        with _env():
+            dev, anchor = self._pinned_device("doc-vanished")
+            self.assertEqual(dev.doctor()["halt_status"], None)
+            shutil.rmtree(anchor.parent)
+            rep = dev.doctor()
+            self.assertEqual((rep["status"], rep["halt_status"]), ("findings", "integrity"), rep)
+            self.assertIn("rollback_anchor_unavailable", [f["code"] for f in rep["findings"]])
+            self.assertEqual(_schema_errors(sch, rep), [])
+
+        # (b) a committed push-only generation with NO provisioned approval store, then the device is pinned to N1.
+        with _env():
+            state = self.root / "pushonly-state"
+            anchor_b = self._indep_anchor()
+            _DV.init_device_state(
+                state_dir=state, bootstrap_root_bytes=self.kr["root_v1"], host_id=HOST_ID, host_key=HOST_KEY,
+                max_schema_version=11, expected_supervisor="launchd", bootstrap_owner_keys=(OWNER_KEY,), now=NOW)
+            pol = _H._build_tar({"promises.cf": (0o644, b"# policy\n")}, prefix="policy/")
+            content = b"push-only\n"
+            dest = self.root / "pushed" / "config.txt"
+            goal = _H._build_v11_goal(
+                policy_tar_bytes=pol, tier="operator", local_yes_required=False,
+                files={os.fspath(dest): {
+                    "state": "present", "bundle": "dotfiles", "owner": CUR_USER, "group": CUR_GROUP, "mode": "0644",
+                    "conflict_policy": "refuse",
+                    "content": {"blob": {"sha256": _H._sha256_pref(content), "size_bytes": len(content)}}}},
+            )
+            rel = self.root / "rel-push"
+            _H._write_v11_release_dir(
+                rel, kr=self.kr, version=1, host_id=HOST_ID, policy_tar_bytes=pol, goal_doc=goal,
+                blobs={_H._sha256_pref(content): content})
+            applied = _DV.verify_and_apply_release(
+                state, release_source=rel, projection_out=self.root / "p.json", policy_symlink=self.root / "pol", now=NOW)
+            self.assertEqual(applied["status"], "applied", applied)
+            plain = _DV.doctor_device_state(state, now=NOW)
+            self.assertNotIn("consent_required", [f["code"] for f in plain["findings"]])
+            cfg_path = state / "device-config.json"
+            doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+            doc.update(disallow_simulated_anchor=True, rollback_anchor_path=os.fspath(anchor_b))
+            cfg_path.write_bytes(_TUF.jcs_bytes(doc))
+            os.chmod(cfg_path, 0o600)
+            rep = _DV.doctor_device_state(state, now=NOW)
+            self.assertEqual((rep["status"], rep["halt_status"]), ("findings", "needs-owner"), rep)
+            self.assertIn("consent_required", [f["code"] for f in rep["findings"]])
+            self.assertEqual(_schema_errors(sch, rep), [])
 
 
 if __name__ == "__main__":

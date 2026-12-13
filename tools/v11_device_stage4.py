@@ -3123,6 +3123,8 @@ def _doctor_claim_slot_recoverable(
             create_missing_parents=False,
         )
         try:
+            if os.fstat(ph.dir_fd).st_dev != expected_dev:
+                return False  # cross-device restore: `renameat` would fail with EXDEV
             try:
                 os.lstat(ph.leaf, dir_fd=ph.dir_fd)
             except FileNotFoundError:
