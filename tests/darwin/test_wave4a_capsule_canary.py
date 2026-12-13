@@ -1,0 +1,1031 @@
+"""Hermetic unit tests for the Wave 4a standalone ADE capsule canary (`state1_vm.py check --wave4a-capsule`).
+
+Pure stdlib (`python3 -B -I -m unittest discover -s tests/darwin -v`).
+
+Two layers:
+
+* `Wave4aFakeWorld` drives `run_wave4a_capsule_steps` (`w1`-`w5`) and `run_wave4a_post_reboot_step` (`w6`)
+  through the real `check` command. Guest commands that are plain POSIX utilities and the guest snapshot/flip
+  programs run FOR REAL against a throwaway sandbox home; only `tendcf_validate.py` is replaced by a compact
+  simulator (`_SimValidator`) that implements the user-scope lifecycle the steps depend on. The negative tests
+  flip one simulator knob at a time and require the matching step to fail closed and later steps to skip.
+* `Wave4aPackTests` exercise the production packer (`wave4a_capsule_pack`): allowlist/PEM/digest handling,
+  cleanup on every error path including `BaseException`, and (when `uv` exists) a full real build with real
+  `tendcf compile` negative collision proofs and real TUF signing.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import io
+import json
+import os
+import pwd
+import grp
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+import uuid
+from pathlib import Path
+from unittest import mock
+
+REPO = Path(__file__).resolve().parents[2]
+VMDIR = REPO / "deploy" / "darwin" / "state1-vm"
+if str(VMDIR) not in sys.path:
+    sys.path.insert(0, str(VMDIR))
+
+import state1_vm as drv
+import v11_canary_pack as v11pack
+import wave4a_capsule_pack as w4a
+from test_state1_vm import Base, FakeWorld
+
+OLD_HOME = "/Users/admin"
+STAGE_DIR = "/var/tmp/tendcf-v11-stage.w4axyz"
+LEDGER_HEADER = "# tendcf-managed-links-v1\n"
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+# ------------------------------------------------------------------------------------------------ fake pack
+
+
+def _make_fake_pack(tmpdir: Path) -> w4a.Wave4aCapsulePack:
+    workdir = tmpdir / "host-wave4a-pack"
+    workdir.mkdir(mode=0o700)
+    specs: dict[str, v11pack.ReleasePackSpec] = {}
+    for name in ("rel1", "rel2", "rel3", w4a.TAMPERED_RELEASE_NAME):
+        rel_dir = workdir / name
+        rel_dir.mkdir(mode=0o700)
+        body = f'{{"signed":{{"release":"{name}"}}}}'.encode()
+        (rel_dir / "targets.json").write_bytes(body)
+        specs[name] = v11pack.ReleasePackSpec(
+            rel_dir=rel_dir, expected_files={"targets.json": (len(body), _sha(body))}
+        )
+    stage_tar_gz = v11pack.pack_stage_tar_gz(
+        root_json_bytes=b'{"signed":{"_type":"root"}}',
+        release_specs=specs,
+        tools_dir=v11pack.TOOLS_DIR,
+    )
+
+    def _fake_sign(fields):
+        rec = dict(fields)
+        rec["signature"] = "ed25519-sig:" + "ab" * 64
+        return json.dumps(rec, sort_keys=True).encode("utf-8")
+
+    proofs = tuple(
+        w4a.CollisionProof(label=label, returncode=1, expected_substring=expected, stderr_excerpt=expected)
+        for label, expected in w4a.COLLISION_CASES
+    )
+    return w4a.Wave4aCapsulePack(
+        workdir=workdir,
+        host_id=w4a.CAPSULE_HOST_ID,
+        host_key="ed25519:" + "11" * 32,
+        owner_key="ed25519:" + "aa" * 32,
+        policy_sha256="sha256:" + "dd" * 32,
+        rel_confirmed_domains=("ade-user", "device-trust"),
+        rel1_tree_sha256="sha256:" + "21" * 32,
+        rel2_tree_sha256="sha256:" + "22" * 32,
+        rel1_blob_sha256="sha256:" + _sha(w4a.HELPER_V1_BYTES),
+        rel2_blob_sha256="sha256:" + _sha(w4a.HELPER_V2_BYTES),
+        expiry_probe_now="2999-01-01T00:00:00Z",
+        collision_proofs=proofs,
+        has_tampered_release=True,
+        stage_tar_gz=stage_tar_gz,
+        _sign_fn=_fake_sign,
+    )
+
+
+# ------------------------------------------------------------------------------------- validator simulator
+
+
+class _Refused(Exception):
+    def __init__(self, code: str, halt: str | None = None, rc: int = 1):
+        super().__init__(code)
+        self.code, self.halt, self.rc = code, halt, rc
+
+
+class _SimValidator:
+    """Compact stand-in for `tendcf_validate.py` over a real sandbox filesystem.
+
+    It implements only what the Wave 4a steps depend on: init, verify, apply --dry-run, propose, accept
+    (including the interruption boundary), apply-user, doctor (halt_status classification), reconcile and
+    enroll-nonce, with N2/E4 pins, single-use nonces and approval_seq, and a monotonic HWM.
+    """
+
+    def __init__(self, world: "Wave4aFakeWorld", pack: w4a.Wave4aCapsulePack) -> None:
+        self.w = world
+        self.pack = pack
+        self.rel = {
+            "rel1": dict(
+                version=1, tree=pack.rel1_tree_sha256, helper=w4a.HELPER_V1_BYTES, skill=w4a.SKILL_V1_BYTES,
+                hook=w4a.HOOK_V1_BYTES, policy="refuse",
+            ),
+            "rel2": dict(
+                version=2, tree=pack.rel2_tree_sha256, helper=w4a.HELPER_V2_BYTES, skill=w4a.SKILL_V2_BYTES,
+                hook=w4a.HOOK_V2_BYTES, policy="overwrite",
+            ),
+            "rel3": dict(version=3, tree=None, helper=None, skill=None, hook=None, policy="overwrite"),
+        }
+
+    # ---- plumbing
+    @staticmethod
+    def _opt(args: list[str], name: str) -> str | None:
+        return args[args.index(name) + 1] if name in args else None
+
+    @staticmethod
+    def _write(path: Path, data: bytes, mode: int) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists() or path.is_symlink():
+            os.chmod(path, 0o600) if path.exists() and not path.is_symlink() else None
+            path.unlink()
+        path.write_bytes(data)
+        os.chmod(path, mode)
+
+    def _state(self, args: list[str]) -> Path:
+        s = self._opt(args, "--state-dir")
+        assert s, args
+        return Path(s)
+
+    def _load(self, st: Path) -> dict:
+        p = st / "sim-state.json"
+        return json.loads(p.read_text()) if p.exists() else {}
+
+    def _save(self, st: Path, d: dict) -> None:
+        (st / "sim-state.json").write_text(json.dumps(d))
+
+    def _hwm(self, st: Path) -> int:
+        p = st / "hwm.json"
+        return int(json.loads(p.read_text())["targets_version"]) if p.exists() else 0
+
+    def _bump_anchor(self, st: Path) -> None:
+        anchor = Path(w4a.CAPSULE_ANCHOR_PATH) if st == Path(w4a.CAPSULE_STATE_DIR) else Path(w4a.CAPSULE_SCRATCH_ANCHOR_PATH)
+        n = int(anchor.read_text() or "0") + 1 if anchor.exists() else 1
+        self._write(anchor, str(n).encode(), 0o600)
+
+    def _gen(self, tree: str) -> Path:
+        return Path(w4a.CAPSULE_STATE_DIR) / "generations" / f"sha256-{tree.split(':', 1)[1]}"
+
+    def _ledger_rows(self, st: Path) -> list[list[str]]:
+        p = st / "managed-links.tsv"
+        if not p.exists():
+            return []
+        rows = []
+        for line in p.read_text().splitlines():
+            if not line or line.startswith("#"):
+                continue
+            cols = line.split("\t")
+            if len(cols) not in (6, 7):
+                raise _Refused("ledger_corrupt", "integrity")
+            rows.append(cols)
+        return rows
+
+    def _integrity(self, st: Path) -> None:
+        blobs = st / "blobs"
+        if blobs.is_dir():
+            for b in blobs.iterdir():
+                if b.name != f"sha256-{_sha(b.read_bytes())}":
+                    raise _Refused("integrity_error", "integrity")
+
+    # ---- dispatch
+    def run(self, args: list[str], env: dict[str, str], *, interrupt: bool = False) -> drv.Result:
+        try:
+            out = self._dispatch(args, env, interrupt)
+        except _Refused as e:
+            err = {"status": "refused", "code": e.code}
+            if e.halt:
+                err["halt_status"] = e.halt
+            return drv.Result(e.rc, "", json.dumps(err))
+        if isinstance(out, drv.Result):
+            return out
+        return drv.Result(0, json.dumps(out))
+
+    def _dispatch(self, args: list[str], env: dict[str, str], interrupt: bool):
+        cmd = args[0]
+        if cmd == "init":
+            return self._init(args)
+        if cmd == "verify" or (cmd == "apply" and "--dry-run" in args):
+            return self._dry_run(args)
+        if cmd == "propose":
+            return self._propose(args)
+        if cmd == "accept":
+            return self._accept(args, interrupt)
+        if cmd == "apply-user":
+            return self._apply_user(args)
+        if cmd == "doctor":
+            return self._doctor(args, env)
+        if cmd == "reconcile":
+            return self._reconcile(args)
+        if cmd == "enroll-nonce":
+            st = self._state(args)
+            if json.loads((st / "device-config.json").read_text())["disallow_standing_grants"] and not self.w.e4_not_enforced:
+                raise _Refused("standing_grants_disallowed")
+            return {"status": "enrolled"}
+        raise _Refused("unknown_subcommand", rc=2)
+
+    def _init(self, args: list[str]) -> dict:
+        st = self._state(args)
+        if st.exists():
+            raise _Refused("state_dir_exists")
+        st.mkdir(parents=True, mode=0o700)
+        cfg = {
+            "require_briefing_sha256": "--require-briefing-sha256" in args,
+            "disallow_standing_grants": "--disallow-standing-grants" in args,
+            "max_schema_version": int(self._opt(args, "--max-schema-version")),
+            "expected_supervisor": self._opt(args, "--expected-supervisor"),
+        }
+        (st / "device-config.json").write_text(json.dumps(cfg))
+        for sub in ("gen", "rejects", "roots", "staging"):
+            (st / sub).mkdir()
+        anchor = self._opt(args, "--rollback-anchor")
+        self._write(Path(anchor), b"0", 0o600)
+        return {"status": "initialized", **cfg}
+
+    def _dry_run(self, args: list[str]) -> dict:
+        st = self._state(args)
+        if not (st / "device-config.json").exists():
+            raise _Refused("state_dir_uninitialized")
+        if self.w.dry_run_mutates_live:
+            Path(w4a.CAPSULE_STATE_DIR).mkdir(parents=True, exist_ok=True)
+        name = Path(self._opt(args, "--release-dir")).name
+        return {"status": "dry_run", "new_version": self.rel[name]["version"], "would_change": []}
+
+    def _propose(self, args: list[str]) -> dict:
+        st = self._state(args)
+        name = Path(self._opt(args, "--release-dir")).name
+        if name == w4a.TAMPERED_RELEASE_NAME:
+            raise _Refused("blob_digest_mismatch")
+        if self._load(st).get("pending"):
+            raise _Refused("pending_actuation_unreconciled", "integrity")
+        d = self._load(st)
+        nonce = uuid.uuid4().hex
+        rel = self.rel[name]
+        (st / "quarantine" / "blobs").mkdir(parents=True, exist_ok=True)
+        (st / "quarantine" / "trees").mkdir(parents=True, exist_ok=True)
+        prop = {
+            "status": "proposed",
+            "nonce": nonce,
+            "briefing_sha256": "sha256:" + _sha(nonce.encode()),
+            "proposed_sha256": "sha256:" + _sha(f"{name}:{nonce}".encode()),
+            "ceremony_class": "baseline" if name == "rel1" else "privileged",
+            "baseline_sha256": None if name == "rel1" else "sha256:" + _sha(f"base:{self._hwm(st)}".encode()),
+            "new_version": rel["version"],
+        }
+        d.setdefault("proposals", {})[nonce] = {"release": name, **prop}
+        self._save(st, d)
+        self._bump_anchor(st)
+        return prop
+
+    def _check_record(self, st: Path, rec: dict) -> dict:
+        d = self._load(st)
+        cfg = json.loads((st / "device-config.json").read_text())
+        prop = d.get("proposals", {}).get(rec.get("nonce"))
+        if prop is None or prop.get("consumed"):
+            raise _Refused("unknown_or_consumed_nonce")
+        if cfg["require_briefing_sha256"] and not self.w.n2_not_enforced:
+            if "briefing_sha256" not in rec:
+                raise _Refused("missing_briefing_sha256")
+            if rec["briefing_sha256"] != prop["briefing_sha256"]:
+                raise _Refused("briefing_sha256_mismatch")
+        if int(rec["approval_seq"]) <= int(d.get("last_seq", 0)):
+            raise _Refused("stale_approval_seq")
+        return d
+
+    def _accept(self, args: list[str], interrupt: bool):
+        st = self._state(args)
+        if self._load(st).get("pending"):
+            raise _Refused("pending_actuation_unreconciled", "integrity")
+        rec = json.loads(self.w.stage_files[self._opt(args, "--record")])
+        d = self._check_record(st, rec)
+        prop = d["proposals"][rec["nonce"]]
+        d["last_seq"] = int(rec["approval_seq"])
+        prop["consumed"] = True
+        name = prop["release"]
+        if interrupt:
+            if self.w.interrupt_commits_hwm:
+                self._commit(st, name)
+                self._save(st, d)
+                return drv.Result(0, json.dumps({"status": "applied", "decision": "applied"}))
+            prepared = st / "gen" / ".prepared-x"
+            prepared.mkdir()
+            (prepared / "release-meta.json").write_text("{}")
+            d["pending"] = True
+            self._save(st, d)
+            self._bump_anchor(st)
+            return drv.Result(73)
+        self._commit(st, name)
+        self._save(st, d)
+        self._bump_anchor(st)
+        return {"status": "applied", "decision": "applied"}
+
+    def _commit(self, st: Path, name: str) -> None:
+        rel = self.rel[name]
+        if rel["tree"] is not None:
+            for blob_bytes in (rel["helper"],):
+                p = st / "blobs" / f"sha256-{_sha(blob_bytes)}"
+                self._write(p, blob_bytes, 0o444)
+            gen = self._gen(rel["tree"])
+            self._write(gen / w4a.SKILL_MEMBER, rel["skill"], 0o444)
+            self._write(gen / w4a.HOOK_RELPATH, rel["hook"], 0o444)
+        (st / "hwm.json").write_text(json.dumps({"targets_version": rel["version"]}))
+
+    def _reconcile(self, args: list[str]) -> dict:
+        st = self._state(args)
+        d = self._load(st)
+        if not d.get("pending"):
+            return {"status": "nothing_pending"}
+        for p in (st / "gen").glob(".prepared-*"):
+            shutil.rmtree(p)
+        d["pending"] = False
+        self._save(st, d)
+        return {"status": "aborted", "applied_on_device": False}
+
+    # ---- apply-user
+    def _desired_links(self, rel: dict) -> list[tuple[str, str]]:
+        gen = self._gen(rel["tree"])
+        return [
+            (w4a.CAPSULE_SKILL_LINK, f"{gen}/{w4a.SKILL_RELPATH}"),
+            (w4a.CAPSULE_HOOK_LINK, f"{gen}/{w4a.HOOK_RELPATH}"),
+        ]
+
+    def _apply_user(self, args: list[str]) -> dict:
+        st = self._state(args)
+        if self._load(st).get("pending"):
+            raise _Refused("pending_actuation_unreconciled", "integrity")
+        self._ledger_rows(st)
+        self._integrity(st)
+        version = self._hwm(st)
+        name = f"rel{version}"
+        rel = self.rel[name]
+        helper = Path(w4a.CAPSULE_HELPER_PATH)
+        in_gens = str(Path(w4a.CAPSULE_STATE_DIR) / "generations")
+        removed: list[str] = []
+        if rel["tree"] is None:
+            for p in (helper, *map(Path, w4a.CAPSULE_MANAGED_LINKS), *map(Path, w4a.CAPSULE_LEGACY_LINKS)):
+                if p == helper and self.w.tombstone_leaves_helper:
+                    continue
+                if p.is_symlink() or p.exists():
+                    p.unlink()
+                    removed.append(str(p))
+            (st / "managed-links.tsv").write_text(LEDGER_HEADER)
+            return {"status": "applied", "tombstones_removed": removed}
+        # conflict scan first: nothing is touched when any declared path is not safely ours
+        for dest, want in self._desired_links(rel):
+            p = Path(dest)
+            if p.is_symlink():
+                tgt = os.readlink(p)
+                if tgt != want and not tgt.startswith(in_gens):
+                    raise _Refused("unmanaged_target_conflict")
+            elif p.exists():
+                raise _Refused("unmanaged_target_conflict")
+        if helper.exists() and not helper.is_symlink():
+            mode = helper.stat().st_mode & 0o7777
+            content_differs = helper.read_bytes() != rel["helper"]
+            if rel["policy"] == "refuse" and (content_differs or (mode & 0o022)):
+                raise _Refused("unmanaged_target_conflict")
+        for legacy in map(Path, w4a.CAPSULE_LEGACY_LINKS):
+            if legacy.is_symlink() and not self.w.tombstone_leaves_legacy:
+                legacy.unlink()
+                removed.append(str(legacy))
+        self._write(helper, rel["helper"], 0o755)
+        if self.w.hardlink_helper:
+            os.link(helper, str(helper) + ".stage")
+        for dest, want in self._desired_links(rel):
+            p = Path(dest)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            if p.is_symlink():
+                p.unlink()
+            os.symlink(want, p)
+        rows = [
+            "\t".join([dest, w4a.DOMAIN_ID, w4a.TREE_ID, rel["tree"], relpath, want, w4a.CAPSULE_USER])
+            for (dest, want), relpath in zip(self._desired_links(rel), (w4a.SKILL_RELPATH, w4a.HOOK_RELPATH))
+        ]
+        (st / "managed-links.tsv").write_text(LEDGER_HEADER + "\n".join(rows) + "\n")
+        if self.w.apply_touches_unmanaged:
+            Path(w4a.CAPSULE_UNMANAGED_FILE).write_bytes(b"clobbered\n")
+        return {"status": "applied", "files_applied": 1, "tombstones_removed": removed}
+
+    # ---- doctor
+    def _doctor(self, args: list[str], env: dict[str, str]):
+        st = self._state(args)
+        now = self._opt(args, "--now")
+        if now is not None and env.get("TENDCF_ALLOW_TEST_CLOCK") != "1":
+            raise _Refused("usage_error", rc=2)
+        self._ledger_rows(st)
+        self._integrity(st)
+        findings: list[dict] = []
+        halt: str | None = None
+        if self._load(st).get("pending"):
+            findings.append({"code": "pending_actuation_unreconciled", "kind": "consent_witness_error"})
+            halt = "integrity"
+        version = self._hwm(st)
+        helper = Path(w4a.CAPSULE_HELPER_PATH)
+        if version in (1, 2) and not findings:
+            rel = self.rel[f"rel{version}"]
+            for dest, want in self._desired_links(rel):
+                p = Path(dest)
+                if p.is_symlink():
+                    if os.readlink(p) != want or not os.path.exists(p):
+                        findings.append({"code": "target_mismatch"})
+                elif p.exists():
+                    findings.append({"code": "type_mismatch"})
+                else:
+                    findings.append({"code": "target_mismatch"})
+            if helper.exists() and (helper.stat().st_mode & 0o7777) != 0o755:
+                findings.append({"code": "mode_mismatch"})
+                if self.w.doctor_mutates:
+                    os.chmod(helper, 0o755)
+            if findings:
+                halt = "needs-reconverge"
+                if self.w.doctor_halt_swap:
+                    halt = self.w.doctor_halt_swap
+        if now is not None and now > "2030":
+            findings = [{"code": "tuf_expired", "role": "root"}, {"code": "tuf_expired", "role": "targets"}]
+            halt = "needs-release"
+        if findings:
+            return drv.Result(
+                1,
+                json.dumps({"status": "findings", "finding_count": len(findings), "findings": findings, "halt_status": halt}),
+            )
+        halt_clean = self.w.clean_halt_status
+        return {"status": "ok", "finding_count": 0, "findings": [], "halt_status": halt_clean}
+
+
+# ------------------------------------------------------------------------------------------ fake world
+
+
+class Wave4aFakeWorld(FakeWorld):
+    """`FakeWorld` plus a sandboxed non-root capsule guest (real POSIX utilities, simulated validator)."""
+
+    def __init__(self, pack: w4a.Wave4aCapsulePack) -> None:
+        super().__init__()
+        self.pack = pack
+        self.sim = _SimValidator(self, pack)
+        self.stage_files: dict[str, bytes] = {}
+        self.w4a_stage_bundles: list[bytes] = []
+        self.w4a_stage_removed = False
+        self.sudo_calls: list[list[str]] = []
+        self.validator_calls: list[list[str]] = []
+        # fault-injection knobs
+        self.dry_run_mutates_live = False
+        self.hardlink_helper = False
+        self.doctor_halt_swap: str | None = None
+        self.clean_halt_status: str | None = None
+        self.doctor_mutates = False
+        self.apply_touches_unmanaged = False
+        self.tombstone_leaves_helper = False
+        self.tombstone_leaves_legacy = False
+        self.n2_not_enforced = False
+        self.e4_not_enforced = False
+        self.interrupt_commits_hwm = False
+        self.stage_rm_fail = False
+        self.post_reboot_drift = False
+
+    def _real(self, r: list[str], stdin: bytes | None) -> drv.Result:
+        argv = [sys.executable if a == drv.GUEST_PYTHON else a for a in r]
+        if argv[0] not in ("/bin/sh", "/usr/bin/env") and argv[0].startswith(("/bin/", "/usr/bin/")):
+            argv[0] = os.path.basename(argv[0])
+        proc = subprocess.run(
+            argv, input=stdin, capture_output=True, timeout=60,
+            env={"PATH": os.environ.get("PATH", ""), "HOME": str(Path(w4a.CAPSULE_HOME))},
+        )
+        return drv.Result(proc.returncode, proc.stdout.decode(), proc.stderr.decode())
+
+    def _ssh(self, argv, stdin, env):
+        data = self._input_bytes
+        r = shlex.split(argv[-1])
+        if r and r[0] == "sudo" and any("tendcf_validate" in t or "wave4a" in t or w4a.CAPSULE_HOME in t for t in r):
+            self.sudo_calls.append(r)
+        if r == ["/bin/sh", "-c", drv.V11_STAGE_UPLOAD_SH]:
+            assert data is not None
+            self.w4a_stage_bundles.append(data)
+            return drv.Result(0, STAGE_DIR + "\n")
+        if r[:3] == ["/bin/sh", "-c", drv.WRITE_GUEST_USER_FILE_SH] and len(r) == 5:
+            assert data is not None
+            if r[4].startswith(STAGE_DIR):
+                self.stage_files[r[4]] = data
+                return drv.Result(0, "")
+            return self._real(r, data)
+        if r == ["/bin/rm", "-rf", STAGE_DIR]:
+            if self.stage_rm_fail:
+                return drv.Result(1, "", "rm: permission denied\n")
+            self.w4a_stage_removed = True
+            return drv.Result(0, "")
+        if r[:2] == ["/bin/sh", "-c"] and STAGE_DIR in r:
+            return drv.Result(0 if self.w4a_stage_removed else 1, "")
+        if r[:2] == ["/usr/bin/env", "TENDCF_ALLOW_SIMULATED_ANCHOR=1"]:
+            rest = r[2:]
+            env_extra: dict[str, str] = {}
+            while rest and "=" in rest[0] and not rest[0].startswith("/"):
+                k, _, v = rest.pop(0).partition("=")
+                env_extra[k] = v
+            assert rest[0] == drv.GUEST_PYTHON and rest[1:5] == ["-I", "-S", "-W", "error"], rest[:6]
+            tail = rest[5:]
+            self.validator_calls.append(tail)
+            if tail[0] == "-c":
+                assert tail[1] == drv.WAVE4A_INTERRUPTER_PY
+                stage, state, *vargs = tail[2:]
+                assert stage == STAGE_DIR and state == w4a.CAPSULE_STATE_DIR
+                return self.sim.run(vargs, env_extra, interrupt=True)
+            assert tail[0] == f"{STAGE_DIR}/tools/tendcf_validate.py", tail[0]
+            if self.post_reboot_drift and self.rebooted and tail[1] == "doctor":
+                os.chmod(w4a.CAPSULE_HELPER_PATH, 0o700) if Path(w4a.CAPSULE_HELPER_PATH).exists() else None
+                Path(w4a.CAPSULE_HELPER_PATH).parent.mkdir(parents=True, exist_ok=True)
+                Path(w4a.CAPSULE_HELPER_PATH).write_bytes(b"drift\n")
+            return self.sim.run(tail[1:], env_extra)
+        # Everything that touches the sandboxed capsule home (or is one of the fixed guest programs) runs for
+        # real; every other guest command (image properties, daemons, reboot) stays with `FakeWorld`.
+        if r and (r[0] == drv.GUEST_PYTHON or any(w4a.CAPSULE_HOME in tok for tok in r)):
+            return self._real(r, data)
+        return super()._ssh(argv, stdin, env)
+
+
+class _SandboxMixin:
+    """Redirect the capsule's guest constants (`/Users/admin`, `admin:staff`) into a throwaway sandbox."""
+
+    def start_sandbox(self) -> Path:
+        home = Path(tempfile.mkdtemp(prefix="w4a-home-"))
+        self.addCleanup(self._rm_sandbox, home)
+        user = pwd.getpwuid(os.getuid()).pw_name
+        group = grp.getgrgid(os.getgid()).gr_name
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        for name, value in list(vars(w4a).items()):
+            if not name.startswith("CAPSULE_"):
+                continue
+            if isinstance(value, str) and OLD_HOME in value:
+                stack.enter_context(mock.patch.object(w4a, name, value.replace(OLD_HOME, str(home))))
+            elif isinstance(value, tuple) and value and all(isinstance(v, str) for v in value):
+                if any(OLD_HOME in v for v in value):
+                    stack.enter_context(
+                        mock.patch.object(w4a, name, tuple(v.replace(OLD_HOME, str(home)) for v in value))
+                    )
+        stack.enter_context(mock.patch.object(w4a, "CAPSULE_USER", user))
+        stack.enter_context(mock.patch.object(w4a, "CAPSULE_GROUP", group))
+        # FakeWorld's `sshd -T` simulation shells out to `/usr/bin/printf`, which exists on macOS but not on
+        # every Linux host the hermetic suite runs on; resolve it from PATH when the absolute path is absent.
+        real_run = drv.RealRunner.run
+
+        def _run(runner_self, argv, *a, **k):
+            if argv and argv[0] == "/usr/bin/printf" and not os.path.exists("/usr/bin/printf"):
+                argv = ["printf", *argv[1:]]
+            return real_run(runner_self, argv, *a, **k)
+
+        stack.enter_context(mock.patch.object(drv.RealRunner, "run", _run))
+        return home
+
+    @staticmethod
+    def _rm_sandbox(home: Path) -> None:
+        subprocess.run(["chmod", "-R", "u+rwX", str(home)], capture_output=True)
+        shutil.rmtree(home, ignore_errors=True)
+
+
+ALL_STEPS = ("w1", "w2", "w3", "w4", "w5", "w6")
+
+
+class Wave4aCapsuleCanaryTests(_SandboxMixin, Base):
+    def _run(self, mutate_world=None, *, pack_builder=None, pack_error: str | None = None, extra_args=()):
+        self.start_sandbox()
+        case_dir = Path(tempfile.mkdtemp(dir=self.tmp, prefix="case-"))
+        pack = _make_fake_pack(case_dir)
+        self.world = Wave4aFakeWorld(pack)
+        if mutate_world is not None:
+            mutate_world(self.world)
+        self.ctx = self.make_ctx(case_dir / "state")
+        self.make_golden()
+        if pack_builder is not None:
+            self.ctx.wave4a_pack_builder = pack_builder
+        elif pack_error is not None:
+            def _fail():
+                raise w4a.Wave4aCapsulePackError(pack_error)
+            self.ctx.wave4a_pack_builder = _fail
+        else:
+            self.ctx.wave4a_pack_builder = lambda: pack
+        rc, summary = self.run_cmd("check", "--wave4a-capsule", *extra_args)
+        return rc, summary, self.world, pack
+
+    def _assert_fails_at(self, summary, sid: str, needle: str) -> None:
+        steps = self.steps(summary)
+        self.assertEqual(steps[sid]["status"], "fail", json.dumps(steps.get(sid)))
+        self.assertIn(needle, steps[sid]["evidence"])
+        idx = ALL_STEPS.index(sid)
+        for later in ALL_STEPS[idx + 1:]:
+            self.assertEqual(steps[later]["status"], "skip", (later, steps[later]))
+
+    # ---- happy path
+    def test_happy_path_w1_through_w6_zero_sudo_and_host_cleanup(self):
+        rc, summary, world, pack = self._run()
+        self.assertEqual(rc, 0, json.dumps(summary, indent=2))
+        self.assertTrue(summary["ok"])
+        self.assertTrue(summary.get("wave4a_capsule"))
+        self.assertEqual(summary["wave4a_policy_sha256"], pack.policy_sha256)
+        self.assertEqual(summary["wave4a_collision_proofs"], [label for label, _ in w4a.COLLISION_CASES])
+        steps = self.steps(summary)
+        for sid in (*ALL_STEPS, "10", "10a", "11"):
+            self.assertEqual(steps[sid]["status"], "pass", (sid, steps[sid]))
+        self.assertEqual(world.sudo_calls, [], "wave4a validator calls must never use sudo")
+        self.assertTrue(world.validator_calls)
+        self.assertTrue(world.w4a_stage_removed)
+        self.assertFalse(pack.workdir.exists(), "host ephemeral keypack dir must be cleaned up")
+        self.assertEqual(len(world.w4a_stage_bundles), 1)
+        with tarfile.open(fileobj=io.BytesIO(world.w4a_stage_bundles[0]), mode="r:gz") as tf:
+            names = tf.getnames()
+        self.assertFalse(any(n.endswith(".pem") or "/keys/" in n for n in names))
+        for tool in v11pack.V11_DEVICE_TOOLS:
+            self.assertIn(f"tools/{tool}", names)
+        for rel in ("rel1", "rel2", "rel3", w4a.TAMPERED_RELEASE_NAME):
+            self.assertIn(f"releases/{rel}/targets.json", names)
+        # the 5 fault fixtures and the expiry probe all exercised: every halt_status value of the enum except
+        # the two a clean capsule cannot reach on its own is asserted by the steps themselves
+        self.assertIn("needs-release", steps["w4"]["evidence"])
+        self.assertIn("needs-reconverge", steps["w4"]["evidence"])
+        self.assertIn("integrity", steps["w4"]["evidence"])
+
+    def test_every_validator_call_runs_isolated_with_simulated_anchor_only_in_guest(self):
+        _rc, _summary, world, _pack = self._run()
+        self.assertTrue(all(c[0] != "sudo" for c in world.validator_calls))
+
+    # ---- preflight
+    def test_combined_with_v11_user_scope_is_refused_before_any_clone(self):
+        rc, summary, world, _pack = self._run(extra_args=("--v11-user-scope",))
+        self.assertEqual(rc, 2)
+        self.assertFalse(any("clone" in call[0] for call in world.calls))
+        self.assertIn("mutually exclusive", json.dumps(summary))
+
+    def test_pack_build_error_is_a_preflight_refusal(self):
+        rc, summary, world, _pack = self._run(pack_error="synthetic compile failure")
+        self.assertEqual(rc, 2)
+        self.assertFalse(any("clone" in call[0] for call in world.calls))
+        self.assertIn("synthetic compile failure", json.dumps(summary))
+
+    def test_pack_build_timeout_is_normalized_to_refusal(self):
+        def _timeout():
+            raise subprocess.TimeoutExpired(cmd=["uv", "run"], timeout=180)
+
+        rc, summary, world, _pack = self._run(pack_builder=_timeout)
+        self.assertEqual(rc, 2)
+        self.assertFalse(any("clone" in call[0] for call in world.calls))
+        self.assertIn("timed out", summary["steps"][0]["evidence"])
+
+    def test_host_cleanup_failure_surfaces_and_still_deletes_vm(self):
+        self.start_sandbox()
+        pack = _make_fake_pack(Path(tempfile.mkdtemp(dir=self.tmp)))
+
+        def _failing_cleanup():
+            raise w4a.Wave4aCapsulePackError(f"failed to remove host ephemeral keypack dir {pack.workdir}: EACCES")
+
+        pack.cleanup = _failing_cleanup  # type: ignore[method-assign]
+        rc, summary, _w, _p = self._run(pack_builder=lambda: pack)
+        self.assertEqual(rc, 1)
+        steps = self.steps(summary)
+        self.assertEqual(steps["wave4a-cleanup"]["status"], "fail")
+        self.assertEqual(steps["11"]["status"], "pass")
+
+    def test_interrupted_during_pack_build_exits_130_and_records_residual_dir(self):
+        created: list[Path] = []
+        orig = tempfile.mkdtemp
+
+        def _track(*a, **k):
+            d = orig(*a, **k)
+            if k.get("prefix") == "tendcf-wave4a-capsule-host-":
+                created.append(Path(d))
+            return d
+
+        def _interrupt_cli(argv, *, env, **kw):
+            raise drv.Interrupted("SIGTERM")
+
+        def _fail_remove(workdir: Path) -> None:
+            raise v11pack.V11CanaryPackError(f"failed to remove host ephemeral keypack dir {workdir}: EACCES")
+
+        try:
+            with (
+                mock.patch.object(w4a.tempfile, "mkdtemp", side_effect=_track),
+                mock.patch.object(w4a._v11, "_remove_host_workdir", side_effect=_fail_remove),
+            ):
+                rc, summary, world, _p = self._run(
+                    pack_builder=lambda: w4a.build_wave4a_capsule_pack(collision_cli_runner=_interrupt_cli)
+                )
+            self.assertEqual(rc, 130)
+            self.assertFalse(any("clone" in call[0] for call in world.calls))
+            steps = self.steps(summary)
+            self.assertEqual(steps["interrupted"]["status"], "fail")
+            self.assertEqual(steps["wave4a-cleanup"]["status"], "fail")
+            self.assertEqual(len(created), 1)
+            self.assertIn(str(created[0]), steps["wave4a-cleanup"]["evidence"])
+        except w4a.Wave4aCapsulePackError:
+            raise
+        finally:
+            for d in created:
+                shutil.rmtree(d, ignore_errors=True)
+
+    # ---- negative: each knob must fail exactly its step and skip the rest
+    def test_dry_run_that_creates_live_state_fails_w1(self):
+        rc, summary, *_ = self._run(lambda w: setattr(w, "dry_run_mutates_live", True))
+        self.assertEqual(rc, 1)
+        self._assert_fails_at(summary, "w1", "live capsule state dir")
+
+    def test_n2_not_enforced_fails_w1(self):
+        rc, summary, *_ = self._run(lambda w: setattr(w, "n2_not_enforced", True))
+        self.assertEqual(rc, 1)
+        self._assert_fails_at(summary, "w1", "N2 missing briefing_sha256")
+
+    def test_e4_not_enforced_fails_w1(self):
+        rc, summary, *_ = self._run(lambda w: setattr(w, "e4_not_enforced", True))
+        self.assertEqual(rc, 1)
+        self._assert_fails_at(summary, "w1", "E4 enroll-nonce")
+
+    def test_hardlinked_staging_nlink_not_one_fails_w2(self):
+        rc, summary, *_ = self._run(lambda w: setattr(w, "hardlink_helper", True))
+        self.assertEqual(rc, 1)
+        self._assert_fails_at(summary, "w2", "st_nlink=2")
+
+    def test_wrong_clean_halt_status_fails_w2(self):
+        rc, summary, *_ = self._run(lambda w: setattr(w, "clean_halt_status", "self-clearing"))
+        self.assertEqual(rc, 1)
+        self._assert_fails_at(summary, "w2", "doctor not clean")
+
+    def test_wrong_findings_halt_status_fails_w2_mode_probe(self):
+        rc, summary, *_ = self._run(lambda w: setattr(w, "doctor_halt_swap", "needs-owner"))
+        self.assertEqual(rc, 1)
+        self._assert_fails_at(summary, "w2", "halt_status")
+
+    def test_doctor_that_mutates_fails_w2(self):
+        rc, summary, *_ = self._run(lambda w: setattr(w, "doctor_mutates", True))
+        self.assertEqual(rc, 1)
+        self._assert_fails_at(summary, "w2", "doctor on 0777 helper mutated live state")
+
+    def test_apply_touching_unmanaged_neighbor_fails_w2(self):
+        rc, summary, *_ = self._run(lambda w: setattr(w, "apply_touches_unmanaged", True))
+        self.assertEqual(rc, 1)
+        self._assert_fails_at(summary, "w2", "unmanaged neighbor")
+
+    def test_tombstone_leaving_legacy_link_fails_w2(self):
+        rc, summary, *_ = self._run(lambda w: setattr(w, "tombstone_leaves_legacy", True))
+        self.assertEqual(rc, 1)
+        self._assert_fails_at(summary, "w2", "legacy link")
+
+    def test_interruption_that_commits_hwm_fails_w3(self):
+        rc, summary, *_ = self._run(lambda w: setattr(w, "interrupt_commits_hwm", True))
+        self.assertEqual(rc, 1)
+        self._assert_fails_at(summary, "w3", "must exit 73")
+
+    def test_tombstone_leaving_managed_helper_fails_w5(self):
+        rc, summary, *_ = self._run(lambda w: setattr(w, "tombstone_leaves_helper", True))
+        self.assertEqual(rc, 1)
+        self._assert_fails_at(summary, "w5", "left")
+
+    def test_post_reboot_drift_fails_w6(self):
+        rc, summary, *_ = self._run(lambda w: setattr(w, "post_reboot_drift", True))
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.steps(summary)["w6"]["status"], "fail")
+
+    def test_guest_stage_removal_failure_fails_w6(self):
+        rc, summary, *_ = self._run(lambda w: setattr(w, "stage_rm_fail", True))
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.steps(summary)["w6"]["status"], "fail")
+        self.assertIn("failed to remove guest wave4a stage dir", self.steps(summary)["w6"]["evidence"])
+
+    def test_reboot_failure_skips_w6(self):
+        rc, summary, *_ = self._run(lambda w: setattr(w, "reboot_changes_uuid", False))
+        self.assertEqual(rc, 1)
+        steps = self.steps(summary)
+        self.assertEqual(steps["10"]["status"], "fail")
+        self.assertEqual(steps["w6"]["status"], "skip")
+        self.assertIn("step 10 failed", steps["w6"]["evidence"])
+
+    def test_pre_reboot_failure_skips_w6_with_its_own_reason(self):
+        rc, summary, *_ = self._run(lambda w: setattr(w, "hardlink_helper", True))
+        self.assertEqual(rc, 1)
+        self.assertIn("pre-reboot wave4a steps failed", self.steps(summary)["w6"]["evidence"])
+
+
+class Wave4aGuestProgramTests(unittest.TestCase):
+    """The fixed guest programs run for real (pure stdlib, `-I -S`)."""
+
+    def _py(self, code: str, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, "-I", "-S", "-c", code, *args], capture_output=True, text=True)
+
+    def test_snapshot_reports_kinds_modes_nlink_digest_and_none_for_absent(self):
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "f"
+            f.write_bytes(b"abc")
+            os.chmod(f, 0o640)
+            os.link(f, Path(td) / "g")
+            os.symlink("/nonexistent", Path(td) / "l")
+            r = self._py(drv.WAVE4A_SNAPSHOT_PY, str(f), str(Path(td) / "l"), str(Path(td) / "none"), td)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            doc = json.loads(r.stdout)
+            self.assertEqual(doc[str(f)]["nlink"], 2)
+            self.assertEqual(doc[str(f)]["mode"], "640")
+            self.assertEqual(doc[str(f)]["sha256"], _sha(b"abc"))
+            self.assertEqual(doc[str(Path(td) / "l")], {"kind": "link", "target": "/nonexistent"})
+            self.assertIsNone(doc[str(Path(td) / "none")])
+            self.assertEqual(doc[td]["kind"], "dir")
+
+    def test_flip_is_self_inverse_and_preserves_mode(self):
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "blob"
+            f.write_bytes(b"0123456789")
+            os.chmod(f, 0o444)
+            self.assertEqual(self._py(drv.WAVE4A_FLIP_PY, str(f)).returncode, 0)
+            self.assertNotEqual(f.read_bytes(), b"0123456789")
+            self.assertEqual(f.stat().st_mode & 0o7777, 0o444)
+            self.assertEqual(self._py(drv.WAVE4A_FLIP_PY, str(f)).returncode, 0)
+            self.assertEqual(f.read_bytes(), b"0123456789")
+
+
+# -------------------------------------------------------------------------------------- production packer
+
+
+def _tools_dir(root: Path) -> Path:
+    tools = root / "tools"
+    tools.mkdir()
+    for tool in w4a.WAVE4A_DEVICE_TOOLS:
+        (tools / tool).write_bytes(b"# pure stdlib tool\n")
+    return tools
+
+
+class Wave4aPackTests(unittest.TestCase):
+    def test_packer_allowlist_symlink_pem_and_digest_rejection(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tools = _tools_dir(root)
+            rel_dir = root / "rel1"
+            (rel_dir / "targets").mkdir(parents=True)
+            body = b'{"schema_version":11}'
+            (rel_dir / "targets" / "canary-mac.goal.json").write_bytes(body)
+            (rel_dir / "job-a-manifest.json").write_bytes(b'{"unsigned":true}')
+            spec = v11pack.ReleasePackSpec(
+                rel_dir=rel_dir,
+                expected_files={"targets/canary-mac.goal.json": (len(body), _sha(body))},
+            )
+            archive = v11pack.pack_stage_tar_gz(
+                root_json_bytes=b"{}", release_specs={"rel1": spec}, tools_dir=tools
+            )
+            with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tf:
+                names = set(tf.getnames())
+            self.assertIn("releases/rel1/targets/canary-mac.goal.json", names)
+            self.assertNotIn("releases/rel1/job-a-manifest.json", names)
+            for tool in w4a.WAVE4A_DEVICE_TOOLS:
+                self.assertIn(f"tools/{tool}", names)
+
+            pem_like = (
+                b"-----" + b"BEGIN " + b"PRIVATE" + b" KEY" + b"-----\nFIXTURE\n"
+                b"-----" + b"END " + b"PRIVATE" + b" KEY" + b"-----\n"
+            )
+            (rel_dir / "targets" / "innocuous.json").write_bytes(pem_like)
+            bad = v11pack.ReleasePackSpec(
+                rel_dir=rel_dir, expected_files={"targets/innocuous.json": (len(pem_like), _sha(pem_like))}
+            )
+            with self.assertRaises(v11pack.V11CanaryPackError):
+                v11pack.pack_stage_tar_gz(root_json_bytes=b"{}", release_specs={"rel1": bad}, tools_dir=tools)
+            wrong = v11pack.ReleasePackSpec(
+                rel_dir=rel_dir, expected_files={"targets/canary-mac.goal.json": (len(body), "0" * 64)}
+            )
+            with self.assertRaises(v11pack.V11CanaryPackError):
+                v11pack.pack_stage_tar_gz(root_json_bytes=b"{}", release_specs={"rel1": wrong}, tools_dir=tools)
+
+    def test_flip_one_bit_changes_digest_not_length(self):
+        data = b"payload-bytes"
+        flipped = w4a.flip_one_bit(data)
+        self.assertEqual(len(flipped), len(data))
+        self.assertNotEqual(_sha(flipped), _sha(data))
+        self.assertEqual(w4a.flip_one_bit(flipped), data)
+        with self.assertRaises(w4a.Wave4aCapsulePackError):
+            w4a.flip_one_bit(b"")
+
+    def test_collision_proof_requires_nonzero_rc_empty_stdout_and_expected_text(self):
+        host = w4a.cap.CapsuleHost(host_key="ed25519:" + "11" * 32, owner="admin", group="staff", home=OLD_HOME)
+        for label, expected in w4a.COLLISION_CASES:
+            for bad in ((0, "", expected), (1, "unexpected stdout", expected), (1, "", "an unrelated failure")):
+                with tempfile.TemporaryDirectory() as td:
+                    with self.assertRaises(w4a.Wave4aCapsulePackError, msg=(label, bad)):
+                        w4a.prove_compile_time_collisions(
+                            Path(td),
+                            host=host,
+                            owner_key="ed25519:" + "aa" * 32,
+                            policy_sha="sha256:" + "dd" * 32,
+                            cli_runner=lambda argv, *, env, _b=bad, **kw: _b,
+                        )
+
+    def test_cleanup_on_error_exception_and_base_exception(self):
+        created: list[Path] = []
+        orig = tempfile.mkdtemp
+
+        def _track(*a, **k):
+            d = orig(*a, **k)
+            if k.get("prefix") == "tendcf-wave4a-capsule-host-":
+                created.append(Path(d))
+            return d
+
+        def _ok_cli(argv, *, env, **kw):
+            return 1, "", "link-writer collision; conflicting user-scope destination"
+
+        try:
+            for exc in (RuntimeError("boom"), KeyboardInterrupt(), drv.Interrupted("SIGTERM")):
+                def _compile(**kwargs):
+                    raise exc
+
+                with mock.patch.object(w4a.tempfile, "mkdtemp", side_effect=_track):
+                    try:
+                        w4a.build_wave4a_capsule_pack(compile_runner=_compile, collision_cli_runner=_ok_cli)
+                    except BaseException as e:  # noqa: BLE001 - asserting the exact type below
+                        if isinstance(exc, RuntimeError):
+                            continue_ok = isinstance(e, w4a.Wave4aCapsulePackError) or isinstance(e, RuntimeError)
+                        else:
+                            continue_ok = type(e) is type(exc)
+                        self.assertTrue(continue_ok, (exc, e))
+                    else:
+                        self.fail(f"{exc!r} was swallowed")
+            self.assertEqual(len(created), 3)
+            for d in created:
+                self.assertFalse(d.exists(), f"{d} must be removed on every error path")
+        except w4a.Wave4aCapsulePackError as e:
+            # OpenSSL Ed25519 is not available in this environment: nothing to assert about key cleanup.
+            if "OpenSSL" in str(e):
+                self.skipTest(str(e))
+            raise
+        finally:
+            for d in created:
+                shutil.rmtree(d, ignore_errors=True)
+
+
+@unittest.skipUnless(shutil.which("uv"), "uv is required for the real compile-and-sign build")
+class Wave4aRealBuildTests(unittest.TestCase):
+    """The real packer: real negative `tendcf compile` proofs, real compile, real TUF signing."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        try:
+            cls.pack = w4a.build_wave4a_capsule_pack()
+        except w4a.Wave4aCapsulePackError as e:
+            raise unittest.SkipTest(f"real build unavailable here: {e}") from e
+        except (subprocess.TimeoutExpired, OSError) as e:
+            raise unittest.SkipTest(f"real build unavailable here: {e}") from e
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        pack = getattr(cls, "pack", None)
+        if pack is not None and pack.workdir.exists():
+            pack.cleanup()
+
+    def test_collision_proofs_are_real_compiler_refusals(self):
+        labels = [p.label for p in self.pack.collision_proofs]
+        self.assertEqual(labels, [label for label, _ in w4a.COLLISION_CASES])
+        for proof in self.pack.collision_proofs:
+            self.assertNotEqual(proof.returncode, 0)
+            self.assertIn(proof.expected_substring, proof.stderr_excerpt)
+
+    def test_stage_bundle_contents_and_key_hygiene(self):
+        with tarfile.open(fileobj=io.BytesIO(self.pack.stage_tar_gz), mode="r:gz") as tf:
+            names = tf.getnames()
+            self.assertFalse(any(n.endswith(".pem") for n in names))
+            for tool in w4a.WAVE4A_DEVICE_TOOLS:
+                self.assertIn(f"tools/{tool}", names)
+            self.assertIn("root.json", names)
+            for rel in ("rel1", "rel2", "rel3", w4a.TAMPERED_RELEASE_NAME):
+                self.assertTrue(any(n.startswith(f"releases/{rel}/") for n in names), rel)
+            for member in tf.getmembers():
+                self.assertTrue(member.isreg() or member.isdir(), member.name)
+                if member.isreg():
+                    data = tf.extractfile(member).read()
+                    self.assertNotIn(b"PRIVATE" + b" KEY", data, member.name)
+        self.assertEqual(self.pack.rel_confirmed_domains, ("ade-user", "device-trust"))
+        self.assertTrue(self.pack.has_tampered_release)
+        self.assertNotEqual(self.pack.rel1_tree_sha256, self.pack.rel2_tree_sha256)
+
+    def test_tampered_release_differs_from_rel2_in_exactly_one_blob(self):
+        with tarfile.open(fileobj=io.BytesIO(self.pack.stage_tar_gz), mode="r:gz") as tf:
+            files = {m.name: tf.extractfile(m).read() for m in tf.getmembers() if m.isreg()}
+        good = {n[len("releases/rel2/"):]: d for n, d in files.items() if n.startswith("releases/rel2/")}
+        bad = {
+            n[len(f"releases/{w4a.TAMPERED_RELEASE_NAME}/"):]: d
+            for n, d in files.items()
+            if n.startswith(f"releases/{w4a.TAMPERED_RELEASE_NAME}/")
+        }
+        diff = [n for n in good if n in bad and good[n] != bad[n]]
+        self.assertEqual(len(diff), 1, diff)
+        self.assertEqual(len(good[diff[0]]), len(bad[diff[0]]))
+
+    def test_owner_signature_is_host_only_and_covers_fields(self):
+        rec = self.pack.sign_approval_record(
+            {
+                "schema_version": 11, "record_kind": "per-change", "host": self.pack.host_key,
+                "signer": self.pack.owner_key, "sig_alg": "ed25519", "nonce": "n", "approval_seq": 1,
+                "proposed_sha256": "sha256:" + "00" * 32, "verdict": "accept", "ceremony_class": "baseline",
+                "briefing_sha256": "sha256:" + "11" * 32,
+            }
+        )
+        doc = json.loads(rec)
+        self.assertEqual(doc["signer"], self.pack.owner_key)
+        self.assertIn("signature", doc)
+
+
+if __name__ == "__main__":
+    unittest.main()

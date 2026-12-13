@@ -58,6 +58,7 @@ from typing import NamedTuple
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import v11_canary_pack
 import vmssh
+import wave4a_capsule_pack
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[2]
@@ -611,6 +612,7 @@ class Ctx:
     tart_home: str = ""
     state_dir_refusal: str = ""
     v11_pack_builder: Callable[[], v11_canary_pack.V11CanaryPack] | None = None
+    wave4a_pack_builder: Callable[[], wave4a_capsule_pack.Wave4aCapsulePack] | None = None
 
     def __post_init__(self) -> None:
         # resolved once, at startup: a later retarget of a symlink or a chdir cannot move it
@@ -3679,6 +3681,1060 @@ def run_v11_post_reboot_step(
     run_step(summary, "v6", desc, step_v6_post_reboot, fatal=False)
 
 
+# ---------------------------------------------------------------- Wave 4a standalone capsule canary (U1)
+
+# Pure-stdlib guest programs run as `python3 -I -S -c <program> ...` by the non-root admin user. Each is a
+# fixed constant (never built from variables); paths and state arrive only as argv.
+WAVE4A_SNAPSHOT_PY = """\
+import grp, hashlib, json, os, pwd, stat, sys
+out = {}
+for p in sys.argv[1:]:
+    try:
+        st = os.lstat(p)
+    except FileNotFoundError:
+        out[p] = None
+        continue
+    mode = format(stat.S_IMODE(st.st_mode), "o")
+    if stat.S_ISLNK(st.st_mode):
+        out[p] = {"kind": "link", "target": os.readlink(p)}
+    elif stat.S_ISREG(st.st_mode):
+        with open(p, "rb") as fh:
+            digest = hashlib.sha256(fh.read()).hexdigest()
+        out[p] = {
+            "kind": "file", "mode": mode, "nlink": st.st_nlink, "sha256": digest,
+            "owner": pwd.getpwuid(st.st_uid).pw_name, "group": grp.getgrgid(st.st_gid).gr_name,
+        }
+    elif stat.S_ISDIR(st.st_mode):
+        out[p] = {"kind": "dir", "mode": mode}
+    else:
+        out[p] = {"kind": "other"}
+print(json.dumps(out, sort_keys=True))
+"""
+# `accept` that exits 73 at the validator's own "before HWM commit" point, after the prepared generation is
+# fully populated (74 if no populated `.prepared-*` slot exists): an uncommitted pre-activation interruption.
+WAVE4A_INTERRUPTER_PY = """\
+import importlib.util, os, sys
+stage, state = sys.argv[1], sys.argv[2]
+spec = importlib.util.spec_from_file_location("tendcf_validate", stage + "/tools/tendcf_validate.py")
+mod = importlib.util.module_from_spec(spec)
+sys.modules["tendcf_validate"] = mod
+spec.loader.exec_module(mod)
+real = mod._assert_state_identity_unchanged
+def hooked(*a, **k):
+    out = real(*a, **k)
+    if k.get("phase") == "before HWM commit":
+        gen = os.path.join(state, "gen")
+        staged = [
+            d for d in os.listdir(gen)
+            if d.startswith(".prepared-") and os.path.isfile(os.path.join(gen, d, "release-meta.json"))
+        ]
+        os._exit(73 if staged else 74)
+    return out
+mod._assert_state_identity_unchanged = hooked
+sys.exit(mod.main(sys.argv[3:]))
+"""
+# Flip the lowest bit of the middle byte of one regular file in place, keeping its mode (self-inverse).
+WAVE4A_FLIP_PY = """\
+import os, sys
+p = sys.argv[1]
+mode = os.stat(p).st_mode & 0o7777
+os.chmod(p, 0o600)
+fd = os.open(p, os.O_RDWR | os.O_NOFOLLOW)
+try:
+    off = os.fstat(fd).st_size // 2
+    byte = os.pread(fd, 1, off)
+    os.pwrite(fd, bytes([byte[0] ^ 1]), off)
+finally:
+    os.close(fd)
+os.chmod(p, mode)
+"""
+WAVE4A_INTERRUPTED_RC = 73
+WAVE4A_PREP_RM_SH = 'set -eu; for p in "$@"; do chmod -R u+rwX "$p" 2>/dev/null || true; rm -rf "$p"; done'
+WAVE4A_PREP_MK_SH = (
+    "set -eu; "
+    'mkdir -p "$1" "$2" "$3"; chmod 700 "$1"; '
+    'ln -s "$4" "$5"; ln -s "$4" "$6"; ln -s /usr/bin/true "$7"; ln -s /usr/bin/true "$8"'
+)
+WAVE4A_MISSING = object()
+
+
+def stage_wave4a_bundle(ctx: Ctx, t: vmssh.Target, stage_tar_gz: bytes) -> str:
+    """Stream the Wave 4a device tools + root.json + signed releases into a guest temp dir (same upload as v11)."""
+    return stage_v11_bundle(ctx, t, stage_tar_gz)
+
+
+def run_wave4a_validator(
+    ctx: Ctx,
+    t: vmssh.Target,
+    stage: str,
+    args: list[str],
+    *,
+    env: tuple[str, ...] = (),
+    timeout: float = 120,
+) -> Result:
+    """Invoke guest `tendcf_validate.py` under isolated `python3 -I -S -W error` as non-root admin (never sudo).
+
+    `TENDCF_ALLOW_SIMULATED_ANCHOR=1` is set for this disposable guest only (AGENTS.md invariant (d)); a real
+    host never sets it. `env` adds further `KEY=VALUE` pairs (for example the test-only clock opt-in).
+    """
+    cmd = [
+        "/usr/bin/env",
+        "TENDCF_ALLOW_SIMULATED_ANCHOR=1",
+        *env,
+        GUEST_PYTHON,
+        "-I",
+        "-S",
+        "-W",
+        "error",
+        f"{stage}/tools/tendcf_validate.py",
+        *args,
+    ]
+    return rssh(ctx, t, cmd, timeout=timeout)
+
+
+def run_wave4a_interrupted_accept(
+    ctx: Ctx, t: vmssh.Target, stage: str, state_dir: str, args: list[str]
+) -> Result:
+    cmd = [
+        "/usr/bin/env",
+        "TENDCF_ALLOW_SIMULATED_ANCHOR=1",
+        GUEST_PYTHON,
+        "-I",
+        "-S",
+        "-W",
+        "error",
+        "-c",
+        WAVE4A_INTERRUPTER_PY,
+        stage,
+        state_dir,
+        *args,
+    ]
+    return rssh(ctx, t, cmd, timeout=120)
+
+
+def wave4a_snapshot(
+    ctx: Ctx, t: vmssh.Target, paths: list[str]
+) -> dict[str, dict[str, object] | None]:
+    """One round trip: `{path: None | {kind, mode, nlink, owner, group, sha256 | target}}` without following links."""
+    r = rssh(ctx, t, [GUEST_PYTHON, "-I", "-S", "-c", WAVE4A_SNAPSHOT_PY, *paths])
+    if r.rc != 0:
+        raise StepFail(f"guest snapshot failed (rc {r.rc}): {clip(r.stderr or r.stdout, 300)}")
+    doc = _parse_v11_json(r.stdout, label="wave4a guest snapshot")
+    if set(doc) != set(paths):
+        raise StepFail(f"guest snapshot keys mismatch: {sorted(doc)!r}")
+    return doc
+
+
+def wave4a_json_ok(r: Result, *, label: str) -> dict:
+    if r.rc != 0:
+        raise StepFail(f"{label} failed (rc {r.rc}): {clip(r.stderr or r.stdout, 400)}")
+    return _parse_v11_json(r.stdout, label=label)
+
+
+def wave4a_refusal(r: Result, *, label: str, code: str) -> dict:
+    """Require a fail-closed structured refusal (`rc != 0`, stderr JSON `status: refused`, exact `code`)."""
+    if r.rc == 0:
+        raise StepFail(f"{label} unexpectedly exited 0: {clip(r.stdout, 200)}")
+    err = _parse_v11_json(r.stderr, label=f"{label} stderr")
+    if err.get("status") != "refused" or err.get("code") != code:
+        raise StepFail(f"{label} must be refused with {code!r} (rc {r.rc}, got {clip(json.dumps(err), 300)})")
+    return err
+
+
+@dataclass
+class Wave4aDoctor:
+    rc: int
+    doc: dict
+    status: object
+    halt: object
+    codes: list[str]
+
+
+def wave4a_doctor(
+    ctx: Ctx,
+    t: vmssh.Target,
+    stage: str,
+    state_dir: str,
+    *,
+    args: tuple[str, ...] = (),
+    env: tuple[str, ...] = (),
+) -> Wave4aDoctor:
+    """Run read-only `doctor` and normalize its JSON (stdout findings or stderr refusal) with the halt enum."""
+    r = run_wave4a_validator(ctx, t, stage, ["doctor", "--state-dir", state_dir, *args], env=env)
+    if r.rc not in (0, 1):
+        raise StepFail(f"doctor exited rc {r.rc}: {clip(r.stderr or r.stdout, 300)}")
+    doc = _parse_v11_json(r.stdout if r.stdout.strip() else r.stderr, label="wave4a doctor")
+    findings = doc.get("findings")
+    if isinstance(findings, list):
+        codes = sorted(str(f.get("code")) for f in findings if isinstance(f, dict))
+    else:
+        codes = [str(doc["code"])] if "code" in doc else []
+    return Wave4aDoctor(
+        rc=r.rc,
+        doc=doc,
+        status=doc.get("status"),
+        halt=doc["halt_status"] if "halt_status" in doc else WAVE4A_MISSING,
+        codes=codes,
+    )
+
+
+def wave4a_expect_clean(d: Wave4aDoctor, *, label: str) -> None:
+    if (
+        d.rc != 0
+        or d.status != "ok"
+        or d.doc.get("finding_count") != 0
+        or d.halt is not None
+    ):
+        raise StepFail(
+            f"{label}: doctor not clean (rc {d.rc}, status {d.status!r}, halt_status "
+            f"{'<missing>' if d.halt is WAVE4A_MISSING else d.halt!r}): {clip(json.dumps(d.doc), 300)}"
+        )
+
+
+def wave4a_expect_findings(
+    d: Wave4aDoctor, *, label: str, status: str, codes: list[str], halt: str
+) -> None:
+    if halt not in wave4a_capsule_pack.HALT_STATUS_VALUES:
+        raise StepFail(f"{label}: {halt!r} is not one of the 5 halt_status values")
+    if d.rc != 1 or d.status != status or d.codes != sorted(codes) or d.halt != halt:
+        raise StepFail(
+            f"{label}: expected doctor rc 1, status {status!r}, codes {sorted(codes)!r}, halt_status {halt!r}; got rc "
+            f"{d.rc}, status {d.status!r}, codes {d.codes!r}, halt_status "
+            f"{'<missing>' if d.halt is WAVE4A_MISSING else d.halt!r}"
+        )
+
+
+def wave4a_assert_same(
+    before: dict[str, dict[str, object] | None],
+    after: dict[str, dict[str, object] | None],
+    *,
+    label: str,
+) -> None:
+    diffs = [f"{k}: {before[k]!r} -> {after[k]!r}" for k in sorted(before) if before[k] != after[k]]
+    if diffs:
+        raise StepFail(f"{label} mutated live state: {clip('; '.join(diffs), 300)}")
+
+
+def wave4a_hwm_version(ctx: Ctx, t: vmssh.Target, state_dir: str) -> int:
+    r = rssh(ctx, t, ["/bin/cat", f"{state_dir}/hwm.json"])
+    if r.rc != 0:
+        raise StepFail(f"cannot read {state_dir}/hwm.json (rc {r.rc})")
+    version = _parse_v11_json(r.stdout, label="hwm.json").get("targets_version")
+    if not isinstance(version, int) or isinstance(version, bool):
+        raise StepFail(f"hwm.json targets_version is not an integer: {version!r}")
+    return version
+
+
+def run_wave4a_capsule_steps(
+    ctx: Ctx,
+    summary: Summary,
+    t: vmssh.Target,
+    pack: wave4a_capsule_pack.Wave4aCapsulePack,
+) -> tuple[str, bool]:
+    """Execute pre-reboot Wave 4a standalone-capsule canary steps `w1`-`w5` as non-root `admin:staff`.
+
+    Zero `sudo`: every validator call below is the user-scope path as the ordinary guest user. Returns the
+    guest stage dir and whether every pre-reboot step passed.
+    """
+    wp = wave4a_capsule_pack
+    state = wp.CAPSULE_STATE_DIR
+    anchor = wp.CAPSULE_ANCHOR_PATH
+    scratch = wp.CAPSULE_SCRATCH_STATE_DIR
+    scratch_anchor = wp.CAPSULE_SCRATCH_ANCHOR_PATH
+    helper = wp.CAPSULE_HELPER_PATH
+    skill_link = wp.CAPSULE_SKILL_LINK
+    hook_link = wp.CAPSULE_HOOK_LINK
+    managed_links = wp.CAPSULE_MANAGED_LINKS
+    neighbors = (wp.CAPSULE_PASEO_LINK, wp.CAPSULE_STILL_IMPERATIVE_LINK)
+    unmanaged = wp.CAPSULE_UNMANAGED_FILE
+    ledger_path = f"{state}/managed-links.tsv"
+    hwm_path = f"{state}/hwm.json"
+    want_owner = wp.CAPSULE_USER
+    want_group = wp.CAPSULE_GROUP
+    unmanaged_sha = hashlib.sha256(wp.CAPSULE_UNMANAGED_BYTES).hexdigest()
+    tree1_hex = pack.rel1_tree_sha256.split(":", 1)[1]
+    tree2_hex = pack.rel2_tree_sha256.split(":", 1)[1]
+    helper_v1_sha = hashlib.sha256(wp.HELPER_V1_BYTES).hexdigest()
+    helper_v2_sha = hashlib.sha256(wp.HELPER_V2_BYTES).hexdigest()
+    confirmed: list[str] = []
+    for dom in pack.rel_confirmed_domains:
+        confirmed.extend(["--confirmed-domain", dom])
+    tracked = [
+        helper,
+        *managed_links,
+        *wp.CAPSULE_LEGACY_LINKS,
+        *neighbors,
+        unmanaged,
+        ledger_path,
+        hwm_path,
+        anchor,
+        f"{state}/current",
+    ]
+    stage = ""
+    seq = 0  # last approval_seq the device consumed (a committed accept or an aborted attempt)
+
+    def gen_dir(tree_hex: str) -> str:
+        return f"{state}/generations/sha256-{tree_hex}"
+
+    def link_target(tree_hex: str, relpath: str) -> str:
+        return f"{gen_dir(tree_hex)}/{relpath}"
+
+    def expected_rows(tree_sha: str) -> set[tuple[str, str, str, str, str, str, str]]:
+        hexd = tree_sha.split(":", 1)[1]
+        return {
+            (
+                skill_link,
+                wp.DOMAIN_ID,
+                wp.TREE_ID,
+                tree_sha,
+                wp.SKILL_RELPATH,
+                link_target(hexd, wp.SKILL_RELPATH),
+                want_owner,
+            ),
+            (
+                hook_link,
+                wp.DOMAIN_ID,
+                wp.TREE_ID,
+                tree_sha,
+                wp.HOOK_RELPATH,
+                link_target(hexd, wp.HOOK_RELPATH),
+                want_owner,
+            ),
+        }
+
+    def read_ledger_rows() -> set[tuple[str, str, str, str, str, str, str]]:
+        r = rssh(ctx, t, ["/bin/cat", ledger_path])
+        if r.rc != 0:
+            raise StepFail(f"cannot read managed-links.tsv (rc {r.rc})")
+        return _parse_managed_links_tsv(r.stdout)
+
+    def read_ledger_bytes() -> str:
+        r = rssh(ctx, t, ["/bin/cat", ledger_path])
+        if r.rc != 0:
+            raise StepFail(f"cannot read managed-links.tsv (rc {r.rc})")
+        return r.stdout
+
+    def propose(release: str, *, confirm: bool = False) -> dict:
+        args = ["propose", "--state-dir", state, "--release-dir", f"{stage}/releases/{release}"]
+        r = run_wave4a_validator(ctx, t, stage, args + (confirmed if confirm else []))
+        prop = wave4a_json_ok(r, label=f"{release} propose")
+        if (
+            prop.get("status") != "proposed"
+            or not isinstance(prop.get("nonce"), str)
+            or not isinstance(prop.get("briefing_sha256"), str)
+            or not isinstance(prop.get("proposed_sha256"), str)
+        ):
+            raise StepFail(f"{release} propose returned unexpected shape: {clip(r.stdout, 300)}")
+        return prop
+
+    def sign(prop: dict, approval_seq: int, *, briefing: str | None | object = WAVE4A_MISSING) -> bytes:
+        fields: dict[str, object] = {
+            "schema_version": 11,
+            "record_kind": "per-change",
+            "host": pack.host_key,
+            "signer": pack.owner_key,
+            "sig_alg": "ed25519",
+            "nonce": prop["nonce"],
+            "approval_seq": approval_seq,
+            "proposed_sha256": prop["proposed_sha256"],
+            "verdict": "accept",
+            "ceremony_class": prop["ceremony_class"],
+        }
+        if approval_seq > 1:
+            fields["baseline_sha256"] = prop["baseline_sha256"]
+        if briefing is WAVE4A_MISSING:
+            fields["briefing_sha256"] = prop["briefing_sha256"]
+        elif briefing is not None:
+            fields["briefing_sha256"] = briefing
+        return pack.sign_approval_record(fields)
+
+    def accept_args(release: str, rec_path: str, *, confirm: bool) -> list[str]:
+        return [
+            "accept",
+            "--state-dir",
+            state,
+            "--release-dir",
+            f"{stage}/releases/{release}",
+            "--record",
+            rec_path,
+            *(confirmed if confirm else []),
+        ]
+
+    def accept(release: str, rec: bytes, name: str, *, confirm: bool = False) -> dict:
+        rec_path = f"{stage}/{name}.json"
+        write_guest_user_file(ctx, t, rec_path, rec)
+        r = run_wave4a_validator(ctx, t, stage, accept_args(release, rec_path, confirm=confirm))
+        doc = wave4a_json_ok(r, label=f"{release} accept")
+        if doc.get("status") != "applied":
+            raise StepFail(f"{release} accept status != applied: {doc!r}")
+        return doc
+
+    def apply_user(label: str) -> dict:
+        doc = wave4a_json_ok(
+            run_wave4a_validator(ctx, t, stage, ["apply-user", "--state-dir", state]), label=label
+        )
+        if doc.get("status") != "applied":
+            raise StepFail(f"{label} status != applied: {doc!r}")
+        return doc
+
+    def refused_apply_user(label: str, code: str) -> dict:
+        return wave4a_refusal(
+            run_wave4a_validator(ctx, t, stage, ["apply-user", "--state-dir", state]),
+            label=label,
+            code=code,
+        )
+
+    def assert_neighbors(snap: dict[str, dict[str, object] | None], *, label: str) -> None:
+        """Unmanaged neighbor, the co-writer link and the still-imperative link are untouched."""
+        n = snap[unmanaged]
+        if not n or n.get("kind") != "file" or n.get("sha256") != unmanaged_sha:
+            raise StepFail(f"{label}: unmanaged neighbor {unmanaged} was altered or removed")
+        for link in neighbors:
+            entry = snap[link]
+            if not entry or entry.get("kind") != "link" or entry.get("target") != "/usr/bin/true":
+                raise StepFail(f"{label}: neighbor link {link} was altered or removed")
+
+    def assert_helper(
+        snap: dict[str, dict[str, object] | None], *, sha: str, mode: str = "755", label: str
+    ) -> None:
+        h = snap[helper]
+        if not h or h.get("kind") != "file":
+            raise StepFail(f"{label}: {helper} is not a regular file")
+        if (h.get("owner"), h.get("group")) != (want_owner, want_group):
+            raise StepFail(f"{label}: {helper} owner:group {h.get('owner')}:{h.get('group')}")
+        if h.get("mode") != mode:
+            raise StepFail(f"{label}: {helper} mode {h.get('mode')!r} != {mode!r}")
+        if h.get("nlink") != 1:
+            raise StepFail(f"{label}: {helper} st_nlink={h.get('nlink')!r} != 1 (hardlinked staging)")
+        if h.get("sha256") != sha:
+            raise StepFail(f"{label}: {helper} content digest mismatch")
+
+    def assert_links(
+        snap: dict[str, dict[str, object] | None], tree_hex: str, *, label: str
+    ) -> None:
+        for dest, rel in ((skill_link, wp.SKILL_RELPATH), (hook_link, wp.HOOK_RELPATH)):
+            entry = snap[dest]
+            want = link_target(tree_hex, rel)
+            if not entry or entry.get("kind") != "link" or entry.get("target") != want:
+                raise StepFail(f"{label}: {dest} -> {entry!r}, expected symlink to {want}")
+
+    def assert_tree_members(tree_hex: str, skill: bytes, hook: bytes, *, label: str) -> None:
+        members = {
+            f"{gen_dir(tree_hex)}/{wp.SKILL_MEMBER}": hashlib.sha256(skill).hexdigest(),
+            f"{gen_dir(tree_hex)}/{wp.HOOK_RELPATH}": hashlib.sha256(hook).hexdigest(),
+        }
+        snap = wave4a_snapshot(ctx, t, sorted(members))
+        for path, digest in members.items():
+            entry = snap[path]
+            if not entry or entry.get("kind") != "file":
+                raise StepFail(f"{label}: staged tree member {path} missing")
+            if entry.get("nlink") != 1:
+                raise StepFail(f"{label}: staged tree member {path} st_nlink={entry.get('nlink')!r} != 1")
+            if entry.get("sha256") != digest:
+                raise StepFail(f"{label}: staged tree member {path} digest mismatch")
+
+    def assert_absent(paths: list[str], *, label: str) -> None:
+        snap = wave4a_snapshot(ctx, t, paths)
+        left = [p for p, e in snap.items() if e is not None]
+        if left:
+            raise StepFail(f"{label}: expected absent, still present: {left!r}")
+
+    # ------------------------------------------------------------ w1
+    def step_w1() -> str:
+        nonlocal stage
+        stage = stage_wave4a_bundle(ctx, t, pack.stage_tar_gz)
+        cleanup_paths = [
+            state,
+            anchor,
+            scratch,
+            scratch_anchor,
+            helper,
+            *managed_links,
+            *wp.CAPSULE_LEGACY_LINKS,
+            *neighbors,
+            unmanaged,
+        ]
+        prep_rm = rssh(ctx, t, ["/bin/sh", "-c", WAVE4A_PREP_RM_SH, "sh", *cleanup_paths])
+        if prep_rm.rc != 0:
+            raise StepFail(f"failed to clean guest capsule paths (rc {prep_rm.rc}): {clip(prep_rm.stderr, 200)}")
+        prep_mk = rssh(
+            ctx,
+            t,
+            [
+                "/bin/sh",
+                "-c",
+                WAVE4A_PREP_MK_SH,
+                "sh",
+                f"{wp.CAPSULE_HOME}/.local/state",
+                *wp.CAPSULE_PARENT_DIRS,
+                wp.CAPSULE_LEGACY_TARGET,
+                *wp.CAPSULE_LEGACY_LINKS,
+                *neighbors,
+            ],
+        )
+        if prep_mk.rc != 0:
+            raise StepFail(f"failed to prepare legacy guest home (rc {prep_mk.rc}): {clip(prep_mk.stderr, 200)}")
+        write_guest_user_file(ctx, t, unmanaged, wp.CAPSULE_UNMANAGED_BYTES)
+        pre = wave4a_snapshot(ctx, t, tracked)
+        for link in wp.CAPSULE_LEGACY_LINKS:
+            entry = pre[link]
+            if not entry or entry.get("kind") != "link" or entry.get("target") != wp.CAPSULE_LEGACY_TARGET:
+                raise StepFail(f"legacy guest home setup failed for {link}")
+        assert_neighbors(pre, label="legacy home setup")
+        if any(pre[p] is not None for p in (helper, *managed_links, ledger_path, hwm_path, anchor)):
+            raise StepFail("capsule destinations or live state already present before the canary")
+
+        base_init = [
+            "--bootstrap-root",
+            f"{stage}/root.json",
+            "--host-id",
+            pack.host_id,
+            "--host-key",
+            pack.host_key,
+            "--max-schema-version",
+            "11",
+            "--expected-supervisor",
+            "launchd",
+            "--bootstrap-owner-key",
+            pack.owner_key,
+        ]
+        # Non-actuating signed dry-run against an ISOLATED scratch state dir: `verify` and `apply --dry-run`
+        # still lock and unpack into their state dir, so the live capsule state dir must never be used.
+        scratch_init = wave4a_json_ok(
+            run_wave4a_validator(
+                ctx,
+                t,
+                stage,
+                ["init", "--state-dir", scratch, *base_init, "--rollback-anchor", scratch_anchor],
+            ),
+            label="scratch init",
+        )
+        if scratch_init.get("status") != "initialized":
+            raise StepFail(f"scratch init unexpected status: {scratch_init!r}")
+        for cmd_name, extra in (("verify", []), ("apply", ["--dry-run"])):
+            doc = wave4a_json_ok(
+                run_wave4a_validator(
+                    ctx,
+                    t,
+                    stage,
+                    [cmd_name, *extra, "--state-dir", scratch, "--release-dir", f"{stage}/releases/rel1"],
+                ),
+                label=f"rel1 signed {cmd_name} {' '.join(extra)}".strip(),
+            )
+            if doc.get("status") != "dry_run" or doc.get("new_version") != 1:
+                raise StepFail(f"rel1 {cmd_name} dry-run unexpected result: {clip(json.dumps(doc), 300)}")
+        post = wave4a_snapshot(ctx, t, tracked)
+        wave4a_assert_same(pre, post, label="signed dry-run")
+        assert_absent([state], label="signed dry-run must not create the live capsule state dir")
+        rm_scratch = rssh(
+            ctx, t, ["/bin/sh", "-c", WAVE4A_PREP_RM_SH, "sh", scratch, scratch_anchor]
+        )
+        if rm_scratch.rc != 0:
+            raise StepFail(f"failed to remove scratch state (rc {rm_scratch.rc})")
+
+        # Live capsule state dir, with the N2 and E4 device pins set at init.
+        init_doc = wave4a_json_ok(
+            run_wave4a_validator(
+                ctx,
+                t,
+                stage,
+                [
+                    "init",
+                    "--state-dir",
+                    state,
+                    *base_init,
+                    "--rollback-anchor",
+                    anchor,
+                    "--require-briefing-sha256",
+                    "--disallow-standing-grants",
+                ],
+            ),
+            label="live capsule init",
+        )
+        if (
+            init_doc.get("status") != "initialized"
+            or init_doc.get("require_briefing_sha256") is not True
+            or init_doc.get("disallow_standing_grants") is not True
+            or init_doc.get("max_schema_version") != 11
+            or init_doc.get("expected_supervisor") != "launchd"
+        ):
+            raise StepFail(f"live init did not pin N2/E4/schema/supervisor: {clip(json.dumps(init_doc), 300)}")
+
+        prop = propose("rel1", confirm=True)
+        if prop.get("ceremony_class") != "baseline" or prop.get("new_version") != 1:
+            raise StepFail(f"rel1 propose unexpected class/version: {clip(json.dumps(prop), 300)}")
+        assert_absent(
+            [f"{state}/blobs", f"{state}/generations"],
+            label="propose is quarantine-only",
+        )
+        gate_before = wave4a_snapshot(ctx, t, tracked)
+        # N2: a signed record that omits briefing_sha256 is refused, and so is a wrong one.
+        miss_path = f"{stage}/rec-n2-missing.json"
+        write_guest_user_file(ctx, t, miss_path, sign(prop, 1, briefing=None))
+        wave4a_refusal(
+            run_wave4a_validator(ctx, t, stage, accept_args("rel1", miss_path, confirm=True)),
+            label="N2 missing briefing_sha256",
+            code="missing_briefing_sha256",
+        )
+        wrong_path = f"{stage}/rec-n2-wrong.json"
+        write_guest_user_file(ctx, t, wrong_path, sign(prop, 1, briefing="sha256:" + "0" * 64))
+        wave4a_refusal(
+            run_wave4a_validator(ctx, t, stage, accept_args("rel1", wrong_path, confirm=True)),
+            label="N2 wrong briefing_sha256",
+            code="briefing_sha256_mismatch",
+        )
+        # E4: standing-grant enrollment is refused outright on this device.
+        wave4a_refusal(
+            run_wave4a_validator(
+                ctx,
+                t,
+                stage,
+                [
+                    "enroll-nonce",
+                    "--state-dir",
+                    state,
+                    "--grant-id",
+                    "wave4a-e4-probe",
+                    "--mode",
+                    "standing-approval",
+                    "--covered-signer",
+                    pack.owner_key,
+                    "--grant-class",
+                    "ordinary",
+                    "--ceremony-level",
+                    "ordinary",
+                ],
+            ),
+            label="E4 enroll-nonce",
+            code="standing_grants_disallowed",
+        )
+        wave4a_assert_same(gate_before, wave4a_snapshot(ctx, t, tracked), label="N2/E4 gate probes")
+        return (
+            f"staged {stage}; signed verify + apply --dry-run (scratch state dir, status dry_run) left the live "
+            f"state dir absent and every capsule path untouched; live init pins N2+E4; rel1 proposed (baseline); "
+            f"refused: missing_briefing_sha256, briefing_sha256_mismatch, standing_grants_disallowed"
+        )
+
+    # ------------------------------------------------------------ w2
+    def step_w2() -> str:
+        nonlocal seq
+        prop = propose("rel1", confirm=True)
+        accept("rel1", sign(prop, 1), "rec1-accept", confirm=True)
+        seq = 1
+        if wave4a_hwm_version(ctx, t, state) != 1:
+            raise StepFail("HWM is not at release 1 after accept")
+        app = apply_user("rel1 apply-user")
+        snap = wave4a_snapshot(ctx, t, tracked)
+        assert_helper(snap, sha=helper_v1_sha, label="rel1")
+        assert_links(snap, tree1_hex, label="rel1")
+        assert_tree_members(tree1_hex, wp.SKILL_V1_BYTES, wp.HOOK_V1_BYTES, label="rel1")
+        for link in wp.CAPSULE_LEGACY_LINKS:
+            if snap[link] is not None:
+                raise StepFail(f"rel1 tombstone left legacy link {link} behind")
+        assert_neighbors(snap, label="rel1")
+        if read_ledger_rows() != expected_rows(pack.rel1_tree_sha256):
+            raise StepFail("managed-links.tsv rel1 rows do not match the declared managed symlinks")
+        wave4a_expect_clean(wave4a_doctor(ctx, t, stage, state), label="rel1 doctor")
+
+        # Mode safety under `conflict_policy: refuse`: a group/world-writable helper is flagged and refused,
+        # never silently chmodded; the owner restores the declared mode by hand.
+        chmod = rssh(ctx, t, ["/bin/chmod", "0777", helper])
+        if chmod.rc != 0:
+            raise StepFail(f"cannot plant unsafe helper mode (rc {chmod.rc})")
+        before = wave4a_snapshot(ctx, t, tracked)
+        wave4a_expect_findings(
+            wave4a_doctor(ctx, t, stage, state),
+            label="rel1 0777 helper",
+            status="findings",
+            codes=["mode_mismatch"],
+            halt="needs-reconverge",
+        )
+        wave4a_assert_same(before, wave4a_snapshot(ctx, t, tracked), label="doctor on 0777 helper")
+        refused_apply_user("rel1 apply-user on 0777 helper", "unmanaged_target_conflict")
+        wave4a_assert_same(before, wave4a_snapshot(ctx, t, tracked), label="refused apply-user on 0777 helper")
+        if rssh(ctx, t, ["/bin/chmod", "0755", helper]).rc != 0:
+            raise StepFail("cannot restore declared helper mode")
+        wave4a_assert_same(snap, wave4a_snapshot(ctx, t, tracked), label="owner mode restore")
+        wave4a_expect_clean(wave4a_doctor(ctx, t, stage, state), label="rel1 doctor after mode restore")
+        return (
+            f"rel1 baseline consent apply (owner-signed per-change record, briefing_sha256 bound, HWM 1): helper "
+            f"{want_owner}:{want_group} 755 nlink 1, tree members nlink 1, "
+            f"skill+hook -> sha256-{tree1_hex[:12]}, managed-links.tsv {len(expected_rows(pack.rel1_tree_sha256))} rows, "
+            f"legacy links removed, neighbors untouched, doctor rc=0 halt_status=None; "
+            f"0777 helper refused under refuse policy ({app.get('status')})"
+        )
+
+    # ------------------------------------------------------------ w3
+    def step_w3() -> str:
+        nonlocal seq
+        # The rollback anchor legitimately records the in-flight intent of a pending accept, so the
+        # "live files untouched" comparisons across the interruption cover every tracked path except it;
+        # the HWM file (the commit point) and the doctor findings below are what prove nothing committed.
+        live_paths = [p for p in tracked if p != anchor]
+        base = wave4a_snapshot(ctx, t, tracked)
+        hwm_sha_before = base[hwm_path]
+
+        def live(snap: dict[str, dict[str, object] | None]) -> dict[str, dict[str, object] | None]:
+            return {p: snap[p] for p in live_paths}
+
+        # Fixture 5a: a tampered signed release is refused at staging, before any activation.
+        r_t = run_wave4a_validator(
+            ctx,
+            t,
+            stage,
+            [
+                "propose",
+                "--state-dir",
+                state,
+                "--release-dir",
+                f"{stage}/releases/{wave4a_capsule_pack.TAMPERED_RELEASE_NAME}",
+            ],
+        )
+        wave4a_refusal(r_t, label="tampered rel2 propose", code="blob_digest_mismatch")
+        wave4a_assert_same(base, wave4a_snapshot(ctx, t, tracked), label="refused tampered propose")
+        if wave4a_hwm_version(ctx, t, state) != 1:
+            raise StepFail("tampered propose moved the HWM")
+        wave4a_expect_clean(wave4a_doctor(ctx, t, stage, state), label="doctor after tampered propose")
+
+        # Uncommitted pre-activation interruption: kill `accept` after the prepared generation is populated and
+        # right before the HWM commit.
+        prop2 = propose("rel2")
+        if prop2.get("ceremony_class") != "privileged":
+            raise StepFail(f"rel2 propose must be privileged, got {prop2.get('ceremony_class')!r}")
+        rec_aborted = sign(prop2, seq + 1)
+        aborted_path = f"{stage}/rec2-aborted.json"
+        write_guest_user_file(ctx, t, aborted_path, rec_aborted)
+        r_i = run_wave4a_interrupted_accept(
+            ctx, t, stage, state, accept_args("rel2", aborted_path, confirm=False)
+        )
+        if r_i.rc != WAVE4A_INTERRUPTED_RC:
+            raise StepFail(
+                f"interrupted accept must exit {WAVE4A_INTERRUPTED_RC} at the HWM-commit boundary, got rc {r_i.rc}: "
+                f"{clip(r_i.stderr or r_i.stdout, 200)}"
+            )
+        seq += 1  # the aborted attempt consumed its approval_seq
+        listing = rssh(ctx, t, ["/bin/ls", "-A", f"{state}/gen"])
+        if listing.rc != 0 or not any(n.startswith(".prepared-") for n in listing.stdout.split()):
+            raise StepFail("expected a populated .prepared-* staging slot after the interruption")
+        mid = wave4a_snapshot(ctx, t, tracked)
+        wave4a_assert_same(live(base), live(mid), label="interrupted pre-activation accept (HWM + live files)")
+        if wave4a_hwm_version(ctx, t, state) != 1 or mid[hwm_path] != hwm_sha_before:
+            raise StepFail("HWM moved during an uncommitted pre-activation interruption")
+        # Every entry point refuses until the durable intent is reconciled; nothing rewinds or advances.
+        d = wave4a_doctor(ctx, t, stage, state)
+        wave4a_expect_findings(
+            d,
+            label="doctor with pending actuation",
+            status="findings",
+            codes=["pending_actuation_unreconciled"],
+            halt="integrity",
+        )
+        wave4a_assert_same(mid, wave4a_snapshot(ctx, t, tracked), label="doctor with pending actuation")
+        refused_apply_user("apply-user with pending actuation", "pending_actuation_unreconciled")
+        rec_doc = wave4a_json_ok(
+            run_wave4a_validator(
+                ctx, t, stage, ["reconcile", "--state-dir", state, "--applied", "auto"]
+            ),
+            label="reconcile",
+        )
+        if rec_doc.get("status") != "aborted" or rec_doc.get("applied_on_device") is not False:
+            raise StepFail(f"reconcile must abort the uncommitted attempt: {clip(json.dumps(rec_doc), 300)}")
+        listing2 = rssh(ctx, t, ["/bin/ls", "-A", f"{state}/gen"])
+        if listing2.rc != 0 or any(n.startswith(".prepared-") for n in listing2.stdout.split()):
+            raise StepFail("reconcile left a .prepared-* staging slot behind")
+        wave4a_assert_same(
+            live(base), live(wave4a_snapshot(ctx, t, tracked)), label="reconcile (live files + HWM never rewound)"
+        )
+        wave4a_expect_clean(wave4a_doctor(ctx, t, stage, state), label="doctor after reconcile")
+        # The aborted attempt consumed its nonce and sequence: the old record can never be replayed.
+        wave4a_refusal(
+            run_wave4a_validator(ctx, t, stage, accept_args("rel2", aborted_path, confirm=False)),
+            label="replay of the aborted record",
+            code="unknown_or_consumed_nonce",
+        )
+        # A fresh proposal committed at the next sequence applies cleanly (committed apply-user boundary).
+        fresh = propose("rel2")
+        stale_path = f"{stage}/rec2-stale.json"
+        write_guest_user_file(ctx, t, stale_path, sign(fresh, seq))
+        wave4a_refusal(
+            run_wave4a_validator(ctx, t, stage, accept_args("rel2", stale_path, confirm=False)),
+            label="stale approval_seq",
+            code="stale_approval_seq",
+        )
+        accept("rel2", sign(fresh, seq + 1), "rec2-accept")
+        seq += 1
+        if wave4a_hwm_version(ctx, t, state) != 2:
+            raise StepFail("HWM is not at release 2 after the committed accept")
+        apply_user("rel2 apply-user")
+        snap = wave4a_snapshot(ctx, t, tracked)
+        assert_helper(snap, sha=helper_v2_sha, label="rel2")
+        assert_links(snap, tree2_hex, label="rel2")
+        assert_tree_members(tree2_hex, wp.SKILL_V2_BYTES, wp.HOOK_V2_BYTES, label="rel2")
+        assert_neighbors(snap, label="rel2")
+        if read_ledger_rows() != expected_rows(pack.rel2_tree_sha256):
+            raise StepFail("managed-links.tsv rel2 rows mismatch")
+        wave4a_expect_clean(wave4a_doctor(ctx, t, stage, state), label="rel2 doctor")
+        return (
+            "tampered rel2 refused at staging (blob_digest_mismatch, zero live mutation); accept interrupted at the "
+            f"HWM-commit boundary (rc {WAVE4A_INTERRUPTED_RC}): live rel1 files + HWM 1 untouched, "
+            "pending_actuation_unreconciled halts doctor/apply-user, reconcile -> aborted, old record unreplayable; "
+            f"fresh consent (approval_seq {seq}) -> HWM 2, helper+tree updated "
+            f"(sha256-{tree2_hex[:12]}), nlink 1, doctor rc=0 halt_status=None"
+        )
+
+    # ------------------------------------------------------------ w4
+    def step_w4() -> str:
+        base = wave4a_snapshot(ctx, t, tracked)
+        good_ledger = read_ledger_bytes()
+        decl_skill = link_target(tree2_hex, wp.SKILL_RELPATH)
+        ops: list[str] = []
+
+        def restored(label: str) -> None:
+            wave4a_assert_same(base, wave4a_snapshot(ctx, t, tracked), label=f"{label}: restore")
+            wave4a_expect_clean(wave4a_doctor(ctx, t, stage, state), label=f"{label}: doctor after restore")
+
+        # 1. managed-links.tsv corruption: doctor refuses (integrity), nothing is rewritten.
+        rows = good_ledger.splitlines()
+        cols = rows[1].split("\t")
+        bad_ledger = "\n".join([rows[0], "\t".join(cols[:5]), *rows[2:]]) + "\n"
+        write_guest_user_file(ctx, t, ledger_path, bad_ledger.encode("utf-8"))
+        planted = wave4a_snapshot(ctx, t, tracked)
+        d1 = wave4a_doctor(ctx, t, stage, state)
+        if d1.rc != 1 or d1.status != "refused" or d1.codes != ["ledger_corrupt"] or d1.halt != "integrity":
+            raise StepFail(f"ledger corruption: doctor must refuse ledger_corrupt/integrity, got {d1.rc} {d1.codes} {d1.halt!r}")
+        refused_apply_user("apply-user on corrupt ledger", "ledger_corrupt")
+        wave4a_assert_same(planted, wave4a_snapshot(ctx, t, tracked), label="doctor/apply-user on corrupt ledger")
+        write_guest_user_file(ctx, t, ledger_path, good_ledger.encode("utf-8"))
+        restored("fixture 1")
+        ops.append("1 ledger_corrupt -> halt integrity")
+
+        # 2. redirected managed symlink (refused, never clobbered), then a dangling one inside generations (repaired).
+        for cmd in (
+            ["/bin/rm", "-f", skill_link],
+            ["/bin/ln", "-s", wp.CAPSULE_ROGUE_TARGET, skill_link],
+        ):
+            if rssh(ctx, t, cmd).rc != 0:
+                raise StepFail(f"cannot plant redirected link ({cmd[0]})")
+        planted = wave4a_snapshot(ctx, t, tracked)
+        wave4a_expect_findings(
+            wave4a_doctor(ctx, t, stage, state),
+            label="redirected link",
+            status="findings",
+            codes=["target_mismatch"],
+            halt="needs-reconverge",
+        )
+        refused_apply_user("apply-user on redirected link", "unmanaged_target_conflict")
+        wave4a_assert_same(planted, wave4a_snapshot(ctx, t, tracked), label="redirected link doctor/apply-user")
+        for cmd in (["/bin/rm", "-f", skill_link], ["/bin/ln", "-s", decl_skill, skill_link]):
+            if rssh(ctx, t, cmd).rc != 0:
+                raise StepFail("cannot restore the declared link")
+        restored("fixture 2a")
+        dangling = f"{gen_dir('0' * 64)}/{wp.SKILL_RELPATH}"
+        for cmd in (["/bin/rm", "-f", skill_link], ["/bin/ln", "-s", dangling, skill_link]):
+            if rssh(ctx, t, cmd).rc != 0:
+                raise StepFail("cannot plant dangling generation link")
+        planted = wave4a_snapshot(ctx, t, tracked)
+        wave4a_expect_findings(
+            wave4a_doctor(ctx, t, stage, state),
+            label="dangling generation link",
+            status="findings",
+            codes=["target_mismatch"],
+            halt="needs-reconverge",
+        )
+        wave4a_assert_same(planted, wave4a_snapshot(ctx, t, tracked), label="doctor on dangling link")
+        apply_user("apply-user repairs dangling generation link")
+        restored("fixture 2b")
+        ops.append("2 redirected link refused, dangling link repaired -> needs-reconverge")
+
+        # 3. occupied destination: an operator file sits where a managed link belongs; refuse, keep its bytes.
+        occupant = b"operator-owned bytes that must survive\n"
+        for cmd in (["/bin/rm", "-f", hook_link],):
+            if rssh(ctx, t, cmd).rc != 0:
+                raise StepFail("cannot clear the hook link for the collision probe")
+        write_guest_user_file(ctx, t, hook_link, occupant)
+        planted = wave4a_snapshot(ctx, t, tracked)
+        wave4a_expect_findings(
+            wave4a_doctor(ctx, t, stage, state),
+            label="occupied destination",
+            status="findings",
+            codes=["type_mismatch"],
+            halt="needs-reconverge",
+        )
+        refused_apply_user("apply-user on occupied destination", "unmanaged_target_conflict")
+        after = wave4a_snapshot(ctx, t, tracked)
+        wave4a_assert_same(planted, after, label="occupied destination refusal")
+        occ = after[hook_link]
+        if not occ or occ.get("kind") != "file" or occ.get("sha256") != hashlib.sha256(occupant).hexdigest():
+            raise StepFail("occupant bytes were clobbered")
+        if wave4a_hwm_version(ctx, t, state) != 2:
+            raise StepFail("occupied-destination refusal moved the HWM")
+        if rssh(ctx, t, ["/bin/rm", "-f", hook_link]).rc != 0:
+            raise StepFail("owner cannot clear the occupant")
+        apply_user("apply-user after the owner clears the occupant")
+        restored("fixture 3")
+        ops.append("3 occupied destination refused, occupant bytes + HWM intact")
+
+        # 4. wrong mode: 0644 drift is repaired to the exact declared mode; 0777 under this release's
+        #    `overwrite` policy is re-established to the declared bytes and mode (the refuse-policy 0777 refusal
+        #    ran in w2).
+        if rssh(ctx, t, ["/bin/chmod", "0644", helper]).rc != 0:
+            raise StepFail("cannot plant 0644 drift")
+        planted = wave4a_snapshot(ctx, t, tracked)
+        wave4a_expect_findings(
+            wave4a_doctor(ctx, t, stage, state),
+            label="0644 mode drift",
+            status="findings",
+            codes=["mode_mismatch"],
+            halt="needs-reconverge",
+        )
+        wave4a_assert_same(planted, wave4a_snapshot(ctx, t, tracked), label="doctor on 0644 drift")
+        apply_user("apply-user repairs 0644 drift")
+        restored("fixture 4a")
+        if rssh(ctx, t, ["/bin/chmod", "0777", helper]).rc != 0:
+            raise StepFail("cannot plant 0777 mode")
+        wave4a_expect_findings(
+            wave4a_doctor(ctx, t, stage, state),
+            label="0777 mode",
+            status="findings",
+            codes=["mode_mismatch"],
+            halt="needs-reconverge",
+        )
+        apply_user("apply-user re-establishes the declared mode and bytes under overwrite policy")
+        restored("fixture 4b")
+        ops.append("4 mode_mismatch 0644 repaired; 0777 re-established under overwrite policy")
+
+        # 5. staging digest mismatch: a tampered active content-addressed blob fails closed before actuation.
+        blob = f"{state}/blobs/sha256-{pack.rel2_blob_sha256.split(':', 1)[1]}"
+        if rssh(ctx, t, [GUEST_PYTHON, "-I", "-S", "-c", WAVE4A_FLIP_PY, blob]).rc != 0:
+            raise StepFail("cannot tamper the active staged blob")
+        planted = wave4a_snapshot(ctx, t, tracked)
+        d5 = wave4a_doctor(ctx, t, stage, state)
+        if d5.rc != 1 or d5.status != "refused" or d5.codes != ["integrity_error"] or d5.halt != "integrity":
+            raise StepFail(f"tampered blob: doctor must refuse integrity_error/integrity, got {d5.rc} {d5.codes} {d5.halt!r}")
+        refused_apply_user("apply-user on tampered blob", "integrity_error")
+        wave4a_assert_same(planted, wave4a_snapshot(ctx, t, tracked), label="tampered blob refusals (zero live mutation)")
+        if wave4a_hwm_version(ctx, t, state) != 2:
+            raise StepFail("tampered-blob refusal moved the HWM")
+        if rssh(ctx, t, [GUEST_PYTHON, "-I", "-S", "-c", WAVE4A_FLIP_PY, blob]).rc != 0:
+            raise StepFail("cannot restore the tampered blob")
+        restored("fixture 5")
+        ops.append("5 staged blob digest mismatch refused (integrity_error), zero live mutation, HWM 2")
+
+        # TUF expiry: doctor ages the persisted metadata with the test-only clock opt-in (disposable guest only).
+        before = wave4a_snapshot(ctx, t, tracked)
+        d_exp = wave4a_doctor(
+            ctx,
+            t,
+            stage,
+            state,
+            args=("--now", pack.expiry_probe_now),
+            env=("TENDCF_ALLOW_TEST_CLOCK=1",),
+        )
+        if d_exp.rc != 1 or d_exp.status != "findings" or set(d_exp.codes) != {"tuf_expired"} or d_exp.halt != "needs-release":
+            raise StepFail(f"expired TUF: expected tuf_expired/needs-release, got {d_exp.rc} {d_exp.codes} {d_exp.halt!r}")
+        wave4a_assert_same(before, wave4a_snapshot(ctx, t, tracked), label="doctor --now expiry probe")
+        # The clock override is refused without the explicit opt-in.
+        no_optin = run_wave4a_validator(
+            ctx, t, stage, ["doctor", "--state-dir", state, "--now", pack.expiry_probe_now]
+        )
+        if no_optin.rc == 0:
+            raise StepFail("doctor --now without TENDCF_ALLOW_TEST_CLOCK=1 unexpectedly succeeded")
+        ops.append("expiry tuf_expired -> halt needs-release")
+        wave4a_expect_clean(wave4a_doctor(ctx, t, stage, state), label="final rel2 doctor")
+        return "; ".join(ops) + "; final doctor rc=0 halt_status=None"
+
+    # ------------------------------------------------------------ w5
+    def step_w5() -> str:
+        nonlocal seq
+        prop = propose("rel3")
+        if prop.get("ceremony_class") != "privileged" or prop.get("new_version") != 3:
+            raise StepFail(f"rel3 propose unexpected class/version: {clip(json.dumps(prop), 300)}")
+        accept("rel3", sign(prop, seq + 1), "rec3-accept")
+        seq += 1
+        if wave4a_hwm_version(ctx, t, state) != 3:
+            raise StepFail("HWM is not at release 3 after the separately signed removal")
+        apply_user("rel3 apply-user")
+        snap = wave4a_snapshot(ctx, t, tracked)
+        for path in (helper, *managed_links, *wp.CAPSULE_LEGACY_LINKS):
+            if snap[path] is not None:
+                raise StepFail(f"rel3 removal left {path} behind")
+        assert_neighbors(snap, label="rel3")
+        if read_ledger_rows():
+            raise StepFail("managed-links.tsv still has active rows after rel3")
+        wave4a_expect_clean(wave4a_doctor(ctx, t, stage, state), label="rel3 doctor")
+        return (
+            f"rel3 separately signed removal (approval_seq {seq}, HWM 3): helper and both managed links absent, "
+            "managed-links.tsv has 0 active rows, neighbors byte-identical, doctor rc=0 halt_status=None"
+        )
+
+    steps = [
+        ("w1", "wave4a capsule: signed dry-run (isolated state), N2/E4 pinned live init, gate refusals", step_w1),
+        ("w2", "wave4a capsule: rel1 baseline consent apply, zero hardlinks, managed-links.tsv, doctor clean", step_w2),
+        ("w3", "wave4a capsule: pre-activation interruption auto-revert vs committed apply-user, rel2 update", step_w3),
+        ("w4", "wave4a capsule: five fault fixtures with read-only doctor halt_status, TUF expiry", step_w4),
+        ("w5", "wave4a capsule: separately signed state:absent removal (rel3)", step_w5),
+    ]
+    failed: str | None = None
+    for sid, desc, fn in steps:
+        if failed is not None:
+            summary.add(sid, desc, "skip", f"not run: step {failed} failed")
+            continue
+        if not run_step(summary, sid, desc, fn, fatal=False):
+            failed = sid
+    return stage, failed is None
+
+
+def run_wave4a_post_reboot_step(
+    ctx: Ctx,
+    summary: Summary,
+    t: vmssh.Target,
+    pack: wave4a_capsule_pack.Wave4aCapsulePack,
+    stage: str,
+    *,
+    pre_reboot_ok: bool,
+    reboot_ok: bool,
+) -> None:
+    """Execute post-reboot Wave 4a persistence check `w6` and clean up the guest stage dir."""
+    wp = wave4a_capsule_pack
+    desc = "wave4a capsule: post-reboot doctor clean, removal and unmanaged neighbor persist, stage removed"
+    if not pre_reboot_ok:
+        summary.add("w6", desc, "skip", "not run: pre-reboot wave4a steps failed")
+        return
+    if not reboot_ok:
+        summary.add("w6", desc, "skip", "not run: step 10 failed")
+        return
+    state = wp.CAPSULE_STATE_DIR
+    unmanaged_sha = hashlib.sha256(wp.CAPSULE_UNMANAGED_BYTES).hexdigest()
+    gone = [wp.CAPSULE_HELPER_PATH, *wp.CAPSULE_MANAGED_LINKS, *wp.CAPSULE_LEGACY_LINKS]
+    neighbors = [wp.CAPSULE_PASEO_LINK, wp.CAPSULE_STILL_IMPERATIVE_LINK]
+
+    def step_w6() -> str:
+        wave4a_expect_clean(wave4a_doctor(ctx, t, stage, state), label="post-reboot doctor")
+        snap = wave4a_snapshot(ctx, t, [*gone, *neighbors, wp.CAPSULE_UNMANAGED_FILE])
+        left = [p for p in gone if snap[p] is not None]
+        if left:
+            raise StepFail(f"post-reboot removed capsule paths reappeared: {left!r}")
+        n = snap[wp.CAPSULE_UNMANAGED_FILE]
+        if not n or n.get("sha256") != unmanaged_sha:
+            raise StepFail("post-reboot unmanaged neighbor changed")
+        for link in neighbors:
+            entry = snap[link]
+            if not entry or entry.get("target") != "/usr/bin/true":
+                raise StepFail(f"post-reboot neighbor link {link} changed")
+        if wave4a_hwm_version(ctx, t, state) != 3:
+            raise StepFail("post-reboot HWM is not at release 3")
+        rm_stage = rssh(ctx, t, ["/bin/rm", "-rf", stage])
+        if rm_stage.rc != 0:
+            raise StepFail(
+                f"failed to remove guest wave4a stage dir {stage} (rc {rm_stage.rc}): "
+                f"{clip(rm_stage.stderr or rm_stage.stdout, 200)}"
+            )
+        guest_user_assert_absent(ctx, t, stage)
+        return f"post-reboot doctor rc=0 halt_status=None, HWM 3; removal persisted, unmanaged neighbor intact; removed {stage}"
+
+    run_step(summary, "w6", desc, step_w6, fatal=False)
+
+
 # ---------------------------------------------------------------- commands
 
 
@@ -5314,8 +6370,21 @@ def cmd_check(ctx: Ctx, args) -> int:
         return refuse(summary, ctx, args, "--sha256 requires --tarball")
     has_artifact = tarball_arg is not None or artifact_run is not None
     v11_user_scope = bool(getattr(args, "v11_user_scope", False))
+    wave4a_capsule = bool(getattr(args, "wave4a_capsule", False))
+    if v11_user_scope and wave4a_capsule:
+        # Both canaries claim the same guest destinations (.claude/skills/steps, .claude/hooks/ade-guard)
+        # and the same per-guest HWM story; running them in one guest would make each a precondition
+        # failure of the other, so refuse before any VM is cloned.
+        return refuse(
+            summary,
+            ctx,
+            args,
+            "--v11-user-scope and --wave4a-capsule are mutually exclusive: both claim the guest "
+            ".claude/skills/steps and .claude/hooks/ade-guard destinations; run them as separate checks",
+        )
     artifact_tmpdir: Path | None = None
     v11_pack: v11_canary_pack.V11CanaryPack | None = None
+    wave4a_pack: wave4a_capsule_pack.Wave4aCapsulePack | None = None
     resolved_tarball: Path | None = None
     resolved_sha: Path | None = None
     golden_bytes: bytes = b""
@@ -5325,6 +6394,12 @@ def cmd_check(ctx: Ctx, args) -> int:
             if not req_tool.is_file():
                 return refuse(summary, ctx, args, f"missing v11 device tool: {req_tool}")
         summary.extra["v11_user_scope"] = True
+    if wave4a_capsule:
+        for tool_name in wave4a_capsule_pack.WAVE4A_DEVICE_TOOLS:
+            req_tool = REPO_ROOT / "tools" / tool_name
+            if not req_tool.is_file():
+                return refuse(summary, ctx, args, f"missing wave4a device tool: {req_tool}")
+        summary.extra["wave4a_capsule"] = True
     if has_artifact:
         for req_label, req_path in (
             ("darwin installer", DARWIN_INSTALLER),
@@ -5402,6 +6477,25 @@ def cmd_check(ctx: Ctx, args) -> int:
                     summary.extra["v11_policy_sha256"] = v11_pack.policy_sha256
                     summary.extra["v11_rel2_tree_sha256"] = v11_pack.rel2_tree_sha256
                     summary.extra["v11_rel3_tree_sha256"] = v11_pack.rel3_tree_sha256
+                if wave4a_capsule:
+                    w4a_builder = (
+                        ctx.wave4a_pack_builder or wave4a_capsule_pack.build_wave4a_capsule_pack
+                    )
+                    try:
+                        wave4a_pack = w4a_builder()
+                    except (
+                        wave4a_capsule_pack.Wave4aCapsulePackError,
+                        v11_canary_pack.V11CanaryPackError,
+                        subprocess.TimeoutExpired,
+                        OSError,
+                    ) as e:
+                        raise Refusal(f"failed to build Wave 4a capsule canary pack: {e}") from e
+                    summary.extra["wave4a_policy_sha256"] = wave4a_pack.policy_sha256
+                    summary.extra["wave4a_rel1_tree_sha256"] = wave4a_pack.rel1_tree_sha256
+                    summary.extra["wave4a_rel2_tree_sha256"] = wave4a_pack.rel2_tree_sha256
+                    summary.extra["wave4a_collision_proofs"] = [
+                        p.label for p in wave4a_pack.collision_proofs
+                    ]
                 summary.add(
                     "preflight",
                     "golden present, host key pinned, stale clones swept, VM cap",
@@ -6039,6 +7133,12 @@ def cmd_check(ctx: Ctx, args) -> int:
                     v11_stage, v11_pre_reboot_ok = run_v11_user_scope_steps(
                         ctx, summary, t, v11_pack
                     )
+                wave4a_stage = ""
+                wave4a_pre_reboot_ok = False
+                if wave4a_pack is not None:
+                    wave4a_stage, wave4a_pre_reboot_ok = run_wave4a_capsule_steps(
+                        ctx, summary, t, wave4a_pack
+                    )
 
                 def boot_session(target: vmssh.Target, timeout: float) -> str:
                     r = rssh(
@@ -6327,6 +7427,16 @@ def cmd_check(ctx: Ctx, args) -> int:
                         v11_pre_reboot_ok=v11_pre_reboot_ok,
                         reboot_ok=reboot_ok,
                     )
+                if wave4a_pack is not None:
+                    run_wave4a_post_reboot_step(
+                        ctx,
+                        summary,
+                        t,
+                        wave4a_pack,
+                        wave4a_stage,
+                        pre_reboot_ok=wave4a_pre_reboot_ok,
+                        reboot_ok=reboot_ok,
+                    )
                 if adopt:
                     if not summary.ok:
                         summary.add(
@@ -6409,8 +7519,10 @@ def cmd_check(ctx: Ctx, args) -> int:
                 cleanup_note = getattr(e, "v11_cleanup_error", None)
                 if cleanup_note:
                     summary.add(
-                        "v11-cleanup",
-                        "remove host ephemeral v11 keypack directory",
+                        "wave4a-cleanup" if wave4a_capsule else "v11-cleanup",
+                        "remove host ephemeral "
+                        + ("wave4a" if wave4a_capsule else "v11")
+                        + " keypack directory",
                         "fail",
                         str(cleanup_note),
                     )
@@ -6424,6 +7536,20 @@ def cmd_check(ctx: Ctx, args) -> int:
                             summary.add(
                                 "v11-cleanup",
                                 "remove host ephemeral v11 keypack directory",
+                                "fail",
+                                str(e),
+                            )
+                    if wave4a_pack is not None:
+                        try:
+                            wave4a_pack.cleanup()
+                        except (
+                            wave4a_capsule_pack.Wave4aCapsulePackError,
+                            v11_canary_pack.V11CanaryPackError,
+                            OSError,
+                        ) as e:
+                            summary.add(
+                                "wave4a-cleanup",
+                                "remove host ephemeral wave4a keypack directory",
                                 "fail",
                                 str(e),
                             )
@@ -6535,6 +7661,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--v11-user-scope",
         action="store_true",
         help="run non-root Schema v11 user-scope lifecycle checks (steps v1-v6) against compiled & TUF-signed releases",
+    )
+    c.add_argument(
+        "--wave4a-capsule",
+        action="store_true",
+        help=(
+            "run the standalone djbclark-ade capsule canary (steps w1-w6): signed dry-run, baseline consent apply, "
+            "pre-activation auto-revert, 5 fault fixtures, TUF expiry, state: absent removal; "
+            "mutually exclusive with --v11-user-scope"
+        ),
     )
     return ap
 
