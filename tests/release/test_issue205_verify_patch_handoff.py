@@ -7,9 +7,10 @@ repository's own Job B' / Job B, `V1`-`V4` run for real under `run_trusted_verif
 counter, signed receipt), and Job B' / Job B then consume that receipt.
 
 Needs the compiler's third-party dependencies (`rfc8785`, `jsonschema`, `pyyaml`) and `pytest` (for the shared
-site fixtures of `compiler/tests/test_verify_patch.py`).  Under the stdlib-only `python3 -I -S` release job
-this module skips itself; `compiler/tests/test_issue205_release_handoff_e2e.py` re-exports it into the
-compiler's pytest run.
+site fixtures of `compiler/tests/test_verify_patch.py`).  They are probed with `importlib.util.find_spec` BEFORE
+`sys.path` is touched, and ONLY their absence skips this module (the stdlib-only `python3 -I -S` release job);
+an internal import error is a real failure, never a skip.  `compiler/tests/test_issue205_release_handoff_e2e.py`
+re-exports it into the compiler's pytest run, where a skip is turned into a failure.
 """
 
 from __future__ import annotations
@@ -20,7 +21,6 @@ import importlib.util
 import json
 import os
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -29,17 +29,16 @@ from pathlib import Path
 from typing import Any
 
 REPO = Path(__file__).resolve().parent.parent.parent
+_THIRD_PARTY = ("rfc8785", "yaml", "jsonschema", "pytest")
+_MISSING = [m for m in _THIRD_PARTY if importlib.util.find_spec(m) is None]  # before sys.path is modified
+if _MISSING:  # pragma: no cover - stdlib-only job
+    raise unittest.SkipTest(f"third-party dependencies unavailable: {', '.join(_MISSING)}")
+
 sys.path.insert(0, str(REPO / "compiler"))
 sys.path.insert(0, str(REPO / "compiler" / "tests"))
 
-try:
-    import rfc8785  # noqa: F401
-    import yaml  # noqa: F401
-    import pytest  # noqa: F401
-    from tendcf import verify_patch as vp
-    from tendcf.release_job_a import compile_fleet_job_a
-except ImportError as _exc:  # pragma: no cover - stdlib-only job
-    raise unittest.SkipTest(f"compiler dependencies unavailable: {_exc}") from _exc
+from tendcf import verify_patch as vp  # noqa: E402  (an ImportError here is a failure, not a skip)
+from tendcf.release_job_a import compile_fleet_job_a  # noqa: E402
 
 
 def _load(name: str, path: Path) -> Any:
@@ -69,6 +68,14 @@ HEAD2 = "4" * 40  # release 2 (synthesized / repaired candidate)
 MERGE2 = "5" * 40
 
 OPENSSL_ENV = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+
+
+def _empty_oracle(side: str, goals: Any) -> Any:
+    return None  # an oracle that evaluated nothing
+
+
+vp.register_oracle("keepalive-oracle-v1", _FX.keepalive_oracle)
+vp.register_oracle("empty-oracle-v1", _empty_oracle)
 
 
 def _mk_signer(tag: int) -> tuple[Any, str]:
@@ -176,11 +183,13 @@ class _World:
         p.write_bytes(data)
         return p
 
-    def site(self, name: str, services: str) -> "_Site":
+    def site(self, name: str, services: str, advisors: dict[str, str] | None = None) -> "_Site":
         d = self.root / "sites" / name
         pin = vp._sha(vp._build_deterministic_policy_tar_bytes(REPO / "policy"))  # the pipeline pins the real policy tar
         trust = json.loads((REPO / "compiler" / "examples" / "site" / "device-trust.json").read_text(encoding="utf-8"))
         trust["entries"]["policy-tree"]["tree"]["sha256"] = pin
+        for key, role in (advisors or {}).items():  # Schema v11 device-trust `advisor-key` enrollments
+            trust["entries"]["advisor-key"][key] = {"role": role, "state": "present"}
         _FX.write_site(d / "site", services, trust_a=trust)
         (d / "site" / "host-b-trust.json").write_text(json.dumps(trust), encoding="utf-8")
         lock = _TUF.jcs_bytes(
@@ -307,7 +316,7 @@ class _World:
             ),
         )
 
-    def previous_baseline(self, rel: Path, hwm: Any, version: int = 1) -> tuple[dict[str, str], str]:
+    def previous_baseline(self, rel: Path, hwm: Any, version: int = 1) -> tuple[dict[str, dict[str, str]], str]:
         base = _RP.load_authenticated_previous_release(
             rel,
             trusted_tuf_root_bytes=self.tuf_root_bytes,
@@ -325,8 +334,9 @@ class _World:
         rel: Path,
         hwm: Any,
         previous_release_version: int = 1,
-        oracle: Any = _FX.keepalive_oracle,
+        oracle_id: str = "keepalive-oracle-v1",
         approved: tuple[Any, ...] = (_FX.FIX_ALPHA,),
+        proposers: tuple[str, ...] | None = None,
         **over: Any,
     ) -> Any:
         goals, base_tree = self.previous_baseline(rel, hwm)
@@ -342,15 +352,15 @@ class _World:
             "base_site_dir": base.dir,
             "candidate_site_dir": cand.site.dir,
             "target": _FX.TARGET,
-            "oracle": oracle,
-            "oracle_id": "keepalive-oracle-v1",
+            "oracle_id": oracle_id,
             "approved_coordinates": approved,
-            "approved_baseline_goal_sha256": goals,
+            "approved_baseline_goals": goals,
             "approved_baseline_head_tree": base_tree,
             "job_a_manifest_path": cand.manifest,
             "job_b_handoff_manifest_sha256": cand.handoff,
+            "proposer_key_ids": proposers or (self.prop_k,),
             "approved_source_changes": ("services.yml",),
-            "pw_dir_resolver": _FX.resolver,
+            "fallback_home_dirs": {"djbclark": _FX.HOME_A},
         }
         args.update(over)
         return vp.TrustedVerifyPatchCustody(**args)
@@ -359,7 +369,9 @@ class _World:
         d = self.root / f"ledger-{name}"
         d.mkdir(mode=0o700)
         os.chmod(d, 0o700)
-        return d / "attempts.json"
+        path = d / "attempts.json"
+        vp.VerifyAttemptLedger(path).initialize()  # explicit first enrollment; a missing ledger is never an empty one
+        return path
 
 
 class _Site:
@@ -417,12 +429,26 @@ class VerifyPatchHandoffTests(unittest.TestCase):
             receipt_path=path,
             ledger_path=ledger,
             expected_custody_sha256=custody.commitment_sha256(),
-            proposer_key_ids=proposers or (self.world.prop_k,),
+            proposer_key_ids=proposers or custody.proposer_key_ids,
         )
 
-    def b_prime(self, policy: Any, *, cand: _JobA | None = None, tr_path: Path | None = None, signer: Any = None, tag: str = "") -> tuple[Any, Path]:
+    def b_prime(
+        self,
+        policy: Any,
+        *,
+        cand: _JobA | None = None,
+        tr_path: Path | None = None,
+        signer: Any = None,
+        tag: str = "",
+        origin: str | None = None,
+        now_fn: Any = None,
+        prev: Any = None,
+    ) -> tuple[Any, Path]:
         w = self.world
         cand = cand or self.cand
+        prev_rel, prev_hwm, prev_site = prev or (w.rel1, w.hwm1, w.base_site)
+        if origin is None:
+            origin = "generated" if policy is not None else "human"
         out_dir = w.root / f"jbp-{self.tag}{tag}"
         eval_res, _ = _RP.run_job_b_prime(
             site_repo=SITE_REPO,
@@ -435,18 +461,20 @@ class VerifyPatchHandoffTests(unittest.TestCase):
             base_trust_root_path=tr_path or w.tr_path,
             trusted_tuf_root_path=w.tuf_root_path,
             site_lock_path=cand.site.dir / "site.lock",
-            previous_site_lock_path=w.base_site.dir / "site.lock",
+            previous_site_lock_path=prev_site.dir / "site.lock",
             manifest_path=cand.manifest,
             artifacts_dir=cand.out,
             output_dir=out_dir,
             attestation_signer=signer or w.att_s,
             previous_release_version=1,
-            previous_release_dir=w.rel1,
-            previous_hwm=w.hwm1,
+            previous_release_dir=prev_rel,
+            previous_hwm=prev_hwm,
             plugins_toml_path=w.plugins,
             previous_plugins_toml_path=w.plugins,
             pin_repos=w.pins,
             verify_patch_policy=policy,
+            change_origin=origin,
+            now_fn=now_fn,
             now=NOW,
         )
         return eval_res, out_dir
@@ -463,9 +491,15 @@ class VerifyPatchHandoffTests(unittest.TestCase):
         tr_path: Path | None = None,
         tag: str = "",
         break_glass: bool = False,
+        origin: str | None = None,
+        now_fn: Any = None,
+        prev: Any = None,
     ) -> tuple[Any, Path]:
         w = self.world
         cand = cand or self.cand
+        prev_rel, prev_hwm, prev_site = prev or (w.rel1, w.hwm1, w.base_site)
+        if origin is None:
+            origin = "generated" if policy is not None else "human"
         hr = w.human_review(
             f"{self.tag}{tag}", cand.head, cand.site.tree, cand.run_id, f"gha-bp-{self.tag}{tag}", eval_res.preview_sha256, signer=human_signer
         )
@@ -479,7 +513,7 @@ class VerifyPatchHandoffTests(unittest.TestCase):
             base_trust_root_path=tr_path or w.tr_path,
             trusted_tuf_root_path=w.tuf_root_path,
             site_lock_path=cand.site.dir / "site.lock",
-            previous_site_lock_path=w.base_site.dir / "site.lock",
+            previous_site_lock_path=prev_site.dir / "site.lock",
             manifest_path=cand.manifest,
             artifacts_dir=cand.out,
             output_release_dir=rel,
@@ -492,13 +526,15 @@ class VerifyPatchHandoffTests(unittest.TestCase):
             approval_path=bprime_dir / "job-b-prime-approval.json",
             human_review_path=hr,
             previous_release_version=1,
-            previous_release_dir=w.rel1,
-            previous_hwm=w.hwm1,
+            previous_release_dir=prev_rel,
+            previous_hwm=prev_hwm,
             plugins_toml_path=w.plugins,
             previous_plugins_toml_path=w.plugins,
             pin_repos=w.pins,
             verify_patch_policy=policy,
             break_glass=break_glass,
+            change_origin=origin,
+            now_fn=now_fn,
             now=NOW,
         )
         return ver, rel
@@ -515,9 +551,9 @@ class VerifyPatchHandoffTests(unittest.TestCase):
         self.assert_no_approval(self.world.root / f"jbp-{self.tag}{kw.get('tag', '')}")
 
     def passing_bprime(self, *, proposers: tuple[str, ...] | None = None) -> tuple[Any, Any, Path, Any, Path]:
-        (out, custody), ledger = self.issue()
+        (out, custody), ledger = self.issue(proposers=proposers)
         self.assertEqual(out.result.verdict, vp.Verdict.VERIFIED, out.result.to_dict())
-        policy = self.policy(out, custody, ledger, proposers=proposers)
+        policy = self.policy(out, custody, ledger)
         eval_res, bdir = self.b_prime(policy)
         return out, policy, bdir, eval_res, ledger
 
@@ -528,13 +564,25 @@ class VerifyPatchHandoffTests(unittest.TestCase):
         self.assertTrue((bdir / "verify-patch-receipt.json").is_file())
         approval = json.loads((bdir / "job-b-prime-approval.json").read_bytes())
         self.assertEqual(approval["verify_patch_receipt_sha256"], out.receipt_sha256)
+        self.assertEqual(approval["change_origin"], "generated")
+        self.assertEqual(approval["verify_patch_proposer_key_ids"], [self.world.prop_k])
+        receipt = json.loads(out.receipt)
+        # one key space: slug AND the goal's own Ed25519 host key (a slug is never a host key)
+        for slug in ("host-a", "host-b"):
+            for side in ("baseline_goals", "candidate_goals"):
+                ident = receipt[side][slug]
+                self.assertEqual(set(ident), {"host_key", "sha256"})
+                self.assertRegex(ident["host_key"], r"^ed25519:[0-9a-f]{64}$")
+                self.assertNotEqual(ident["host_key"], slug)
+            self.assertEqual(receipt["baseline_goals"][slug]["host_key"], receipt["candidate_goals"][slug]["host_key"])
+        self.assertNotEqual(receipt["candidate_goals"]["host-a"]["host_key"], receipt["candidate_goals"]["host-b"]["host_key"])
         ver, rel = self.job_b(policy, eval_res, bdir)
         self.assertEqual(ver.targets.version, 2)
         self.assertTrue((rel / "targets" / "host-a.goal.json").is_file())
         # the signed release is the very Job A output the verifier bound
         self.assertEqual(
             _TUF.sha256_prefixed((rel / "targets" / "host-a.goal.json").read_bytes()),
-            out.result.digests["candidate_goal_sha256"]["host-a"],
+            out.result.digests["candidate_goal_sha256_by_slug"]["host-a"],
         )
 
     def test_retry_within_budget_still_signs(self) -> None:
@@ -572,10 +620,7 @@ class VerifyPatchHandoffTests(unittest.TestCase):
         self.refused_at_b_prime(policy, "lacks verify_patch evidence")
 
     def test_inconclusive_verdict_never_passes(self) -> None:
-        def empty_oracle(side: str, goals: Any) -> Any:
-            return None  # an oracle that evaluated nothing
-
-        (out, custody), ledger = self.issue(oracle=empty_oracle)
+        (out, custody), ledger = self.issue(oracle_id="empty-oracle-v1")
         self.assertEqual(out.result.verdict, vp.Verdict.INCONCLUSIVE)
         policy = self.policy(out, custody, ledger)  # a genuinely signed, recorded INCONCLUSIVE receipt
         self.refused_at_b_prime(policy, "not 'VERIFIED'")
@@ -629,8 +674,8 @@ class VerifyPatchHandoffTests(unittest.TestCase):
     def test_proposer_cannot_supply_a_baseline_to_the_custody_gate(self) -> None:
         # E6: baseline digests come from the authenticated release; a forged map fails V4 inside the verifier.
         goals, tree = self.world.previous_baseline(self.world.rel1, self.world.hwm1)
-        forged = dict(goals, **{"host-a": "sha256:" + "ab" * 32})
-        (out, _), _ = self.issue(approved_baseline_goal_sha256=forged)
+        forged = dict(goals, **{"host-a": dict(goals["host-a"], sha256="sha256:" + "ab" * 32)})
+        (out, _), _ = self.issue(approved_baseline_goals=forged)
         self.assertEqual(out.result.verdict, vp.Verdict.FAILED)
         self.assertIn("E_V4_BASELINE_DIGEST_MISMATCH", {d.code for d in out.result.diagnostics})
 
@@ -659,7 +704,7 @@ class VerifyPatchHandoffTests(unittest.TestCase):
 
     def test_receipt_baseline_goal_digest_must_equal_the_authenticated_release(self) -> None:
         def mut(d: dict[str, Any]) -> None:
-            d["baseline_goal_sha256"]["host-a"] = "sha256:" + "cd" * 32
+            d["baseline_goals"]["host-a"]["sha256"] = "sha256:" + "cd" * 32
 
         self._resigned(mut, "baseline does not match the authenticated previous release")
 
@@ -668,9 +713,9 @@ class VerifyPatchHandoffTests(unittest.TestCase):
 
     def test_receipt_candidate_goal_digests_must_equal_the_artifacts_being_signed(self) -> None:
         def mut(d: dict[str, Any]) -> None:
-            d["candidate_goal_sha256"]["host-b"] = "sha256:" + "ef" * 32
+            d["candidate_goals"]["host-b"]["sha256"] = "sha256:" + "ef" * 32
 
-        self._resigned(mut, "candidate Goal-Files differ")
+        self._resigned(mut, "candidate Goal-Files .* differ")
 
     def test_receipt_for_a_different_release_identity_is_refused(self) -> None:
         for field, value in (("head_commit", "9" * 40), ("head_tree", "8" * 40), ("job_a_run_id", "gha-other"), ("site_repo", "https://example.invalid/x")):
@@ -786,7 +831,7 @@ class VerifyPatchHandoffTests(unittest.TestCase):
             rec["attempts_started"] = 4  # more admitted runs than the budget (first try + 2 retries) allows
         ledger.write_bytes(_TUF.jcs_bytes(doc))
         os.chmod(ledger, 0o600)
-        self.refused_at_b_prime(policy, "no in-budget record for this chain")
+        self.refused_at_b_prime(policy, "attempt ledger malformed")
 
     def test_ledger_replaced_by_another_users_or_world_writable_file_is_refused(self) -> None:
         (out, custody), ledger = self.issue()
@@ -807,24 +852,68 @@ class VerifyPatchHandoffTests(unittest.TestCase):
     # ================================================================= (5) self-approval / covered signers / downgrade
     def test_proposer_key_that_is_the_human_approver_is_refused_at_job_b_prime(self) -> None:
         w = self.world
-        (out, custody), ledger = self.issue()
-        policy = self.policy(out, custody, ledger, proposers=(w.cer_k,))  # the proposer would approve its own preview
+        (out, custody), ledger = self.issue(proposers=(w.cer_k,))  # the proposer would approve its own preview
+        policy = self.policy(out, custody, ledger)
         self.refused_at_b_prime(policy, "self-approval or covered-signer")
 
     def test_proposer_key_that_is_a_release_signer_is_refused_at_job_b(self) -> None:
         w = self.world
-        # the proposer's key is the TUF targets key: invisible to B' (no release signers yet), caught at signing time
-        out, policy, bdir, eval_res, _ = self.passing_bprime(proposers=(w.tgt_k,))
+        # the proposer's key is not enrolled anywhere B' can see; Job B is handed its key as a TUF release signer
+        out, policy, bdir, eval_res, _ = self.passing_bprime()
         with self.assertRaisesRegex(_RP.ReleasePipelineError, "self-approval or covered-signer"):
-            self.job_b(policy, eval_res, bdir)
+            self.job_b(policy, eval_res, bdir, targets_signers=(w.prop_s,))
         self.assert_nothing_signed(w.root / f"rel-{self.tag}")
+
+    def test_proposer_key_in_a_tuf_root_role_is_refused_at_job_b_prime(self) -> None:
+        w = self.world
+        for i, key in enumerate((w.tgt_k, w.snap_k, w.ts_k, w.root_k1)):
+            with self.subTest(key=key):
+                self.tag = f"{self.tag}r{i}"
+                (out, custody), ledger = self.issue(proposers=(key,))
+                self.refused_at_b_prime(self.policy(out, custody, ledger), "TUF root role")
+
+    def test_proposer_key_in_a_tuf_root_role_is_refused_by_the_gate_job_b_runs(self) -> None:
+        w = self.world
+        out, policy, bdir, eval_res, _ = self.passing_bprime()
+        alt_root = _TUF.build_root_metadata(
+            version=1,
+            expires=NOW + datetime.timedelta(days=365),
+            roles={
+                "root": _TUF.TufRoleSpec(keyids=(w.root_k1, w.root_k2), threshold=2),
+                "targets": _TUF.TufRoleSpec(keyids=(w.tgt_k,), threshold=1),
+                "snapshot": _TUF.TufRoleSpec(keyids=(w.snap_k,), threshold=1),
+                "timestamp": _TUF.TufRoleSpec(keyids=(w.ts_k, w.prop_k), threshold=1),  # the proposer holds a role here
+            },
+            signers=(w.root_s1, w.root_s2),
+        )
+        with self.assertRaisesRegex(_RP.ReleasePipelineError, "TUF root role"):
+            self._gate(policy, eval_res, trusted_tuf_root_bytes=alt_root, approval_signer=w.att_k)
+
+    def _gate(self, policy: Any, eval_res: Any, **over: Any) -> Any:
+        w = self.world
+        kw: dict[str, Any] = {
+            "base_trust_root": w.base_tr_doc,
+            "trusted_tuf_root_bytes": w.tuf_root_bytes,
+            "site_repo": SITE_REPO,
+            "head_commit": self.cand.head,
+            "head_tree": self.cand.site.tree,
+            "job_a_run_id": self.cand.run_id,
+            "site_lock_sha256": _TUF.sha256_prefixed(self.cand.site.lock),
+            "previous_release_version": 1,
+            "eval_res": eval_res,
+            "approval_signer": w.att_k,
+            "change_origin": "generated",
+            "now": NOW,
+        }
+        kw.update(over)
+        return _RP.enforce_verify_patch_gate(policy, **kw)
 
     def test_proposer_key_enrolled_as_a_verifier_or_attestation_key_is_refused_at_job_b_prime(self) -> None:
         w = self.world
-        (out, custody), ledger = self.issue()
-        for key in (w.ver_k, w.att_k):
-            policy = self.policy(out, custody, ledger, proposers=(key,), name=f"{self.tag}-{key[-4:]}")
-            self.refused_at_b_prime(policy, "self-approval or covered-signer", tag=key[-4:])
+        for i, key in enumerate((w.ver_k, w.att_k)):
+            (out, custody), ledger = self.issue(proposers=(key,), ledger=w.ledger(f"{self.tag}-{i}"))
+            policy = self.policy(out, custody, ledger, name=f"{self.tag}-{i}")
+            self.refused_at_b_prime(policy, "self-approval or covered-signer", tag=f"-{i}")
 
     def test_release_signing_key_that_is_a_covered_attestation_key_is_refused_at_job_b(self) -> None:
         w = self.world
@@ -877,24 +966,11 @@ class VerifyPatchHandoffTests(unittest.TestCase):
         self.assert_nothing_signed(w.root / f"rel-{self.tag}")
 
     def test_synthesized_release_without_an_authenticated_baseline_is_refused(self) -> None:
-        w = self.world
         (out, custody), ledger = self.issue()
         policy = self.policy(out, custody, ledger)
         with self.assertRaises(_RP.ReleasePipelineError):
             # previous_release_version=0 (first release) cannot be a repair
-            _RP.enforce_verify_patch_gate(
-                policy,
-                base_trust_root=w.base_tr_doc,
-                site_repo=SITE_REPO,
-                head_commit=self.cand.head,
-                head_tree=self.cand.site.tree,
-                job_a_run_id=self.cand.run_id,
-                site_lock_sha256=_TUF.sha256_prefixed(self.cand.site.lock),
-                previous_release_version=0,
-                eval_res=None,  # type: ignore[arg-type]
-                approval_signer=w.att_k,
-                now=NOW,
-            )
+            self._gate(policy, None, previous_release_version=0)
 
     def test_gate_itself_refuses_overlapping_attestation_and_ceremony_roles(self) -> None:
         w = self.world
@@ -904,26 +980,345 @@ class VerifyPatchHandoffTests(unittest.TestCase):
         doc = copy.deepcopy(w.base_tr_doc)
         doc["ceremony_keys"] = [w.cer_k, w.ver_k]  # bypasses the trust-root loader: direct call of the gate
         with self.assertRaisesRegex(_RP.ReleasePipelineError, "attestation_keys and ceremony_keys overlap"):
-            _RP.enforce_verify_patch_gate(
-                policy,
-                base_trust_root=doc,
-                site_repo=SITE_REPO,
-                head_commit=self.cand.head,
-                head_tree=self.cand.site.tree,
-                job_a_run_id=self.cand.run_id,
-                site_lock_sha256=_TUF.sha256_prefixed(self.cand.site.lock),
-                previous_release_version=1,
-                eval_res=eval_res,
-                approval_signer=w.att_k,
-                human_review_signer=w.ver_k,
-                now=NOW,
-            )
+            self._gate(policy, eval_res, base_trust_root=doc, human_review_signer=w.ver_k)
 
     def test_policy_requires_named_proposer_keys(self) -> None:
         (out, custody), ledger = self.issue()
         policy = self.policy(out, custody, ledger)
         empty = _RP.VerifyPatchPolicy(policy.receipt_path, ledger, custody.commitment_sha256(), ())
         self.refused_at_b_prime(empty, "must name the proposer key ids")
+
+    # ================================================================= (1) canonical slug + host key identity, exact equality
+    def test_swapped_goal_digests_between_hosts_are_refused_in_the_baseline(self) -> None:
+        def mut(d: dict[str, Any]) -> None:
+            a, b = d["baseline_goals"]["host-a"], d["baseline_goals"]["host-b"]
+            a["sha256"], b["sha256"] = b["sha256"], a["sha256"]  # same multiset of digests, wrong hosts
+
+        self._resigned(mut, "baseline does not match the authenticated previous release")
+
+    def test_swapped_goal_digests_between_hosts_are_refused_in_the_candidate(self) -> None:
+        def mut(d: dict[str, Any]) -> None:
+            a, b = d["candidate_goals"]["host-a"], d["candidate_goals"]["host-b"]
+            a["sha256"], b["sha256"] = b["sha256"], a["sha256"]
+
+        self._resigned(mut, "candidate Goal-Files .* differ")
+
+    def test_swapped_host_keys_between_slugs_are_refused(self) -> None:
+        for side, pattern in (("baseline_goals", "baseline does not match"), ("candidate_goals", "candidate Goal-Files")):
+            with self.subTest(side=side):
+                self.tag += "k"
+
+                def mut(d: dict[str, Any], side: str = side) -> None:
+                    a, b = d[side]["host-a"], d[side]["host-b"]
+                    a["host_key"], b["host_key"] = b["host_key"], a["host_key"]
+
+                self._resigned(mut, pattern)
+
+    def test_receipt_identity_maps_must_equal_exactly_not_by_value_multiset(self) -> None:
+        def extra_slug(d: dict[str, Any]) -> None:
+            d["candidate_goals"]["host-z"] = dict(d["candidate_goals"]["host-a"])
+
+        self._resigned(extra_slug, "candidate Goal-Files")
+        self.tag += "b"
+        self._resigned(lambda d: d["baseline_goals"].pop("host-b"), "baseline does not match")
+        self.tag += "c"
+
+        def host_key_keyspace(d: dict[str, Any]) -> None:  # keyed by host key instead of slug
+            d["candidate_goals"] = {v["host_key"]: v for v in d["candidate_goals"].values()}
+
+        self._resigned(host_key_keyspace, "candidate Goal-Files")
+        self.tag += "d"
+        self._resigned(lambda d: d["candidate_goals"]["host-a"].pop("host_key"), "candidate Goal-Files")
+
+    # ================================================================= receipt field validation
+    def test_receipt_field_shapes_and_lifetime_are_validated(self) -> None:
+        cases = (
+            ("result_sha256", lambda d: d.__setitem__("result_sha256", "not-a-digest"), "canonical sha256 digest"),
+            ("chain_id", lambda d: d.__setitem__("chain_id", "sha256:" + "A" * 64), "canonical sha256 digest"),
+            ("oracle_sha256", lambda d: d.__setitem__("oracle_sha256", None), "canonical sha256 digest"),
+            ("baseline_head_tree", lambda d: d.__setitem__("baseline_head_tree", "xyz"), "git object id"),
+            (
+                "ttl",
+                lambda d: d.__setitem__("expires_at", _TUF.format_utc_timestamp(NOW + datetime.timedelta(hours=25))),
+                "longer than 24h",
+            ),
+        )
+        for name, mut, pattern in cases:
+            with self.subTest(field=name):
+                self.tag += "f"
+                self._resigned(mut, pattern)
+
+    # ================================================================= (2) proposer identity
+    def test_proposer_key_ids_must_be_a_collection_of_canonical_ed25519_ids(self) -> None:
+        w = self.world
+        (out, custody), ledger = self.issue()
+        base = self.policy(out, custody, ledger)
+        bad: list[Any] = [
+            w.prop_k,  # a bare string is not a collection
+            w.prop_k.encode(),
+            ("ed25519:" + "AB" * 32,),  # uppercase hex
+            ("ed25519:" + "5" * 63,),
+            ("sha256:" + "51" * 32,),
+            (w.prop_k, w.prop_k),  # duplicate
+            (1,),
+            "ed25519:short",
+        ]
+        for i, proposers in enumerate(bad):
+            with self.subTest(proposers=proposers):
+                policy = _RP.VerifyPatchPolicy(base.receipt_path, ledger, base.expected_custody_sha256, proposers)
+                self.refused_at_b_prime(policy, "proposer", tag=f"-{i}")
+
+    def test_incomplete_proposer_list_at_job_b_is_refused(self) -> None:
+        w = self.world
+        second, second_k = _mk_signer(0x52)
+        (out, custody), ledger = self.issue(proposers=(w.prop_k, second_k))
+        full = self.policy(out, custody, ledger)
+        eval_res, bdir = self.b_prime(full)
+        approval = json.loads((bdir / "job-b-prime-approval.json").read_bytes())
+        self.assertEqual(approval["verify_patch_proposer_key_ids"], sorted((w.prop_k, second_k)))
+        partial = _RP.VerifyPatchPolicy(full.receipt_path, ledger, full.expected_custody_sha256, (w.prop_k,))
+        with self.assertRaisesRegex(_RP.ReleasePipelineError, "proposer_key_ids differ from the declared proposer set"):
+            self.job_b(partial, eval_res, bdir)
+        self.assert_nothing_signed(w.root / f"rel-{self.tag}")
+
+    def test_approval_with_a_different_proposer_set_than_the_receipt_is_refused_at_job_b(self) -> None:
+        w = self.world
+        out, policy, bdir, eval_res, _ = self.passing_bprime()
+        path = bdir / "job-b-prime-approval.json"
+        doc = json.loads(path.read_bytes())
+        doc.pop("signature")
+        doc["verify_patch_proposer_key_ids"] = sorted((w.prop_k, w.cer_k))  # re-signed by the genuine attestation key
+        path.write_bytes(_sign_doc(doc, w.att_s))
+        with self.assertRaisesRegex(_RP.ReleasePipelineError, "proposer key set differs"):
+            self.job_b(policy, eval_res, bdir)
+        self.assert_nothing_signed(w.root / f"rel-{self.tag}")
+
+    def test_partial_or_wrong_generated_markers_in_the_approval_are_refused(self) -> None:
+        w = self.world
+        for i, (drop, setv, pattern) in enumerate(
+            (
+                ("change_origin", None, "must be given together"),
+                ("verify_patch_proposer_key_ids", None, "must be given together"),
+                ("verify_patch_receipt_sha256", None, "must be given together"),
+                (None, ("change_origin", "human"), "must be 'generated'"),
+                (None, ("verify_patch_proposer_key_ids", sorted((w.prop_k, w.cer_k), reverse=True)), "not canonical"),
+            )
+        ):
+            with self.subTest(drop=drop, setv=setv):
+                self.tag = f"{self.tag}m{i}"
+                out, policy, bdir, eval_res, _ = self.passing_bprime()
+                path = bdir / "job-b-prime-approval.json"
+                doc = json.loads(path.read_bytes())
+                doc.pop("signature")
+                if drop:
+                    doc.pop(drop)
+                if setv:
+                    doc[setv[0]] = setv[1]
+                path.write_bytes(_sign_doc(doc, w.att_s))
+                with self.assertRaisesRegex(_RP.ReleasePipelineError, pattern):
+                    self.job_b(policy, eval_res, bdir)
+                self.assert_nothing_signed(w.root / f"rel-{self.tag}")
+
+    def _advisor_world(self, key: str, role: str) -> tuple[Any, _JobA, tuple[Path, Any, _Site]]:
+        """A previous release whose per-host Goal-Files enroll `key` as a Schema v11 `advisor-key` of `role`."""
+        w = self.world
+        adv = {key: role}
+        base_site = w.site(f"advb-{self.tag}", _FX.services_yml(alpha_keep=False), advisors=adv)
+        rel, hwm = w.human_release_1(base_site, f"adv-{self.tag}", head=HEAD1, merge=MERGE1)
+        cand_site = w.site(f"advc-{self.tag}", _FX.services_yml(alpha_keep=True), advisors=adv)
+        cand = w.job_a(cand_site, f"advc-{self.tag}", head=HEAD2, run_id=f"gha-ja-advc-{self.tag}")
+        return base_site, cand, (rel, hwm, base_site)
+
+    def _issue_in(self, cand: _JobA, prev: tuple[Path, Any, _Site], **kw: Any) -> tuple[Any, Any, Path]:
+        w = self.world
+        rel, hwm, base_site = prev
+        ledger = w.ledger(self.tag)
+        custody = w.custody(cand, base=base_site, rel=rel, hwm=hwm, **kw)
+        out = vp.run_trusted_verify_patch(custody, ledger_path=ledger, signer=w.ver_s, now=NOW)
+        self.assertEqual(out.result.verdict, vp.Verdict.VERIFIED, out.result.to_dict())
+        return out, custody, ledger
+
+    def test_proposer_key_enrolled_in_a_prior_goal_as_covered_signer_or_owner_is_refused(self) -> None:
+        w = self.world
+        for role in ("covered-signer", "owner"):
+            with self.subTest(role=role):
+                self.tag = f"{self.tag}-{role[:3]}"
+                _, cand, prev = self._advisor_world(w.prop_k, role)
+                out, custody, ledger = self._issue_in(cand, prev)
+                policy = self.policy(out, custody, ledger)
+                self.refused_at_b_prime(policy, "Schema v11 owner/covered-signer", cand=cand, prev=prev)
+
+    def test_release_signer_enrolled_in_a_prior_goal_as_covered_signer_is_refused_at_job_b(self) -> None:
+        w = self.world
+        _, cand, prev = self._advisor_world(w.tgt_k, "covered-signer")  # the TUF targets key is also a covered signer
+        out, custody, ledger = self._issue_in(cand, prev)
+        policy = self.policy(out, custody, ledger)
+        eval_res, bdir = self.b_prime(policy, cand=cand, prev=prev)  # B' does not know the release signers
+        with self.assertRaisesRegex(_RP.ReleasePipelineError, "Schema v11 owner/covered-signer device-trust key"):
+            self.job_b(policy, eval_res, bdir, cand=cand, prev=prev)
+        self.assert_nothing_signed(w.root / f"rel-{self.tag}")
+
+    # ================================================================= (3) authoritative generated-origin decision
+    def test_generated_change_without_a_policy_is_refused_at_both_jobs(self) -> None:
+        w = self.world
+        with self.assertRaisesRegex(_RP.ReleasePipelineError, "must supply the verify_patch policy"):
+            self.b_prime(None, origin="generated")
+        self.assert_no_approval(w.root / f"jbp-{self.tag}")
+        eval_res, bdir = self.b_prime(None, tag="-h")  # an ordinary approval...
+        with self.assertRaisesRegex(_RP.ReleasePipelineError, "must supply the verify_patch policy"):
+            self.job_b(None, eval_res, bdir, tag="-h", origin="generated")  # ...cannot be re-labelled away at signing
+        self.assert_nothing_signed(w.root / f"rel-{self.tag}-h")
+
+    def test_generated_break_glass_is_refused_before_any_break_glass_branch(self) -> None:
+        w = self.world
+        eval_res, bdir = self.b_prime(None)
+        for policy in (None, "policy"):
+            with self.subTest(policy=policy):
+                pol = None
+                if policy:
+                    (out, custody), ledger = self.issue(ledger=w.ledger(f"{self.tag}-bg"))
+                    pol = self.policy(out, custody, ledger)
+                with self.assertRaisesRegex(_RP.ReleasePipelineError, "never use break-glass"):
+                    self.job_b(pol, eval_res, bdir, break_glass=True, origin="generated", tag="-bg")
+                self.assertFalse((w.root / f"rel-{self.tag}-bg").exists())
+
+    def test_policy_on_a_change_not_declared_generated_and_unknown_origins_are_refused(self) -> None:
+        (out, custody), ledger = self.issue()
+        policy = self.policy(out, custody, ledger)
+        self.refused_at_b_prime(policy, "not declared generated", origin="human")
+        self.refused_at_b_prime(policy, "change_origin must be one of", origin="robot", tag="-r")
+        eval_res, bdir = self.b_prime(policy, tag="-ok")
+        with self.assertRaisesRegex(_RP.ReleasePipelineError, "not declared generated"):
+            self.job_b(policy, eval_res, bdir, tag="-ok", origin="human")
+
+    # ================================================================= (4) freshness at the signing boundary
+    def test_receipt_that_expires_between_the_gate_and_signing_is_refused_at_job_b_prime(self) -> None:
+        (out, custody), ledger = self.issue()
+        policy = self.policy(out, custody, ledger)
+        late = NOW + datetime.timedelta(hours=1, seconds=1)  # the receipt (ttl 3600s) lapses after the gate ran at NOW
+        self.refused_at_b_prime(policy, "expired before signing", now_fn=lambda: late)
+
+    def test_receipt_that_expires_before_the_tuf_signing_step_is_refused_at_job_b(self) -> None:
+        w = self.world
+        out, policy, bdir, eval_res, _ = self.passing_bprime()
+        late = NOW + datetime.timedelta(hours=1, seconds=1)
+        first = iter([NOW])
+
+        def clock_expiring_after_the_first_look() -> datetime.datetime:
+            return next(first, late)
+
+        with self.assertRaisesRegex(_RP.ReleasePipelineError, "expired before signing"):
+            self.job_b(policy, eval_res, bdir, now_fn=clock_expiring_after_the_first_look)
+        rel = w.root / f"rel-{self.tag}"
+        # the Job A artifacts may already sit in the output directory, but no TUF metadata was signed
+        meta = [p.name for p in rel.rglob("*") if any(k in p.name for k in ("root", "snapshot", "timestamp"))]
+        self.assertEqual(meta, [])
+        self.assertFalse(any(p.name.startswith("targets") and p.suffix == ".json" for p in rel.glob("*")))
+
+    def test_receipt_already_lapsed_at_the_first_signing_look_writes_nothing(self) -> None:
+        w = self.world
+        out, policy, bdir, eval_res, _ = self.passing_bprime()
+        late = NOW + datetime.timedelta(hours=1, seconds=1)
+        with self.assertRaisesRegex(_RP.ReleasePipelineError, "expired before signing"):
+            self.job_b(policy, eval_res, bdir, now_fn=lambda: late)
+        self.assert_nothing_signed(w.root / f"rel-{self.tag}")
+
+    def test_default_signing_clock_is_the_fixed_now_when_given(self) -> None:
+        # now=NOW with no now_fn: the signing-boundary check uses NOW (fresh), so the flow still signs
+        out, policy, bdir, eval_res, _ = self.passing_bprime()
+        ver, _ = self.job_b(policy, eval_res, bdir)
+        self.assertEqual(ver.targets.version, 2)
+
+
+class LedgerReaderTests(unittest.TestCase):
+    """`_read_verify_patch_ledger`: the pipeline's own hardened, no-follow reader of the trusted ledger."""
+
+    CHAIN = "sha256:" + "ab" * 32
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="i205-ledger-")
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name) / "ledger"
+        self.dir.mkdir(mode=0o700)
+        os.chmod(self.dir, 0o700)
+        self.path = self.dir / "attempts.json"
+
+    def doc(self, chains: dict[str, Any]) -> bytes:
+        return _TUF.jcs_bytes({"schema_version": 1, "ledger_kind": _RP.VERIFY_PATCH_LEDGER_KIND, "chains": chains})
+
+    def write(self, raw: bytes, mode: int = 0o600) -> None:
+        self.path.write_bytes(raw)
+        os.chmod(self.path, mode)
+
+    def test_valid_ledger_reads_and_large_ledgers_use_the_bounded_read_loop(self) -> None:
+        self.write(self.doc({self.CHAIN: {"attempts_started": 1, "receipts": {"sha256:" + "01" * 32: 0}}}))
+        self.assertEqual(_RP._read_verify_patch_ledger(self.path)["chains"][self.CHAIN]["attempts_started"], 1)
+        chains = {f"sha256:{i:064x}": {"attempts_started": 1, "receipts": {}} for i in range(1500)}  # > one 64 KiB read
+        self.write(self.doc(chains))
+        self.assertGreater(self.path.stat().st_size, 1 << 16)
+        self.assertEqual(len(_RP._read_verify_patch_ledger(self.path)["chains"]), 1500)
+
+    def test_missing_symlinked_fifo_oversized_and_loose_ledgers_are_refused(self) -> None:
+        with self.assertRaisesRegex(_RP.ReleasePipelineError, "unavailable"):
+            _RP._read_verify_patch_ledger(self.path)  # missing is never "empty"
+        real = self.dir / "real.json"
+        real.write_bytes(self.doc({}))
+        os.chmod(real, 0o600)
+        self.path.symlink_to(real)
+        with self.assertRaisesRegex(_RP.ReleasePipelineError, "unavailable"):
+            _RP._read_verify_patch_ledger(self.path)
+        self.path.unlink()
+        os.mkfifo(self.path, 0o600)
+        with self.assertRaisesRegex(_RP.ReleasePipelineError, "private regular file"):
+            _RP._read_verify_patch_ledger(self.path)  # opened O_NONBLOCK: must not hang waiting for a writer
+        self.path.unlink()
+        self.write(b"x" * (_RP.MAX_VERIFY_PATCH_LEDGER_BYTES + 1))
+        with self.assertRaisesRegex(_RP.ReleasePipelineError, "too large"):
+            _RP._read_verify_patch_ledger(self.path)
+        self.write(self.doc({}), mode=0o640)
+        with self.assertRaisesRegex(_RP.ReleasePipelineError, "private regular file"):
+            _RP._read_verify_patch_ledger(self.path)
+
+    def test_directory_and_ancestor_trust_is_checked_from_the_root_down(self) -> None:
+        self.write(self.doc({}))
+        os.chmod(self.dir, 0o770)
+        with self.assertRaisesRegex(_RP.ReleasePipelineError, "closed to group/other"):
+            _RP._read_verify_patch_ledger(self.path)
+        os.chmod(self.dir, 0o700)
+        parent = self.dir.parent
+        os.chmod(parent, 0o777)  # non-sticky, world-writable ancestor: another user could swap the leaf directory
+        try:
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "writable ancestor"):
+                _RP._read_verify_patch_ledger(self.path)
+        finally:
+            os.chmod(parent, 0o700)
+        _RP._read_verify_patch_ledger(self.path)
+
+    def test_invalid_ledger_file_names_are_refused(self) -> None:
+        for bad in ("/", "", "..", str(self.dir) + "/", str(self.dir) + "/.", str(self.dir / "..")):
+            with self.subTest(path=bad):
+                with self.assertRaisesRegex(_RP.ReleasePipelineError, "invalid verify_patch attempt ledger file name"):
+                    _RP._read_verify_patch_ledger(Path(bad) if bad.startswith(("/.", "..")) or bad in ("", "/") else bad)  # type: ignore[arg-type]
+
+    def test_strict_structure_one_receipt_per_attempt_no_extra_keys_no_bools(self) -> None:
+        r1, r2 = "sha256:" + "01" * 32, "sha256:" + "02" * 32
+        bad_chains: list[dict[str, Any]] = [
+            {self.CHAIN: {"attempts_started": 2, "receipts": {r1: 0, r2: 0}}},  # two receipts, one attempt
+            {self.CHAIN: {"attempts_started": 2, "receipts": {r1: True}}},
+            {self.CHAIN: {"attempts_started": True, "receipts": {}}},
+            {self.CHAIN: {"attempts_started": 4, "receipts": {}}},
+            {self.CHAIN: {"attempts_started": 1, "receipts": {r1: 0, r2: 1}}},  # more receipts than attempts
+            {self.CHAIN: {"attempts_started": 1, "receipts": {r1: 1}}},  # attempt never reserved
+            {self.CHAIN: {"attempts_started": 1, "receipts": {"nope": 0}}},
+            {self.CHAIN: {"attempts_started": 1, "receipts": {}, "extra": 1}},
+            {self.CHAIN: {"attempts_started": 1}},
+            {"not-a-chain": {"attempts_started": 1, "receipts": {}}},
+        ]
+        for chains in bad_chains:
+            with self.subTest(chains=chains):
+                self.write(self.doc(chains))
+                with self.assertRaisesRegex(_RP.ReleasePipelineError, "malformed"):
+                    _RP._read_verify_patch_ledger(self.path)
 
 
 class CliFlagTests(unittest.TestCase):
@@ -960,6 +1355,11 @@ class CliFlagTests(unittest.TestCase):
         )
         pol = _RP._verify_patch_policy_from_args(ns)
         self.assertEqual(pol.proposer_key_ids, ("ed25519:" + "1" * 64,))
+        self.assertEqual(ns.change_origin, "human")  # the safe default for ordinary releases
+        ns = parser.parse_args(base + ["--change-origin", "generated"])
+        self.assertEqual(ns.change_origin, "generated")
+        with self.assertRaises(SystemExit):
+            parser.parse_args(base + ["--change-origin", "robot"])
 
 
 if __name__ == "__main__":
