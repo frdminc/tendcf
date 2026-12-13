@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import fcntl
 import functools
 import hashlib
 import io
@@ -29,7 +30,7 @@ import stat
 import sys
 import tarfile
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1985,34 +1986,48 @@ def _resolve_provenance_destination(provenance_out: str | os.PathLike[str], outp
 MAX_OUTPUT_TREE_DIRS = 100_000
 
 
+def _scan_directory(fd: int, found: list[tuple[int, int]]) -> Iterator[str]:
+    """Record the identity of directory `fd` and return the names of its subdirectories (symlinks not followed)."""
+    st = os.fstat(fd)
+    found.append((st.st_dev, st.st_ino))
+    if len(found) > MAX_OUTPUT_TREE_DIRS:
+        raise OSError(errno.EFBIG, "too many output directories")
+    scan_fd = os.dup(fd)
+    try:
+        with os.scandir(scan_fd) as it:
+            names = [e.name for e in it if e.is_dir(follow_symlinks=False)]
+    finally:
+        os.close(scan_fd)
+    return iter(names)
+
+
 def _directory_identities_under(root_fd: int) -> list[tuple[int, int]]:
-    """`(st_dev, st_ino)` of the directory `root_fd` and of every directory beneath it (pinned, no symlink followed)."""
+    """`(st_dev, st_ino)` of the directory `root_fd` and of every directory beneath it (pinned, no symlink followed).
+
+    Depth-first: a child descriptor is opened, traversed and closed before the next
+    sibling is opened, so simultaneously open descriptors are O(depth), never O(width).
+    """
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     found: list[tuple[int, int]] = []
-    pending = [os.dup(root_fd)]
+    stack: list[tuple[int, Iterator[str]]] = []
     try:
-        while pending:
-            fd = pending.pop()
-            try:
-                st = os.fstat(fd)
-                found.append((st.st_dev, st.st_ino))
-                if len(found) > MAX_OUTPUT_TREE_DIRS:
-                    raise OSError(errno.EFBIG, "too many output directories")
-                scan_fd = os.dup(fd)
-                try:
-                    with os.scandir(scan_fd) as it:
-                        names = [e.name for e in it if e.is_dir(follow_symlinks=False)]
-                finally:
-                    os.close(scan_fd)
-                for child in names:
-                    pending.append(os.open(child, flags, dir_fd=fd))
-            finally:
+        fd = os.dup(root_fd)
+        stack.append((fd, iter(())))
+        stack[-1] = (fd, _scan_directory(fd, found))
+        while stack:
+            fd, names = stack[-1]
+            name = next(names, None)
+            if name is None:
+                stack.pop()
                 os.close(fd)
-    except BaseException:
-        for fd in pending:
+                continue
+            child = os.open(name, flags, dir_fd=fd)
+            stack.append((child, iter(())))
+            stack[-1] = (child, _scan_directory(child, found))
+    finally:
+        for fd, _ in stack:
             with suppress(OSError):
                 os.close(fd)
-        raise
     return found
 
 
@@ -2075,20 +2090,50 @@ def _write_provenance_file(
     data = rfc8785.dumps(record)
     with PinnedOutputDir(parent) as pinned:
         root_fd = pinned.root_fd
-        _assert_dir_fd_outside_output(root_fd, output_identities)
-        published: tuple[int, int] | None = None
+        _require_owned_private_directory(root_fd)
+        # Serialize the whole publish + verify + cleanup section on the owner-only directory.
+        fcntl.flock(root_fd, fcntl.LOCK_EX)
         try:
-            published = _publish_sidecar(root_fd, name, data)
-            pinned.verify_root_unchanged()
-            # the directory could have been moved into the output tree after the first check
             _assert_dir_fd_outside_output(root_fd, output_identities)
-        except BaseException:
-            _unlink_if_published(root_fd, name, published)
-            raise
+
+            def verify_before_publication() -> None:
+                # run AFTER the temp file is fully written and fsynced, BEFORE the name is published
+                pinned.verify_root_unchanged()
+                _assert_dir_fd_outside_output(root_fd, output_identities)
+
+            published: tuple[int, int] | None = None
+            try:
+                published = _publish_sidecar(root_fd, name, data, before_publication=verify_before_publication)
+                pinned.verify_root_unchanged()
+                # the directory could have been moved into the output tree after publication
+                _assert_dir_fd_outside_output(root_fd, output_identities)
+            except BaseException:
+                _unlink_if_published(root_fd, name, published)
+                raise
+        finally:
+            with suppress(OSError):
+                fcntl.flock(root_fd, fcntl.LOCK_UN)
 
 
-def _publish_sidecar(parent_fd: int, name: str, data: bytes) -> tuple[int, int]:
-    """Atomically publish `data` as `name` (`0600`) under `parent_fd`; return the `(st_dev, st_ino)` of THAT file."""
+def _require_owned_private_directory(dir_fd: int) -> None:
+    """Refuse a sidecar parent that another principal could write to: not ours, or group/world-writable.
+
+    The publish/cleanup sequence names entries inside this directory, so it must be a
+    namespace only this user can modify (this refuses a shared-writable directory such as `/tmp`).
+    """
+    st = os.fstat(dir_fd)
+    if st.st_uid != os.geteuid() or (st.st_mode & 0o022) != 0:
+        raise _prov_refusal("write_failed")
+
+
+def _publish_sidecar(
+    parent_fd: int, name: str, data: bytes, before_publication: Callable[[], None] | None = None
+) -> tuple[int, int]:
+    """Atomically publish `data` as `name` (`0600`) under `parent_fd`; return the `(st_dev, st_ino)` of THAT file.
+
+    `before_publication` runs once the exclusive temp file is written and fsynced and
+    just before the rename: if it raises, `name` is never created and only the temp file is removed.
+    """
     st_leaf: os.stat_result | None
     try:
         st_leaf = os.lstat(name, dir_fd=parent_fd)
@@ -2121,6 +2166,8 @@ def _publish_sidecar(parent_fd: int, name: str, data: bytes) -> tuple[int, int]:
         st = os.fstat(tmp_fd)
         os.close(tmp_fd)
         tmp_fd = -1
+        if before_publication is not None:
+            before_publication()
         os.rename(tmp_name, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
         tmp_name = ""
         with suppress(OSError):

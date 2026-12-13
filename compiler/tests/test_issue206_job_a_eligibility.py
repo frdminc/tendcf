@@ -35,6 +35,17 @@ def _strict_executable_policy(fn: Any) -> Any:
     return fn
 
 
+def _requires_memfd_sealing(fn: Any) -> Any:
+    """Mark a test of behaviour only the Linux kernel-sealed memfd path has (a user-owned executable that runs).
+
+    Where sealing is unavailable (macOS, or `TENDCF_TEST_SIMULATE_NO_MEMFD=1`) Job A refuses every
+    current-user-owned executable (`untrusted_owner`, asserted by its own strict test), so these cannot
+    run there and are skipped rather than weakened.
+    """
+    fn._requires_memfd_sealing = True
+    return fn
+
+
 @pytest.fixture(autouse=True)
 def _user_owned_stub_evaluator_double(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
     """Linux runs the REAL kernel-sealed memfd path for the user-owned temp stub evaluators below.
@@ -45,13 +56,16 @@ def _user_owned_stub_evaluator_double(monkeypatch: pytest.MonkeyPatch, request: 
     through to a path-based identity. Tests of the executable policy itself carry `@_strict_executable_policy` and are
     never doubled. Set `TENDCF_TEST_SIMULATE_NO_MEMFD=1` to exercise this branch on Linux.
     """
-    if getattr(request.function, "_strict_executable_policy", False):
-        return
     from tendcf import release_job_a as rja  # noqa: PLC0415
 
-    if os.environ.get("TENDCF_TEST_SIMULATE_NO_MEMFD"):
-        monkeypatch.setattr(rja, "_memfd_exec_supported", lambda: False)
-    elif rja._memfd_exec_supported():
+    simulated = bool(os.environ.get("TENDCF_TEST_SIMULATE_NO_MEMFD"))
+    if simulated:
+        monkeypatch.setattr(rja, "_memfd_exec_supported", lambda: False)  # EVERY test sees the platform
+    if getattr(request.function, "_requires_memfd_sealing", False) and not rja._memfd_exec_supported():
+        pytest.skip("needs the Linux kernel-sealed memfd path (a user-owned executable is refused here by design)")
+    if getattr(request.function, "_strict_executable_policy", False):
+        return  # tests of the ownership policy itself never get the stub double
+    if not simulated and rja._memfd_exec_supported():
         return
     real = rja._authenticate_nix_executable
 
@@ -290,6 +304,10 @@ def _entry(content: str):
     (_entry("let f = x: y: y; in {} import ./a.nix\n"), "recipe_dynamic_construct"),
     (_entry("let f = x: y: y; in [] builtins.readFile ./a.json\n"), "recipe_dynamic_construct"),
     (_entry("let f = x: y: y; s = {}; in f s.a import ./a.nix\n"), "recipe_dynamic_construct"),
+    # `or` is ambiguous (an attribute may be NAMED `or`): it never introduces a callee
+    (_entry("let a = { or = x: x; }; in a.or import ./x.nix\n"), "recipe_dynamic_construct"),
+    (_entry("let a = { or = x: x; }; in a.or builtins.readFile ./x.json\n"), "recipe_dynamic_construct"),
+    (_entry("let a = { b = 1; }; in a.b or import ./x.nix\n"), "recipe_dynamic_construct"),
     # `..` may not leave the staged root, however it is spelled
     (_entry("import ../outside.nix\n"), "recipe_path_escape"),
     (_entry("import ./a/../../outside.nix\n"), "recipe_path_escape"),
@@ -353,6 +371,7 @@ def _write(site: Path, files: dict[str, str]) -> None:
     ("with import ./a.nix; {}\n", {"a.nix": "{}\n"}),
     ('{ "x" = builtins.readFile ./x.json + "y"; }\n', {"x.json": "{}"}),
     ("import ./a.nix ./b.nix\n", {"a.nix": "x: x\n", "b.nix": "{}\n"}),
+    ("let a = { b = 1; }; in a.b or (import ./x.nix)\n", {"x.nix": "{}\n"}),
     ("[ { a = import ./a.nix; b = builtins.readFile ./x.json; } ]\n", {"a.nix": "{}\n", "x.json": "{}"}),
     # `..` that stays inside the staged root, from a nested file
     ("import ./nix/custom.nix\n", {"nix/custom.nix": "import ../shared.nix\n", "shared.nix": "{}\n"}),
@@ -637,6 +656,7 @@ def test_yaml_oversized_input_is_refused(tmp_path: Path) -> None:
 
 
 @_strict_executable_policy
+@_requires_memfd_sealing
 def test_executable_digest_pin_mismatch_is_refused_before_nix_runs(tmp_path: Path) -> None:
     site = _site(tmp_path)
     stub, ran = _stub(tmp_path, _model())
@@ -714,6 +734,7 @@ def test_fifo_executable_is_refused_without_blocking(tmp_path: Path) -> None:
 
 
 @_strict_executable_policy
+@_requires_memfd_sealing
 def test_symlinked_executable_hashes_the_resolved_target_bytes(tmp_path: Path) -> None:
     stub, _ = _stub(tmp_path, {})
     link_dir = tmp_path / "bin"
@@ -727,6 +748,7 @@ def test_symlinked_executable_hashes_the_resolved_target_bytes(tmp_path: Path) -
 
 
 @_strict_executable_policy
+@_requires_memfd_sealing
 def test_group_or_world_writable_ancestor_is_refused_unless_sticky(tmp_path: Path) -> None:
     shared = tmp_path / "shared"
     shared.mkdir()
@@ -770,6 +792,7 @@ def test_components_and_symlinks_owned_by_other_accounts_are_refused(
 
 
 @_strict_executable_policy
+@_requires_memfd_sealing
 def test_retargeting_a_symlink_hop_between_verification_and_use_is_detected(tmp_path: Path) -> None:
     stub1, _ = _stub(tmp_path, {}, name="nix-one")
     stub2, _ = _stub(tmp_path, {"other": 1}, name="nix-two")
@@ -785,6 +808,7 @@ def test_retargeting_a_symlink_hop_between_verification_and_use_is_detected(tmp_
 
 
 @_strict_executable_policy
+@_requires_memfd_sealing
 def test_retargeting_the_symlink_during_evaluation_cannot_change_what_runs(tmp_path: Path, fake_compile: None) -> None:
     """Linux: the verified inode is executed through its descriptor, so a path swap mid-run is harmless."""
     link_dir = tmp_path / "bin"
@@ -802,6 +826,7 @@ def test_retargeting_the_symlink_during_evaluation_cannot_change_what_runs(tmp_p
 
 
 @_strict_executable_policy
+@_requires_memfd_sealing
 def test_in_place_modification_of_the_original_cannot_change_the_executed_bytes(
     tmp_path: Path, fake_compile: None
 ) -> None:
@@ -822,6 +847,7 @@ def test_in_place_modification_of_the_original_cannot_change_the_executed_bytes(
 
 
 @_strict_executable_policy
+@_requires_memfd_sealing
 def test_a_changed_executed_object_after_evaluation_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_compile: None
 ) -> None:
@@ -840,6 +866,7 @@ needs_memfd = pytest.mark.skipif(not release_job_a._memfd_exec_supported(), reas
 
 @_strict_executable_policy
 @needs_memfd
+@_requires_memfd_sealing
 def test_user_owned_executable_is_sealed_in_a_memfd_and_cannot_be_changed(tmp_path: Path) -> None:
     import fcntl  # noqa: PLC0415
 
@@ -876,6 +903,7 @@ def test_user_owned_executable_is_sealed_in_a_memfd_and_cannot_be_changed(tmp_pa
 
 @_strict_executable_policy
 @needs_memfd
+@_requires_memfd_sealing
 def test_the_sealed_copy_is_what_runs_even_after_the_original_is_replaced(tmp_path: Path) -> None:
     import subprocess  # noqa: PLC0415
 
@@ -895,6 +923,7 @@ def test_the_sealed_copy_is_what_runs_even_after_the_original_is_replaced(tmp_pa
 
 @_strict_executable_policy
 @needs_memfd
+@_requires_memfd_sealing
 def test_a_pin_is_checked_against_the_sealed_bytes(tmp_path: Path) -> None:
     stub, _ = _stub(tmp_path, _model())
     with pytest.raises(ReleaseJobAError) as err:
@@ -906,6 +935,7 @@ def test_a_pin_is_checked_against_the_sealed_bytes(tmp_path: Path) -> None:
 
 @_strict_executable_policy
 @needs_memfd
+@_requires_memfd_sealing
 def test_a_failed_seal_verification_refuses_and_leaks_no_descriptor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -960,6 +990,7 @@ def test_a_root_owned_executable_in_a_user_writable_directory_is_refused(
     assert str(err.value) == "REFUSED: nix_executable_invalid (mutable_parent)"
 
 
+@_requires_memfd_sealing
 def test_replacing_the_verified_file_before_spawn_still_executes_the_authenticated_inode(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_compile: None
 ) -> None:
@@ -1334,7 +1365,6 @@ MANIFEST_KEYS = {"schema_version", "artifact_kind", "site_repo", "head_commit", 
                  "site_lock_sha256", "tendcf_rev", "tendcf_tree", "artifacts"}
 
 
-@_strict_executable_policy
 def test_nix_job_a_records_verified_provenance_without_changing_the_manifest(tmp_path: Path, fake_compile: None) -> None:
     site = _full_nix_site(tmp_path)
     stub, ran = _stub(tmp_path, _model())
@@ -1389,7 +1419,6 @@ def _cli_argv(site: Path, stub: Path, out: Path, *extra: str, command: tuple[str
     ]
 
 
-@_strict_executable_policy
 @pytest.mark.parametrize("entry_point", ["tendcf.cli", "release_job_a.main"])
 def test_cli_writes_owner_only_provenance_bound_to_the_manifest(
     tmp_path: Path, fake_compile: None, capsys: pytest.CaptureFixture[str], entry_point: str
@@ -1823,8 +1852,8 @@ def test_provenance_directory_really_renamed_into_the_output_tree_is_refused_and
     side.mkdir()
     real_publish = release_job_a._publish_sidecar
 
-    def publish_then_move(parent_fd: int, name: str, data: bytes) -> tuple[int, int]:
-        ident = real_publish(parent_fd, name, data)
+    def publish_then_move(parent_fd: int, name: str, data: bytes, **kw: Any) -> tuple[int, int]:
+        ident = real_publish(parent_fd, name, data, **kw)
         os.rename(side, out / "moved")  # a REAL rename: the old pathname disappears
         return ident
 
@@ -1843,8 +1872,8 @@ def test_provenance_cleanup_removes_only_the_file_this_invocation_published(
     side.mkdir()
     real_publish = release_job_a._publish_sidecar
 
-    def publish_replace_move(parent_fd: int, name: str, data: bytes) -> tuple[int, int]:
-        ident = real_publish(parent_fd, name, data)
+    def publish_replace_move(parent_fd: int, name: str, data: bytes, **kw: Any) -> tuple[int, int]:
+        ident = real_publish(parent_fd, name, data, **kw)
         (side / "other").write_text("someone else's", encoding="utf-8")
         os.replace(side / "other", side / name)  # a different inode now sits at the name
         os.rename(side, out / "moved")
@@ -1895,6 +1924,151 @@ def test_findings_mutated_after_construction_are_suppressed_without_an_exception
     exc2 = ReleaseJobAError("x", code="nix_site_model_invalid", findings=(good,))
     exc2.findings = ("raw_secret",)  # type: ignore[assignment]
     assert public_diagnostic(exc2) == "REFUSED: job_a_diagnostic_suppressed"
+
+
+def test_a_wide_output_tree_is_traversed_with_descriptors_bounded_by_depth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "out"
+    for i in range(70):
+        (root / f"d{i:02d}" / "leaf").mkdir(parents=True)
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    open_now = peak = 0
+    real_open, real_close, real_dup = os.open, os.close, os.dup
+
+    def count_open(*a: Any, **k: Any) -> int:
+        nonlocal open_now, peak
+        r = real_open(*a, **k)
+        open_now += 1
+        peak = max(peak, open_now)
+        return r
+
+    def count_dup(*a: Any, **k: Any) -> int:
+        nonlocal open_now, peak
+        r = real_dup(*a, **k)
+        open_now += 1
+        peak = max(peak, open_now)
+        return r
+
+    def count_close(f: int) -> None:
+        nonlocal open_now
+        real_close(f)
+        open_now -= 1
+
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(release_job_a.os, "open", count_open)
+            mp.setattr(release_job_a.os, "dup", count_dup)
+            mp.setattr(release_job_a.os, "close", count_close)
+            found = release_job_a._directory_identities_under(fd)
+    finally:
+        real_close(fd)
+    assert len(found) == 1 + 70 * 2 and len(set(found)) == len(found)
+    assert open_now == 0, "every descriptor opened by the walk was closed"
+    assert peak <= 6, f"peak simultaneously open descriptors {peak} must track depth, not the 70 siblings"
+
+
+@pytest.mark.parametrize("mode", [0o777, 0o775, 0o757, 0o770 | 0o002])
+def test_a_group_or_world_writable_sidecar_parent_is_refused(tmp_path: Path, mode: int) -> None:
+    out = tmp_path / "out"
+    out.mkdir()
+    side = tmp_path / "side"
+    side.mkdir()
+    os.chmod(side, mode)
+    with pytest.raises(ReleaseJobAError) as err:
+        release_job_a._write_provenance_file((side, "prov.json"), {"frontend": "nix"}, {"k": "v"}, out, [_ident(out)])
+    assert str(err.value) == "REFUSED: provenance_out_invalid (write_failed)"
+    assert list(side.iterdir()) == []
+
+
+def test_the_sidecar_parent_is_locked_exclusively_across_publish_verify_and_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fcntl  # noqa: PLC0415
+
+    out = tmp_path / "out"
+    out.mkdir()
+    side = tmp_path / "side"
+    side.mkdir()
+    held: dict[str, bool] = {}
+    where = {"dir": side}  # follows the directory when the test moves it
+
+    def locked() -> bool:
+        probe = os.open(where["dir"], os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(probe)
+        return False
+
+    real_assert, real_unlink, real_publish = (
+        release_job_a._assert_dir_fd_outside_output,
+        release_job_a._unlink_if_published,
+        release_job_a._publish_sidecar,
+    )
+    calls = {"assert": 0}
+
+    def assert_spy(*a: Any, **k: Any) -> None:
+        calls["assert"] += 1
+        held[f"assert{calls['assert']}"] = locked()
+        return real_assert(*a, **k)
+
+    def publish_spy(*a: Any, **k: Any) -> tuple[int, int]:
+        held["publish"] = locked()
+        before = k.get("before_publication")
+        if before is not None:
+            def wrapped() -> None:
+                held["before_publication"] = locked()
+                before()
+                held["after_before_publication_check"] = locked()
+
+            k["before_publication"] = wrapped
+        ident = real_publish(*a, **k)
+        os.rename(side, out / "moved")  # force the post-publication failure so cleanup runs
+        where["dir"] = out / "moved"
+        return ident
+
+    def unlink_spy(*a: Any, **k: Any) -> None:
+        held["cleanup"] = locked()
+        real_unlink(*a, **k)
+
+    monkeypatch.setattr(release_job_a, "_assert_dir_fd_outside_output", assert_spy)
+    monkeypatch.setattr(release_job_a, "_publish_sidecar", publish_spy)
+    monkeypatch.setattr(release_job_a, "_unlink_if_published", unlink_spy)
+    with pytest.raises(OSError):
+        release_job_a._write_provenance_file((side, "prov.json"), {"frontend": "nix"}, {"k": "v"}, out, [_ident(out)])
+    assert held["publish"] and held["before_publication"] and held["after_before_publication_check"]
+    assert held["assert1"] and held["cleanup"]
+    probe = os.open(out / "moved", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)  # released afterwards
+    finally:
+        os.close(probe)
+
+
+def test_a_rename_during_the_temp_write_aborts_before_the_name_is_published(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / "out"
+    out.mkdir()
+    side = tmp_path / "side"
+    side.mkdir()
+    real_fsync = os.fsync
+    state = {"moved": False}
+
+    def fsync_then_move(fd: int) -> None:
+        real_fsync(fd)
+        if not state["moved"]:
+            state["moved"] = True
+            os.rename(side, out / "moved")  # REAL rename while the temp file is being written
+
+    monkeypatch.setattr(release_job_a.os, "fsync", fsync_then_move)
+    with pytest.raises(OSError):
+        release_job_a._write_provenance_file((side, "prov.json"), {"frontend": "nix"}, {"k": "v"}, out, [_ident(out)])
+    assert state["moved"]
+    assert list((out / "moved").iterdir()) == [], "neither the name nor the temp file remains"
 
 
 # --- (6) argparse errors never reach the terminal: both entry points -------------------------------

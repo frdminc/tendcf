@@ -297,7 +297,10 @@ def _static_operand(toks: list[Tok], start: int) -> str | None:
 
 
 # Keywords after which an expression (and so a callee) starts; every other identifier ends an expression.
-_EXPR_START_KEYWORDS = frozenset({"in", "then", "else", "if", "with", "assert", "or"})
+# `or` is deliberately absent: Nix also allows an attribute NAMED `or` (`a.or import ./x.nix` applies `a.or` to
+# `import`), so the lexical token cannot tell the selection default from an attribute; `a.b or (import ./x.nix)`
+# must be parenthesized.
+_EXPR_START_KEYWORDS = frozenset({"in", "then", "else", "if", "with", "assert"})
 _EXPR_END_PUNCT = frozenset({")", "]", "}"})
 
 
