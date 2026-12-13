@@ -745,9 +745,12 @@ class TestRunV11DoctorHaltStatus(unittest.TestCase):
                 return os.stat_result(vals)
             return st
 
+        dest_mount_checks: list[int] = []
+
         def other_mount_id(fd: int) -> int | None:
             mid = real_mnt(fd)
             if inside[0] and fd in opened and mid is not None:
+                dest_mount_checks.append(fd)  # proves the destination-parent comparison itself was reached
                 return mid + 1  # same st_dev, different mount: a bind-mount boundary
             return mid
 
@@ -768,11 +771,15 @@ class TestRunV11DoctorHaltStatus(unittest.TestCase):
             cases.append(("same st_dev, distinct mnt_id", mock.patch.object(_V11S4, "_read_linux_fd_mount_id", other_mount_id)))
         for label, boundary in cases:
             with self.subTest(boundary=label):
+                opened.clear()  # a closed fd number from an earlier subtest may be recycled for another directory
+                dest_mount_checks.clear()
                 with mock.patch.object(_V11S4, "open_parent_nofollow_verified", recording_open), \
                         mock.patch.object(_V11S4, "_doctor_claim_slot_recoverable", scoped_recoverable), boundary:
                     rep = self._run()
                 self.assertEqual(rep["halt_status"], "integrity", rep)
                 self.assertIn("pending_claim_recovery_required", [f["code"] for f in rep["findings"]])
+                if label.endswith("distinct mnt_id"):
+                    self.assertGreaterEqual(len(dest_mount_checks), 1, "the destination-parent mount comparison was never reached")
         self.assertEqual(self._run()["halt_status"], "needs-reconverge")  # unpatched: still routine
         shutil.rmtree(self.state / "claims", ignore_errors=True)
 
