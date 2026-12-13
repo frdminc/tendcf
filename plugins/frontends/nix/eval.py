@@ -719,24 +719,30 @@ def _kill_stalled_supervisor(proc: subprocess.Popen[bytes], pidfd: int | None) -
 
 
 def _finish_supervisor(
-    proc: subprocess.Popen[bytes], pidfd: int | None = None, config_delivered: bool = True
+    proc: subprocess.Popen[bytes],
+    pidfd: int | None = None,
+    config_delivered: bool = True,
+    grace: float | None = None,
 ) -> None:
     """Cancel (close the control pipe), drain the report, and reap the supervisor.
 
     Closing stdin is the only cancellation signal; the supervisor then kills and
     reaps `nix-instantiate` itself. A supervisor that never received the whole
     config (`config_delivered` false) has not started anything, so if it does not
-    exit promptly on the EOF it is killed through its pidfd (`_kill_stalled_supervisor`). Every wait
-    here is bounded.
+    exit promptly on the EOF it is killed through its pidfd (`_kill_stalled_supervisor`).
+    Every wait here is bounded; `grace` (default: the full grace period) is shortened by the
+    caller when the supervisor's identity was never proved.
     """
+    if grace is None:
+        grace = _SUPERVISOR_GRACE_SECONDS
     with suppress(OSError):
         proc.stdin.close()
     if not config_delivered:
         with suppress(subprocess.TimeoutExpired, OSError):
-            proc.wait(timeout=min(1.0, _SUPERVISOR_GRACE_SECONDS))
+            proc.wait(timeout=min(1.0, grace))
         if proc.returncode is None:
             _kill_stalled_supervisor(proc, pidfd)
-    deadline = time.monotonic() + _SUPERVISOR_GRACE_SECONDS  # a fresh budget for drain and reap
+    deadline = time.monotonic() + grace  # a fresh budget for drain and reap
     with selectors.DefaultSelector() as selector:
         with suppress(OSError, ValueError):
             selector.register(proc.stdout, selectors.EVENT_READ)
@@ -807,7 +813,6 @@ def _run_nix_guarded(
     hello_out = memoryview(hello)
     pending = memoryview(config)  # sent only once the handshake completed
     handshaken = False
-    handshake_failed = False
     stdin_fd = -1
     try:
         limit = MAX_STDOUT_BYTES + _MAX_HEADER_BYTES
@@ -829,8 +834,8 @@ def _run_nix_guarded(
                 # Until the handshake and the whole config are delivered the supervisor
                 # has not started the evaluation, so the caller's own deadline applies;
                 # afterwards the supervisor enforces it and gets a grace period to report.
-                incomplete = bool(hello_out) or bool(pending) or not (handshaken or handshake_failed)
-                limit_at = deadline if incomplete and not handshake_failed else hard_deadline
+                incomplete = bool(hello_out) or bool(pending) or not handshaken
+                limit_at = deadline if incomplete else hard_deadline
                 if limit_at - now <= 0:
                     raise NixEvalError(
                         f"nix-instantiate timed out after {timeout}s", code="nix_eval_timeout"
@@ -867,31 +872,32 @@ def _run_nix_guarded(
                                 "nix-instantiate supervisor report exceeded its limit",
                                 code="nix_eval_failed",
                             )
-                        if not handshaken and not handshake_failed:
+                        if not handshaken:
                             newline = frame.find(b"\n")
-                            if newline < 0 and len(frame) <= _MAX_HELLO_BYTES:
-                                continue
-                            if newline >= 0 and bytes(frame[: newline + 1]) == hello:
-                                del frame[: newline + 1]
-                                handshaken = True
-                                hello_out = hello_out[len(hello_out):]
-                                if pending and not stdin_registered:
-                                    selector.register(stdin_fd, selectors.EVENT_WRITE, "stdin")
-                                    stdin_registered = True
-                            else:
-                                # Not the echo (e.g. an early typed report): identity is not
-                                # proved, so nothing is uploaded and no signal will be sent.
-                                handshake_failed = True
-                                if stdin_registered:
-                                    selector.unregister(stdin_fd)
-                                    stdin_registered = False
+                            if newline < 0 and len(frame) < len(hello) and hello.startswith(bytes(frame)):
+                                continue  # a proper prefix of the nonce so far
+                            if newline < 0 or bytes(frame[: newline + 1]) != hello:
+                                # Not the echo: identity is unproved, so fail at once. The line
+                                # is never kept or decoded (it could be a forged success frame).
+                                raise NixEvalError(
+                                    "supervisor handshake mismatch", code="nix_eval_failed"
+                                )
+                            del frame[: newline + 1]
+                            handshaken = True
+                            hello_out = hello_out[len(hello_out):]
+                            if pending and not stdin_registered:
+                                selector.register(stdin_fd, selectors.EVENT_WRITE, "stdin")
+                                stdin_registered = True
                 guard.check()
+            if not handshaken:  # the supervisor closed its report pipe without ever echoing
+                raise NixEvalError("supervisor handshake mismatch", code="nix_eval_failed")
     finally:
         try:
             # The pidfd may signal only once the handshake proved the supervisor's identity.
             _finish_supervisor(
                 proc, pidfd if handshaken else None,
                 config_delivered=handshaken and not pending,
+                grace=_SUPERVISOR_GRACE_SECONDS if handshaken else min(1.0, _SUPERVISOR_GRACE_SECONDS),
             )
         finally:
             if pidfd is not None:

@@ -1251,26 +1251,53 @@ def test_a_stall_before_the_identity_echo_still_honours_a_caller_signal(
             _cleanup_stalled(supervisor)
 
 
-@_PIDFD_ONLY
-def test_a_non_echo_first_line_never_enables_the_pidfd_kill(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A supervisor that answers with something other than the nonce is never signalled."""
-    code = "import sys, time\nsys.stdout.write('not-the-nonce\\n'); sys.stdout.flush()\ntime.sleep(12)\n"
+def _custom_supervisor(monkeypatch: pytest.MonkeyPatch, code: str) -> None:
+    """Replace the supervisor with `code`; the real (15 s) grace period stays in force."""
     monkeypatch.setattr(nix, "_supervisor_command", lambda: [sys.executable, "-c", code])
-    monkeypatch.setattr(nix, "_SUPERVISOR_GRACE_SECONDS", 1.0)
     _SpyPopen.instances = []
     monkeypatch.setattr(nix.subprocess, "Popen", _SpyPopen)
+
+
+_FORGED_SUCCESS = (
+    "import sys, time\n"
+    "sys.stdout.write('{\"v\": 1, \"error\": null, \"rc\": 0, \"stream\": null, \"out_len\": 2}\\n{}')\n"
+    "sys.stdout.flush()\n"
+    "time.sleep(12)\n"
+)
+_MISMATCH_THEN_STALL = (
+    "import sys, time\n"
+    "sys.stdout.write('not-the-nonce\\n'); sys.stdout.flush()\n"
+    "time.sleep(12)\n"
+)
+
+
+@pytest.mark.parametrize("code", [_FORGED_SUCCESS, _MISMATCH_THEN_STALL], ids=["forged-success", "mismatch-then-stall"])
+def test_a_handshake_mismatch_fails_at_once_and_is_never_decoded_as_a_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: str
+) -> None:
+    """The first line is not the nonce: no success frame, no signal, no wait for the 15 s grace."""
+    _custom_supervisor(monkeypatch, code)
     sent = _spy_raw_kills(monkeypatch)
-    guard = nix._CallerSignalGuard()
+    started = time.monotonic()
     try:
-        with guard.installed():
-            with pytest.raises(nix.NixEvalError):
-                nix._run_nix_guarded(["x"], {}, str(tmp_path), 1.5, guard)
-        assert sent == [] and pidfd_sent == []
+        with pytest.raises(nix.NixEvalError) as err:
+            nix._run_nix(["x"], {}, str(tmp_path), 60.0)
+        assert err.value.code == "nix_eval_failed"
+        assert "handshake mismatch" in str(err.value)
+        assert time.monotonic() - started < 8, "a mismatch must not wait out the supervisor grace"
+        assert sent == [] and pidfd_sent == [], "no identity, so no signal"
     finally:
         for supervisor in _SpyPopen.instances:
             _cleanup_stalled(supervisor)
+
+
+def test_a_supervisor_that_closes_its_report_without_the_echo_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _custom_supervisor(monkeypatch, "import sys; sys.stdin.buffer.readline()")
+    with pytest.raises(nix.NixEvalError) as err:
+        nix._run_nix(["x"], {}, str(tmp_path), 30.0)
+    assert err.value.code == "nix_eval_failed"
 
 
 def test_a_delivered_config_never_gets_the_supervisor_killed(
@@ -1385,8 +1412,8 @@ def test_supervisor_report_delivery_cannot_hang_when_the_caller_dies_with_a_sibl
                 if pid:
                     _retire_child(pid)
     finally:
-        restored = libc.prctl(36, prior.value, 0, 0, 0)
-    assert restored == 0, "restoring PR_SET_CHILD_SUBREAPER failed"
+        restore_rc = libc.prctl(36, prior.value, 0, 0, 0)
+        assert restore_rc == 0, "restoring PR_SET_CHILD_SUBREAPER failed"
 
 
 def test_report_delivery_helper_exits_cleanly_when_the_reader_never_reads_and_the_parent_goes_away(
