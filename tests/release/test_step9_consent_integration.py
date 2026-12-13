@@ -20059,9 +20059,6 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             self.assertEqual(rep_a["status"], "ok")
             self.assertTrue(rep_a["staging_retained_for_surviving_pgroup"])
 
-            end = time.monotonic() + 5.0
-            while not worker_pid_file.exists() and time.monotonic() < end:
-                time.sleep(0.02)
             worker_pid = _wait_read_pid_file(worker_pid_file)
             staged_dir = Path(worker_wd_file.read_text(encoding="utf-8"))
             self.assertTrue(staged_dir.is_dir())
@@ -26377,16 +26374,18 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             self.assertGreaterEqual(getpath_calls[0], 2, "fallback and pre-launch recheck are two distinct F_GETPATH reads")
 
     def test_issue151_status_and_run_reports_surface_fullfsync_downgrade(self) -> None:
-        """Issue #151 item 6 / PR #155 R1 L4: `status` and `run` reports carry a boolean `fullfsync_downgraded`.
+        """Issue #151 item 6 / PR #155 R1 L4 (Round 2): per-CALL `fullfsync_downgraded` in `status` / `run` reports.
 
-        False on a clean process; True once any durable fsync in the process fell back from `F_FULLFSYNC` to plain
-        `os.fsync` on an unsupported volume. Purely diagnostic: the same operations succeed either way.
+        The flag reflects only the durable flushes and the strictly read-only `F_FULLFSYNC` volume probe (state dir and
+        file-backed anchor parent) performed *during that call*: a downgrade in one call never leaks into the next,
+        and the busy-status report carries the field too. Purely diagnostic: the same operations succeed either way.
         """
         import errno as _errno
         from unittest import mock
 
         ae = _DV._AE
-        st, _anc = self._init_consented_device("state_i151_fsync")
+        st, anc = self._init_consented_device("state_i151_fsync")
+        assert anc is not None
         pt = _policy_tar(b"# i151 fsync policy\n")
         g1 = _goal_bytes(policy_tar_bytes=pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
         r1 = _cut_release(self.td / "i151_fs_r1", kr=self.kr, release_version=1, policy_tar_bytes=pt, goal_bytes=g1)
@@ -26397,17 +26396,26 @@ class TestStep9ConsentIntegration(unittest.TestCase):
 
         real_fcntl = ae.fcntl.fcntl
         fullsync_op = 51
+        state_real = os.path.realpath(st)
+        anchor_real = os.path.realpath(anc.parent)
+        self.assertNotEqual(state_real, anchor_real)
+        fail_dirs: set[str] = set()
+        fullsync_calls: list[str] = []
 
-        def _unsupported_fullfsync(fd: int, op: int, *args: Any) -> Any:
-            if op == fullsync_op:
+        def _fake_fcntl(fd: int, op: int, *args: Any) -> Any:
+            if op != fullsync_op:
+                return real_fcntl(fd, op, *args)
+            try:
+                where = os.path.realpath(os.readlink(f"/proc/self/fd/{fd}"))
+            except OSError:
+                where = "?"
+            fullsync_calls.append(where)
+            if "*" in fail_dirs or where in fail_dirs:
                 raise OSError(_errno.ENOTSUP, "F_FULLFSYNC unsupported on this volume")
-            return real_fcntl(fd, op, *args)
+            return 0
 
-        ae._reset_fullfsync_downgrades_for_tests()
-        try:
-            clean_status = _DV.get_device_status(st, allow_same_fs_anchor=True, now=NOW)
-            self.assertIs(clean_status["fullfsync_downgraded"], False)
-            rc0, rep0 = _DV.run_converge(
+        def _run() -> tuple[int, dict]:
+            return _DV.run_converge(
                 st,
                 projection_out=proj,
                 policy_symlink=pol_link,
@@ -26415,35 +26423,85 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                 verified_policy_env_contract=True,
                 allow_same_fs_anchor=True,
             )
+
+        def _status() -> dict:
+            return _DV.get_device_status(st, allow_same_fs_anchor=True, now=NOW)
+
+        have_proc = os.path.isdir("/proc/self/fd")
+        with (
+            mock.patch.object(ae.fcntl, "F_FULLFSYNC", fullsync_op, create=True),
+            mock.patch.object(ae.fcntl, "fcntl", side_effect=_fake_fcntl),
+        ):
+            # Clean phase: F_FULLFSYNC "succeeds" everywhere (deterministic even on volumes lacking F_FULLFSYNC).
+            def _tree_state(root: Path) -> list[tuple[str, int, int]]:
+                return sorted(
+                    (os.fspath(q.relative_to(root)), q.lstat().st_mtime_ns, q.lstat().st_size)
+                    for q in [root, *root.rglob("*")]
+                )
+
+            tree_before = (_tree_state(st), _tree_state(anc.parent))
+            clean_status = _status()
+            self.assertEqual((_tree_state(st), _tree_state(anc.parent)), tree_before, "status+probe must not mutate")
+            self.assertIs(clean_status["fullfsync_downgraded"], False)
+            if have_proc:
+                self.assertIn(state_real, fullsync_calls, "status must probe the state-dir volume")
+                self.assertIn(anchor_real, fullsync_calls, "status must probe the file-anchor volume")
+            rc0, rep0 = _run()
             self.assertEqual(rc0, 0)
             self.assertIs(rep0["fullfsync_downgraded"], False)
 
-            with (
-                mock.patch.object(ae.fcntl, "F_FULLFSYNC", fullsync_op, create=True),
-                mock.patch.object(ae.fcntl, "fcntl", side_effect=_unsupported_fullfsync),
-            ):
-                probe_fd = os.open(os.fspath(self.td), os.O_RDONLY)
-                try:
-                    _DV._durable_fsync_fd(probe_fd)  # tendcf_validate's helper delegates to the counted one
-                finally:
-                    os.close(probe_fd)
-            self.assertTrue(ae.fullfsync_downgraded())
+            # ENOTSUP *during* status() itself (state-dir volume) -> True for that call only.
+            fail_dirs.add("*")
+            s_bad = _status()
+            self.assertEqual(s_bad["status"], clean_status["status"])
+            self.assertIs(s_bad["fullfsync_downgraded"], True)
+            fail_dirs.clear()
+            # ...and a subsequent clean call in the SAME process reports False (no cross-call leakage).
+            self.assertIs(_status()["fullfsync_downgraded"], False)
 
-            status = _DV.get_device_status(st, allow_same_fs_anchor=True, now=NOW)
-            self.assertEqual(status["status"], clean_status["status"])
-            self.assertIs(status["fullfsync_downgraded"], True)
-            rc1, rep1 = _DV.run_converge(
-                st,
-                projection_out=proj,
-                policy_symlink=pol_link,
-                command=[sys.executable, "-I", "-S", "-c", "pass"],
-                verified_policy_env_contract=True,
-                allow_same_fs_anchor=True,
-            )
+            # ENOTSUP *during* run_converge() itself.
+            fail_dirs.add("*")
+            rc1, rep1 = _run()
             self.assertEqual(rc1, 0)
             self.assertIs(rep1["fullfsync_downgraded"], True)
-        finally:
-            ae._reset_fullfsync_downgrades_for_tests()
+            fail_dirs.clear()
+            rc2, rep2 = _run()
+            self.assertEqual(rc2, 0)
+            self.assertIs(rep2["fullfsync_downgraded"], False)
+            self.assertIs(_status()["fullfsync_downgraded"], False)
+
+            # Anchor-volume-only ENOTSUP (state-dir volume healthy): detected through the read-only anchor-parent probe.
+            if have_proc:
+                fail_dirs.add(anchor_real)
+                s_anchor = _status()
+                self.assertIs(s_anchor["fullfsync_downgraded"], True)
+                rc3, rep3 = _run()
+                self.assertEqual(rc3, 0)
+                self.assertIs(rep3["fullfsync_downgraded"], True)
+                fail_dirs.clear()
+                self.assertIs(_status()["fullfsync_downgraded"], False)
+                fail_dirs.add(state_real)  # state-dir-volume-only
+                self.assertIs(_status()["fullfsync_downgraded"], True)
+                fail_dirs.clear()
+
+            # Busy-status JSON path carries the field as well, per call.
+            lock_fd = os.open(os.fspath(st / "lock"), os.O_RDWR)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                busy_clean = _status()
+                self.assertEqual(busy_clean["status"], "busy")
+                self.assertIs(busy_clean["fullfsync_downgraded"], False)
+                fail_dirs.add("*")
+                busy_bad = _status()
+                self.assertEqual(busy_bad["status"], "busy")
+                self.assertIs(busy_bad["fullfsync_downgraded"], True)
+                fail_dirs.clear()
+                self.assertIs(_status()["fullfsync_downgraded"], False)  # still busy, but clean again
+            finally:
+                os.close(lock_fd)
+
+        # Outside any call nothing is tracked: the process never carries a sticky downgrade flag.
+        self.assertFalse(ae.fullfsync_downgraded())
 
     def test_open_dir_walk_fd_refuses_untrusted_privileged_ancestor_when_euid_is_root(self) -> None:
         """Issue #151 / PR #155 R2 L2: the privileged-ancestor walk that backs the Darwin canonical-workdir fallback.
@@ -27907,7 +27965,8 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             "open(sj, 'w').write('{\"format_version\":1,\"files\":[{\"path\":\"/survivor\"}]}\\n')\n"
             "p = subprocess.Popen([sys.executable, '-S', '-c', 'import time; time.sleep(300)'], stderr=subprocess.DEVNULL)\n"
             f"_pt = {os.fspath(pidfile)!r} + '.tmp'\n"
-            "open(_pt, 'w').write(str(p.pid) + '\\n')\n"
+            "with open(_pt, 'w') as _f:\n"
+            "    _f.write(str(p.pid) + '\\n')\n"
             f"__import__('os').replace(_pt, {os.fspath(pidfile)!r})\n"
         )
 
@@ -27937,6 +27996,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         self.assertEqual([p.name for p in env.ns_dir.iterdir()] if env.ns_dir.is_dir() else [], [])
 
         # (b) non-zero leader + surviving descendant: no publication, group terminated, cleanup is unconditional.
+        pidfile.unlink(missing_ok=True)  # never let (b) read (a)'s stale pid
         self._i169_fix_set_child(env.fake_cfa, spawn + "sys.exit(3)\n")
         rc, rep = self._i169_fix_run(env, self._i169_fix_cmd(env, dest))
         self.assertEqual(rc, 3)
@@ -27949,6 +28009,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         self.assertEqual([p.name for p in env.ns_dir.iterdir()] if env.ns_dir.is_dir() else [], [])
 
         # (c) group death NOT confirmed: the existing group-safety rule holds (staging retained, nothing unlinked).
+        pidfile.unlink(missing_ok=True)  # never let (c) read (b)'s stale pid
         self._i169_fix_set_child(env.fake_cfa, spawn)
         try:
             with (
@@ -27961,10 +28022,12 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             self.assertTrue(env.ns_dir.is_dir() and any(env.ns_dir.iterdir()), "staging must be retained")
             self.assertEqual(dest.read_bytes(), prior)
         finally:
-            try:
-                os.kill(_wait_read_pid_file(pidfile), signal.SIGKILL)
-            except (OSError, ValueError):
-                pass
+            # A failure before the child wrote its pidfile must surface as itself, never as a cleanup error.
+            if pidfile.exists():
+                try:
+                    os.kill(_wait_read_pid_file(pidfile, timeout=0.5), signal.SIGKILL)
+                except (OSError, ValueError, AssertionError):
+                    pass
 
     def test_issue169_fix_duplicate_modes_surrogate_paths_and_deep_json_are_typed_refusals(self) -> None:
         """Astra P3 #9/#10: identical duplicate modes, surrogate-escaped paths and deeply nested JSON are typed refusals."""

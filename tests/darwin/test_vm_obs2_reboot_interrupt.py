@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -741,6 +742,69 @@ class TestVmObs2RebootInterrupt(unittest.TestCase):
         ):
             src = getattr(obs2_vm, name)
             compile(src, f"<{name}>", "exec")
+
+    def test_inplace_rollback_helper_never_walks_a_top_level_symlink_to_directory(self) -> None:
+        """Round 2 (Astra M4): `os.walk(symlink_to_dir)` follows the root even with `followlinks=False`.
+
+        A top-level symlink-to-directory planted in the snapshot must be copied as a link and `lchown`ed itself, never
+        traversed: nothing outside the restored tree may be walked or chowned.
+        """
+        with tempfile.TemporaryDirectory(prefix="obs2-symwalk-") as td:
+            root = Path(td)
+            outside = root / "outside"
+            outside.mkdir()
+            (outside / "victim.txt").write_text("outside\n")
+            (outside / "subdir").mkdir()
+            (outside / "subdir" / "deep.txt").write_text("deep\n")
+            snap = root / "snap"
+            snap.mkdir()
+            (snap / "real").mkdir()
+            (snap / "real" / "inner.txt").write_text("inner\n")
+            (snap / "plain.txt").write_text("plain\n")
+            os.symlink(os.fspath(outside), os.fspath(snap / "escape"))
+            dst = root / "dst"
+            dst.mkdir()
+            (dst / "stale.txt").write_text("stale\n")
+
+            walked: list[str] = []
+            chowned: list[str] = []
+            real_walk = os.walk
+            real_lchown = os.lchown
+
+            def spy_walk(top, *a, **kw):
+                walked.append(os.fspath(top))
+                return real_walk(top, *a, **kw)
+
+            def spy_lchown(path, uid, gid, *a, **kw):
+                chowned.append(os.fspath(path))
+                return real_lchown(path, uid, gid, *a, **kw)
+
+            argv = ["-c", os.fspath(dst), os.fspath(snap)]
+            with (
+                mock.patch.object(sys, "argv", argv),
+                mock.patch.object(os, "walk", side_effect=spy_walk),
+                mock.patch.object(os, "lchown", side_effect=spy_lchown),
+                mock.patch.object(sys, "stdout", new=io.StringIO()) as captured,
+            ):
+                exec(compile(obs2_vm.GUEST_INPLACE_ROLLBACK_PY, "<GUEST_INPLACE_ROLLBACK_PY>", "exec"), {"__name__": "__guest__"})
+            info = json.loads(captured.getvalue().strip().splitlines()[-1])
+            self.assertEqual(info["before"], info["after"], "in-place rollback must preserve the directory identity")
+
+            self.assertNotIn(os.fspath(snap / "escape"), walked, "symlink-to-directory must not be an os.walk root")
+            self.assertIn(os.fspath(snap / "real"), walked, "real directories are still walked")
+            # `lchown` resolves INTERMEDIATE symlinks, so any chown path routed through `dst/escape/...` would reach
+            # `outside/...`; the only permitted chown of that name is the link itself.
+            for path in chowned:
+                self.assertFalse(
+                    path.startswith(os.fspath(dst / "escape") + os.sep),
+                    f"lchown routed through the symlink-to-directory: {path}",
+                )
+            # The symlink itself was restored as a link (lchown'd, not followed) and nothing outside changed.
+            self.assertTrue(os.path.islink(dst / "escape"))
+            self.assertIn(os.fspath(dst / "escape"), chowned)
+            self.assertEqual(sorted(p.name for p in outside.iterdir()), ["subdir", "victim.txt"])
+            self.assertFalse((dst / "stale.txt").exists())
+            self.assertEqual((dst / "real" / "inner.txt").read_text(), "inner\n")
 
     def test_durable_fsync_calls_f_fullfsync_on_darwin_and_propagates_eio(self) -> None:
         import errno as _errno

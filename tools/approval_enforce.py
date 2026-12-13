@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import contextvars
 import copy
 import dataclasses
 import datetime
@@ -52,7 +53,7 @@ import threading
 import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Collection, Iterator
+from typing import Any, Callable, Collection, Iterator, Mapping
 
 
 # ---------------------------------------------------------------------------
@@ -959,32 +960,99 @@ class InMemoryRollbackAnchor(RollbackAnchor):
         self._state = state
 
 
-_FULLFSYNC_DOWNGRADES: list[int] = [0]
+class FullfsyncTracker:
+    """Per-call tally of `F_FULLFSYNC` -> `os.fsync` downgrades (Issue #151 item 6, Round 2).
+
+    A tracker only counts downgrades observed while it is the active scope on the *current* thread/context
+    (`contextvars`), so consecutive calls never inherit one another's result and concurrent threads never cross-count.
+    Nested scopes also credit every enclosing scope.
+    """
+
+    __slots__ = ("count", "_parent")
+
+    def __init__(self, parent: "FullfsyncTracker | None" = None) -> None:
+        self.count = 0
+        self._parent = parent
+
+    @property
+    def downgraded(self) -> bool:
+        return self.count > 0
+
+    def record(self) -> None:
+        node: FullfsyncTracker | None = self
+        while node is not None:
+            node.count += 1
+            node = node._parent
+
+
+_FULLFSYNC_TRACKER: contextvars.ContextVar["FullfsyncTracker | None"] = contextvars.ContextVar(
+    "tendcf_fullfsync_tracker", default=None
+)
+
+
+@contextmanager
+def fullfsync_tracking() -> Iterator[FullfsyncTracker]:
+    """Scope in which durable-fsync downgrades are tallied for *this call only* (thread/context local)."""
+    tracker = FullfsyncTracker(_FULLFSYNC_TRACKER.get())
+    token = _FULLFSYNC_TRACKER.set(tracker)
+    try:
+        yield tracker
+    finally:
+        _FULLFSYNC_TRACKER.reset(token)
 
 
 def fullfsync_downgrade_count() -> int:
-    """Number of durable fsyncs in this process that fell back from `F_FULLFSYNC` to plain `os.fsync` (Issue #151 item 6)."""
-    return _FULLFSYNC_DOWNGRADES[0]
+    """Downgrades observed in the active `fullfsync_tracking()` scope (0 outside any scope)."""
+    tracker = _FULLFSYNC_TRACKER.get()
+    return tracker.count if tracker is not None else 0
 
 
 def fullfsync_downgraded() -> bool:
-    """True iff any durable fsync in this process silently fell back from `F_FULLFSYNC` to plain `os.fsync`.
+    """True iff the active `fullfsync_tracking()` scope observed an `F_FULLFSYNC` -> `os.fsync` fallback.
 
-    Process-scoped diagnostic surfaced as `fullfsync_downgraded` in the device `status` / `run` reports so an operator
-    can see that durability on this volume was weaker than the requested full flush; it never changes any decision.
+    Surfaced as `fullfsync_downgraded` in the device `status` / `run` reports so an operator can see that durability on
+    the volume was weaker than the requested full flush during *that call*; it never changes any decision.
     """
-    return _FULLFSYNC_DOWNGRADES[0] > 0
+    return fullfsync_downgrade_count() > 0
 
 
-def _reset_fullfsync_downgrades_for_tests() -> None:
-    _FULLFSYNC_DOWNGRADES[0] = 0
+_FULLFSYNC_TOLERATED_ERRNOS = (
+    errno.ENOTSUP,
+    getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
+    errno.EINVAL,
+    errno.ENOTTY,
+)
+
+
+def _record_fullfsync_downgrade() -> None:
+    tracker = _FULLFSYNC_TRACKER.get()
+    if tracker is not None:
+        tracker.record()
+
+
+def probe_fullfsync_fd(fd: int) -> bool:
+    """Strictly read-only `F_FULLFSYNC` capability probe on an already-open (possibly `O_RDONLY`) fd.
+
+    Returns True iff a full flush was accepted. On platforms without `F_FULLFSYNC` returns True (nothing to downgrade).
+    Any `OSError` (the tolerated `ENOTSUP`/`EOPNOTSUPP`/`EINVAL`/`ENOTTY` set, or any other failure of this diagnostic)
+    is recorded as a downgrade for the active tracker and returns False: the probe writes nothing and never raises.
+    """
+    fullsync = getattr(fcntl, "F_FULLFSYNC", None)
+    if fullsync is None:
+        return True
+    try:
+        fcntl.fcntl(fd, fullsync)
+    except OSError:
+        _record_fullfsync_downgrade()
+        return False
+    return True
 
 
 def _durable_fsync_fd(fd: int) -> None:
     """Flush file or directory state to durable storage (`os.fsync` + Darwin `F_FULLFSYNC`).
 
     An `F_FULLFSYNC` that the volume does not support (`ENOTSUP`/`EOPNOTSUPP`/`EINVAL`/`ENOTTY`) is tolerated but
-    counted (`fullfsync_downgrade_count()`), never silently dropped (Issue #151 item 6 / PR #155 R1 L4).
+    counted in the active `fullfsync_tracking()` scope, never silently dropped (Issue #151 item 6 / PR #155 R1 L4).
     """
     os.fsync(fd)
     fullsync = getattr(fcntl, "F_FULLFSYNC", None)
@@ -992,14 +1060,9 @@ def _durable_fsync_fd(fd: int) -> None:
         try:
             fcntl.fcntl(fd, fullsync)
         except OSError as exc:
-            if exc.errno not in (
-                errno.ENOTSUP,
-                getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
-                errno.EINVAL,
-                errno.ENOTTY,
-            ):
+            if exc.errno not in _FULLFSYNC_TOLERATED_ERRNOS:
                 raise
-            _FULLFSYNC_DOWNGRADES[0] += 1
+            _record_fullfsync_downgrade()
 
 
 def _atomic_write_file(
@@ -1227,47 +1290,109 @@ class FileRollbackAnchor(RollbackAnchor):
             os.close(pfd)
 
 
-def _open_or_create_private_dir_fd(directory: Path) -> int:
-    """Open `directory` (final component `O_NOFOLLOW`) as an owned, private (`0o700`) dir fd, creating missing parents.
+# Darwin keeps a few well-known top-level aliases (`/var -> private/var`, `/tmp -> private/tmp`, `/etc -> private/etc`).
+# They are the ONLY symlinks the private-parent walk follows, and only at that exact path with that exact target.
+_DARWIN_TOP_LEVEL_ALIASES: dict[str, str] = {
+    "/var": "private/var",
+    "/tmp": "private/tmp",
+    "/etc": "private/etc",
+}
 
-    Issue #151 item 2: every directory created here is made with `mkdir(..., 0o700)` and an explicit `fchmod(0o700)`
-    on its pinned fd so `umask 022` can never leave it group/world-readable. A pre-existing final directory is never
-    chmod-ed: a symlink, a non-owned directory, or one with any `0o077` bit set is refused (`OSError`), matching
-    `FileRollbackAnchor.read()`. Pre-existing ancestors above the first missing component are traversed as-is.
+
+def _open_or_create_private_dir_fd(directory: Path, *, os_aliases: Mapping[str, str] | None = None) -> int:
+    """Open `directory` as an owned, private (`0o700`) dir fd, creating missing parents, via a no-follow walk from `/`.
+
+    Issue #151 item 2 (Round 2 hardening). Every component is opened component-by-component with
+    `O_DIRECTORY|O_NOFOLLOW` relative to the previous pinned fd, so there is no check-then-open window and no
+    intermediate (existing or missing-descendant) symlink is ever followed. The only exception is the exact Darwin OS
+    alias table (`/var`, `/tmp`, `/etc` -> `private/...`, root-owned, exact target, directly under `/`).
+
+    - Pre-existing ancestors must be a directory owned by root or the effective user and not group/world-writable
+      unless sticky (so `/tmp` and `/dev/shm` keep working); `/` itself is the trusted root (writability only).
+    - The pre-existing final directory is never chmod-ed: it must be owned by the effective user with no `0o077` bit.
+    - A directory created here is `mkdir(0o700)`; its pinned fd is `fstat`-checked (directory, owned by the effective
+      user) BEFORE `fchmod(0o700)`, then re-checked for `(mode & 0o077) == 0`, and the containing directory is
+      `fsync`ed so the new entry is crash-durable.
+    - Any refusal raises `OSError` (callers map it to `anchor_parent_unsafe`); no fd is leaked or double-closed.
     """
+    aliases = (_DARWIN_TOP_LEVEL_ALIASES if sys.platform == "darwin" else {}) if os_aliases is None else os_aliases
+    euid = os.geteuid()
     directory = Path(os.path.abspath(os.fspath(directory)))
-    if os.path.lexists(os.fspath(directory)):
-        return _open_dir_fd_nofollow(directory, require_owned=True, require_private=True)
-    missing: list[str] = []
-    cur = directory
-    while not os.path.lexists(os.fspath(cur)):
-        if cur.parent == cur:
-            raise OSError(f"no existing ancestor for {directory}")
-        missing.append(cur.name)
-        cur = cur.parent
+    if not directory.is_absolute():
+        raise OSError(f"{directory} is not absolute")
     dir_flags = (
         os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     )
-    # The first existing ancestor may legitimately be reached through a platform symlink (e.g. /tmp); only the
-    # directories created below it carry the private-parent guarantee, and the final pinned fd is re-verified.
-    cur_fd = os.open(os.fspath(cur), dir_flags & ~getattr(os, "O_NOFOLLOW", 0))
+    root_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+    parts = [p for p in os.fspath(directory).split("/") if p]
+    cur_fd = os.open("/", root_flags)
     try:
-        for name in reversed(missing):
-            created = True
-            try:
-                os.mkdir(name, 0o700, dir_fd=cur_fd)
-            except FileExistsError:
-                created = False  # lost a race: verify it below, never chmod a directory we did not create
-            nxt_fd = os.open(name, dir_flags, dir_fd=cur_fd)
-            os.close(cur_fd)
-            cur_fd = nxt_fd
-            if created:
-                os.fchmod(cur_fd, 0o700)
-            st = os.fstat(cur_fd)
-            if st.st_uid != os.geteuid() or (st.st_mode & 0o077):
-                raise OSError(f"{name!r} is not an owned private directory")
         st = os.fstat(cur_fd)
-        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or (st.st_mode & 0o077):
+        if not stat.S_ISDIR(st.st_mode) or ((st.st_mode & 0o022) and not (st.st_mode & stat.S_ISVTX)):
+            raise OSError("root directory is not a trusted non-writable directory")
+        walked = ""  # canonical path of cur_fd, built only from components opened without following symlinks
+        alias_hops = 0
+        while parts:
+            name = parts.pop(0)
+            is_final = not parts
+            created = False
+            try:
+                nxt_fd = os.open(name, dir_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(name, 0o700, dir_fd=cur_fd)
+                    created = True
+                except FileExistsError:
+                    pass  # lost a race: re-open and verify below, never chmod a directory we did not create
+                nxt_fd = os.open(name, dir_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno not in (errno.ELOOP, errno.ENOTDIR, getattr(errno, "EMLINK", -1)):
+                    raise
+                lst = os.lstat(name, dir_fd=cur_fd)
+                if not stat.S_ISLNK(lst.st_mode):
+                    raise OSError(f"{walked}/{name} is not a directory") from exc
+                full = f"{walked}/{name}"
+                target = os.readlink(name, dir_fd=cur_fd)
+                if (
+                    alias_hops != 0
+                    or aliases.get(full) != target
+                    or lst.st_uid not in (0, euid)
+                ):
+                    raise OSError(f"{full} is a symlink; refusing to follow it") from exc
+                alias_hops += 1
+                parts = [p for p in target.split("/") if p] + parts
+                continue
+            try:
+                nst = os.fstat(nxt_fd)
+                if not stat.S_ISDIR(nst.st_mode):
+                    raise OSError(f"{walked}/{name} is not a directory")
+                if created:
+                    if nst.st_uid != euid:
+                        raise OSError(f"{walked}/{name} created but owned by uid {nst.st_uid} != {euid}")
+                    os.fchmod(nxt_fd, 0o700)
+                    nst = os.fstat(nxt_fd)
+                    if nst.st_uid != euid or (nst.st_mode & 0o077):
+                        raise OSError(f"{walked}/{name} is not an owned private directory")
+                    _durable_fsync_fd(cur_fd)  # make the new directory entry crash-durable in its parent
+                elif is_final:
+                    if nst.st_uid != euid:
+                        raise OSError(f"{walked}/{name} owned by uid {nst.st_uid} != expected uid {euid}")
+                    if nst.st_mode & 0o077:
+                        raise OSError(f"{walked}/{name} has unsafe permissions 0o{stat.S_IMODE(nst.st_mode):o}")
+                else:
+                    if nst.st_uid not in (0, euid):
+                        raise OSError(f"ancestor {walked}/{name} owned by untrusted uid {nst.st_uid}")
+                    if (nst.st_mode & 0o022) and not (nst.st_mode & stat.S_ISVTX):
+                        raise OSError(f"ancestor {walked}/{name} is group/world-writable and not sticky")
+            except BaseException:
+                os.close(nxt_fd)
+                raise
+            old_fd = cur_fd
+            cur_fd = nxt_fd
+            os.close(old_fd)
+            walked = f"{walked}/{name}"
+        st = os.fstat(cur_fd)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != euid or (st.st_mode & 0o077):
             raise OSError(f"{directory} is not an owned private directory")
         return cur_fd
     except BaseException:
@@ -3398,43 +3523,55 @@ class ApprovalEnforcer:
         return ttl_seconds
 
     @staticmethod
-    def _is_nonce_expired(
-        entry: dict[str, Any],
-        now_dt: datetime.datetime,
-        *,
-        ttl_seconds: int = DEFAULT_NONCE_TTL_SECONDS,
-        cap_ttl_seconds: int | None = None,
-    ) -> bool:
-        """True iff the outstanding nonce `entry` is past its deadline.
+    def _nonce_expiry_timestamp(issued_dt: datetime.datetime, ttl_seconds: int) -> str:
+        """`issued_dt + ttl_seconds` as a canonical timestamp; a clock too close to `datetime.max` is a domain error."""
+        try:
+            return format_utc_timestamp(issued_dt + datetime.timedelta(seconds=ttl_seconds))
+        except (OverflowError, ValueError) as exc:
+            raise MalformedRecordError(
+                "invalid_nonce_ttl",
+                f"nonce expiry (issued {issued_dt!r} + {ttl_seconds}s) is outside the representable timestamp range",
+            ) from exc
 
-        Issue #151 item 4: a nonce issued with a persisted `expires_at` is bound to exactly that
-        deadline across reloads (a later call using a different `nonce_ttl_seconds` cannot shorten
-        or extend it). Legacy entries that lack `expires_at` fall back to `issued_at + ttl_seconds`.
-        `cap_ttl_seconds` is an explicit administrative tightening (`invalidate_outstanding_nonces`):
-        the deadline becomes the earlier of the stored deadline and `issued_at + cap_ttl_seconds`.
+    @staticmethod
+    def _nonce_deadline(entry: dict[str, Any], *, cap_ttl_seconds: int | None = None) -> datetime.datetime | None:
+        """Effective deadline of an outstanding nonce, or None when it is undated/malformed (treated as expired).
+
+        Issue #151 item 4 (Round 2): a nonce with a persisted `expires_at` is bound to exactly that deadline across
+        reloads. A legacy entry without `expires_at` always uses `issued_at + DEFAULT_NONCE_TTL_SECONDS`, never the
+        TTL of whichever call happens to be inspecting it. An explicit administrative `cap_ttl_seconds`
+        (`invalidate_outstanding_nonces`) can only tighten: `min(deadline, issued_at + cap_ttl_seconds)`.
         """
         issued_raw = entry.get("issued_at")
         # R5 M3: Undated legacy nonce entries are treated as expired so they can never wedge or bypass expiry!
         if not isinstance(issued_raw, str):
-            return True
+            return None
         try:
             issued_dt = _parse_internal_utc_timestamp(issued_raw, field="issued_at")
-        except MalformedRecordError:
-            return True
-        try:
             if "expires_at" in entry:
                 # A present-but-malformed persisted deadline fails closed (expired), never falls back.
                 expires_raw = entry["expires_at"]
                 if not isinstance(expires_raw, str):
-                    return True
+                    return None
                 deadline = _parse_internal_utc_timestamp(expires_raw, field="expires_at")
             else:
-                deadline = issued_dt + datetime.timedelta(seconds=ttl_seconds)
+                deadline = issued_dt + datetime.timedelta(seconds=DEFAULT_NONCE_TTL_SECONDS)
             if cap_ttl_seconds is not None:
                 deadline = min(deadline, issued_dt + datetime.timedelta(seconds=cap_ttl_seconds))
         except (MalformedRecordError, OverflowError):
-            return True
-        return now_dt > deadline
+            return None
+        return deadline
+
+    @staticmethod
+    def _is_nonce_expired(
+        entry: dict[str, Any],
+        now_dt: datetime.datetime,
+        *,
+        cap_ttl_seconds: int | None = None,
+    ) -> bool:
+        """True iff the outstanding nonce `entry` is past its deadline (see `_nonce_deadline`)."""
+        deadline = ApprovalEnforcer._nonce_deadline(entry, cap_ttl_seconds=cap_ttl_seconds)
+        return deadline is None or now_dt > deadline
 
     @staticmethod
     def _clear_pending_legacy_veto_unlocked(state: dict[str, Any], proposed_sha256: str) -> bool:
@@ -3482,15 +3619,13 @@ class ApprovalEnforcer:
         state: dict[str, Any],
         now_dt: datetime.datetime,
         *,
-        ttl_seconds: int = DEFAULT_NONCE_TTL_SECONDS,
         cap_ttl_seconds: int | None = None,
     ) -> int:
         out = state["outstanding_nonces"]
         expired_keys = [
             k
             for k, v in out.items()
-            if isinstance(v, dict)
-            and cls._is_nonce_expired(v, now_dt, ttl_seconds=ttl_seconds, cap_ttl_seconds=cap_ttl_seconds)
+            if isinstance(v, dict) and cls._is_nonce_expired(v, now_dt, cap_ttl_seconds=cap_ttl_seconds)
         ]
         for k in expired_keys:
             del out[k]
@@ -3509,7 +3644,9 @@ class ApprovalEnforcer:
 
         With `now_utc`, nonces past their persisted `expires_at` (or, for legacy entries, past
         `issued_at + DEFAULT_NONCE_TTL_SECONDS`) are removed. An explicit `ttl_seconds` additionally
-        tightens the deadline of every nonce to at most `issued_at + ttl_seconds`.
+        tightens every nonce to at most `issued_at + ttl_seconds`: nonces already past that deadline are removed
+        (with `now_utc`) and every surviving nonce whose stored deadline is later has its tightened `expires_at`
+        persisted, so the tightened deadline outlives this call. Deadlines are never extended.
         """
         if ttl_seconds is not None:
             self._validate_nonce_ttl_seconds(ttl_seconds)
@@ -3550,13 +3687,19 @@ class ApprovalEnforcer:
                                 del out[k]
                                 removed += 1
                 if now_dt is not None:
-                    removed += self._prune_expired_nonces_unlocked(
-                        state,
-                        now_dt,
-                        ttl_seconds=DEFAULT_NONCE_TTL_SECONDS if ttl_seconds is None else ttl_seconds,
-                        cap_ttl_seconds=ttl_seconds,
-                    )
-            if removed > 0:
+                    removed += self._prune_expired_nonces_unlocked(state, now_dt, cap_ttl_seconds=ttl_seconds)
+            tightened = 0
+            if ttl_seconds is not None:
+                for entry in out.values():
+                    if not isinstance(entry, dict):
+                        continue
+                    existing = self._nonce_deadline(entry)
+                    capped = self._nonce_deadline(entry, cap_ttl_seconds=ttl_seconds)
+                    if existing is None or capped is None or capped >= existing:
+                        continue
+                    entry["expires_at"] = format_utc_timestamp(capped)
+                    tightened += 1
+            if removed > 0 or tightened > 0:
                 if now_dt is not None:
                     self._advance_utc_clock(state, now_dt)
                 self.store.commit_unlocked(state)
@@ -3620,7 +3763,8 @@ class ApprovalEnforcer:
             # R6 M3: Sample trusted clock on default calls, check monotonic floor, prune expired nonces, and persist floor!
             effective_dt = _coerce_utc(now_utc) if now_utc is not None else _coerce_utc(self._clock_fn())
             self._check_utc_clock_monotonic(state, effective_dt)
-            self._prune_expired_nonces_unlocked(state, effective_dt, ttl_seconds=nonce_ttl_seconds)
+            self._prune_expired_nonces_unlocked(state, effective_dt)
+            expires_at = self._nonce_expiry_timestamp(effective_dt, nonce_ttl_seconds)
             if len(state["outstanding_nonces"]) >= MAX_OUTSTANDING_NONCES:
                 raise ReplayError(
                     "too_many_outstanding_nonces",
@@ -3643,7 +3787,7 @@ class ApprovalEnforcer:
                 "not_after": not_after,
                 "ceremony_level": ceremony_level,
                 "issued_at": format_utc_timestamp(effective_dt),
-                "expires_at": format_utc_timestamp(effective_dt + datetime.timedelta(seconds=nonce_ttl_seconds)),
+                "expires_at": expires_at,
             }
             state["outstanding_nonces"][nonce] = entry
             self.store.commit_unlocked(state)
@@ -3673,7 +3817,8 @@ class ApprovalEnforcer:
             # R6 M3: Sample trusted clock on default calls, check monotonic floor, prune expired nonces, and persist floor!
             effective_dt = _coerce_utc(now_utc) if now_utc is not None else _coerce_utc(self._clock_fn())
             self._check_utc_clock_monotonic(state, effective_dt)
-            self._prune_expired_nonces_unlocked(state, effective_dt, ttl_seconds=nonce_ttl_seconds)
+            self._prune_expired_nonces_unlocked(state, effective_dt)
+            expires_at = self._nonce_expiry_timestamp(effective_dt, nonce_ttl_seconds)
             if len(state["outstanding_nonces"]) >= MAX_OUTSTANDING_NONCES:
                 raise ReplayError(
                     "too_many_outstanding_nonces",
@@ -3690,7 +3835,7 @@ class ApprovalEnforcer:
                 "proposed_sha256": proposed_sha256,
                 "ceremony_class": ceremony_class,
                 "issued_at": format_utc_timestamp(effective_dt),
-                "expires_at": format_utc_timestamp(effective_dt + datetime.timedelta(seconds=nonce_ttl_seconds)),
+                "expires_at": expires_at,
             }
             if release_binding is not None:
                 entry["release_binding"] = copy.deepcopy(release_binding)

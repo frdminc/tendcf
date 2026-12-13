@@ -425,8 +425,9 @@ boots):
    `status`, `hold-show`, and `run` approval-store integrity, independent
    enrollment witness, and baseline parity checks; `status` and `hold-show` are
    strictly non-mutating, while `run` is non-mutating on intact stores and may
-   fail closed and void the independent rollback anchor on complete
-   approval-directory loss on the authoritative volume). Proposal release
+   fail closed and void the independent rollback anchor on approval-directory
+   loss or missing/rolled-back/corrupt store files on the authoritative volume).
+   Proposal release
    bindings live inside the anchored `outstanding_nonces` entry (with bounded
    expiry and safe invalidation), promised output destinations (`projection_out`,
    `policy_symlink` validated along their original ancestor walk without

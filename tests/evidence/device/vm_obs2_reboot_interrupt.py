@@ -666,14 +666,19 @@ for name in os.listdir(src):
 for name in os.listdir(src):
     if name in keep:
         continue
-    for root, dirs, files in os.walk(os.path.join(src, name), followlinks=False):
-        for entry in [""] + dirs + files:
-            s_path = os.path.join(root, entry) if entry else root
+    s_top = os.path.join(src, name)
+    top = os.lstat(s_top)
+    os.lchown(os.path.join(dst, name), top.st_uid, top.st_gid)
+    # Recurse ONLY into a real directory (lstat, never a symlink-to-directory): os.walk() follows a symlink passed
+    # as its root even with followlinks=False, which would chown/walk outside the restored tree.
+    if not stat.S_ISDIR(top.st_mode):
+        continue
+    for root, dirs, files in os.walk(s_top, followlinks=False):
+        for entry in dirs + files:
+            s_path = os.path.join(root, entry)
             d_path = os.path.normpath(os.path.join(dst, os.path.relpath(s_path, src)))
             st = os.lstat(s_path)
             os.lchown(d_path, st.st_uid, st.st_gid)
-    top = os.lstat(os.path.join(src, name))
-    os.lchown(os.path.join(dst, name), top.st_uid, top.st_gid)
 src_st = os.stat(src)
 os.chown(dst, src_st.st_uid, src_st.st_gid)
 os.chmod(dst, stat.S_IMODE(src_st.st_mode))
