@@ -126,64 +126,122 @@ def test_timeout_reports_nix_eval_timeout_and_kills_descendants(
             _reap_if_alive(int(child_pid.read_text()))
 
 
-def _killpg_always_eperm(monkeypatch: pytest.MonkeyPatch) -> list[int]:
-    """Make `os.killpg` kill for real, then raise macOS' zombie-only-group `EPERM`."""
+def _cfg(stub: Path, tmp_path: Path, *, timeout: float, max_stdout: int = 16 * 1024 * 1024) -> dict[str, Any]:
+    return {
+        "v": 1, "argv": [str(stub)], "env": {"PATH": os.defpath}, "cwd": str(tmp_path),
+        "timeout": timeout, "max_stdout": max_stdout, "max_stderr": 256 * 1024,
+    }
+
+
+class _SpyPopen(subprocess.Popen):  # type: ignore[type-arg]
+    instances: list[Any] = []
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        type(self).instances.append(self)
+
+
+def _killpg_spy(monkeypatch: pytest.MonkeyPatch, *, eperm: bool) -> list[bool]:
+    """Record, per `killpg`, whether the leader was still unreaped; optionally mimic XNU's EPERM."""
+    _SpyPopen.instances = []
+    monkeypatch.setattr(nix.subprocess, "Popen", _SpyPopen)
     real_killpg = os.killpg
-    calls: list[int] = []
+    unreaped: list[bool] = []
 
-    def fake_killpg(pgid: int, sig: int) -> None:
-        calls.append(pgid)
+    def spy(pgid: int, sig: int) -> None:
+        unreaped.append(_SpyPopen.instances[-1].returncode is None)
         real_killpg(pgid, sig)
-        raise PermissionError(errno.EPERM, "Operation not permitted")
+        if eperm:
+            raise PermissionError(errno.EPERM, "Operation not permitted")
 
-    monkeypatch.setattr(nix.os, "killpg", fake_killpg)
-    return calls
+    monkeypatch.setattr(nix.os, "killpg", spy)
+    return unreaped
 
 
-def test_killpg_eperm_does_not_replace_nix_eval_timeout(
-    tmp_path: Path, recipe: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+def test_supervisor_killpg_eperm_does_not_replace_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    site, entry = recipe
-    stub, _leader_pid, child_pid = _sleeper_with_descendant(tmp_path)
-    calls = _killpg_always_eperm(monkeypatch)
+    stub, leader_pid, child_pid = _sleeper_with_descendant(tmp_path)
+    unreaped = _killpg_spy(monkeypatch, eperm=True)
     try:
-        with pytest.raises(nix.NixEvalError) as err:
-            nix.eval_nix_file(entry, recipe_dir=site, nix_instantiate=stub, timeout=2.5)
-        assert err.value.code == "nix_eval_timeout"
-        assert calls, "the process-group cleanup never ran"
+        header, out = nix._supervise(_cfg(stub, tmp_path, timeout=2.5), None, None)
+        assert header["error"] == "timeout" and out == b""
+        assert unreaped == [True], "killpg must run once, while the leader is unreaped"
+        assert _wait_dead(int(leader_pid.read_text())) and _wait_dead(int(child_pid.read_text()))
     finally:
         if child_pid.exists():
             _reap_if_alive(int(child_pid.read_text()))
 
 
-def test_killpg_eperm_does_not_replace_nix_eval_output_limit(
-    tmp_path: Path, recipe: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+def test_supervisor_killpg_eperm_does_not_replace_output_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    site, entry = recipe
-    monkeypatch.setattr(nix, "MAX_STDOUT_BYTES", 1024)
-    stub, _leader_pid, child_pid = _sleeper_with_descendant(
+    stub, leader_pid, child_pid = _sleeper_with_descendant(
         tmp_path, extra='sys.stdout.write("x" * 100000); sys.stdout.flush()'
     )
-    calls = _killpg_always_eperm(monkeypatch)
+    unreaped = _killpg_spy(monkeypatch, eperm=True)
     try:
-        with pytest.raises(nix.NixEvalError) as err:
-            nix.eval_nix_file(entry, recipe_dir=site, nix_instantiate=stub, timeout=30.0)
-        assert err.value.code == "nix_eval_output_limit"
-        assert calls
+        header, out = nix._supervise(_cfg(stub, tmp_path, timeout=30, max_stdout=1024), None, None)
+        assert header["error"] == "output_limit" and header["stream"] == "stdout" and out == b""
+        assert unreaped == [True]
+        assert _wait_dead(int(leader_pid.read_text())) and _wait_dead(int(child_pid.read_text()))
     finally:
         if child_pid.exists():
             _reap_if_alive(int(child_pid.read_text()))
 
 
-def test_killpg_eperm_on_successful_run_is_not_an_error(
-    tmp_path: Path, recipe: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+def test_supervisor_never_signals_a_group_after_a_clean_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    site, entry = recipe
     stub = _fake_nix(tmp_path, 'print("{}")\n')
-    # A clean exit reaps the leader first, so no killpg is attempted at all.
-    calls = _killpg_always_eperm(monkeypatch)
-    assert nix.eval_nix_file(entry, recipe_dir=site, nix_instantiate=stub, timeout=30.0) == {}
-    assert not calls, "a reaped leader must never trigger killpg"
+    unreaped = _killpg_spy(monkeypatch, eperm=True)
+    header, out = nix._supervise(_cfg(stub, tmp_path, timeout=30), None, None)
+    assert header["error"] is None and header["rc"] == 0 and out.strip() == b"{}"
+    assert unreaped == [], "a reaped leader must never be signalled"
+
+
+@pytest.mark.parametrize("channel", ["control-eof", "wake"])
+def test_supervisor_cancel_after_pipes_close_kills_group_before_reap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, channel: str
+) -> None:
+    """The wait/status boundary: pipes at EOF, leader still running, cancel arrives."""
+    started = tmp_path / "started"
+    pid_file = tmp_path / "leader.pid"
+    stub = _fake_nix(
+        tmp_path,
+        f"""
+        import os, time
+        os.close(1)
+        os.close(2)
+        open({str(pid_file)!r}, "w").write(str(os.getpid()))
+        open({str(started)!r}, "w").write("1")
+        time.sleep(300)
+        """,
+    )
+    unreaped = _killpg_spy(monkeypatch, eperm=False)
+    ctl_r, ctl_w = os.pipe()
+    wake_r, wake_w = os.pipe()
+
+    def cancel() -> None:
+        _wait_for(started)
+        time.sleep(0.3)  # let the supervisor reach the post-EOF wait
+        if channel == "control-eof":
+            os.close(ctl_w)
+        else:
+            os.write(wake_w, b"x")
+
+    threading.Thread(target=cancel, daemon=True).start()
+    try:
+        header, out = nix._supervise(_cfg(stub, tmp_path, timeout=120), ctl_r, wake_r)
+        assert header["error"] == "interrupted" and out == b""
+        assert unreaped == [True]
+        assert _wait_dead(int(pid_file.read_text()))
+    finally:
+        for fd in (ctl_r, wake_r, wake_w) + ((ctl_w,) if channel != "control-eof" else ()):
+            with suppress(OSError):
+                os.close(fd)
+        if pid_file.exists():
+            _reap_if_alive(int(pid_file.read_text()))
 
 
 def test_handlers_restored_after_normal_and_failed_runs(
@@ -319,92 +377,6 @@ def test_handler_only_records_and_never_signals_a_process_group(monkeypatch: pyt
     assert caught.value.signum == signal.SIGTERM
 
 
-class _SpyPopen(subprocess.Popen):  # type: ignore[type-arg]
-    instances: list[Any] = []
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        type(self).instances.append(self)
-
-
-def _spy_killpg(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
-    """Record, per `killpg`, whether the leader was still unreaped at that moment."""
-    _SpyPopen.instances = []
-    monkeypatch.setattr(nix.subprocess, "Popen", _SpyPopen)
-    real_killpg = os.killpg
-    unreaped: list[bool] = []
-
-    def spy(pgid: int, sig: int) -> None:
-        unreaped.append(_SpyPopen.instances[-1].returncode is None)
-        real_killpg(pgid, sig)
-
-    monkeypatch.setattr(nix.os, "killpg", spy)
-    return unreaped
-
-
-def test_killpg_runs_only_before_reap_on_timeout_and_never_after_a_clean_exit(
-    tmp_path: Path, recipe: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    site, entry = recipe
-    unreaped = _spy_killpg(monkeypatch)
-    ok = _fake_nix(tmp_path, 'print("{}")\n')
-    assert nix.eval_nix_file(entry, recipe_dir=site, nix_instantiate=ok) == {}
-    assert unreaped == [], "a reaped leader must never be signalled"
-
-    stub, _leader_pid, child_pid = _sleeper_with_descendant(tmp_path)
-    try:
-        with pytest.raises(nix.NixEvalError) as err:
-            nix.eval_nix_file(entry, recipe_dir=site, nix_instantiate=stub, timeout=2.5)
-        assert err.value.code == "nix_eval_timeout"
-        assert unreaped == [True], "killpg must run exactly once, before the leader is reaped"
-    finally:
-        if child_pid.exists():
-            _reap_if_alive(int(child_pid.read_text()))
-
-
-def test_signal_while_waiting_after_pipes_close_kills_group_before_reap(
-    tmp_path: Path, recipe: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The wait/status-publication boundary: pipes at EOF, leader still running, signal arrives."""
-    site, entry = recipe
-    started = tmp_path / "started"
-    pid_file = tmp_path / "leader.pid"
-    stub = _fake_nix(
-        tmp_path,
-        f"""
-        import os, time
-        os.close(1)
-        os.close(2)
-        open({str(pid_file)!r}, "w").write(str(os.getpid()))
-        open({str(started)!r}, "w").write("1")
-        time.sleep(300)
-        """,
-    )
-    unreaped = _spy_killpg(monkeypatch)
-    seen: list[int] = []
-    previous = signal.signal(signal.SIGTERM, lambda signum, _frame: seen.append(signum))
-
-    def deliver() -> None:
-        _wait_for(started)
-        time.sleep(0.3)  # let the loop reach the post-EOF wait
-        os.kill(os.getpid(), signal.SIGTERM)
-
-    sender = threading.Thread(target=deliver, daemon=True)
-    sender.start()
-    try:
-        with pytest.raises(nix.NixEvalError) as err:
-            nix.eval_nix_file(entry, recipe_dir=site, nix_instantiate=stub, timeout=120)
-        assert err.value.code == "nix_eval_interrupted"
-        assert seen == [signal.SIGTERM]
-        assert unreaped == [True]
-        assert _wait_dead(int(pid_file.read_text()))
-    finally:
-        signal.signal(signal.SIGTERM, previous)
-        sender.join(5)
-        if pid_file.exists():
-            _reap_if_alive(int(pid_file.read_text()))
-
-
 def test_two_distinct_caller_signals_are_both_replayed_in_order(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, recipe: tuple[Path, Path]
 ) -> None:
@@ -443,26 +415,23 @@ def test_already_signalled_guard_never_spawns_the_child(tmp_path: Path) -> None:
 def test_signal_during_timeout_cleanup_is_not_lost_and_does_not_hang(
     tmp_path: Path, recipe: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Signal after `TimeoutExpired`, inside the `finally:` kill: group still dies, signal reaches the caller."""
+    """Signal after the timeout, while the supervisor is being drained: group still dies, signal reaches the caller."""
     site, entry = recipe
     stub, leader_pid, child_pid = _sleeper_with_descendant(tmp_path)
     seen: list[int] = []
     previous = signal.signal(signal.SIGTERM, lambda signum, _frame: seen.append(signum))
-    real_killpg = os.killpg
-    fired: list[bool] = []
+    real_finish = nix._finish_supervisor
 
-    def killpg_with_signal(pgid: int, sig: int) -> None:
-        if not fired:
-            fired.append(True)
-            os.kill(os.getpid(), signal.SIGTERM)  # handler runs here, guard disarmed
-        real_killpg(pgid, sig)
+    def finish_with_signal(proc: Any) -> None:
+        os.kill(os.getpid(), signal.SIGTERM)  # handler runs here and only records
+        real_finish(proc)
 
-    monkeypatch.setattr(nix.os, "killpg", killpg_with_signal)
+    monkeypatch.setattr(nix, "_finish_supervisor", finish_with_signal)
     try:
         with pytest.raises(nix.NixEvalError) as err:
             nix.eval_nix_file(entry, recipe_dir=site, nix_instantiate=stub, timeout=3.0)
         assert err.value.code == "nix_eval_timeout", "the original error must survive"
-        assert seen == [signal.SIGTERM], "a signal absorbed while disarmed must still reach the caller"
+        assert seen == [signal.SIGTERM], "a signal absorbed during cleanup must still reach the caller"
         assert _wait_dead(int(leader_pid.read_text()))
         assert _wait_dead(int(child_pid.read_text()))
     finally:
@@ -530,38 +499,32 @@ def test_signal_recorded_before_handler_restore_is_forwarded_on_normal_return(
 _HAS_SIGCHLD = hasattr(signal, "SIGCHLD")
 
 
-@pytest.mark.skipif(not _HAS_SIGCHLD, reason="needs SIGCHLD")
-def test_sigchld_ignored_by_caller_still_reports_the_real_exit_status(
-    tmp_path: Path, recipe: tuple[Path, Path]
-) -> None:
-    """With `SIGCHLD=SIG_IGN` the kernel would discard the status and `Popen` would report 0."""
-    site, entry = recipe
+def _exit3_stub(tmp_path: Path, *, delay: float = 0.0) -> Path:
     stub = tmp_path / "exit3-nix"
-    stub.write_text(f"#!{sys.executable}\nimport sys\nsys.exit(3)\n", encoding="utf-8")
-    stub.chmod(0o700)
-    previous = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
-    try:
-        with pytest.raises(nix.NixEvalError) as err:
-            nix.eval_nix_file(entry, recipe_dir=site, nix_instantiate=stub, timeout=30)
-        assert err.value.code == "nix_eval_failed"
-        assert err.value.returncode == 3
-        assert signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN, "caller disposition not restored"
-    finally:
-        signal.signal(signal.SIGCHLD, previous)
-
-
-@pytest.mark.skipif(not _HAS_SIGCHLD, reason="needs SIGCHLD")
-def test_caller_sigchld_reaper_cannot_steal_the_child_status(
-    tmp_path: Path, recipe: tuple[Path, Path]
-) -> None:
-    site, entry = recipe
-    stub = tmp_path / "slow-exit3-nix"
     stub.write_text(
-        f"#!{sys.executable}\nimport sys, time\ntime.sleep(0.3)\nsys.exit(3)\n", encoding="utf-8"
+        f"#!{sys.executable}\nimport sys, time\ntime.sleep({delay})\nsys.exit(3)\n", encoding="utf-8"
     )
     stub.chmod(0o700)
-    reaped: list[tuple[int, int]] = []
+    return stub
 
+
+def _in_worker_thread(fn: Any) -> dict[str, Any]:
+    box: dict[str, Any] = {}
+
+    def work() -> None:
+        try:
+            box["value"] = fn()
+        except BaseException as exc:  # noqa: BLE001
+            box["error"] = exc
+
+    thread = threading.Thread(target=work)
+    thread.start()
+    thread.join(60)
+    assert not thread.is_alive()
+    return box
+
+
+def _reaper(reaped: list[tuple[int, int]]) -> Any:
     def reaper(_signum: int, _frame: Any) -> None:
         while True:
             try:
@@ -572,61 +535,167 @@ def test_caller_sigchld_reaper_cannot_steal_the_child_status(
                 return
             reaped.append((pid, status))
 
+    return reaper
+
+
+@pytest.mark.skipif(not _HAS_SIGCHLD, reason="needs SIGCHLD")
+@pytest.mark.parametrize("where", ["main", "worker"])
+def test_sigchld_ignored_by_caller_still_reports_the_real_exit_status(
+    tmp_path: Path, recipe: tuple[Path, Path], where: str
+) -> None:
+    """With `SIGCHLD=SIG_IGN` the kernel would discard the status and `Popen` would report 0."""
+    site, entry = recipe
+    stub = _exit3_stub(tmp_path)
+
+    def run() -> Any:
+        return nix.eval_nix_file(entry, recipe_dir=site, nix_instantiate=stub, timeout=30)
+
+    previous = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    try:
+        if where == "main":
+            with pytest.raises(nix.NixEvalError) as caught:
+                run()
+            error = caught.value
+        else:
+            box = _in_worker_thread(run)
+            assert "value" not in box
+            error = box["error"]
+        assert isinstance(error, nix.NixEvalError)
+        assert error.code == "nix_eval_failed" and error.returncode == 3
+        assert signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGCHLD, previous)
+
+
+@pytest.mark.skipif(not _HAS_SIGCHLD, reason="needs SIGCHLD")
+@pytest.mark.parametrize("where", ["main", "worker"])
+def test_caller_sigchld_reaper_cannot_steal_the_child_status(
+    tmp_path: Path, recipe: tuple[Path, Path], where: str
+) -> None:
+    """A real `waitpid(-1)` reaper in the main thread, evaluation in the main or a worker thread."""
+    site, entry = recipe
+    stub = _exit3_stub(tmp_path, delay=0.3)
+    reaped: list[tuple[int, int]] = []
+    reaper = _reaper(reaped)
+
+    def run() -> Any:
+        return nix.eval_nix_file(entry, recipe_dir=site, nix_instantiate=stub, timeout=30)
+
     previous = signal.signal(signal.SIGCHLD, reaper)
     try:
-        with pytest.raises(nix.NixEvalError) as err:
-            nix.eval_nix_file(entry, recipe_dir=site, nix_instantiate=stub, timeout=30)
-        assert err.value.code == "nix_eval_failed"
-        assert err.value.returncode == 3, "the caller's reaper stole the child's exit status"
-        assert not reaped, "the caller's SIGCHLD handler ran while the evaluator owned the child"
-        assert signal.getsignal(signal.SIGCHLD) is reaper, "caller handler not restored"
+        if where == "main":
+            with pytest.raises(nix.NixEvalError) as caught:
+                run()
+            error = caught.value
+        else:
+            box = _in_worker_thread(run)  # main thread sits in join(): the reaper runs there
+            assert "value" not in box
+            error = box["error"]
+        assert isinstance(error, nix.NixEvalError)
+        assert error.code == "nix_eval_failed"
+        assert error.returncode == 3, "the caller's reaper stole the child's exit status"
+        assert signal.getsignal(signal.SIGCHLD) is reaper, "the caller's SIGCHLD handler was disturbed"
     finally:
         signal.signal(signal.SIGCHLD, previous)
 
 
 @pytest.mark.skipif(not _HAS_SIGCHLD, reason="needs SIGCHLD")
-def test_output_limit_with_ignored_sigchld_never_signals_a_stale_group(
-    tmp_path: Path, recipe: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("where", ["main", "worker"])
+def test_evaluator_never_touches_the_sigchld_disposition(
+    tmp_path: Path, recipe: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, where: str
 ) -> None:
-    """Buffered output after the leader exited: the zombie keeps the group id reserved."""
-    site, entry = recipe
-    monkeypatch.setattr(nix, "MAX_STDOUT_BYTES", 1024)
-    stub = _fake_nix(tmp_path, 'import sys\nsys.stdout.write("x" * 200000)\n')
-    unreaped = _spy_killpg(monkeypatch)
-    previous = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
-    try:
-        with pytest.raises(nix.NixEvalError) as err:
-            nix.eval_nix_file(entry, recipe_dir=site, nix_instantiate=stub, timeout=30)
-        assert err.value.code == "nix_eval_output_limit"
-        assert all(unreaped), "killpg ran after the leader had already been reaped"
-    finally:
-        signal.signal(signal.SIGCHLD, previous)
-
-
-@pytest.mark.skipif(not _HAS_SIGCHLD, reason="needs SIGCHLD")
-def test_ignored_sigchld_off_the_main_thread_fails_closed(
-    tmp_path: Path, recipe: tuple[Path, Path]
-) -> None:
+    """Covers a native (`getsignal() is None`) handler: it is neither read-modified nor replaced."""
     site, entry = recipe
     stub = _fake_nix(tmp_path, 'print("{}")\n')
+    set_calls: list[int] = []
+    real_signal = signal.signal
+
+    def spy_signal(signum: int, handler: Any) -> Any:
+        set_calls.append(signum)
+        return real_signal(signum, handler)
+
+    monkeypatch.setattr(nix.signal, "signal", spy_signal)
+    real_getsignal = signal.getsignal
+    reads: list[int] = []
+
+    def native_chld_getsignal(signum: int) -> Any:
+        reads.append(signum)
+        return None if signum == signal.SIGCHLD else real_getsignal(signum)  # None = native C handler
+
+    monkeypatch.setattr(nix.signal, "getsignal", native_chld_getsignal)
+
+    def run() -> Any:
+        return nix.eval_nix_file(entry, recipe_dir=site, nix_instantiate=stub, timeout=30)
+
+    value = run() if where == "main" else _in_worker_thread(run).get("value")
+    assert value == {}
+    assert signal.SIGCHLD not in set_calls, "the evaluator changed SIGCHLD"
+
+
+@pytest.mark.skipif(not _HAS_SIGCHLD, reason="needs SIGCHLD")
+def test_output_limit_and_timeout_with_ignored_sigchld_kill_the_whole_group(
+    tmp_path: Path, recipe: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real kernel reaping, no mocks: leader and descendant are dead after each cleanup."""
+    site, entry = recipe
     previous = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
-    box: dict[str, Any] = {}
-
-    def work() -> None:
-        try:
-            box["value"] = nix.eval_nix_file(entry, recipe_dir=site, nix_instantiate=stub)
-        except BaseException as exc:  # noqa: BLE001
-            box["error"] = exc
-
     try:
-        thread = threading.Thread(target=work)
-        thread.start()
-        thread.join(30)
+        for mode in ("output-limit", "timeout"):
+            work = tmp_path / mode
+            work.mkdir()
+            extra = 'sys.stdout.write("x" * 100000); sys.stdout.flush()' if mode == "output-limit" else ""
+            stub, leader_pid, child_pid = _sleeper_with_descendant(work, extra=extra)
+            monkeypatch.setattr(nix, "MAX_STDOUT_BYTES", 1024 if mode == "output-limit" else 16 * 1024 * 1024)
+            try:
+                with pytest.raises(nix.NixEvalError) as err:
+                    nix.eval_nix_file(entry, recipe_dir=site, nix_instantiate=stub, timeout=30 if mode == "output-limit" else 2.5)
+                assert err.value.code == ("nix_eval_output_limit" if mode == "output-limit" else "nix_eval_timeout")
+                assert _wait_dead(int(leader_pid.read_text())), mode
+                assert _wait_dead(int(child_pid.read_text())), mode
+            finally:
+                if child_pid.exists():
+                    _reap_if_alive(int(child_pid.read_text()))
     finally:
         signal.signal(signal.SIGCHLD, previous)
-    assert "value" not in box
-    assert isinstance(box["error"], nix.NixEvalError)
-    assert box["error"].code == "nix_eval_failed"
+
+
+@pytest.mark.parametrize("sig", ["SIGKILL"])
+def test_caller_death_cancels_the_supervisor_and_kills_the_group(
+    tmp_path: Path, recipe: tuple[Path, Path], sig: str
+) -> None:
+    """Even `SIGKILL` of the caller (no handler can run) tears the evaluator down via control-pipe EOF."""
+    site, entry = recipe
+    stub, leader_pid, child_pid = _sleeper_with_descendant(tmp_path)
+    runner = tmp_path / "runner.py"
+    runner.write_text(
+        textwrap.dedent(
+            f"""
+            from pathlib import Path
+            from tendcf.plugins import load_plugin
+            nix = load_plugin("frontend", "nix")
+            nix.eval_nix_file(Path({str(entry)!r}), recipe_dir=Path({str(site)!r}),
+                              nix_instantiate={str(stub)!r}, timeout=300)
+            """
+        ),
+        encoding="utf-8",
+    )
+    proc = subprocess.Popen([sys.executable, str(runner)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        leader, child = int(_wait_for(leader_pid)), int(_wait_for(child_pid))
+        os.kill(proc.pid, getattr(signal, sig))
+        proc.wait(timeout=30)
+        assert _wait_dead(leader, 20), "fake nix leader survived the caller's death"
+        assert _wait_dead(child, 20), "descendant survived the caller's death"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        for stream in (proc.stdout, proc.stderr):
+            if stream:
+                stream.close()
+        for pid_file in (child_pid, leader_pid):
+            if pid_file.exists():
+                _reap_if_alive(int(pid_file.read_text()))
 
 
 def _fd_closed(fd: int) -> bool:
