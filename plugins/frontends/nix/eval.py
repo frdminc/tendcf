@@ -37,9 +37,10 @@ import signal
 import stat
 import subprocess
 import tempfile
+import threading
 import time
-from collections.abc import Mapping
-from contextlib import suppress
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -258,8 +259,109 @@ def _nix_executable(
     return exe
 
 
+class _CallerSignal(BaseException):
+    """Internal: a `SIGTERM`/`SIGHUP` reached the caller while `nix-instantiate` ran.
+
+    Derives from `BaseException` so no `except OSError`/`except NixEvalError` on
+    the way out can swallow it before the process-group cleanup `finally` runs.
+    """
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(signum)
+        self.signum = signum
+
+
+_CALLER_SIGNALS: tuple[int, ...] = tuple(
+    getattr(signal, name) for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name)
+)
+
+
+class _CallerSignalGuard:
+    """Temporary `SIGTERM`/`SIGHUP` handlers that turn a caller signal into cleanup.
+
+    The child runs with `start_new_session=True`, so a `SIGTERM`/`SIGHUP` aimed at
+    the caller's own process group (`timeout(1)`, a job runner) never reaches it.
+    While armed, the handler raises `_CallerSignal` in the main thread, which
+    unwinds through `_run_nix`'s `finally` (`os.killpg`). Disarmed (before the
+    child exists, after cleanup, or after the first delivery) it only records the
+    signal, so cleanup is never interrupted by a second raise.
+
+    Handlers can only be installed from the main thread (`signal.signal` raises
+    `ValueError` elsewhere); there the guard is inert and signals behave as before.
+    """
+
+    def __init__(self) -> None:
+        self.armed = False
+        self.received: int | None = None
+        self._previous: dict[int, Any] = {}
+        self._restored: dict[int, Any] = {}
+
+    def _handler(self, signum: int, _frame: Any) -> None:
+        if self.received is None:
+            self.received = signum
+        if self.armed:
+            self.armed = False
+            raise _CallerSignal(signum)
+
+    @contextmanager
+    def installed(self) -> Iterator[_CallerSignalGuard]:
+        if threading.current_thread() is not threading.main_thread():
+            yield self
+            return
+        try:
+            for signum in _CALLER_SIGNALS:
+                self._previous[signum] = signal.signal(signum, self._handler)
+        except (ValueError, OSError):
+            self._restore()
+            yield self
+            return
+        try:
+            yield self
+        finally:
+            self.armed = False
+            self._restore()
+
+    def _restore(self) -> None:
+        for signum, previous in self._previous.items():
+            with suppress(ValueError, OSError):
+                signal.signal(signum, previous if previous is not None else signal.SIG_DFL)
+        self._restored = dict(self._previous)
+        self._previous = {}
+
+    def redeliver(self, signum: int) -> None:
+        """After handlers are restored: let the caller's own disposition see the signal."""
+        previous = self._restored.get(signum, signal.SIG_DFL)
+        if callable(previous):
+            previous(signum, None)
+        elif previous == signal.SIG_DFL:
+            # Default action terminates the process, as it would have without us.
+            signal.raise_signal(signum)
+
+
 def _run_nix(argv: list[str], env: Mapping[str, str], cwd: str, timeout: float) -> bytearray:
-    """Drain both POSIX pipes under one deadline, retaining only bounded stdout."""
+    """Drain both POSIX pipes under one deadline, retaining only bounded stdout.
+
+    A `SIGTERM`/`SIGHUP` delivered to the caller kills the child's process group
+    (the child sits in its own session) and is then passed on to whatever
+    disposition the caller had; if that does not terminate it, the evaluation
+    still fails closed with `nix_eval_interrupted`.
+    """
+    guard = _CallerSignalGuard()
+    try:
+        with guard.installed():
+            return _run_nix_guarded(argv, env, cwd, timeout, guard)
+    except _CallerSignal as caught:
+        signum = caught.signum
+    # Handlers are restored and the process group is already dead here.
+    guard.redeliver(signum)
+    raise NixEvalError(
+        f"nix-instantiate interrupted by signal {signum}", code="nix_eval_interrupted"
+    )
+
+
+def _run_nix_guarded(
+    argv: list[str], env: Mapping[str, str], cwd: str, timeout: float, guard: _CallerSignalGuard
+) -> bytearray:
     deadline = time.monotonic() + timeout
     stdout = bytearray()
     sizes = {"stdout": 0, "stderr": 0}
@@ -269,6 +371,11 @@ def _run_nix(argv: list[str], env: Mapping[str, str], cwd: str, timeout: float) 
             env=env, cwd=cwd, start_new_session=True,
         ) as proc:
             try:
+                guard.armed = True
+                if guard.received is not None:
+                    # Delivered between spawn and arming: unwind into the cleanup below.
+                    guard.armed = False
+                    raise _CallerSignal(guard.received)
                 with selectors.DefaultSelector() as selector:
                     selector.register(proc.stdout, selectors.EVENT_READ, ("stdout", MAX_STDOUT_BYTES))
                     selector.register(proc.stderr, selectors.EVENT_READ, ("stderr", MAX_STDERR_BYTES))
@@ -294,9 +401,11 @@ def _run_nix(argv: list[str], env: Mapping[str, str], cwd: str, timeout: float) 
             finally:
                 # The leader may already have exited while descendants hold
                 # the pipes. Check without polling so its PID stays reserved
-                # until Popen reaps it.
+                # until Popen reaps it. XNU `killpg` can return EPERM when only
+                # zombies remain in the group; that must never replace the
+                # timeout / output-limit / interrupt error already in flight.
                 if proc.returncode is None:
-                    with suppress(ProcessLookupError):
+                    with suppress(ProcessLookupError, PermissionError):
                         os.killpg(proc.pid, signal.SIGKILL)
     except subprocess.TimeoutExpired:
         raise NixEvalError(
@@ -304,6 +413,8 @@ def _run_nix(argv: list[str], env: Mapping[str, str], cwd: str, timeout: float) 
         ) from None
     except OSError as exc:
         raise NixEvalError("failed to run nix-instantiate", code="nix_eval_failed") from exc
+    if guard.received is not None:
+        raise _CallerSignal(guard.received)
     if returncode != 0:
         raise NixEvalError(
             f"nix-instantiate exited {returncode}", code="nix_eval_failed", returncode=returncode

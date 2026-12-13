@@ -284,6 +284,58 @@ def load_fleet_manifest(path: Path) -> tuple[FleetHostEntry, ...]:
     return tuple(entries)
 
 
+def _site_dir_failure_reason(site_dir: Path) -> str:
+    """Classify why `site_dir` could not be opened, from `lstat` alone (`L6`).
+
+    Returns a fixed opaque sub-reason; never the path or any exception text.
+    """
+    try:
+        st = os.lstat(site_dir)
+    except FileNotFoundError:
+        return "missing_site_dir"
+    except PermissionError:
+        return "permission_denied"
+    except OSError:
+        return "os_error"
+    if stat.S_ISLNK(st.st_mode):
+        return "symlink_site_dir"
+    if not stat.S_ISDIR(st.st_mode):
+        return "site_dir_not_directory"
+    return "site_dir_open_failed"
+
+
+def _load_failure_reason(exc: BaseException) -> str:
+    """Fixed opaque sub-reason for a Site Model load failure after the dir opened (`L6`).
+
+    Reads only the exception class, never its text (which can carry private
+    paths or input bytes).
+    """
+    if isinstance(exc, PluginError):
+        return "plugin_load_failed"
+    if isinstance(exc, LockfileError):
+        return "lockfile_error"
+    if isinstance(exc, SiteModelError):
+        return "site_model_error"
+    if isinstance(exc, OSError):
+        return "os_error"
+    return "load_failed"
+
+
+def _compile_failure_reason(exc: BaseException) -> str:
+    """Fixed opaque `L6` reason for a per-host compile-stage failure."""
+    if isinstance(exc, CompileError):
+        return "compile_error"
+    if isinstance(exc, SiteModelError):
+        return "site_model_error"
+    if isinstance(exc, InputCacheError):  # subclass of LockfileError: test first
+        return "input_cache_error"
+    if isinstance(exc, LockfileError):
+        return "lockfile_error"
+    if isinstance(exc, UserScopeError):
+        return "user_scope_error"
+    return "value_error"
+
+
 def _load_yaml_site_model(site_resolved: Path, site_fd: int, tendcf_root: Path) -> SiteModel:
     yaml_plugin = load_plugin("frontend", "yaml", tendcf_root=tendcf_root)
     us_doc = None
@@ -419,10 +471,16 @@ def compile_fleet_job_a(
 
     site_fd: int | None = None
     try:
+        load_code = f"{frontend}_site_model_load_failed"
         try:
             site_fd, site_resolved = open_trusted_dir_fd(
                 site_dir, label="Job A site_dir", nofollow=(frontend == "nix")
             )
+        except (PluginError, SiteModelError, LockfileError, OSError):
+            raise ReleaseJobAError(
+                f"REFUSED: {load_code} ({_site_dir_failure_reason(site_dir)})"
+            ) from None
+        try:
             if frontend == "nix":
                 model = _load_nix_site_model(
                     site_resolved, site_fd, tendcf_root, nix_entry, nix_instantiate
@@ -430,11 +488,10 @@ def compile_fleet_job_a(
             else:
                 model = _load_yaml_site_model(site_resolved, site_fd, tendcf_root)
         except (PluginError, SiteModelError, LockfileError, OSError) as exc:
-            if frontend == "nix":
-                raise ReleaseJobAError("REFUSED: nix_site_model_load_failed") from None
-            raise ReleaseJobAError(f"REFUSED: cannot load Site Model from {site_dir}: {exc}") from exc
+            # L6: these can carry private paths or recipe bytes; emit a fixed sub-reason.
+            raise ReleaseJobAError(f"REFUSED: {load_code} ({_load_failure_reason(exc)})") from None
 
-        problems = validate_site_model(model, schemas)
+        problems = validate_site_model(model, schemas, opaque=True)
         if problems:
             raise ReleaseJobAError(f"REFUSED: Site Model schema validation failed: {'; '.join(problems[:5])}")
 
@@ -454,10 +511,11 @@ def compile_fleet_job_a(
                         trust_doc = json.loads(trust_bytes.decode("utf-8"))
                     except ReleaseJobAError:
                         raise
-                    except Exception as exc:  # noqa: BLE001
+                    except Exception:  # noqa: BLE001
+                        # L6: decode/parse errors can echo private bytes.
                         raise ReleaseJobAError(
-                            f"REFUSED: cannot load device_trust for host {entry.host!r} ({entry.device_trust_relpath}): {exc}"
-                        ) from exc
+                            f"REFUSED: device_trust_invalid (host={entry.target_slug})"
+                        ) from None
                     host_spec = HostSpec(
                         name=entry.host,
                         platform=entry.platform,
@@ -480,7 +538,12 @@ def compile_fleet_job_a(
                         )
                         result.assert_releasable()
                     except (CompileError, SiteModelError, LockfileError, InputCacheError, ValueError) as exc:
-                        raise ReleaseJobAError(f"REFUSED: Job A compile failed for host {entry.host!r}: {exc}") from exc
+                        # L6: compile exceptions can carry recipe-derived names, paths and
+                        # values. Emit a fixed reason plus the validated target slug only.
+                        raise ReleaseJobAError(
+                            f"REFUSED: job_a_compile_failed ({_compile_failure_reason(exc)}) "
+                            f"host={entry.target_slug}"
+                        ) from None
 
                     goal_bytes = result.canonical
                     rel_path = f"targets/{entry.target_slug}.goal.json"

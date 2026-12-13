@@ -1,0 +1,302 @@
+"""Issue #192: Nix evaluator process-group cleanup, `killpg` EPERM and caller-signal tests.
+
+Every test drives `plugins/frontends/nix/eval.py` through a fast fake
+`nix-instantiate` executable (a Python script), never a real Nix install.
+"""
+
+from __future__ import annotations
+
+import errno
+import os
+import signal
+import subprocess
+import sys
+import textwrap
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from tendcf.plugins import load_plugin
+
+nix = load_plugin("frontend", "nix")
+
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32", reason="POSIX process groups and signals"
+)
+
+
+def _alive(pid: int) -> bool:
+    """True while `pid` is a live (non-zombie) process."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as fh:
+            state = fh.read().rsplit(")", 1)[1].split()[0]
+    except OSError:
+        return True
+    return state != "Z"
+
+
+def _wait_dead(pid: int, limit: float = 10.0) -> bool:
+    deadline = time.monotonic() + limit
+    while time.monotonic() < deadline:
+        if not _alive(pid):
+            return True
+        time.sleep(0.05)
+    return not _alive(pid)
+
+
+def _wait_for(path: Path, limit: float = 15.0) -> str:
+    deadline = time.monotonic() + limit
+    while time.monotonic() < deadline:
+        if path.exists() and path.read_text(encoding="utf-8").strip():
+            return path.read_text(encoding="utf-8").strip()
+        time.sleep(0.02)
+    raise AssertionError(f"{path} was not written within {limit}s")
+
+
+@pytest.fixture
+def recipe(tmp_path: Path) -> tuple[Path, Path]:
+    site = tmp_path / "site"
+    site.mkdir()
+    entry = site / "site.nix"
+    entry.write_text("{}\n", encoding="utf-8")
+    return site, entry
+
+
+def _fake_nix(tmp_path: Path, body: str) -> Path:
+    stub = tmp_path / "fake-nix-instantiate"
+    stub.write_text(f"#!{sys.executable}\n{textwrap.dedent(body)}", encoding="utf-8")
+    stub.chmod(0o700)
+    return stub
+
+
+def _sleeper_with_descendant(tmp_path: Path, *, extra: str = "") -> tuple[Path, Path, Path]:
+    """A fake nix that spawns a sleeping descendant and records both pids."""
+    leader_pid = tmp_path / "leader.pid"
+    child_pid = tmp_path / "child.pid"
+    stub = _fake_nix(
+        tmp_path,
+        f"""
+        import os, subprocess, sys, time
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"])
+        open({str(child_pid)!r} + ".tmp", "w").write(str(child.pid))
+        os.rename({str(child_pid)!r} + ".tmp", {str(child_pid)!r})
+        open({str(leader_pid)!r} + ".tmp", "w").write(str(os.getpid()))
+        os.rename({str(leader_pid)!r} + ".tmp", {str(leader_pid)!r})
+        {extra}
+        time.sleep(300)
+        """,
+    )
+    return stub, leader_pid, child_pid
+
+
+def _reap_if_alive(*pids: int) -> None:
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def test_timeout_reports_nix_eval_timeout_and_kills_descendants(
+    tmp_path: Path, recipe: tuple[Path, Path]
+) -> None:
+    site, entry = recipe
+    stub, leader_pid, child_pid = _sleeper_with_descendant(tmp_path)
+    started = time.monotonic()
+    try:
+        with pytest.raises(nix.NixEvalError) as err:
+            nix.eval_nix_file(entry, recipe_dir=site, nix_instantiate=stub, timeout=3.0)
+        assert err.value.code == "nix_eval_timeout"
+        assert time.monotonic() - started < 30
+        leader, child = int(leader_pid.read_text()), int(child_pid.read_text())
+        assert _wait_dead(leader), "fake nix leader survived the timeout"
+        assert _wait_dead(child), "descendant in the nix process group survived the timeout"
+    finally:
+        if child_pid.exists():
+            _reap_if_alive(int(child_pid.read_text()))
+
+
+def _killpg_always_eperm(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Make `os.killpg` kill for real, then raise macOS' zombie-only-group `EPERM`."""
+    real_killpg = os.killpg
+    calls: list[int] = []
+
+    def fake_killpg(pgid: int, sig: int) -> None:
+        calls.append(pgid)
+        real_killpg(pgid, sig)
+        raise PermissionError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(nix.os, "killpg", fake_killpg)
+    return calls
+
+
+def test_killpg_eperm_does_not_replace_nix_eval_timeout(
+    tmp_path: Path, recipe: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site, entry = recipe
+    stub, _leader_pid, child_pid = _sleeper_with_descendant(tmp_path)
+    calls = _killpg_always_eperm(monkeypatch)
+    try:
+        with pytest.raises(nix.NixEvalError) as err:
+            nix.eval_nix_file(entry, recipe_dir=site, nix_instantiate=stub, timeout=2.5)
+        assert err.value.code == "nix_eval_timeout"
+        assert calls, "the process-group cleanup never ran"
+    finally:
+        if child_pid.exists():
+            _reap_if_alive(int(child_pid.read_text()))
+
+
+def test_killpg_eperm_does_not_replace_nix_eval_output_limit(
+    tmp_path: Path, recipe: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site, entry = recipe
+    monkeypatch.setattr(nix, "MAX_STDOUT_BYTES", 1024)
+    stub, _leader_pid, child_pid = _sleeper_with_descendant(
+        tmp_path, extra='sys.stdout.write("x" * 100000); sys.stdout.flush()'
+    )
+    calls = _killpg_always_eperm(monkeypatch)
+    try:
+        with pytest.raises(nix.NixEvalError) as err:
+            nix.eval_nix_file(entry, recipe_dir=site, nix_instantiate=stub, timeout=30.0)
+        assert err.value.code == "nix_eval_output_limit"
+        assert calls
+    finally:
+        if child_pid.exists():
+            _reap_if_alive(int(child_pid.read_text()))
+
+
+def test_killpg_eperm_on_successful_run_is_not_an_error(
+    tmp_path: Path, recipe: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site, entry = recipe
+    stub = _fake_nix(tmp_path, 'print("{}")\n')
+    # A clean exit reaps the leader first, so no killpg is attempted at all.
+    _killpg_always_eperm(monkeypatch)
+    assert nix.eval_nix_file(entry, recipe_dir=site, nix_instantiate=stub, timeout=30.0) == {}
+
+
+def test_handlers_restored_after_normal_and_failed_runs(
+    tmp_path: Path, recipe: tuple[Path, Path]
+) -> None:
+    site, entry = recipe
+    before = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGHUP)}
+    ok = _fake_nix(tmp_path, 'print("{}")\n')
+    assert nix.eval_nix_file(entry, recipe_dir=site, nix_instantiate=ok) == {}
+    assert {s: signal.getsignal(s) for s in before} == before
+    bad = tmp_path / "bad-nix"
+    bad.write_text(f"#!{sys.executable}\nimport sys\nsys.exit(3)\n", encoding="utf-8")
+    bad.chmod(0o700)
+    with pytest.raises(nix.NixEvalError) as err:
+        nix.eval_nix_file(entry, recipe_dir=site, nix_instantiate=bad)
+    assert err.value.code == "nix_eval_failed"
+    assert {s: signal.getsignal(s) for s in before} == before
+
+
+def test_non_main_thread_runs_without_installing_handlers(
+    tmp_path: Path, recipe: tuple[Path, Path]
+) -> None:
+    site, entry = recipe
+    stub = _fake_nix(tmp_path, 'print("{\\"a\\": 1}")\n')
+    box: dict[str, Any] = {}
+
+    def work() -> None:
+        try:
+            box["value"] = nix.eval_nix_file(entry, recipe_dir=site, nix_instantiate=stub)
+        except BaseException as exc:  # noqa: BLE001
+            box["error"] = exc
+
+    thread = threading.Thread(target=work)
+    thread.start()
+    thread.join(30)
+    assert "error" not in box, box.get("error")
+    assert box["value"] == {"a": 1}
+
+
+@pytest.mark.parametrize("signame", ["SIGTERM", "SIGHUP"])
+def test_caller_signal_kills_child_process_group_and_reaches_caller_default(
+    tmp_path: Path, recipe: tuple[Path, Path], signame: str
+) -> None:
+    """`SIGTERM`/`SIGHUP` sent to the caller (not its group) must not orphan the evaluator."""
+    site, entry = recipe
+    stub, leader_pid, child_pid = _sleeper_with_descendant(tmp_path)
+    runner = tmp_path / "runner.py"
+    runner.write_text(
+        textwrap.dedent(
+            f"""
+            from pathlib import Path
+            from tendcf.plugins import load_plugin
+            nix = load_plugin("frontend", "nix")
+            nix.eval_nix_file(Path({str(entry)!r}), recipe_dir=Path({str(site)!r}),
+                              nix_instantiate={str(stub)!r}, timeout=120)
+            """
+        ),
+        encoding="utf-8",
+    )
+    proc = subprocess.Popen([sys.executable, str(runner)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        leader, child = int(_wait_for(leader_pid)), int(_wait_for(child_pid))
+        assert _alive(leader) and _alive(child)
+        # Signal only the caller's pid: the nix child sits in its own session.
+        os.kill(proc.pid, getattr(signal, signame))
+        try:
+            rc = proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            raise AssertionError("evaluator caller ignored the signal") from None
+        assert rc == -getattr(signal, signame), "caller did not terminate by the delivered signal"
+        assert _wait_dead(leader), "fake nix leader survived the caller signal"
+        assert _wait_dead(child), "descendant survived the caller signal"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        for stream in (proc.stdout, proc.stderr):
+            if stream:
+                stream.close()
+        if child_pid.exists():
+            _reap_if_alive(int(child_pid.read_text()))
+        if leader_pid.exists():
+            _reap_if_alive(int(leader_pid.read_text()))
+
+
+def test_caller_signal_honours_existing_handler_and_fails_closed(
+    tmp_path: Path, recipe: tuple[Path, Path]
+) -> None:
+    site, entry = recipe
+    stub, leader_pid, child_pid = _sleeper_with_descendant(tmp_path)
+    seen: list[int] = []
+
+    def caller_handler(signum: int, _frame: Any) -> None:
+        seen.append(signum)
+
+    previous = signal.signal(signal.SIGTERM, caller_handler)
+
+    def deliver() -> None:
+        _wait_for(child_pid)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    sender = threading.Thread(target=deliver, daemon=True)
+    sender.start()
+    try:
+        with pytest.raises(nix.NixEvalError) as err:
+            nix.eval_nix_file(entry, recipe_dir=site, nix_instantiate=stub, timeout=120)
+        assert err.value.code == "nix_eval_interrupted"
+        assert seen == [signal.SIGTERM], "the caller's own handler must still see the signal"
+        assert signal.getsignal(signal.SIGTERM) is caller_handler, "handler not restored"
+        assert _wait_dead(int(leader_pid.read_text()))
+        assert _wait_dead(int(child_pid.read_text()))
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+        sender.join(5)
+        if child_pid.exists():
+            _reap_if_alive(int(child_pid.read_text()))
