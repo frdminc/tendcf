@@ -430,19 +430,21 @@ def test_opaque_findings_redact_yaml_int_and_bool_keys_and_survive_mixed_keys(sc
 
 def test_opaque_findings_keep_array_indices_and_hide_mapping_ints(schemas: Schemas) -> None:
     class Err:
-        absolute_schema_path = ["properties", "list", "properties", "map", "type"]
         validator = "type"
         validator_value = "string"
 
-        def __init__(self, path: list[object]) -> None:
+        def __init__(self, path: list[object], schema_path: list[str]) -> None:
             self.absolute_path = path
+            self.absolute_schema_path = schema_path
             self.instance = SENTINEL
 
     root = {"list": [1, 2], "map": {5: 1}}
-    assert "/list/1:" in opaque_schema_finding(Err(["list", 1]), root)
-    assert "/map/*:" in opaque_schema_finding(Err(["map", 5]), root)
-    assert "/list/*:" in opaque_schema_finding(Err(["list", True]), root)
-    assert "/list/*:" in opaque_schema_finding(Err(["list", 1]))  # no root: nothing numeric is trusted
+    list_schema = ["properties", "list", "items", "type"]
+    map_schema = ["properties", "map", "additionalProperties", "type"]
+    assert "/list/1:" in opaque_schema_finding(Err(["list", 1], list_schema), root)
+    assert "/map/*:" in opaque_schema_finding(Err(["map", 5], map_schema), root)
+    assert "/list/*:" in opaque_schema_finding(Err(["list", True], list_schema), root)
+    assert "/list/*:" in opaque_schema_finding(Err(["list", 1], list_schema))  # no root: nothing numeric is trusted
 
 
 def test_job_a_mixed_key_schema_refusal_fails_closed_not_with_typeerror(tmp_path: Path) -> None:
@@ -476,3 +478,20 @@ def test_custom_nix_entry_name_is_not_echoed_in_schema_refusal(tmp_path: Path) -
         )
     assert "Site Model schema validation failed: site-model#services:" in str(err.value)
     assert "AlphaSecret192" not in str(err.value)
+
+
+def test_recipe_key_equal_to_a_declared_name_is_still_redacted(schemas: Schemas) -> None:
+    """A bundle id `description` must not show: that step came from additionalProperties."""
+    data = {
+        "contract_version": 2,
+        "domains": {},
+        "bundles": {"description": {"description": 5}, "domain": {"domain": 5}},
+        "services": [],
+    }
+    findings = schemas.opaque_errors("services.schema.json", data)
+    pointers = {f.split(":", 1)[0] for f in findings}
+    assert "/bundles/*/description" in pointers
+    assert "/bundles/*/domain" in pointers
+    assert not any(p.startswith(("/bundles/description", "/bundles/domain")) for p in pointers)
+    # Declared names at declared steps are still shown.
+    assert "/contract_version" in pointers

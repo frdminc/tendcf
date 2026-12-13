@@ -264,6 +264,8 @@ class _CallerSignal(BaseException):
 
     Derives from `BaseException` so no `except OSError`/`except NixEvalError` on
     the way out can swallow it before the process-group cleanup `finally` runs.
+    It is only ever raised by ordinary code (`_CallerSignalGuard.check`), never
+    from inside a signal handler.
     """
 
     def __init__(self, signum: int) -> None:
@@ -274,6 +276,7 @@ class _CallerSignal(BaseException):
 _CALLER_SIGNALS: tuple[int, ...] = tuple(
     getattr(signal, name) for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name)
 )
+_WAIT_SLICE_SECONDS = 0.1
 
 
 class _CallerSignalGuard:
@@ -282,13 +285,14 @@ class _CallerSignalGuard:
     The child runs with `start_new_session=True`, so a `SIGTERM`/`SIGHUP` aimed at
     the caller's own process group (`timeout(1)`, a job runner) never reaches it.
 
-    While a child is registered (`proc`), the handler itself SIGKILLs its process
-    group first, so cleanup never depends on where the interpreter happens to
-    unwind (a signal landing on entry to a `finally:` can no longer skip the kill
-    and leave `Popen.__exit__` waiting on a live group). While `armed`, it then
-    raises `_CallerSignal` in the main thread; disarmed (before the child exists,
-    during cleanup, or after the first delivery) it only records the signal, and
-    `_run_nix` passes the recorded signal on once the handlers are restored.
+    The handler never touches the child and never raises: it appends the signal to
+    `received` (ordered, distinct) and writes a byte to a private wake pipe that
+    the evaluation loop selects on. The main flow then calls `check()`, which
+    raises `_CallerSignal` from ordinary code, so the existing `finally:` is the
+    only place that signals the process group, and only while the leader is
+    unreaped. That gives one owner for every reap and no PID-reuse window.
+    `_run_nix` replays every recorded signal, in order, once the handlers are
+    restored.
 
     Handlers can only be installed from the main thread (`signal.signal` raises
     `ValueError` elsewhere), and a signal the caller already ignores (`nohup`
@@ -296,52 +300,66 @@ class _CallerSignalGuard:
     """
 
     def __init__(self) -> None:
-        self.armed = False
-        self.received: int | None = None
-        self.proc: subprocess.Popen[bytes] | None = None
+        self.received: list[int] = []
+        self.wake_fd: int | None = None  # read end; `None` when the guard is inert
+        self._wake_w: int | None = None
         self._previous: dict[int, Any] = {}
 
-    def _kill_group(self) -> None:
-        proc = self.proc
-        # `returncode is None` means the leader is unreaped, so its PID (the
-        # group id) cannot have been recycled.
-        if proc is not None and proc.returncode is None:
-            with suppress(ProcessLookupError, PermissionError):
-                os.killpg(proc.pid, signal.SIGKILL)
-
     def _handler(self, signum: int, _frame: Any) -> None:
-        if self.received is None:
-            self.received = signum
-        self._kill_group()
-        if self.armed:
-            self.armed = False
-            raise _CallerSignal(signum)
+        if signum not in self.received:
+            self.received.append(signum)
+        if self._wake_w is not None:
+            with suppress(OSError):  # full pipe: a wake byte is already pending
+                os.write(self._wake_w, b"\0")
+
+    def check(self) -> None:
+        """Raise `_CallerSignal` (from ordinary code) if a caller signal was recorded."""
+        if self.received:
+            raise _CallerSignal(self.received[0])
+
+    def drain_wake(self) -> None:
+        if self.wake_fd is not None:
+            with suppress(OSError):
+                os.read(self.wake_fd, 4096)
 
     @contextmanager
     def installed(self) -> Iterator[_CallerSignalGuard]:
         if threading.current_thread() is not threading.main_thread():
             yield self
             return
+        read_fd = write_fd = None
         try:
+            read_fd, write_fd = os.pipe()
+            os.set_blocking(read_fd, False)
+            os.set_blocking(write_fd, False)
+            self.wake_fd, self._wake_w = read_fd, write_fd
             for signum in _CALLER_SIGNALS:
                 if signal.getsignal(signum) == signal.SIG_IGN:
                     continue  # the caller ignores it (nohup): nothing to propagate
                 self._previous[signum] = signal.signal(signum, self._handler)
         except (ValueError, OSError):
             self._restore()
+            self._close_wake()
             yield self
             return
         try:
             yield self
         finally:
-            self.armed = False
             self._restore()
+            self._close_wake()
 
     def _restore(self) -> None:
         for signum, previous in self._previous.items():
             with suppress(ValueError, OSError):
                 signal.signal(signum, previous if previous is not None else signal.SIG_DFL)
         self._previous = {}
+
+    def _close_wake(self) -> None:
+        for fd in (self.wake_fd, self._wake_w):
+            if fd is not None:
+                with suppress(OSError):
+                    os.close(fd)
+        self.wake_fd = self._wake_w = None
 
     def redeliver(self, signum: int) -> None:
         """After handlers are restored: let the caller's own disposition see the signal.
@@ -355,11 +373,12 @@ class _CallerSignalGuard:
 def _run_nix(argv: list[str], env: Mapping[str, str], cwd: str, timeout: float) -> bytearray:
     """Drain both POSIX pipes under one deadline, retaining only bounded stdout.
 
-    A `SIGTERM`/`SIGHUP` delivered to the caller kills the child's process group
-    (the child sits in its own session). Once the handlers are restored, on every
-    exit path (success, `NixEvalError`, interruption), the recorded signal is
-    passed on to the caller's own disposition; if that does not terminate the
-    process, an interrupted evaluation still fails closed with `nix_eval_interrupted`.
+    A `SIGTERM`/`SIGHUP` delivered to the caller makes the loop kill the child's
+    process group (the child sits in its own session). Once the handlers are
+    restored, on every exit path (success, `NixEvalError`, interruption), every
+    recorded signal is passed on, in arrival order, to the caller's own
+    disposition; if that does not terminate the process, an interrupted
+    evaluation still fails closed with `nix_eval_interrupted`.
     """
     guard = _CallerSignalGuard()
     try:
@@ -367,11 +386,11 @@ def _run_nix(argv: list[str], env: Mapping[str, str], cwd: str, timeout: float) 
             with guard.installed():
                 return _run_nix_guarded(argv, env, cwd, timeout, guard)
         finally:
-            if guard.received is not None:
-                guard.redeliver(guard.received)
-    except _CallerSignal:
+            for signum in list(guard.received):
+                guard.redeliver(signum)
+    except _CallerSignal as caught:
         raise NixEvalError(
-            f"nix-instantiate interrupted by signal {guard.received}", code="nix_eval_interrupted"
+            f"nix-instantiate interrupted by signal {caught.signum}", code="nix_eval_interrupted"
         ) from None
 
 
@@ -381,32 +400,33 @@ def _run_nix_guarded(
     deadline = time.monotonic() + timeout
     stdout = bytearray()
     sizes = {"stdout": 0, "stderr": 0}
-    if guard.received is not None:
-        raise _CallerSignal(guard.received)  # already signalled: do not spawn a child
+    guard.check()  # already signalled: do not spawn a child
     try:
         with subprocess.Popen(
             argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=env, cwd=cwd, start_new_session=True,
         ) as proc:
             try:
-                guard.proc = proc
-                guard.armed = True
-                if guard.received is not None:
-                    # Delivered between spawn and arming: unwind into the cleanup below.
-                    guard.armed = False
-                    raise _CallerSignal(guard.received)
                 with selectors.DefaultSelector() as selector:
                     selector.register(proc.stdout, selectors.EVENT_READ, ("stdout", MAX_STDOUT_BYTES))
                     selector.register(proc.stderr, selectors.EVENT_READ, ("stderr", MAX_STDERR_BYTES))
-                    while selector.get_map():
+                    open_streams = 2
+                    if guard.wake_fd is not None:
+                        selector.register(guard.wake_fd, selectors.EVENT_READ, ("wake", 0))
+                    guard.check()  # delivered between spawn and here
+                    while open_streams:
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
                             raise subprocess.TimeoutExpired(argv, timeout)
                         for key, _ in selector.select(remaining):
                             stream, limit = key.data
+                            if stream == "wake":
+                                guard.drain_wake()
+                                continue
                             chunk = os.read(key.fd, min(64 * 1024, limit - sizes[stream] + 1))
                             if not chunk:
                                 selector.unregister(key.fileobj)
+                                open_streams -= 1
                                 continue
                             sizes[stream] += len(chunk)
                             if sizes[stream] > limit:
@@ -416,14 +436,27 @@ def _run_nix_guarded(
                                 )
                             if stream == "stdout":
                                 stdout.extend(chunk)
-                returncode = proc.wait(timeout=max(0, deadline - time.monotonic()))
+                        guard.check()
+                # Pipes are closed. Wait in short slices so a caller signal is seen
+                # promptly; the signal handler never reaps or signals the child.
+                while True:
+                    guard.check()
+                    remaining = max(0.0, deadline - time.monotonic())
+                    wait_for = min(remaining, _WAIT_SLICE_SECONDS) if guard.wake_fd is not None else remaining
+                    try:
+                        returncode = proc.wait(timeout=wait_for)
+                        break
+                    except subprocess.TimeoutExpired:
+                        if deadline - time.monotonic() <= 0:
+                            raise
             finally:
-                guard.armed = False  # first: a signal here must not skip the kill below
                 # The leader may already have exited while descendants hold
                 # the pipes. Check without polling so its PID stays reserved
-                # until Popen reaps it. XNU `killpg` can return EPERM when only
-                # zombies remain in the group; that must never replace the
-                # timeout / output-limit / interrupt error already in flight.
+                # until Popen reaps it; this is the only place the group is
+                # signalled, so no reap can interleave with it. XNU `killpg`
+                # can return EPERM when only zombies remain in the group; that
+                # must never replace the timeout / output-limit / interrupt
+                # error already in flight.
                 if proc.returncode is None:
                     with suppress(ProcessLookupError, PermissionError):
                         os.killpg(proc.pid, signal.SIGKILL)
@@ -433,8 +466,7 @@ def _run_nix_guarded(
         ) from None
     except OSError as exc:
         raise NixEvalError("failed to run nix-instantiate", code="nix_eval_failed") from exc
-    if guard.received is not None:
-        raise _CallerSignal(guard.received)
+    guard.check()
     if returncode != 0:
         raise NixEvalError(
             f"nix-instantiate exited {returncode}", code="nix_eval_failed", returncode=returncode

@@ -155,27 +155,61 @@ def _path_sort_key(err: Any) -> list[tuple[int, Any]]:
     ]
 
 
+_STEP_AFTER_KEY = ("properties", "patternProperties", "prefixItems")
+_STEP_IF_NOT_LAST = (
+    "additionalProperties", "unevaluatedProperties", "items", "unevaluatedItems", "additionalItems",
+)
+_SKIP_WITH_KEY = ("allOf", "anyOf", "oneOf", "dependentSchemas")
+
+
+def _declared_steps(schema_path: list[Any]) -> list[str | None]:
+    """Align the schema path with the instance path, one entry per instance step.
+
+    An entry is the schema-declared property name when that step descended
+    through `properties` (the key is then schema text), else `None` (the step
+    came from `additionalProperties`, `patternProperties`, `items`, ... and the
+    instance key at that step is recipe data). Matching strictly per step stops
+    a recipe key that merely equals some declared name elsewhere on the path
+    (a bundle id `description`) from being shown.
+    """
+    steps: list[str | None] = []
+    i, n = 0, len(schema_path)
+    while i < n:
+        el = schema_path[i]
+        if el == "properties" and i + 1 < n:
+            steps.append(str(schema_path[i + 1]))
+            i += 2
+        elif el in _STEP_AFTER_KEY and i + 1 < n:
+            steps.append(None)
+            i += 2
+        elif el in _STEP_IF_NOT_LAST and i + 1 < n:
+            steps.append(None)
+            i += 1
+        elif el in _SKIP_WITH_KEY and i + 1 < n:
+            i += 2
+        else:
+            i += 1
+    return steps
+
+
 def opaque_schema_finding(err: Any, root: Any = None) -> str:
     """Render one jsonschema `ValidationError` without any instance-derived text.
 
     Never reads `err.instance` or `err.message` (which echo values). Instance
-    mapping keys are shown only when the schema itself declares them under
-    `properties`; every other key becomes `*` (including YAML `int`/`bool`
+    mapping keys are shown only when that exact step descended through the
+    schema's own `properties` (see `_declared_steps`); every other key becomes `*` (including YAML `int`/`bool`
     mapping keys, which are recipe data). A numeric step is shown only when it
     indexes an actual array in `root` (the instance that was validated); without
     `root` every non-declared step is `*`.
     """
     schema_path = list(err.absolute_schema_path)
-    declared = {
-        str(schema_path[i + 1])
-        for i, part in enumerate(schema_path[:-1])
-        if part == "properties"
-    }
+    steps = _declared_steps(schema_path)
     pointer_parts = []
     node = root
-    for part in err.absolute_path:
+    for idx, part in enumerate(err.absolute_path):
+        declared = steps[idx] if idx < len(steps) else None
         if isinstance(part, str):
-            pointer_parts.append(_opaque_token(part) if part in declared else "*")
+            pointer_parts.append(_opaque_token(part) if declared is not None and part == declared else "*")
         elif isinstance(part, int) and not isinstance(part, bool) and isinstance(node, list):
             pointer_parts.append(str(part))
         else:

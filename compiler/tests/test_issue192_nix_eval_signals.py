@@ -303,30 +303,137 @@ def test_caller_signal_honours_existing_handler_and_fails_closed(
             _reap_if_alive(int(child_pid.read_text()))
 
 
-def test_handler_kills_registered_group_even_when_disarmed() -> None:
-    """A signal landing on entry to `finally:` (guard disarmed) must still kill the group itself."""
+def test_handler_only_records_and_never_signals_a_process_group(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The handler must not own any kill: a reap could have freed the group id already."""
+    calls: list[int] = []
+    monkeypatch.setattr(nix.os, "killpg", lambda pgid, sig: calls.append(pgid))
     guard = nix._CallerSignalGuard()
-    child = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(300)"], start_new_session=True
-    )
+    guard._handler(signal.SIGTERM, None)
+    guard._handler(signal.SIGHUP, None)
+    guard._handler(signal.SIGTERM, None)  # duplicate: kept once
+    assert guard.received == [signal.SIGTERM, signal.SIGHUP]
+    assert not calls
+    with pytest.raises(nix._CallerSignal) as caught:
+        guard.check()
+    assert caught.value.signum == signal.SIGTERM
+
+
+class _SpyPopen(subprocess.Popen):  # type: ignore[type-arg]
+    instances: list[Any] = []
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        type(self).instances.append(self)
+
+
+def _spy_killpg(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
+    """Record, per `killpg`, whether the leader was still unreaped at that moment."""
+    _SpyPopen.instances = []
+    monkeypatch.setattr(nix.subprocess, "Popen", _SpyPopen)
+    real_killpg = os.killpg
+    unreaped: list[bool] = []
+
+    def spy(pgid: int, sig: int) -> None:
+        unreaped.append(_SpyPopen.instances[-1].returncode is None)
+        real_killpg(pgid, sig)
+
+    monkeypatch.setattr(nix.os, "killpg", spy)
+    return unreaped
+
+
+def test_killpg_runs_only_before_reap_on_timeout_and_never_after_a_clean_exit(
+    tmp_path: Path, recipe: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site, entry = recipe
+    unreaped = _spy_killpg(monkeypatch)
+    ok = _fake_nix(tmp_path, 'print("{}")\n')
+    assert nix.eval_nix_file(entry, recipe_dir=site, nix_instantiate=ok) == {}
+    assert unreaped == [], "a reaped leader must never be signalled"
+
+    stub, _leader_pid, child_pid = _sleeper_with_descendant(tmp_path)
     try:
-        guard.proc = child
-        guard.armed = False
-        guard._handler(signal.SIGTERM, None)  # records only: no raise while disarmed
-        assert guard.received == signal.SIGTERM
-        assert child.wait(timeout=15) == -signal.SIGKILL
-        guard._handler(signal.SIGHUP, None)  # reaped leader: no killpg on a recycled pid
-        assert guard.received == signal.SIGTERM
+        with pytest.raises(nix.NixEvalError) as err:
+            nix.eval_nix_file(entry, recipe_dir=site, nix_instantiate=stub, timeout=2.5)
+        assert err.value.code == "nix_eval_timeout"
+        assert unreaped == [True], "killpg must run exactly once, before the leader is reaped"
     finally:
-        _reap_if_alive(child.pid)
-        child.wait()
+        if child_pid.exists():
+            _reap_if_alive(int(child_pid.read_text()))
+
+
+def test_signal_while_waiting_after_pipes_close_kills_group_before_reap(
+    tmp_path: Path, recipe: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The wait/status-publication boundary: pipes at EOF, leader still running, signal arrives."""
+    site, entry = recipe
+    started = tmp_path / "started"
+    pid_file = tmp_path / "leader.pid"
+    stub = _fake_nix(
+        tmp_path,
+        f"""
+        import os, time
+        os.close(1)
+        os.close(2)
+        open({str(pid_file)!r}, "w").write(str(os.getpid()))
+        open({str(started)!r}, "w").write("1")
+        time.sleep(300)
+        """,
+    )
+    unreaped = _spy_killpg(monkeypatch)
+    seen: list[int] = []
+    previous = signal.signal(signal.SIGTERM, lambda signum, _frame: seen.append(signum))
+
+    def deliver() -> None:
+        _wait_for(started)
+        time.sleep(0.3)  # let the loop reach the post-EOF wait
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    sender = threading.Thread(target=deliver, daemon=True)
+    sender.start()
+    try:
+        with pytest.raises(nix.NixEvalError) as err:
+            nix.eval_nix_file(entry, recipe_dir=site, nix_instantiate=stub, timeout=120)
+        assert err.value.code == "nix_eval_interrupted"
+        assert seen == [signal.SIGTERM]
+        assert unreaped == [True]
+        assert _wait_dead(int(pid_file.read_text()))
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+        sender.join(5)
+        if pid_file.exists():
+            _reap_if_alive(int(pid_file.read_text()))
+
+
+def test_two_distinct_caller_signals_are_both_replayed_in_order(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, recipe: tuple[Path, Path]
+) -> None:
+    site, entry = recipe
+    seen: list[int] = []
+    prev_hup = signal.signal(signal.SIGHUP, lambda signum, _frame: seen.append(signum))
+    prev_term = signal.signal(signal.SIGTERM, lambda signum, _frame: seen.append(signum))
+
+    def guarded(argv: Any, env: Any, cwd: Any, timeout: Any, guard: Any) -> Any:
+        guard._handler(signal.SIGHUP, None)
+        guard._handler(signal.SIGTERM, None)
+        guard._handler(signal.SIGHUP, None)
+        guard.check()
+
+    monkeypatch.setattr(nix, "_run_nix_guarded", guarded)
+    try:
+        with pytest.raises(nix.NixEvalError) as err:
+            nix.eval_nix_file(entry, recipe_dir=site, nix_instantiate=_fake_nix(tmp_path, "pass\n"))
+        assert err.value.code == "nix_eval_interrupted"
+        assert seen == [signal.SIGHUP, signal.SIGTERM], "the second distinct signal must not be dropped"
+    finally:
+        signal.signal(signal.SIGHUP, prev_hup)
+        signal.signal(signal.SIGTERM, prev_term)
 
 
 def test_already_signalled_guard_never_spawns_the_child(tmp_path: Path) -> None:
     ran = tmp_path / "ran"
     stub = _fake_nix(tmp_path, f"open({str(ran)!r}, 'w').close()\n")
     guard = nix._CallerSignalGuard()
-    guard.received = signal.SIGTERM
+    guard.received = [signal.SIGTERM]
     with pytest.raises(nix._CallerSignal):
         nix._run_nix_guarded([str(stub)], {}, str(tmp_path), 30.0, guard)
     assert not ran.exists()
@@ -406,7 +513,7 @@ def test_signal_recorded_before_handler_restore_is_forwarded_on_normal_return(
 
     def guarded_then_signal(argv: Any, env: Any, cwd: Any, timeout: Any, guard: Any) -> Any:
         out = real_guarded(argv, env, cwd, timeout, guard)
-        guard.received = signal.SIGHUP  # as if it landed between disarm and restore
+        guard.received.append(signal.SIGHUP)  # as if it landed between disarm and restore
         return out
 
     monkeypatch.setattr(nix, "_run_nix_guarded", guarded_then_signal)
