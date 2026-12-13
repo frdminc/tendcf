@@ -10490,12 +10490,158 @@ def _real_clock() -> datetime.datetime:
     return datetime.datetime.now(datetime.timezone.utc)
 
 
-def _resolve_clock(now: datetime.datetime | None, now_fn: Callable[[], datetime.datetime] | None):
+def _aware_utc(value: Any, *, label: str) -> datetime.datetime:
+    if not isinstance(value, datetime.datetime) or value.tzinfo is None or value.utcoffset() is None:
+        raise ReleasePipelineError(f"REFUSED: {label} must be a timezone-aware datetime")
+    return value
+
+
+def _resolve_clock(
+    now: datetime.datetime | None, now_fn: Callable[[], datetime.datetime] | None
+) -> Callable[[], datetime.datetime]:
+    """The boundary clock: an injected `now_fn`, else a fixed test `now`, else the LIVE UTC clock.
+
+    Production signing (`now` unset) therefore re-reads wall-clock time at every boundary; a naive datetime
+    from an injected clock is a `ReleasePipelineError`, never a raw `TypeError`."""
     if now_fn is not None:
-        return now_fn
-    if now is not None:
-        return lambda: now
-    return _real_clock
+        source: Callable[[], datetime.datetime] = now_fn
+    elif now is not None:
+        fixed = _aware_utc(now, label="now")
+        source = lambda: fixed  # noqa: E731
+    else:
+        source = _real_clock
+    return lambda: _aware_utc(source(), label="signing clock")
+
+
+# ---- protected change-origin attestation (who decided "human" vs "generated" is never the invoker's flag)
+
+CHANGE_ORIGIN_ATTESTATION_KIND = "change-origin-attestation"
+_CHANGE_ORIGIN_ATTESTATION_KEYS = frozenset(
+    {
+        "schema_version",
+        "attestation_kind",
+        "site_repo",
+        "head_commit",
+        "head_tree",
+        "job_a_run_id",
+        "change_origin",
+        "signer",
+        "sig_alg",
+        "signature",
+    }
+)
+
+
+def sign_change_origin_attestation(
+    *,
+    site_repo: str,
+    head_commit: str,
+    head_tree: str,
+    job_a_run_id: str,
+    change_origin: str,
+    signer: _TUF.SignerBackend,
+) -> bytes:
+    """Sign the origin decision for exactly one release identity under an enrolled `attestation_keys` key."""
+    if change_origin not in CHANGE_ORIGINS:
+        raise ReleasePipelineError(f"REFUSED: change_origin must be one of {CHANGE_ORIGINS}")
+    body: dict[str, Any] = {
+        "schema_version": 1,
+        "attestation_kind": CHANGE_ORIGIN_ATTESTATION_KIND,
+        "site_repo": site_repo,
+        "head_commit": head_commit,
+        "head_tree": head_tree,
+        "job_a_run_id": job_a_run_id,
+        "change_origin": change_origin,
+        "signer": signer.keyid,
+        "sig_alg": "ed25519",
+    }
+    body["signature"] = signer.sign(_TUF.jcs_bytes(body))
+    return _TUF.jcs_bytes(body)
+
+
+def verify_change_origin_attestation(
+    raw: bytes,
+    *,
+    base_trust_root: Mapping[str, Any],
+    expected_site_repo: str,
+    expected_head_commit: str,
+    expected_head_tree: str,
+    expected_job_a_run_id: str,
+) -> dict[str, Any]:
+    doc = _verify_signed_attestation_jcs(
+        raw,
+        expected_kind=CHANGE_ORIGIN_ATTESTATION_KIND,
+        allowed_signers=base_trust_root.get("attestation_keys", ()),
+        label="change-origin-attestation.json",
+    )
+    if set(doc) != _CHANGE_ORIGIN_ATTESTATION_KEYS:
+        raise ReleasePipelineError(f"REFUSED: change-origin-attestation has unexpected keys: {sorted(doc)}")
+    if doc["change_origin"] not in CHANGE_ORIGINS:
+        raise ReleasePipelineError(f"REFUSED: change-origin-attestation change_origin must be one of {CHANGE_ORIGINS}")
+    for name, expected in (
+        ("site_repo", expected_site_repo),
+        ("head_commit", expected_head_commit),
+        ("head_tree", expected_head_tree),
+        ("job_a_run_id", expected_job_a_run_id),
+    ):
+        if doc[name] != expected:
+            raise ReleasePipelineError(
+                f"REFUSED: change-origin-attestation {name} mismatch; the origin decision belongs to another release"
+            )
+    return doc
+
+
+def resolve_change_origin(
+    *,
+    explicit: str | None,
+    origin_attestation_path: Path | None,
+    require_origin_attestation: bool,
+    base_trust_root: Mapping[str, Any],
+    site_repo: str,
+    head_commit: str,
+    head_tree: str,
+    job_a_run_id: str | None,
+    policy: VerifyPatchPolicy | None,
+    break_glass: bool,
+) -> str:
+    """The one authoritative origin decision, taken before any approval/break-glass branch.
+
+    With an attestation the signed value wins and a contradicting explicit value is refused; when attestation
+    is required (every shipped invocation) its absence is a refusal, break-glass included.  Only the legacy
+    (not-required) path may fall back to the caller's own value, defaulting to `human`."""
+    if explicit is not None and explicit not in CHANGE_ORIGINS:
+        raise ReleasePipelineError(f"REFUSED: change_origin must be one of {CHANGE_ORIGINS}")
+    attested: str | None = None
+    if origin_attestation_path is not None:
+        if job_a_run_id is None:
+            raise ReleasePipelineError(
+                "REFUSED: a change-origin attestation binds the Job A run id; --expected-job-a-run-id is required"
+            )
+        try:
+            raw = _TUF.read_regular_file_nofollow(
+                origin_attestation_path, max_bytes=MAX_FILE_BYTES, label="change-origin-attestation.json"
+            )
+        except _TUF.TufReleaseError as exc:
+            raise ReleasePipelineError(f"REFUSED: change-origin attestation unreadable: {exc}") from exc
+        attested = verify_change_origin_attestation(
+            raw,
+            base_trust_root=base_trust_root,
+            expected_site_repo=site_repo,
+            expected_head_commit=head_commit,
+            expected_head_tree=head_tree,
+            expected_job_a_run_id=job_a_run_id,
+        )["change_origin"]
+    elif require_origin_attestation:
+        raise ReleasePipelineError(
+            "REFUSED: a protected change-origin attestation is required (--require-origin-attestation) but none was supplied"
+        )
+    if attested is not None and explicit is not None and explicit != attested:
+        raise ReleasePipelineError(
+            f"REFUSED: caller change_origin {explicit!r} contradicts the signed change-origin attestation ({attested!r})"
+        )
+    origin = attested or explicit or "human"
+    enforce_change_origin(origin, policy, break_glass)
+    return origin
 
 
 def assert_verify_patch_receipt_fresh(receipt: Mapping[str, Any], at: datetime.datetime) -> None:
@@ -10599,32 +10745,76 @@ def _tuf_role_keyids(
     return keys
 
 
-def _open_verify_patch_ledger_dir(path: Path) -> int:
-    """No-follow, ancestor-to-leaf walk; ancestors owned by the account or root and not group/other-writable
-    (a sticky directory excepted), leaf owned by the account and closed to group/other."""
-    resolved = os.path.realpath(os.fspath(path))
-    parts = [p for p in resolved.split(os.sep) if p]
+_VERIFY_PATCH_ALIAS_MAX_HOPS = 8
+
+
+def _open_verify_patch_ledger_dir(path: Path | str) -> int:
+    """Walk the ORIGINAL ledger path from `/` component by component with no-follow opens (no `realpath`).
+
+    Absolute, below `/`, no `..`.  Ancestors: owned by the account or root and not group/other-writable (a
+    sticky directory excepted); leaf: owned by the account and closed to group/other.  Only exact root-owned
+    system aliases (macOS `/var`, `/tmp`, `/etc`) in a root-owned closed directory are followed, never as the
+    leaf and at most `_VERIFY_PATCH_ALIAS_MAX_HOPS` times; every other symlink is refused.  An alias target may
+    use `..` (Linux `/var/run -> ../run`): it is the real parent of an already-verified directory."""
+    raw = os.fspath(path)
+    if "\x00" in raw or not os.path.isabs(raw):
+        raise ReleasePipelineError("REFUSED: verify_patch ledger directory path must be absolute")
+    comps = [c for c in raw.split(os.sep) if c not in ("", ".")]
+    if not comps or ".." in comps:
+        raise ReleasePipelineError(
+            "REFUSED: verify_patch ledger directory must be below / and its path may not contain '..'"
+        )
+    pending = list(reversed(comps))
     euid = os.geteuid()
+    hops = 0
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+
+    def check_ancestor(st: os.stat_result) -> None:
+        if st.st_uid not in (0, euid) or (st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX):
+            raise ReleasePipelineError("REFUSED: verify_patch ledger path has an untrusted or writable ancestor")
+
     try:
         fd = os.open(os.sep, flags)
     except OSError as exc:
         raise ReleasePipelineError("REFUSED: verify_patch attempt ledger directory unavailable") from exc
     try:
-        for i, part in enumerate(parts):
-            nxt = os.open(part, flags, dir_fd=fd)
+        check_ancestor(os.fstat(fd))
+        while pending:
+            part = pending.pop()
+            last = not pending
+            try:
+                nxt = os.open(part, flags, dir_fd=fd)
+            except OSError as exc:
+                if exc.errno not in (errno.ELOOP, errno.ENOTDIR) or last:
+                    raise
+                parent = os.fstat(fd)
+                lst = os.lstat(part, dir_fd=fd)
+                if not (stat.S_ISLNK(lst.st_mode) and lst.st_uid == 0 and parent.st_uid == 0 and not parent.st_mode & 0o022):
+                    raise ReleasePipelineError(
+                        "REFUSED: verify_patch ledger path contains a symlink or a non-directory"
+                    ) from exc
+                hops += 1
+                target = os.readlink(part, dir_fd=fd)
+                tparts = [c for c in target.split(os.sep) if c not in ("", ".")]
+                if hops > _VERIFY_PATCH_ALIAS_MAX_HOPS or "\x00" in target or not tparts:
+                    raise ReleasePipelineError("REFUSED: verify_patch ledger path alias is not acceptable") from exc
+                pending.extend(reversed(tparts))
+                if target.startswith(os.sep):
+                    os.close(fd)
+                    fd = os.open(os.sep, flags)
+                continue
             os.close(fd)
             fd = nxt
             st = os.fstat(fd)
             if not stat.S_ISDIR(st.st_mode):
                 raise ReleasePipelineError("REFUSED: verify_patch ledger path component is not a directory")
-            if i == len(parts) - 1:
+            if last:
                 if st.st_uid != euid or st.st_mode & 0o077:
                     raise ReleasePipelineError(
                         "REFUSED: verify_patch ledger directory must be owned by the verifying account and closed to group/other"
                     )
-            elif st.st_uid not in (0, euid) or (st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX):
-                raise ReleasePipelineError("REFUSED: verify_patch ledger path has an untrusted or writable ancestor")
+            else:
+                check_ancestor(st)
         return fd
     except ReleasePipelineError:
         os.close(fd)
@@ -10679,6 +10869,7 @@ def _read_verify_patch_ledger(path: Path) -> dict[str, Any]:
         raise ReleasePipelineError(str(exc)) from exc
     if (
         set(doc) != {"schema_version", "ledger_kind", "chains"}
+        or isinstance(doc["schema_version"], bool)
         or doc["schema_version"] != 1
         or doc["ledger_kind"] != VERIFY_PATCH_LEDGER_KIND
         or not isinstance(doc["chains"], dict)
@@ -10905,6 +11096,17 @@ def enforce_verify_patch_gate(
         raise ReleasePipelineError(
             "REFUSED: TUF release signers must not be attestation or ceremony keys (covered-signer use)"
         )
+    # An explicitly enrolled `owner` may review; a `covered-signer` (an automation/organisational key whose
+    # updates a grant covers) may neither sit in ceremony_keys nor authorize the human preview.
+    covered_signers = prior["covered-signer"] | cand["covered-signer"]
+    if ceremony & covered_signers:
+        raise ReleasePipelineError(
+            "REFUSED: a ceremony key is enrolled as a Schema v11 covered-signer device-trust key (covered-signer use)"
+        )
+    if human_review_signer and human_review_signer in covered_signers:
+        raise ReleasePipelineError(
+            "REFUSED: the human-preview signer is a Schema v11 covered-signer device-trust key (covered-signer use)"
+        )
     machine_signers = {k for k in (doc["signer"], approval_signer) if k} | set(release_signer_keyids)
     if machine_signers & device_keys:
         raise ReleasePipelineError(
@@ -10961,14 +11163,28 @@ def run_job_b_prime(
     goal_validator: Callable[[str, Path], None] | None = None,
     host_v11_facts: Mapping[str, Mapping[str, Any]] | None = None,
     verify_patch_policy: VerifyPatchPolicy | None = None,
-    change_origin: str = "human",
+    change_origin: str | None = None,
+    origin_attestation_path: Path | None = None,
+    require_origin_attestation: bool = False,
     now_fn: Callable[[], datetime.datetime] | None = None,
     now: datetime.datetime | None = None,
 ) -> tuple[GateEvaluationResult, bytes]:
     """Run plugin-free Job B': evaluate Gates 1/3–5, write `preview.json` and signed `job-b-prime-approval.json`."""
-    enforce_change_origin(change_origin, verify_patch_policy, False)  # authoritative, before anything else
+    if require_origin_attestation and origin_attestation_path is None:  # before anything is read
+        resolve_change_origin(
+            explicit=change_origin,
+            origin_attestation_path=None,
+            require_origin_attestation=True,
+            base_trust_root={},
+            site_repo=site_repo,
+            head_commit=head_commit,
+            head_tree=head_tree,
+            job_a_run_id=expected_job_a_run_id,
+            policy=verify_patch_policy,
+            break_glass=False,
+        )
     clock = _resolve_clock(now, now_fn)
-    current_time = now or datetime.datetime.now(datetime.timezone.utc)
+    current_time = now if now is not None else clock()
     if not _TUF.RUN_ID_RE.match(job_b_prime_run_id):
         raise ReleasePipelineError(f"REFUSED: invalid job_b_prime_run_id {job_b_prime_run_id!r}")
     if not _TUF.GIT_HASH_RE.match(gate_tools_tendcf_rev):
@@ -10979,6 +11195,18 @@ def run_job_b_prime(
         raise ReleasePipelineError("REFUSED: approval_ttl_seconds must be >= 60")
 
     base_tr, _ = load_trust_root_plugin_free(base_trust_root_path)
+    change_origin = resolve_change_origin(  # authoritative origin, bound to this release identity
+        explicit=change_origin,
+        origin_attestation_path=origin_attestation_path,
+        require_origin_attestation=require_origin_attestation,
+        base_trust_root=base_tr,
+        site_repo=site_repo,
+        head_commit=head_commit,
+        head_tree=head_tree,
+        job_a_run_id=expected_job_a_run_id,
+        policy=verify_patch_policy,
+        break_glass=False,
+    )
     if attestation_signer.keyid not in base_tr.get("attestation_keys", ()):
         raise ReleasePipelineError(
             f"REFUSED: attestation signer {attestation_signer.keyid!r} is not enrolled in "
@@ -11158,14 +11386,28 @@ def run_job_b(
     goal_validator: Callable[[str, Path], None] | None = None,
     host_v11_facts: Mapping[str, Mapping[str, Any]] | None = None,
     verify_patch_policy: VerifyPatchPolicy | None = None,
-    change_origin: str = "human",
+    change_origin: str | None = None,
+    origin_attestation_path: Path | None = None,
+    require_origin_attestation: bool = False,
     now_fn: Callable[[], datetime.datetime] | None = None,
     now: datetime.datetime | None = None,
 ) -> _TUF.VerifiedRelease:
     """Run protected plugin-free Job B: verify PR approval + merged tree (`C1`, `H3`–`H8`, `M3`), re-run Gates 3–5, sign TUF release."""
-    enforce_change_origin(change_origin, verify_patch_policy, break_glass)  # authoritative, before any break-glass branch
+    if require_origin_attestation and origin_attestation_path is None:  # before anything is read; break-glass included
+        resolve_change_origin(
+            explicit=change_origin,
+            origin_attestation_path=None,
+            require_origin_attestation=True,
+            base_trust_root={},
+            site_repo=site_repo,
+            head_commit=approved_head_commit,
+            head_tree=merged_tree,
+            job_a_run_id=expected_job_a_run_id,
+            policy=verify_patch_policy,
+            break_glass=break_glass,
+        )
     clock = _resolve_clock(now, now_fn)
-    current_time = now or datetime.datetime.now(datetime.timezone.utc)
+    current_time = now if now is not None else clock()
     if not _TUF.GIT_HASH_RE.match(gate_tools_tendcf_rev):
         raise ReleasePipelineError(f"REFUSED: invalid gate_tools_tendcf_rev {gate_tools_tendcf_rev!r}")
     if not _TUF.GIT_HASH_RE.match(approved_head_commit) or not _TUF.GIT_HASH_RE.match(merge_commit):
@@ -11186,6 +11428,31 @@ def run_job_b(
         )
 
     base_tr, _ = load_trust_root_plugin_free(base_trust_root_path)
+    # The origin decision comes BEFORE the break-glass / approval branches and before any gate is evaluated.
+    change_origin = resolve_change_origin(
+        explicit=change_origin,
+        origin_attestation_path=origin_attestation_path,
+        require_origin_attestation=require_origin_attestation,
+        base_trust_root=base_tr,
+        site_repo=site_repo,
+        head_commit=approved_head_commit,
+        head_tree=merged_tree,
+        job_a_run_id=expected_job_a_run_id,
+        policy=verify_patch_policy,
+        break_glass=break_glass,
+    )
+    if break_glass and approval_path is not None:
+        # an emergency signing request may not carry a generated-change approval along
+        try:
+            peek = json.loads(
+                _TUF.read_regular_file_nofollow(approval_path, max_bytes=MAX_FILE_BYTES, label="job-b-prime-approval.json")
+            )
+        except (_TUF.TufReleaseError, ValueError) as exc:
+            raise ReleasePipelineError("REFUSED: break-glass supplied an unreadable approval file") from exc
+        if not isinstance(peek, dict) or any(
+            k in peek for k in ("verify_patch_receipt_sha256", "verify_patch_proposer_key_ids", "change_origin")
+        ):
+            raise ReleasePipelineError("REFUSED: break-glass with an approval that declares a generated change")
     site_lock_doc, _, site_lock_sha256 = load_site_lock_plugin_free(site_lock_path)
     if previous_site_lock_path is not None:
         prev_lock_doc, _, prev_lock_sha256 = load_site_lock_plugin_free(previous_site_lock_path)
@@ -11496,8 +11763,19 @@ def _add_verify_patch_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--change-origin",
         choices=CHANGE_ORIGINS,
-        default="human",
-        help="authoritative origin of the change; 'generated' requires the verify-patch flags and refuses break-glass",
+        default=None,
+        help="legacy/dev only: caller-asserted origin (a signed --origin-attestation overrides and may not be contradicted)",
+    )
+    parser.add_argument(
+        "--origin-attestation",
+        type=Path,
+        default=None,
+        help="signed change-origin-attestation.json bound to this release identity (decides human vs generated)",
+    )
+    parser.add_argument(
+        "--require-origin-attestation",
+        action="store_true",
+        help="fail closed unless --origin-attestation is supplied and valid (break-glass included); the shipped workflow sets it",
     )
 
 
@@ -11860,6 +12138,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         now_dt = _TUF.parse_utc_timestamp(args.now, label="--now") if getattr(args, "now", None) else None
+        if now_dt is not None and args.cmd in ("job-b-prime", "job-b") and os.environ.get("TENDCF_ALLOW_TEST_CLOCK") != "1":
+            raise ReleasePipelineError(
+                "REFUSED: --now clock override is disabled for signing commands (requires TENDCF_ALLOW_TEST_CLOCK=1)"
+            )
         if args.cmd == "write-preflight-auth":
             rec = write_preflight_authorization_plugin_free(
                 args.output,
@@ -12222,6 +12504,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 goal_validator=gv,
                 verify_patch_policy=_verify_patch_policy_from_args(args),
                 change_origin=args.change_origin,
+                origin_attestation_path=args.origin_attestation,
+                require_origin_attestation=args.require_origin_attestation,
                 now=now_dt,
             )
             payload = {
@@ -12301,6 +12585,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 goal_validator=gv,
                 verify_patch_policy=_verify_patch_policy_from_args(args),
                 change_origin=args.change_origin,
+                origin_attestation_path=args.origin_attestation,
+                require_origin_attestation=args.require_origin_attestation,
                 now=now_dt,
             )
             if args.write_hwm is not None:

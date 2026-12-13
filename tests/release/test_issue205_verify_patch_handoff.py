@@ -15,11 +15,14 @@ re-exports it into the compiler's pytest run, where a skip is turned into a fail
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import datetime
 import importlib.util
+import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -27,6 +30,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent.parent
 _THIRD_PARTY = ("rfc8785", "yaml", "jsonschema", "pytest")
@@ -183,14 +187,14 @@ class _World:
         p.write_bytes(data)
         return p
 
-    def site(self, name: str, services: str, advisors: dict[str, str] | None = None) -> "_Site":
+    def site(self, name: str, services: str, advisors: dict[str, str] | None = None, *, slug_a: str | None = None) -> "_Site":
         d = self.root / "sites" / name
         pin = vp._sha(vp._build_deterministic_policy_tar_bytes(REPO / "policy"))  # the pipeline pins the real policy tar
         trust = json.loads((REPO / "compiler" / "examples" / "site" / "device-trust.json").read_text(encoding="utf-8"))
         trust["entries"]["policy-tree"]["tree"]["sha256"] = pin
         for key, role in (advisors or {}).items():  # Schema v11 device-trust `advisor-key` enrollments
             trust["entries"]["advisor-key"][key] = {"role": role, "state": "present"}
-        _FX.write_site(d / "site", services, trust_a=trust)
+        _FX.write_site(d / "site", services, trust_a=trust, slug_a=slug_a)
         (d / "site" / "host-b-trust.json").write_text(json.dumps(trust), encoding="utf-8")
         lock = _TUF.jcs_bytes(
             {
@@ -443,12 +447,18 @@ class VerifyPatchHandoffTests(unittest.TestCase):
         origin: str | None = None,
         now_fn: Any = None,
         prev: Any = None,
+        attestation: Path | None = None,
+        require_attestation: bool = False,
+        no_origin_flag: bool = False,
+        fixed_now: Any = NOW,
     ) -> tuple[Any, Path]:
         w = self.world
         cand = cand or self.cand
         prev_rel, prev_hwm, prev_site = prev or (w.rel1, w.hwm1, w.base_site)
         if origin is None:
             origin = "generated" if policy is not None else "human"
+        if no_origin_flag:
+            origin = None  # the caller passes no origin of its own: only the attestation (if any) decides
         out_dir = w.root / f"jbp-{self.tag}{tag}"
         eval_res, _ = _RP.run_job_b_prime(
             site_repo=SITE_REPO,
@@ -474,8 +484,10 @@ class VerifyPatchHandoffTests(unittest.TestCase):
             pin_repos=w.pins,
             verify_patch_policy=policy,
             change_origin=origin,
+            origin_attestation_path=attestation,
+            require_origin_attestation=require_attestation,
             now_fn=now_fn,
-            now=NOW,
+            now=fixed_now,
         )
         return eval_res, out_dir
 
@@ -494,12 +506,19 @@ class VerifyPatchHandoffTests(unittest.TestCase):
         origin: str | None = None,
         now_fn: Any = None,
         prev: Any = None,
+        attestation: Path | None = None,
+        require_attestation: bool = False,
+        no_origin_flag: bool = False,
+        approval: Path | None = None,
+        fixed_now: Any = NOW,
     ) -> tuple[Any, Path]:
         w = self.world
         cand = cand or self.cand
         prev_rel, prev_hwm, prev_site = prev or (w.rel1, w.hwm1, w.base_site)
         if origin is None:
             origin = "generated" if policy is not None else "human"
+        if no_origin_flag:
+            origin = None
         hr = w.human_review(
             f"{self.tag}{tag}", cand.head, cand.site.tree, cand.run_id, f"gha-bp-{self.tag}{tag}", eval_res.preview_sha256, signer=human_signer
         )
@@ -523,7 +542,7 @@ class VerifyPatchHandoffTests(unittest.TestCase):
             expected_base_commit=MERGE1,
             expected_job_a_run_id=cand.run_id,
             expected_job_b_prime_run_id=f"gha-bp-{self.tag}{tag}",
-            approval_path=bprime_dir / "job-b-prime-approval.json",
+            approval_path=approval or bprime_dir / "job-b-prime-approval.json",
             human_review_path=hr,
             previous_release_version=1,
             previous_release_dir=prev_rel,
@@ -534,8 +553,10 @@ class VerifyPatchHandoffTests(unittest.TestCase):
             verify_patch_policy=policy,
             break_glass=break_glass,
             change_origin=origin,
+            origin_attestation_path=attestation,
+            require_origin_attestation=require_attestation,
             now_fn=now_fn,
-            now=NOW,
+            now=fixed_now,
         )
         return ver, rel
 
@@ -1229,6 +1250,536 @@ class VerifyPatchHandoffTests(unittest.TestCase):
         ver, _ = self.job_b(policy, eval_res, bdir)
         self.assertEqual(ver.targets.version, 2)
 
+    # ================================================================= (5) protected change-origin attestation
+    def attest(self, origin: str, *, cand: _JobA | None = None, signer: Any = None, name: str = "", **over: Any) -> Path:
+        w = self.world
+        cand = cand or self.cand
+        args: dict[str, Any] = {
+            "site_repo": SITE_REPO,
+            "head_commit": cand.head,
+            "head_tree": cand.site.tree,
+            "job_a_run_id": cand.run_id,
+            "change_origin": origin,
+            "signer": signer or w.att_s,
+        }
+        args.update(over)
+        return w.write(f"origin-{self.tag}{name}.json", _RP.sign_change_origin_attestation(**args))
+
+    def _origin_kw(self, cand: _JobA | None = None) -> dict[str, Any]:
+        cand = cand or self.cand
+        return {
+            "base_trust_root": self.world.base_tr_doc,
+            "expected_site_repo": SITE_REPO,
+            "expected_head_commit": cand.head,
+            "expected_head_tree": cand.site.tree,
+            "expected_job_a_run_id": cand.run_id,
+        }
+
+    def test_origin_attestation_is_bound_to_one_release_identity_and_an_enrolled_signer(self) -> None:
+        w = self.world
+        raw = self.attest("generated").read_bytes()
+        kw = self._origin_kw()
+        self.assertEqual(_RP.verify_change_origin_attestation(raw, **kw)["change_origin"], "generated")
+        for field, other in (
+            ("expected_site_repo", "https://github.com/example/other"),
+            ("expected_head_commit", "9" * 40),
+            ("expected_head_tree", "8" * 40),
+            ("expected_job_a_run_id", "gha-ja-other"),
+        ):
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(_RP.ReleasePipelineError, "mismatch"):
+                    _RP.verify_change_origin_attestation(raw, **{**kw, field: other})
+        rogue_s, _ = _mk_signer(0x77)
+        for who, signer in (("unenrolled", rogue_s), ("ceremony key", w.cer_s)):
+            with self.subTest(signer=who):
+                bad = self.attest("human", signer=signer, name=f"-{who[:3]}").read_bytes()
+                with self.assertRaises(_RP.ReleasePipelineError):
+                    _RP.verify_change_origin_attestation(bad, **kw)
+        flipped = json.loads(raw)
+        flipped["change_origin"] = "human"
+        with self.assertRaises(_RP.ReleasePipelineError):  # content changed after signing
+            _RP.verify_change_origin_attestation(_TUF.jcs_bytes(flipped), **kw)
+        with self.assertRaisesRegex(_RP.ReleasePipelineError, "unexpected keys"):
+            _RP.verify_change_origin_attestation(_sign_doc({**json.loads(raw), "extra": 1}, w.att_s), **kw)
+        with self.assertRaises(_RP.ReleasePipelineError):
+            _RP.sign_change_origin_attestation(
+                site_repo=SITE_REPO, head_commit=HEAD2, head_tree=HEAD2, job_a_run_id="x", change_origin="robot", signer=w.att_s
+            )
+
+    def test_attested_generated_release_flows_with_no_caller_supplied_origin(self) -> None:
+        (out, custody), ledger = self.issue()
+        policy = self.policy(out, custody, ledger)
+        att = self.attest("generated")
+        kw = {"attestation": att, "require_attestation": True, "no_origin_flag": True}
+        eval_res, bdir = self.b_prime(policy, **kw)
+        ver, _ = self.job_b(policy, eval_res, bdir, **kw)
+        self.assertEqual(ver.targets.version, 2)
+
+    def test_required_origin_attestation_that_is_omitted_is_refused_at_both_jobs_even_for_break_glass(self) -> None:
+        w = self.world
+        (out, custody), ledger = self.issue()
+        policy = self.policy(out, custody, ledger)
+        for origin in (None, "human", "generated"):  # a caller's own flag never substitutes for the attestation
+            with self.subTest(job="b-prime", origin=origin):
+                with self.assertRaisesRegex(_RP.ReleasePipelineError, "attestation is required"):
+                    self.b_prime(policy if origin == "generated" else None, require_attestation=True, origin=origin,
+                                 no_origin_flag=origin is None, tag=f"-{origin}")
+                self.assert_no_approval(w.root / f"jbp-{self.tag}-{origin}")
+        eval_res, bdir = self.b_prime(None, tag="-h")  # an ordinary, valid human approval
+        for bg in (False, True):
+            with self.subTest(job="job-b", break_glass=bg):
+                with self.assertRaisesRegex(_RP.ReleasePipelineError, "attestation is required"):
+                    self.job_b(None, eval_res, bdir, tag=f"-h{int(bg)}", require_attestation=True, break_glass=bg)
+                self.assertFalse((w.root / f"rel-{self.tag}-h{int(bg)}").exists())
+
+    def test_break_glass_refuses_an_attested_generated_change_and_a_generated_approval(self) -> None:
+        w = self.world
+        (out, custody), ledger = self.issue()
+        policy = self.policy(out, custody, ledger)
+        gen = self.attest("generated", name="-gen")
+        hum = self.attest("human", name="-hum")
+        eval_h, bdir_h = self.b_prime(None, tag="-h", attestation=hum, require_attestation=True, no_origin_flag=True)
+        for pol in (None, policy):  # the signed origin is generated whatever the caller's flag or policy says
+            with self.subTest(policy=pol is not None):
+                with self.assertRaisesRegex(_RP.ReleasePipelineError, "never use break-glass"):
+                    self.job_b(pol, eval_h, bdir_h, tag="-bg1", break_glass=True, attestation=gen,
+                               require_attestation=True, no_origin_flag=True)
+        # an otherwise-valid human attestation cannot launder a synthesized approval through break-glass
+        gen_eval, gen_bdir = self.b_prime(policy, tag="-gen")  # a synthesized approval (carries the generated markers)
+        with self.assertRaisesRegex(_RP.ReleasePipelineError, "approval that declares a generated change"):
+            self.job_b(None, gen_eval, gen_bdir, tag="-bg2", break_glass=True, attestation=hum,
+                       require_attestation=True, no_origin_flag=True)
+        for tag in ("-bg1", "-bg2"):
+            self.assertFalse((w.root / f"rel-{self.tag}{tag}").exists())
+
+    def test_origin_attestation_overrides_or_contradicts_the_callers_flag(self) -> None:
+        (out, custody), ledger = self.issue()
+        policy = self.policy(out, custody, ledger)
+        gen, hum = self.attest("generated", name="-gen"), self.attest("human", name="-hum")
+        # signed "generated" + a caller who says "human": contradiction, never a quiet downgrade
+        self.refused_at_b_prime(policy, "contradicts the signed", attestation=gen, origin="human", tag="-a")
+        self.refused_at_b_prime(None, "contradicts the signed", attestation=gen, origin="human", tag="-b")
+        # signed "human" + a caller who says "generated"
+        self.refused_at_b_prime(policy, "contradicts the signed", attestation=hum, origin="generated", tag="-c")
+        # the signed value alone decides: generated with no policy, human with a policy
+        self.refused_at_b_prime(None, "must supply the verify_patch policy", attestation=gen, no_origin_flag=True, tag="-d")
+        self.refused_at_b_prime(policy, "not declared generated", attestation=hum, no_origin_flag=True, tag="-e")
+        # the same at Job B: an ordinary approval cannot be signed once the origin is attested generated
+        eval_h, bdir_h = self.b_prime(None, tag="-h", attestation=hum, no_origin_flag=True)
+        with self.assertRaisesRegex(_RP.ReleasePipelineError, "must supply the verify_patch policy"):
+            self.job_b(None, eval_h, bdir_h, tag="-h", attestation=gen, no_origin_flag=True)
+        with self.assertRaisesRegex(_RP.ReleasePipelineError, "contradicts the signed"):
+            self.job_b(None, eval_h, bdir_h, tag="-h2", attestation=gen, origin="human")
+
+    def test_origin_attestation_for_another_release_or_signer_is_refused_at_both_jobs(self) -> None:
+        w = self.world
+        rogue_s, _ = _mk_signer(0x77)
+        eval_h, bdir_h = self.b_prime(None, tag="-h", attestation=self.attest("human", name="-ok"), require_attestation=True)
+        cases = {
+            "other-run": self.attest("human", name="-run", job_a_run_id="gha-ja-other"),
+            "other-commit": self.attest("human", name="-com", head_commit="9" * 40),
+            "other-tree": self.attest("human", name="-tre", head_tree="8" * 40),
+            "other-repo": self.attest("human", name="-rep", site_repo="https://github.com/example/other"),
+            "unenrolled": self.attest("human", name="-rog", signer=rogue_s),
+            "ceremony-key": self.attest("human", name="-cer", signer=w.cer_s),
+        }
+        for label, att in cases.items():
+            with self.subTest(label=label):
+                with self.assertRaises(_RP.ReleasePipelineError):
+                    self.b_prime(None, attestation=att, require_attestation=True, tag=f"-{label}")
+                self.assert_no_approval(w.root / f"jbp-{self.tag}-{label}")
+                with self.assertRaises(_RP.ReleasePipelineError):
+                    self.job_b(None, eval_h, bdir_h, tag=f"-h{label}", attestation=att, require_attestation=True)
+                self.assertFalse((w.root / f"rel-{self.tag}-h{label}").exists())
+
+    def test_attested_human_release_signs_and_an_attestation_without_a_job_a_run_id_is_refused(self) -> None:
+        hum = self.attest("human")
+        eval_h, bdir_h = self.b_prime(None, tag="-h", attestation=hum, require_attestation=True, no_origin_flag=True)
+        ver, _ = self.job_b(None, eval_h, bdir_h, tag="-h", attestation=hum, require_attestation=True, no_origin_flag=True)
+        self.assertEqual(ver.targets.version, 2)
+        with self.assertRaisesRegex(_RP.ReleasePipelineError, "binds the Job A run id"):
+            _RP.resolve_change_origin(
+                explicit=None, origin_attestation_path=hum, require_origin_attestation=True,
+                base_trust_root=self.world.base_tr_doc, site_repo=SITE_REPO, head_commit=self.cand.head,
+                head_tree=self.cand.site.tree, job_a_run_id=None, policy=None, break_glass=False,
+            )
+
+    # ================================================================= (6) human_review_signer / ceremony vs covered-signer
+    def test_ceremony_key_enrolled_as_covered_signer_is_refused_at_job_b_prime(self) -> None:
+        w = self.world
+        _, cand, prev = self._advisor_world(w.cer_k, "covered-signer")
+        out, custody, ledger = self._issue_in(cand, prev)
+        policy = self.policy(out, custody, ledger)
+        self.refused_at_b_prime(policy, "ceremony key is enrolled as a Schema v11 covered-signer", cand=cand, prev=prev)
+
+    def test_human_preview_signer_enrolled_as_covered_signer_is_refused_in_the_gate_at_job_b(self) -> None:
+        w = self.world
+        _, rk = _mk_signer(0x42)  # a reviewer key that is NOT one of the ceremony keys
+        for role, ok in (("covered-signer", False), ("owner", True)):
+            with self.subTest(role=role):
+                self.tag = f"{self.tag}-{role[:3]}"
+                _, cand, prev = self._advisor_world(rk, role)
+                out, custody, ledger = self._issue_in(cand, prev)
+                policy = self.policy(out, custody, ledger)
+                eval_res, _ = self.b_prime(policy, cand=cand, prev=prev)
+                over: dict[str, Any] = {
+                    "head_commit": cand.head,
+                    "head_tree": cand.site.tree,
+                    "job_a_run_id": cand.run_id,
+                    "site_lock_sha256": _TUF.sha256_prefixed(cand.site.lock),
+                    "eval_res": eval_res,
+                    "human_review_signer": rk,
+                }
+                kw = {
+                    "base_trust_root": w.base_tr_doc,
+                    "trusted_tuf_root_bytes": w.tuf_root_bytes,
+                    "site_repo": SITE_REPO,
+                    "previous_release_version": 1,
+                    "approval_signer": w.att_k,
+                    "change_origin": "generated",
+                    "now": NOW,
+                    **over,
+                }
+                if ok:  # owner-only key: allowed to review (positive control for the covered-signer refusal)
+                    _RP.enforce_verify_patch_gate(policy, **kw)
+                else:
+                    with self.assertRaisesRegex(_RP.ReleasePipelineError, "human-preview signer is a Schema v11 covered-signer"):
+                        _RP.enforce_verify_patch_gate(policy, **kw)
+
+    def test_owner_enrolled_ceremony_key_still_reviews_and_the_release_signs(self) -> None:
+        w = self.world
+        _, cand, prev = self._advisor_world(w.cer_k, "owner")  # an owner-only human reviewer is allowed
+        out, custody, ledger = self._issue_in(cand, prev)
+        policy = self.policy(out, custody, ledger)
+        eval_res, bdir = self.b_prime(policy, cand=cand, prev=prev)
+        ver, _ = self.job_b(policy, eval_res, bdir, cand=cand, prev=prev)
+        self.assertEqual(ver.targets.version, 2)
+
+    # ================================================================= (7) live clock at production signing
+    def test_signing_clock_is_live_unless_a_test_clock_is_injected_and_rejects_naive_datetimes(self) -> None:
+        live = _RP._resolve_clock(None, None)()
+        self.assertIsNotNone(live.utcoffset())
+        self.assertLess(abs((datetime.datetime.now(datetime.timezone.utc) - live).total_seconds()), 30)
+        self.assertEqual(_RP._resolve_clock(NOW, None)(), NOW)
+        later = NOW + datetime.timedelta(hours=2)
+        self.assertEqual(_RP._resolve_clock(NOW, lambda: later)(), later)  # an injected clock wins
+        naive = datetime.datetime(2026, 12, 13, 16, 0, 0)
+        with self.assertRaisesRegex(_RP.ReleasePipelineError, "timezone-aware"):
+            _RP._resolve_clock(naive, None)
+        with self.assertRaisesRegex(_RP.ReleasePipelineError, "timezone-aware"):
+            _RP._resolve_clock(None, lambda: naive)()
+
+    def test_unset_now_makes_job_b_prime_and_job_b_read_the_live_clock(self) -> None:
+        (out, custody), ledger = self.issue()
+        policy = self.policy(out, custody, ledger)
+        late = NOW + datetime.timedelta(hours=1, seconds=1)
+        with mock.patch.object(_RP, "_real_clock", return_value=late):
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "expired"):
+                self.b_prime(policy, fixed_now=None, tag="-late")
+        self.assert_no_approval(self.world.root / f"jbp-{self.tag}-late")
+        with mock.patch.object(_RP, "_real_clock", return_value=NOW):
+            eval_res, bdir = self.b_prime(policy, fixed_now=None, tag="-ok")
+            ver, _ = self.job_b(policy, eval_res, bdir, fixed_now=None, tag="-ok")
+        self.assertEqual(ver.targets.version, 2)
+        eval2, bdir2 = self.b_prime(policy, tag="-ok2")
+        with mock.patch.object(_RP, "_real_clock", return_value=late):
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "expired"):
+                self.job_b(policy, eval2, bdir2, fixed_now=None, tag="-ok2")
+
+    # ================================================================= (8) multi-host: target_slug != host name
+    def test_multi_host_release_whose_target_slug_differs_from_the_host_name_flows(self) -> None:
+        w = self.world
+        base_site = w.site(f"slugb-{self.tag}", _FX.services_yml(alpha_keep=False), slug_a="alpha-mac")
+        rel, hwm = w.human_release_1(base_site, f"slug-{self.tag}", head=HEAD1, merge=MERGE1)
+        cand_site = w.site(f"slugc-{self.tag}", _FX.services_yml(alpha_keep=True), slug_a="alpha-mac")
+        cand = w.job_a(cand_site, f"slugc-{self.tag}", head=HEAD2, run_id=f"gha-ja-slugc-{self.tag}")
+        prev = (rel, hwm, base_site)
+        out, custody, ledger = self._issue_in(cand, prev)
+        receipt = json.loads(out.receipt)
+        self.assertEqual(sorted(receipt["candidate_goals"]), ["alpha-mac", "host-b"])  # keyed by slug, not host name
+        self.assertEqual(sorted(receipt["baseline_goals"]), ["alpha-mac", "host-b"])
+        self.assertNotEqual(receipt["candidate_goals"]["alpha-mac"]["host_key"], receipt["candidate_goals"]["host-b"]["host_key"])
+        self.assertTrue((cand.out / "targets" / "alpha-mac.goal.json").exists() or any(cand.out.rglob("alpha-mac.goal.json")))
+        policy = self.policy(out, custody, ledger)
+        eval_res, bdir = self.b_prime(policy, cand=cand, prev=prev)
+        ver, _ = self.job_b(policy, eval_res, bdir, cand=cand, prev=prev)
+        self.assertEqual(ver.targets.version, 2)
+        # a receipt whose slug and host-name keys are crossed over is refused by the exact identity comparison
+        crossed = copy.deepcopy(receipt)
+        crossed["candidate_goals"] = {
+            "host-a": crossed["candidate_goals"]["alpha-mac"],
+            "host-b": crossed["candidate_goals"]["host-b"],
+        }
+        bad = w.write(f"receipt-crossed-{self.tag}.json", _sign_doc(crossed, w.ver_s))
+        bad_policy = _RP.VerifyPatchPolicy(
+            receipt_path=bad, ledger_path=ledger, expected_custody_sha256=custody.commitment_sha256(),
+            proposer_key_ids=custody.proposer_key_ids,
+        )
+        with self.assertRaises(_RP.ReleasePipelineError):
+            self.b_prime(bad_policy, cand=cand, prev=prev, tag="-crossed")
+
+    # ================================================================= shipped CLI wiring (real argv -> run_job_b_prime / run_job_b)
+    def _cli_common(self, cand: _JobA) -> list[str]:
+        w = self.world
+        return [
+            "--site-repo", SITE_REPO,
+            "--gate-tools-tendcf-rev", w.rev,
+            "--base-trust-root", str(w.tr_path),
+            "--tuf-root", str(w.tuf_root_path),
+            "--site-lock", str(cand.site.dir / "site.lock"),
+            "--previous-site-lock", str(w.base_site.dir / "site.lock"),
+            "--manifest", str(cand.manifest),
+            "--artifacts-dir", str(cand.out),
+            "--previous-release-version", "1",
+            "--previous-release-dir", str(w.rel1),
+            "--previous-hwm", "/unused/hwm.json",
+            "--plugins-toml", str(w.plugins),
+            "--previous-plugins-toml", str(w.plugins),
+            "--pin-repo", f"tendcf={w.pins['tendcf']}",
+        ]
+
+    def _cli(self, argv: list[str], *, test_clock: bool = True) -> tuple[int, str]:
+        w = self.world
+        keys = {"/unused/att.pem": w.att_s, "/unused/t.pem": w.tgt_s, "/unused/s.pem": w.snap_s, "/unused/ts.pem": w.ts_s}
+        err = io.StringIO()
+        env = {"TENDCF_ALLOW_TEST_CLOCK": "1"} if test_clock else {}
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(os.environ, env))
+            if not test_clock:
+                os.environ.pop("TENDCF_ALLOW_TEST_CLOCK", None)
+            stack.enter_context(mock.patch.object(_RP._TUF, "OpenSSLEd25519Signer", side_effect=lambda p, *a, **k: keys[str(p)]))
+            stack.enter_context(mock.patch.object(_RP, "_load_required_hwm_if_set", return_value=w.hwm1))
+            stack.enter_context(contextlib.redirect_stderr(err))
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            rc = _RP.main(argv)
+        return rc, err.getvalue()
+
+    def _cli_bprime(self, policy: Any, tag: str, *, attestation: Path | None, require: bool = True, test_clock: bool = True, extra: tuple[str, ...] = ()) -> tuple[int, str, Path]:
+        cand = self.cand
+        out_dir = self.world.root / f"jbp-cli-{self.tag}{tag}"
+        argv = [
+            "job-b-prime", *self._cli_common(cand),
+            "--base-commit", MERGE1, "--head-commit", cand.head, "--head-tree", cand.site.tree,
+            "--job-b-prime-run-id", f"gha-bp-cli-{self.tag}{tag}", "--expected-job-a-run-id", cand.run_id,
+            "--output-dir", str(out_dir), "--attestation-key-pem", "/unused/att.pem",
+            "--now", NOW.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        ]
+        if require:
+            argv.append("--require-origin-attestation")
+        if attestation is not None:
+            argv += ["--origin-attestation", str(attestation)]
+        if policy is not None:
+            argv += [
+                "--verify-patch-receipt", str(policy.receipt_path), "--verify-patch-ledger", str(policy.ledger_path),
+                "--verify-patch-custody-sha256", policy.expected_custody_sha256,
+            ]
+            for k in policy.proposer_key_ids:
+                argv += ["--verify-patch-proposer-key", k]
+        argv += list(extra)
+        rc, err = self._cli(argv, test_clock=test_clock)
+        return rc, err, out_dir
+
+    def _cli_job_b(self, policy: Any, eval_res: Any, bdir: Path, tag: str, *, attestation: Path | None, bp_run_id: str, require: bool = True, break_glass: bool = False) -> tuple[int, str, Path]:
+        w, cand = self.world, self.cand
+        hr = w.human_review(f"cli-{self.tag}{tag}", cand.head, cand.site.tree, cand.run_id, bp_run_id, eval_res.preview_sha256)
+        rel = w.root / f"rel-cli-{self.tag}{tag}"
+        argv = [
+            "job-b", *self._cli_common(cand),
+            "--expected-base-commit", MERGE1, "--approved-head-commit", cand.head, "--merge-commit", MERGE2,
+            "--merged-tree", cand.site.tree, "--expected-job-a-run-id", cand.run_id,
+            "--expected-job-b-prime-run-id", bp_run_id,
+            "--human-review", str(hr), "--approval", str(bdir / "job-b-prime-approval.json"),
+            "--output-release-dir", str(rel),
+            "--targets-key-pem", "/unused/t.pem", "--snapshot-key-pem", "/unused/s.pem", "--timestamp-key-pem", "/unused/ts.pem",
+            "--now", NOW.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        ]
+        if break_glass:
+            argv.append("--break-glass")
+        if require:
+            argv.append("--require-origin-attestation")
+        if attestation is not None:
+            argv += ["--origin-attestation", str(attestation)]
+        if policy is not None:
+            argv += [
+                "--verify-patch-receipt", str(policy.receipt_path), "--verify-patch-ledger", str(policy.ledger_path),
+                "--verify-patch-custody-sha256", policy.expected_custody_sha256,
+            ]
+            for k in policy.proposer_key_ids:
+                argv += ["--verify-patch-proposer-key", k]
+        rc, err = self._cli(argv)
+        return rc, err, rel
+
+    def test_cli_requires_the_attestation_when_asked_even_for_break_glass_and_runs_with_it(self) -> None:
+        (out, custody), ledger = self.issue()
+        policy = self.policy(out, custody, ledger)
+        gen = self.attest("generated")
+        # omission through the shipped CLI flags: refused before anything is signed
+        rc, err, odir = self._cli_bprime(policy, "-omit", attestation=None)
+        self.assertEqual(rc, 1, err)
+        self.assertIn("attestation is required", err)
+        self.assert_no_approval(odir)
+        # with the attestation the real CLI path produces a signed approval
+        rc, err, odir = self._cli_bprime(policy, "-ok", attestation=gen)
+        self.assertEqual(rc, 0, err)
+        self.assertTrue((odir / "job-b-prime-approval.json").exists())
+        # a generated attestation with the verify_patch flags omitted is refused at the CLI too
+        rc, err, odir = self._cli_bprime(None, "-nopol", attestation=gen)
+        self.assertEqual((rc, "must supply the verify_patch policy" in err), (1, True), err)
+        # Job B through the CLI, break-glass included
+        eval_h, bdir_h = self.b_prime(None, tag="-h")
+        for bg in (False, True):
+            rc, err, rel = self._cli_job_b(None, eval_h, bdir_h, f"-omit{int(bg)}", attestation=None, break_glass=bg, bp_run_id=f"gha-bp-{self.tag}-h")
+            self.assertEqual(rc, 1, err)
+            self.assertIn("attestation is required", err)
+            self.assertFalse(rel.exists())
+        rc, err, rel = self._cli_job_b(policy, eval_h, bdir_h, "-bg", attestation=gen, break_glass=True, bp_run_id=f"gha-bp-{self.tag}-h")
+        self.assertEqual(rc, 1, err)
+        self.assertIn("never use break-glass", err)
+        self.assertFalse(rel.exists())
+        eval_ok, bdir_ok = self.b_prime(policy, tag="-ok2", attestation=gen, no_origin_flag=True)
+        rc, err, rel = self._cli_job_b(policy, eval_ok, bdir_ok, "-ok", attestation=gen, bp_run_id=f"gha-bp-{self.tag}-ok2")
+        self.assertEqual(rc, 0, err)
+        self.assertTrue((rel / "targets.json").exists() or any(rel.glob("*targets*.json")))
+
+    def test_cli_now_override_is_refused_for_signing_commands_without_the_test_clock_env(self) -> None:
+        hum = self.attest("human")
+        rc, err, odir = self._cli_bprime(None, "-clock", attestation=hum, test_clock=False)
+        self.assertEqual(rc, 1, err)
+        self.assertIn("TENDCF_ALLOW_TEST_CLOCK", err)
+        self.assert_no_approval(odir)
+        rc, err, _ = self._cli_bprime(None, "-clock-ok", attestation=hum, test_clock=True)
+        self.assertEqual(rc, 0, err)
+        saved = os.environ.pop("TENDCF_ALLOW_TEST_CLOCK", None)
+        try:
+            with mock.patch.object(_RP, "run_job_b") as run_b:
+                rc, err = self._cli(
+                    ["job-b", *self._cli_common(self.cand), "--approved-head-commit", self.cand.head, "--merge-commit", MERGE2,
+                     "--merged-tree", self.cand.site.tree, "--output-release-dir", str(self.world.root / "x-rel"),
+                     "--human-review", "/unused/hr.json", "--targets-key-pem", "/unused/t.pem",
+                     "--snapshot-key-pem", "/unused/s.pem", "--timestamp-key-pem", "/unused/ts.pem",
+                     "--now", NOW.strftime("%Y-%m-%dT%H:%M:%SZ")],
+                    test_clock=False,
+                )
+            run_b.assert_not_called()
+            self.assertEqual(rc, 1, err)
+            self.assertIn("TENDCF_ALLOW_TEST_CLOCK", err)
+        finally:
+            if saved is not None:
+                os.environ["TENDCF_ALLOW_TEST_CLOCK"] = saved
+
+
+class ShippedWorkflowTests(unittest.TestCase):
+    """The embedded `job-b-prime` / `job-b` snippets of `deploy/ci/site-private-release.yml`, executed for real
+    (only the final `subprocess.call` is intercepted) against fixture release-store trees."""
+
+    HEAD = "d" * 40
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import yaml
+
+        raw = (REPO / "deploy" / "ci" / "site-private-release.yml").read_text(encoding="utf-8")
+        doc = yaml.safe_load(raw)
+        cls.snippets: dict[str, str] = {}
+        for job in doc["jobs"].values():
+            for step in job["steps"]:
+                run = str(step.get("run", ""))
+                for sn in re.findall(r"python3(?:\s+-[IS])*\s+-c\s+'(.*?)'", run, re.DOTALL):
+                    for cmd in ("job-b-prime", "job-b"):
+                        if f'"gate-tools/tools/release_pipeline.py", "{cmd}",' in sn:
+                            cls.snippets[cmd] = sn
+        assert set(cls.snippets) == {"job-b-prime", "job-b"}, sorted(cls.snippets)
+
+    def run_snippet(self, which: str, files: dict[str, str], extra_env: dict[str, str] | None = None) -> tuple[list[str] | None, Any]:
+        env = {
+            "PREV_VER": "1", "SITE_REPO": SITE_REPO, "BASE_COMMIT": MERGE1, "HEAD_COMMIT": self.HEAD, "HEAD_TREE": "e" * 40,
+            "JOB_BP_RUN_ID": "gha-1-1", "JOB_A_RUN_ID": "gha-ja", "GATE_TOOLS_REV": "f" * 40, "GATE_TOOLS_TREE": "a" * 40,
+            "BOOTSTRAP_RUN_ID": "gha-bs", "KEY_FILE": "/k.pem", "APPROVED_HEAD_COMMIT": self.HEAD, "PRE_MERGE_BASE": MERGE1,
+            "MERGE_COMMIT": MERGE2, "MERGED_TREE": "e" * 40, "EXPECTED_JOB_A_RUN_ID": "gha-ja", "EXPECTED_JOB_BP_RUN_ID": "gha-1-1",
+            "EXPECTED_PREVIEW_SHA": "sha256:" + "0" * 64, "APPROVAL_FILE": "release-store/approvals/x/approval.json",
+            "HUMAN_REVIEW_FILE": "hr.json", "T_KEY": "/t", "S_KEY": "/s", "TS_KEY": "/ts",
+        }
+        env.update(extra_env or {})
+        files = {"head/site.lock": '{"inputs": {"tendcf": {}}}', "merged/site.lock": '{"inputs": {"tendcf": {}}}', **files}
+        calls: list[list[str]] = []
+        with tempfile.TemporaryDirectory(prefix="i205-wf-") as tmp:
+            for name, data in files.items():
+                path = Path(tmp) / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(data, encoding="utf-8")
+            cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                with mock.patch.dict(os.environ, env, clear=False):
+                    os.environ.pop("TENDCF_VERIFY_PATCH_LEDGER", None)
+                    os.environ.update(extra_env or {})
+                    with mock.patch("subprocess.call", side_effect=lambda cmd, *a, **k: calls.append(list(cmd)) or 0):
+                        try:
+                            exec(compile(self.snippets[which], f"<workflow {which}>", "exec"), {"__name__": "__main__"})
+                            code: Any = None
+                        except SystemExit as exc:
+                            code = exc.code
+            finally:
+                os.chdir(cwd)
+        return (calls[0] if calls else None), code
+
+    def origin_files(self, origin: str | None, *, evidence: bool = True) -> dict[str, str]:
+        files: dict[str, str] = {}
+        if origin is not None:
+            files[f"release-store/origin-attestations/{self.HEAD}.json"] = json.dumps({"change_origin": origin})
+        if origin == "generated" and evidence:
+            d = f"release-store/verify-patch/{self.HEAD}"
+            files[f"{d}/verify-patch-receipt.json"] = "{}"
+            files[f"{d}/custody.sha256"] = "sha256:" + "c" * 64 + "\n"
+            files[f"{d}/proposer-keys.txt"] = "ed25519:" + "1" * 64 + "\ned25519:" + "2" * 64 + "\n"
+        return files
+
+    def test_both_invocations_always_require_the_attestation_and_pass_it_when_present(self) -> None:
+        for which in ("job-b-prime", "job-b"):
+            for origin in (None, "human"):
+                with self.subTest(job=which, origin=origin):
+                    cmd, code = self.run_snippet(which, self.origin_files(origin))
+                    self.assertEqual(code, 0)
+                    assert cmd is not None
+                    self.assertEqual(cmd.count("--require-origin-attestation"), 1)
+                    if origin is None:  # absent attestation: the tool itself refuses (flag still present)
+                        self.assertNotIn("--origin-attestation", cmd)
+                    else:
+                        i = cmd.index("--origin-attestation")
+                        self.assertEqual(cmd[i + 1], f"release-store/origin-attestations/{self.HEAD}.json")
+                    self.assertFalse([a for a in cmd if a.startswith("--verify-patch-")], cmd)
+                    self.assertNotIn("--change-origin", cmd)  # no caller-chosen flag substitutes for the attestation
+
+    def test_generated_attestation_adds_the_verify_patch_evidence_and_needs_the_private_ledger(self) -> None:
+        for which in ("job-b-prime", "job-b"):
+            with self.subTest(job=which):
+                cmd, code = self.run_snippet(which, self.origin_files("generated"), {"TENDCF_VERIFY_PATCH_LEDGER": "/priv/ledger/attempts.json"})
+                self.assertEqual(code, 0)
+                assert cmd is not None
+                d = f"release-store/verify-patch/{self.HEAD}"
+                for flag, val in (
+                    ("--verify-patch-receipt", f"{d}/verify-patch-receipt.json"),
+                    ("--verify-patch-ledger", "/priv/ledger/attempts.json"),
+                    ("--verify-patch-custody-sha256", "sha256:" + "c" * 64),
+                ):
+                    self.assertEqual(cmd[cmd.index(flag) + 1], val)
+                keys = [cmd[i + 1] for i, a in enumerate(cmd) if a == "--verify-patch-proposer-key"]
+                self.assertEqual(keys, ["ed25519:" + "1" * 64, "ed25519:" + "2" * 64])
+                self.assertIn("--require-origin-attestation", cmd)
+                # no operator-private ledger configured: the step fails closed before invoking the tool
+                cmd, code = self.run_snippet(which, self.origin_files("generated"))
+                self.assertIsNone(cmd)
+                self.assertIn("TENDCF_VERIFY_PATCH_LEDGER", str(code))
+                # evidence missing: the step fails (never silently drops to the human path)
+                with self.assertRaises(FileNotFoundError):
+                    self.run_snippet(which, self.origin_files("generated", evidence=False), {"TENDCF_VERIFY_PATCH_LEDGER": "/l"})
+
+    def test_the_shipped_workflow_never_passes_a_caller_chosen_change_origin_or_break_glass(self) -> None:
+        raw = (REPO / "deploy" / "ci" / "site-private-release.yml").read_text(encoding="utf-8")
+        self.assertNotIn("--change-origin", raw)
+        self.assertNotIn("--break-glass", raw)
+        self.assertEqual(raw.count('cmd.append("--require-origin-attestation")'), 2)
+
 
 class LedgerReaderTests(unittest.TestCase):
     """`_read_verify_patch_ledger`: the pipeline's own hardened, no-follow reader of the trusted ledger."""
@@ -1320,6 +1871,68 @@ class LedgerReaderTests(unittest.TestCase):
                 with self.assertRaisesRegex(_RP.ReleasePipelineError, "malformed"):
                     _RP._read_verify_patch_ledger(self.path)
 
+    # ---- Round 3: the walk never follows a symlink the invoker could have planted (no upfront realpath)
+    def test_symlinked_leaf_directory_pointing_at_a_valid_private_directory_is_refused(self) -> None:
+        self.write(self.doc({}))
+        link = Path(self._tmp.name) / "ledger-link"
+        link.symlink_to(self.dir, target_is_directory=True)
+        with self.assertRaisesRegex(_RP.ReleasePipelineError, "unavailable|symlink|refused"):
+            _RP._read_verify_patch_ledger(link / "attempts.json")
+
+    def test_ancestor_symlink_into_a_valid_private_directory_is_refused_in_an_own_or_world_writable_parent(self) -> None:
+        self.write(self.doc({}))
+        base = Path(self._tmp.name)
+        for label, mode in (("own", 0o700), ("world", 0o777)):
+            with self.subTest(parent=label):
+                parent = base / f"parent-{label}"
+                parent.mkdir()
+                alias = parent / "alias"
+                alias.symlink_to(base)  # alias -> base, so alias/ledger is the real private directory
+                os.chmod(parent, mode)
+                try:
+                    with self.assertRaises(_RP.ReleasePipelineError):
+                        _RP._read_verify_patch_ledger(alias / "ledger" / "attempts.json")
+                finally:
+                    os.chmod(parent, 0o700)
+
+    def test_root_level_file_name_and_non_canonical_paths_are_refused(self) -> None:
+        with self.assertRaisesRegex(_RP.ReleasePipelineError, "below /"):  # the path rule, not "file not found"
+            _RP._read_verify_patch_ledger(Path("/attempts.json"))
+        for bad in (Path("attempts.json"), Path("relative/attempts.json"), self.dir / ".." / "ledger" / "attempts.json"):
+            with self.subTest(path=str(bad)):
+                with self.assertRaises(_RP.ReleasePipelineError):
+                    _RP._read_verify_patch_ledger(bad)
+        with self.assertRaises(_RP.ReleasePipelineError):
+            _RP._read_verify_patch_ledger(Path(str(self.path) + "\0x"))
+
+    def test_boolean_schema_version_is_refused(self) -> None:
+        raw = _TUF.jcs_bytes({"schema_version": True, "ledger_kind": _RP.VERIFY_PATCH_LEDGER_KIND, "chains": {}})
+        self.write(raw)
+        with self.assertRaisesRegex(_RP.ReleasePipelineError, "malformed|schema"):
+            _RP._read_verify_patch_ledger(self.path)
+
+    def test_root_owned_alias_symlinks_in_root_owned_parents_are_the_only_ones_followed(self) -> None:
+        # e.g. /var/run -> /run on Linux: a non-leaf, root-owned link inside a root-owned, non-writable parent
+        try:
+            st_link, st_parent = os.lstat("/var/run"), os.lstat("/var")
+        except OSError:
+            self.skipTest("no /var/run alias on this host")
+        import stat as _stat
+
+        if not (_stat.S_ISLNK(st_link.st_mode) and st_link.st_uid == 0 and st_parent.st_uid == 0 and not st_parent.st_mode & 0o022):
+            self.skipTest("/var/run is not a root-owned alias in a root-owned parent here")
+        uid_dir = Path("/run/user") / str(os.getuid())
+        if not uid_dir.is_dir():
+            self.skipTest("no per-user runtime directory")
+        ledger = Path(tempfile.mkdtemp(prefix="i205-alias-", dir=uid_dir))
+        self.addCleanup(shutil.rmtree, ledger, True)
+        os.chmod(ledger, 0o700)
+        f = ledger / "attempts.json"
+        f.write_bytes(self.doc({}))
+        os.chmod(f, 0o600)
+        via_alias = Path("/var/run/user") / str(os.getuid()) / ledger.name / "attempts.json"
+        self.assertEqual(_RP._read_verify_patch_ledger(via_alias)["chains"], {})
+
 
 class CliFlagTests(unittest.TestCase):
     def test_policy_flags_are_all_or_nothing(self) -> None:
@@ -1355,7 +1968,12 @@ class CliFlagTests(unittest.TestCase):
         )
         pol = _RP._verify_patch_policy_from_args(ns)
         self.assertEqual(pol.proposer_key_ids, ("ed25519:" + "1" * 64,))
-        self.assertEqual(ns.change_origin, "human")  # the safe default for ordinary releases
+        self.assertIsNone(ns.change_origin)  # no caller-supplied origin: the signed attestation (or legacy "human") decides
+        self.assertIsNone(ns.origin_attestation)
+        self.assertFalse(ns.require_origin_attestation)
+        ns = parser.parse_args(base + ["--origin-attestation", "/o.json", "--require-origin-attestation"])
+        self.assertEqual(ns.origin_attestation, Path("/o.json"))
+        self.assertTrue(ns.require_origin_attestation)
         ns = parser.parse_args(base + ["--change-origin", "generated"])
         self.assertEqual(ns.change_origin, "generated")
         with self.assertRaises(SystemExit):

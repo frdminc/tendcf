@@ -24,3 +24,4 @@ except unittest.SkipTest as exc:  # the compiler job has the dependencies: a ski
 VerifyPatchHandoffTests = _mod.VerifyPatchHandoffTests
 CliFlagTests = _mod.CliFlagTests
 LedgerReaderTests = _mod.LedgerReaderTests
+ShippedWorkflowTests = _mod.ShippedWorkflowTests

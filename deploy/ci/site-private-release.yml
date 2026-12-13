@@ -1123,6 +1123,27 @@ jobs:
           cm = os.path.join("release-store", "ceremony-markers", f"{head_commit}.json")
           if os.path.isfile(cm):
               cmd.extend(["--ceremony-marker", cm])
+          # Protected change-origin decision: a signed attestation bound to this exact release identity,
+          # read from the protected release-store (same trust as ceremony markers). It is ALWAYS required, so
+          # omitting it fails closed at Job B-prime and at Job B alike (break-glass included).
+          cmd.append("--require-origin-attestation")
+          oa = os.path.join("release-store", "origin-attestations", f"{head_commit}.json")
+          if os.path.isfile(oa):
+              cmd.extend(["--origin-attestation", oa])
+              if json.load(open(oa, encoding="utf-8")).get("change_origin") == "generated":
+                  # Generated changes additionally need the verify_patch evidence; the attempt ledger must be an
+                  # operator-private directory (mode 0700, owner-only ancestors), never a git checkout.
+                  vp_dir = os.path.join("release-store", "verify-patch", head_commit)
+                  vp_ledger = os.environ.get("TENDCF_VERIFY_PATCH_LEDGER", "")
+                  if not vp_ledger:
+                      sys.exit("REFUSED: generated change requires TENDCF_VERIFY_PATCH_LEDGER (operator-private attempt ledger)")
+                  cmd.extend([
+                      "--verify-patch-receipt", os.path.join(vp_dir, "verify-patch-receipt.json"),
+                      "--verify-patch-ledger", vp_ledger,
+                      "--verify-patch-custody-sha256", open(os.path.join(vp_dir, "custody.sha256"), encoding="utf-8").read().strip(),
+                  ])
+                  for proposer_key in open(os.path.join(vp_dir, "proposer-keys.txt"), encoding="utf-8").read().split():
+                      cmd.extend(["--verify-patch-proposer-key", proposer_key])
           # Live run-scoped AI review attestations stamped with JOB_BP_RUN_ID (H5);
           # if foreign inputs exist and no live AI review ran for this run, job-b-prime fails closed
           # unless an exact verified Gate 5 ceremony marker recipe_overrides entry admits them.
@@ -1551,6 +1572,27 @@ jobs:
           cm = os.path.join("release-store", "ceremony-markers", f"{head_commit}.json")
           if os.path.isfile(cm):
               cmd.extend(["--ceremony-marker", cm])
+          # Protected change-origin decision: a signed attestation bound to this exact release identity,
+          # read from the protected release-store (same trust as ceremony markers). It is ALWAYS required, so
+          # omitting it fails closed at Job B-prime and at Job B alike (break-glass included).
+          cmd.append("--require-origin-attestation")
+          oa = os.path.join("release-store", "origin-attestations", f"{head_commit}.json")
+          if os.path.isfile(oa):
+              cmd.extend(["--origin-attestation", oa])
+              if json.load(open(oa, encoding="utf-8")).get("change_origin") == "generated":
+                  # Generated changes additionally need the verify_patch evidence; the attempt ledger must be an
+                  # operator-private directory (mode 0700, owner-only ancestors), never a git checkout.
+                  vp_dir = os.path.join("release-store", "verify-patch", head_commit)
+                  vp_ledger = os.environ.get("TENDCF_VERIFY_PATCH_LEDGER", "")
+                  if not vp_ledger:
+                      sys.exit("REFUSED: generated change requires TENDCF_VERIFY_PATCH_LEDGER (operator-private attempt ledger)")
+                  cmd.extend([
+                      "--verify-patch-receipt", os.path.join(vp_dir, "verify-patch-receipt.json"),
+                      "--verify-patch-ledger", vp_ledger,
+                      "--verify-patch-custody-sha256", open(os.path.join(vp_dir, "custody.sha256"), encoding="utf-8").read().strip(),
+                  ])
+                  for proposer_key in open(os.path.join(vp_dir, "proposer-keys.txt"), encoding="utf-8").read().split():
+                      cmd.extend(["--verify-patch-proposer-key", proposer_key])
           # Read ONLY the immutable per-run recipe-verdicts bound to EXPECTED_JOB_BP_RUN_ID (H5)!
           rv = os.path.join(os.path.dirname(os.environ["APPROVAL_FILE"]), "recipe-verdicts.json")
           if os.path.isfile(rv):

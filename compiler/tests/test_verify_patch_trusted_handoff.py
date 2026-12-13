@@ -46,8 +46,10 @@ class FakeSigner:
         return "ed25519-sig:" + "22" * 64
 
 
-PROPOSER = "ed25519:" + "51" * 32
-PROPOSER_2 = "ed25519:" + "52" * 32
+# real, canonical, non-small-order Ed25519 public keys (RFC 8032 section 7.1 test vectors 2 and 1); "51"*32
+# style constants are not curve points and are (correctly) refused by the strict proposer-key validation
+PROPOSER = "ed25519:3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+PROPOSER_2 = "ed25519:d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
 
 
 def _empty_oracle(side: str, goals: Any) -> Any:
@@ -391,8 +393,8 @@ def test_custody_rejects_malformed_proposer_key_ids(env: Env, proposers: Any) ->
 
 
 def test_custody_canonicalizes_proposer_key_ids(env: Env) -> None:
-    c = make_custody(env, env.candidate(), proposer_key_ids=[PROPOSER_2, PROPOSER, PROPOSER])
-    assert c.proposer_key_ids == (PROPOSER, PROPOSER_2)
+    c = make_custody(env, env.candidate(), proposer_key_ids=[PROPOSER_2, PROPOSER])
+    assert c.proposer_key_ids == tuple(sorted((PROPOSER, PROPOSER_2)))
 
 
 def test_custody_baseline_identity_is_slug_plus_host_key(env: Env) -> None:
@@ -650,3 +652,268 @@ def _unfixed_services() -> str:
     from test_verify_patch import services_yml
 
     return services_yml(alpha_keep=False)  # does not fix the target defect
+
+
+# --------------------------------------------------------------------------- Round 3: strict proposer keys
+
+
+def _load_tuf() -> Any:
+    import importlib.util
+    import sys
+
+    name = "_i205_unit_tuf"
+    if name in sys.modules:
+        return sys.modules[name]
+    path = Path(__file__).resolve().parents[2] / "tools" / "tuf_release.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_SMALL_ORDER_AND_BAD = [
+    "ed25519:" + "00" * 32,  # y = 0: not on the curve
+    "ed25519:01" + "00" * 31,  # the neutral element (order 1)
+    "ed25519:ec" + "ff" * 30 + "7f",  # (0, -1): order 2
+    "ed25519:" + "ff" * 31 + "7f",  # non-canonical y >= p
+    "ed25519:" + "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",  # 32 random-looking bytes that do not decompress to a curve point
+    "ed25519:" + "ab" * 31,  # short
+    "ed25519:" + "AB" * 32,  # uppercase hex
+    "ed25519:" + "g" * 64,
+    "sha256:" + "11" * 32,
+    "ed25519:",
+    "",
+]
+
+
+@pytest.mark.parametrize("bad", _SMALL_ORDER_AND_BAD)
+def test_strict_key_validation_refuses_what_job_b_prime_would_refuse(bad: str) -> None:
+    assert vp.is_strict_ed25519_keyid(bad) is False
+    with pytest.raises(_load_tuf().TufReleaseError):
+        _load_tuf().parse_ed25519_keyid(bad)  # the pipeline's validator agrees
+
+
+def test_strict_key_validation_matches_the_pipelines_validator_on_many_vectors() -> None:
+    import hashlib
+
+    tuf = _load_tuf()
+    vectors = [PROPOSER, PROPOSER_2, *_SMALL_ORDER_AND_BAD]
+    vectors += ["ed25519:" + hashlib.sha256(bytes([i])).hexdigest() for i in range(200)]  # ~half decompress
+    accepted = 0
+    for v in vectors:
+        try:
+            tuf.parse_ed25519_keyid(v)
+            theirs = True
+        except tuf.TufReleaseError:
+            theirs = False
+        assert vp.is_strict_ed25519_keyid(v) is theirs, v
+        accepted += theirs
+    assert 20 < accepted < len(vectors) - 20  # the sample really exercises both outcomes
+
+
+def test_strict_key_validation_refuses_non_strings() -> None:
+    for bad in (None, 7, b"ed25519:" + b"11" * 32, ("ed25519:",)):
+        assert vp.is_strict_ed25519_keyid(bad) is False  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "proposers",
+    [
+        (p for p in (PROPOSER,)),  # a single-use generator: validated once, consumed once, never re-iterable
+        iter((PROPOSER,)),
+        {PROPOSER: 1},  # a mapping is not a collection of key ids
+        (PROPOSER, PROPOSER),  # duplicates
+        [PROPOSER, PROPOSER_2, PROPOSER],
+        ("ed25519:" + "00" * 32,),  # small-order / not a point: Job B' would refuse it later, so never sign a receipt
+        ("ed25519:01" + "00" * 31,),
+        ("ed25519:" + "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",),
+        (PROPOSER, "ed25519:" + "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d"),
+    ],
+)
+def test_custody_refuses_unusable_proposer_sets_before_any_attempt_is_reserved(env: Env, ledger_path: Path, proposers: Any) -> None:
+    with pytest.raises(ValueError, match="proposer_key_ids"):
+        make_custody(env, env.candidate(), proposer_key_ids=proposers)
+    assert VerifyAttemptLedger(ledger_path).attempts_started(CHAIN) == 0
+
+
+@pytest.mark.parametrize("kind", [list, tuple, set, frozenset])
+def test_custody_accepts_list_tuple_set_and_frozenset_and_sorts_them(env: Env, kind: Any) -> None:
+    c = make_custody(env, env.candidate(), proposer_key_ids=kind([PROPOSER_2, PROPOSER]))
+    assert c.proposer_key_ids == tuple(sorted((PROPOSER, PROPOSER_2)))
+
+
+# --------------------------------------------------------------------------- Round 3: oracle digest covers keyword-only defaults
+
+
+def _mk_oracle(default: str) -> Any:
+    def oracle(side: str, goals: Any, *, mode: str = default) -> Any:
+        return None
+
+    return oracle
+
+
+def test_oracle_digest_covers_keyword_only_defaults_and_restricts_callable_shapes(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    a, b = _mk_oracle("a"), _mk_oracle("b")
+    assert a.__code__.co_code == b.__code__.co_code and a.__qualname__ == b.__qualname__ and not a.__closure__  # differ ONLY in a kw default
+    assert a.__kwdefaults__ != b.__kwdefaults__
+    assert vp.oracle_fingerprint(a) != vp.oracle_fingerprint(b)
+    assert vp.oracle_fingerprint(_mk_oracle("a")) == vp.oracle_fingerprint(a)  # stable for an identical oracle
+    # the same label pinned to the other revision moves the commitment (which is what the receipt carries)
+    vp.register_oracle("kwdef-v1", a)
+    custody = make_custody(env, env.candidate(), oracle_id="kwdef-v1")
+    before = custody.commitment_sha256()
+    monkeypatch.setitem(vp._ORACLES, "kwdef-v1", (b, vp.oracle_fingerprint(b)))
+    assert custody.commitment_sha256() != before
+    # ... and a callable edited after pinning no longer matches its pinned digest
+    monkeypatch.setitem(vp._ORACLES, "kwdef-v1", (b, vp.oracle_fingerprint(a)))
+    with pytest.raises(ValueError, match="no longer matches"):
+        custody.commitment_sha256()
+    monkeypatch.undo()
+    # restricted shapes: only plain functions with simple immutable defaults/closure values
+    import functools
+
+    class Callable_:
+        def __call__(self, side: str, goals: Any) -> Any:
+            return None
+
+    for bad in (functools.partial(a, mode="z"), Callable_(), print, a.__call__, functools.wraps(a)(lambda side, goals: None)):
+        with pytest.raises(ValueError):
+            vp.oracle_fingerprint(bad)
+    with pytest.raises(ValueError, match="simple immutable"):
+        vp.oracle_fingerprint(lambda side, goals, *, cfg={"k": 1}: None)  # a mapping/object default is not covered
+    opaque = object()
+    with pytest.raises(ValueError, match="simple immutable"):
+        vp.oracle_fingerprint(lambda side, goals, cfg=opaque: None)
+    # a list default is digested by value, so mutating it after pinning is caught by the per-use re-check
+    shared = [1, 2]
+    mutable = lambda side, goals, *, cfg=shared: None  # noqa: E731
+    vp.register_oracle("kwdef-list-v1", mutable)
+    pinned = vp._pinned_oracle("kwdef-list-v1")
+    shared.append(3)
+    with pytest.raises(ValueError, match="no longer matches"):
+        vp._pinned_oracle("kwdef-list-v1")
+    shared.pop()
+    assert vp._pinned_oracle("kwdef-list-v1") == pinned
+    monkeypatch.delitem(vp._ORACLES, "kwdef-list-v1")
+
+
+# --------------------------------------------------------------------------- Round 3: ledger directory walk (no realpath)
+
+
+def test_ledger_refuses_a_symlinked_leaf_directory_even_when_it_points_at_a_valid_private_directory(tmp_path: Path, ledger_path: Path) -> None:
+    link = tmp_path / "ledger-link"
+    link.symlink_to(ledger_path.parent, target_is_directory=True)
+    for op in ("initialize", "reserve"):
+        with pytest.raises(vp.VerifyLedgerError):
+            getattr(VerifyAttemptLedger(link / "attempts.json"), op)(*([CHAIN] if op == "reserve" else []))
+    assert VerifyAttemptLedger(ledger_path).attempts_started(CHAIN) == 0
+
+
+@pytest.mark.parametrize("parent_mode", [0o700, 0o777])
+def test_ledger_refuses_an_ancestor_symlink_in_an_own_or_world_writable_directory(tmp_path: Path, ledger_path: Path, parent_mode: int) -> None:
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    (parent / "alias").symlink_to(tmp_path)  # parent/alias/ledger is the real private ledger directory
+    os.chmod(parent, parent_mode)
+    try:
+        via = parent / "alias" / "ledger" / "attempts.json"
+        assert via.exists()  # the path as written does reach the real, valid ledger
+        for op in ("initialize", "reserve", "attempts_started"):
+            with pytest.raises(vp.VerifyLedgerError):
+                getattr(VerifyAttemptLedger(via), op)(*([CHAIN] if op != "initialize" else []))
+    finally:
+        os.chmod(parent, 0o700)
+    assert VerifyAttemptLedger(ledger_path).attempts_started(CHAIN) == 0
+
+
+def test_ledger_refuses_a_file_directly_under_the_filesystem_root_and_non_canonical_paths(tmp_path: Path, ledger_path: Path) -> None:
+    with pytest.raises(vp.VerifyLedgerError, match="below /"):  # refused by the path rule, not by "file not found"
+        VerifyAttemptLedger(Path("/attempts.json")).reserve(CHAIN)
+    with pytest.raises(vp.VerifyLedgerError, match="below /"):
+        VerifyAttemptLedger(Path("/attempts.json")).initialize()
+    for bad in (Path("attempts.json"), Path("relative/dir/attempts.json"), ledger_path.parent / ".." / "ledger" / "attempts.json"):
+        with pytest.raises(vp.VerifyLedgerError):
+            VerifyAttemptLedger(bad).reserve(CHAIN)
+        with pytest.raises(vp.VerifyLedgerError):
+            VerifyAttemptLedger(bad).initialize()
+    assert not Path("/attempts.json").exists()
+    with pytest.raises(vp.VerifyLedgerError):
+        vp._open_trusted_dir_chain("/")
+    with pytest.raises(vp.VerifyLedgerError):
+        vp._open_trusted_dir_chain(str(ledger_path.parent) + "\0")
+
+
+def test_ledger_follows_only_root_owned_system_alias_symlinks_in_root_owned_parents(tmp_path: Path) -> None:
+    import stat
+
+    try:
+        link, parent = os.lstat("/var/run"), os.lstat("/var")
+    except OSError:
+        pytest.skip("no /var/run alias here")
+    if not (stat.S_ISLNK(link.st_mode) and link.st_uid == 0 and parent.st_uid == 0 and not parent.st_mode & 0o022):
+        pytest.skip("/var/run is not a root-owned alias in a root-owned parent")
+    runtime = Path("/run/user") / str(os.getuid())
+    if not runtime.is_dir() or runtime.stat().st_mode & 0o077:
+        pytest.skip("no private per-user runtime directory")
+    import shutil
+    import tempfile
+
+    d = Path(tempfile.mkdtemp(prefix="i205-alias-", dir=runtime))
+    try:
+        os.chmod(d, 0o700)
+        VerifyAttemptLedger(d / "attempts.json").initialize()
+        via = Path("/var/run/user") / str(os.getuid()) / d.name / "attempts.json"
+        assert VerifyAttemptLedger(via).reserve(CHAIN) == 0  # the exact root-owned alias is accepted
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    # a user-owned alias to the same place is NOT: only root-owned links in root-owned parents are followed
+    ours = tmp_path / "ours"
+    ours.symlink_to(tmp_path)
+    with pytest.raises(vp.VerifyLedgerError):
+        vp._open_trusted_dir_chain(str(ours / "x"))
+
+
+def test_ledger_alias_hop_cap_and_non_alias_targets_are_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(vp, "_LEDGER_ALIAS_MAX_HOPS", 0)
+    # with no hops allowed, even a would-be-acceptable alias (here: one the walk can't prove root-owned) is refused
+    ours = tmp_path / "a"
+    ours.symlink_to(tmp_path)
+    with pytest.raises(vp.VerifyLedgerError):
+        vp._open_trusted_dir_chain(str(ours / "ledger"))
+
+
+def test_ledger_lock_fstat_oserror_is_a_ledger_error_and_the_runner_is_inconclusive(env: Env, ledger_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    lock_fds: set[int] = set()
+    real_open, real_fstat = os.open, os.fstat
+
+    def spy_open(path: Any, *a: Any, **k: Any) -> int:
+        fd = real_open(path, *a, **k)
+        if isinstance(path, str) and path.endswith(".lock"):
+            lock_fds.add(fd)
+        return fd
+
+    def flaky_fstat(fd: Any) -> Any:
+        if fd in lock_fds:
+            raise OSError(5, "Input/output error")
+        return real_fstat(fd)
+
+    custody = make_custody(env, env.candidate())  # built before the faults are injected
+    monkeypatch.setattr(os, "open", spy_open)
+    monkeypatch.setattr(os, "fstat", flaky_fstat)
+    with pytest.raises(vp.VerifyLedgerError, match="lock"):
+        VerifyAttemptLedger(ledger_path).reserve(CHAIN)
+    out = vp.run_trusted_verify_patch(custody, ledger_path=ledger_path, signer=FakeSigner(), now=NOW)
+    assert lock_fds  # the spy really observed the lock descriptor
+    assert out.receipt is None and out.result.verdict is Verdict.INCONCLUSIVE
+    monkeypatch.undo()
+    assert VerifyAttemptLedger(ledger_path).attempts_started(CHAIN) == 0
+
+
+@pytest.mark.parametrize("bad_version", [True, False, "1", None, 2, 0])
+def test_ledger_schema_version_must_be_the_integer_one_not_a_bool(ledger_path: Path, bad_version: Any) -> None:
+    ledger_path.write_bytes(rfc8785.dumps({"schema_version": bad_version, "ledger_kind": vp.LEDGER_KIND, "chains": {}}))
+    os.chmod(ledger_path, 0o600)
+    with pytest.raises(vp.VerifyLedgerError):
+        VerifyAttemptLedger(ledger_path).reserve(CHAIN)

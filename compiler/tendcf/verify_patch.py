@@ -49,6 +49,7 @@ import contextlib
 import copy
 import datetime
 import enum
+import errno
 import fcntl
 import hashlib
 import json
@@ -2150,6 +2151,59 @@ MAX_RECEIPT_TTL_SECONDS = 24 * 3600
 MAX_LEDGER_BYTES = 1024 * 1024
 _CHAIN_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")
 _KEYID_RE = re.compile(r"^ed25519:[0-9a-f]{64}\Z")
+_ED_P = 2**255 - 19
+_ED_D = (-121665 * pow(121666, _ED_P - 2, _ED_P)) % _ED_P
+_ED_SQRT_M1 = pow(2, (_ED_P - 1) // 4, _ED_P)
+_ED_NEUTRAL = (0, 1, 1, 0)
+
+
+def _ed_recover_x(y: int, sign: int) -> int | None:
+    """RFC 8032 section 5.1.3 strict canonical x recovery (mirrors tools/approval_enforce.py)."""
+    if y < 0 or y >= _ED_P:
+        return None
+    u = (y * y - 1) % _ED_P
+    v = (_ED_D * y * y + 1) % _ED_P
+    v3 = pow(v, 3, _ED_P)
+    v7 = (v3 * v3 % _ED_P) * v % _ED_P
+    x = (u * v3 % _ED_P) * pow((u * v7) % _ED_P, (_ED_P - 5) // 8, _ED_P) % _ED_P
+    vx2 = (v * x * x) % _ED_P
+    if vx2 == (-u) % _ED_P and vx2 != u:
+        x = (x * _ED_SQRT_M1) % _ED_P
+    elif vx2 != u:
+        return None
+    if x == 0 and sign == 1:
+        return None
+    if (x & 1) != sign:
+        x = _ED_P - x
+    return x
+
+
+def _ed_add(p1: tuple[int, int, int, int], p2: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    x1, y1, z1, t1 = p1
+    x2, y2, z2, t2 = p2
+    a = ((y1 - x1) * (y2 - x2)) % _ED_P
+    b = ((y1 + x1) * (y2 + x2)) % _ED_P
+    c = (2 * t1 * t2 * _ED_D) % _ED_P
+    d = (2 * z1 * z2) % _ED_P
+    e, f, g, h = (b - a) % _ED_P, (d - c) % _ED_P, (d + c) % _ED_P, (b + a) % _ED_P
+    return ((e * f) % _ED_P, (g * h) % _ED_P, (f * g) % _ED_P, (e * h) % _ED_P)
+
+
+def is_strict_ed25519_keyid(keyid: Any) -> bool:
+    """Same acceptance as `tools/tuf_release.parse_ed25519_keyid`: canonical lowercase hex, a valid canonical
+    curve point, and not a small-order point (the pipeline refuses anything else at Job B')."""
+    if not isinstance(keyid, str) or not _KEYID_RE.match(keyid):
+        return False
+    val = int.from_bytes(bytes.fromhex(keyid[len("ed25519:") :]), "little")
+    y = val & ((1 << 255) - 1)
+    x = _ed_recover_x(y, val >> 255)
+    if x is None:
+        return False
+    point = (x, y, 1, (x * y) % _ED_P)
+    acc = point
+    for _ in range(3):  # [8]A == neutral  <=>  small order
+        acc = _ed_add(acc, acc)
+    return not ((acc[0] * _ED_NEUTRAL[2] - _ED_NEUTRAL[0] * acc[2]) % _ED_P == 0 and (acc[1] * _ED_NEUTRAL[2] - _ED_NEUTRAL[1] * acc[2]) % _ED_P == 0)
 _TS_FMT = "%Y-%m-%dT%H:%M:%SZ"
 _LEDGER_TOP_KEYS = frozenset({"schema_version", "ledger_kind", "chains"})
 _LEDGER_CHAIN_KEYS = frozenset({"attempts_started", "receipts"})
@@ -2193,29 +2247,42 @@ def _code_fingerprint(code: types.CodeType) -> dict[str, Any]:
     }
 
 
-def oracle_fingerprint(fn: OracleFn) -> str:
-    """Digest of an oracle's own bytecode, constants and captured simple values.
+def _simple_fingerprint(value: Any) -> Any:
+    if isinstance(value, _SIMPLE_CELL_TYPES + (float,)):
+        return f"{type(value).__name__}:{value!r}"
+    if isinstance(value, (tuple, list)):
+        return [type(value).__name__, [_simple_fingerprint(v) for v in value]]
+    if isinstance(value, frozenset):
+        return ["frozenset", sorted((_simple_fingerprint(v) for v in value), key=repr)]
+    raise ValueError("an oracle may only capture or default to simple immutable values")
 
-    Detects a label that no longer names the callable the trusted caller pinned (or an oracle that changed
-    since it was pinned).  It does not cover helper functions or globals the oracle calls, and it is
-    interpreter-version specific; it is not a defence against in-process monkeypatching by code that already
-    runs inside the trusted caller."""
-    code = getattr(fn, "__code__", None)
-    if not isinstance(code, types.CodeType) or not callable(fn):
+
+def oracle_fingerprint(fn: OracleFn) -> str:
+    """Digest of an oracle's own bytecode, constants, positional AND keyword-only defaults and captured values.
+
+    Only a plain Python function qualifies (not a bound method, `functools.partial`, class instance or
+    builtin): everything that configures it must be visible to this digest, so every default and every
+    closure cell has to be a simple immutable value.  Detects a label that no longer names the callable the
+    trusted caller pinned (or an oracle that changed since it was pinned).  It does not cover helper
+    functions or globals the oracle calls, and it is interpreter-version specific; it is not a defence
+    against in-process monkeypatching by code that already runs inside the trusted caller."""
+    if not isinstance(fn, types.FunctionType) or hasattr(fn, "__wrapped__"):
         raise ValueError("an oracle must be a plain function")
+    code = fn.__code__
     cells = []
-    for cell in getattr(fn, "__closure__", None) or ():
-        value = cell.cell_contents
-        if not isinstance(value, _SIMPLE_CELL_TYPES):
-            raise ValueError("an oracle may only capture simple immutable values")
-        cells.append(f"{type(value).__name__}:{value!r}")
+    for cell in fn.__closure__ or ():
+        try:
+            cells.append(_simple_fingerprint(cell.cell_contents))
+        except ValueError as exc:
+            raise ValueError("an oracle may only capture simple immutable values") from exc
     return _canonical_sha(
         {
-            "module": getattr(fn, "__module__", None),
-            "qualname": getattr(fn, "__qualname__", None),
+            "module": fn.__module__,
+            "qualname": fn.__qualname__,
             "code": _code_fingerprint(code),
             "closure": cells,
-            "defaults": repr(getattr(fn, "__defaults__", None)),
+            "defaults": _simple_fingerprint(fn.__defaults__ or ()),
+            "kwdefaults": _simple_fingerprint(sorted((fn.__kwdefaults__ or {}).items())),
         }
     )
 
@@ -2290,9 +2357,15 @@ class TrustedVerifyPatchCustody:
 
     def __post_init__(self) -> None:
         keys = self.proposer_key_ids
-        if isinstance(keys, (str, bytes)) or not all(isinstance(k, str) and _KEYID_RE.match(k) for k in keys) or not keys:
-            raise ValueError("proposer_key_ids must be a non-empty collection of canonical ed25519:<64 hex> key ids")
-        object.__setattr__(self, "proposer_key_ids", tuple(sorted(set(keys))))
+        # a real, re-iterable collection (never a str/bytes or a single-use iterator), strictly validated and
+        # duplicate-free: exactly what Job B' accepts, so a signed receipt is never unusable downstream
+        if not isinstance(keys, (list, tuple, set, frozenset)) or not keys:
+            raise ValueError("proposer_key_ids must be a non-empty list/tuple/set of canonical ed25519 key ids")
+        if not all(is_strict_ed25519_keyid(k) for k in keys):
+            raise ValueError("proposer_key_ids must be valid canonical ed25519:<64 hex> key ids (not small-order points)")
+        if len(set(keys)) != len(keys):
+            raise ValueError("proposer_key_ids contains duplicates")
+        object.__setattr__(self, "proposer_key_ids", tuple(sorted(keys)))
         for ident in self.approved_baseline_goals.values():
             if not isinstance(ident, Mapping) or set(ident) != {"host_key", "sha256"}:
                 raise ValueError("approved_baseline_goals entries must be {host_key, sha256}")
@@ -2357,32 +2430,73 @@ class TrustedVerifyPatchCustody:
 # ---- the durable attempt ledger -------------------------------------------------------------------------
 
 
-def _open_trusted_dir_chain(path: Path) -> int:
-    """Open `path` by walking from `/` with no-follow opens, checking every component.
+_LEDGER_ALIAS_MAX_HOPS = 8
 
-    The leaf must belong to the verifying account and be closed to group/other (`0o077`); every ancestor must
-    belong to it or to root and not be group/other-writable (a sticky shared directory such as `/tmp` is
-    allowed: others cannot rename or replace what is inside it)."""
-    resolved = os.path.realpath(os.fspath(path))  # resolved once; every step below is no-follow
-    parts = [p for p in resolved.split(os.sep) if p]
+
+def _open_trusted_dir_chain(path: Path | str) -> int:
+    """Open the ledger directory by walking the ORIGINAL path component by component from `/`, no-follow.
+
+    No `realpath`: a symlink or writable ancestor anywhere in the path as written is seen, not erased.  The
+    path must be absolute, name something below `/`, and contain no `..`.  The leaf must belong to the
+    verifying account and be closed to group/other (`0o077`); every ancestor must belong to it or to root and
+    not be group/other-writable (a sticky shared directory such as `/tmp` is allowed: others cannot rename or
+    replace what is inside it).  The only symlinks admitted are root-owned system aliases (macOS `/var`,
+    `/tmp`, `/etc`) that sit in a root-owned, not group/other-writable directory, in a NON-leaf position, at
+    most `_LEDGER_ALIAS_MAX_HOPS` of them; every component they expand to is checked the same way.  An alias
+    target may use `..` (Linux `/var/run -> ../run`): it is the real parent of an already-verified directory."""
+    raw = os.fspath(path)
+    if "\x00" in raw or not os.path.isabs(raw):
+        raise VerifyLedgerError("ledger directory path must be absolute")
+    comps = [c for c in raw.split(os.sep) if c not in ("", ".")]
+    if not comps or ".." in comps:
+        raise VerifyLedgerError("ledger directory must be a directory below / and its path may not contain '..'")
+    pending = list(reversed(comps))
     euid = os.geteuid()
+    hops = 0
+
+    def check_ancestor(st: os.stat_result) -> None:
+        if st.st_uid not in (0, euid) or (st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX):
+            raise VerifyLedgerError("ledger path has an untrusted or writable ancestor")
+
     try:
         fd = os.open(os.sep, _DIR_FLAGS)
     except OSError as exc:
         raise VerifyLedgerError("ledger directory unavailable") from exc
     try:
-        for i, part in enumerate(parts):
-            nxt = os.open(part, _DIR_FLAGS, dir_fd=fd)
+        check_ancestor(os.fstat(fd))
+        while pending:
+            part = pending.pop()
+            last = not pending
+            try:
+                nxt = os.open(part, _DIR_FLAGS, dir_fd=fd)
+            except OSError as exc:
+                if exc.errno not in (errno.ELOOP, errno.ENOTDIR) or last:
+                    raise
+                # possibly a symlink: only an exact root-owned alias in a root-owned closed directory, never the leaf
+                parent = os.fstat(fd)
+                lst = os.lstat(part, dir_fd=fd)
+                if not (stat.S_ISLNK(lst.st_mode) and lst.st_uid == 0 and parent.st_uid == 0 and not parent.st_mode & 0o022):
+                    raise VerifyLedgerError("ledger path contains a symlink or a non-directory") from exc
+                hops += 1
+                target = os.readlink(part, dir_fd=fd)
+                tparts = [c for c in target.split(os.sep) if c not in ("", ".")]
+                if hops > _LEDGER_ALIAS_MAX_HOPS or "\x00" in target or not tparts:
+                    raise VerifyLedgerError("ledger path alias is not acceptable") from exc
+                pending.extend(reversed(tparts))
+                if target.startswith(os.sep):
+                    os.close(fd)
+                    fd = os.open(os.sep, _DIR_FLAGS)
+                continue
             os.close(fd)
             fd = nxt
             st = os.fstat(fd)
             if not stat.S_ISDIR(st.st_mode):
                 raise VerifyLedgerError("ledger path component is not a directory")
-            if i == len(parts) - 1:
+            if last:
                 if st.st_uid != euid or st.st_mode & 0o077:
                     raise VerifyLedgerError("ledger directory must be owned by the verifier and closed to group/other")
-            elif st.st_uid not in (0, euid) or (st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX):
-                raise VerifyLedgerError("ledger path has an untrusted or writable ancestor")
+            else:
+                check_ancestor(st)
         return fd
     except VerifyLedgerError:
         os.close(fd)
@@ -2442,7 +2556,10 @@ class VerifyAttemptLedger:
             except OSError as exc:
                 raise VerifyLedgerError("ledger lock unavailable") from exc
             try:
-                st = os.fstat(lock_fd)
+                try:
+                    st = os.fstat(lock_fd)
+                except OSError as exc:
+                    raise VerifyLedgerError("ledger lock unavailable") from exc
                 if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
                     raise VerifyLedgerError("ledger lock must be a private regular file")
                 try:
@@ -2479,7 +2596,12 @@ class VerifyAttemptLedger:
         if not canonical or not isinstance(doc, dict) or set(doc) != _LEDGER_TOP_KEYS:
             raise VerifyLedgerError("ledger malformed")
         chains = doc["chains"]
-        if doc["schema_version"] != 1 or doc["ledger_kind"] != LEDGER_KIND or not isinstance(chains, dict):
+        if (
+            isinstance(doc["schema_version"], bool)
+            or doc["schema_version"] != 1
+            or doc["ledger_kind"] != LEDGER_KIND
+            or not isinstance(chains, dict)
+        ):
             raise VerifyLedgerError("ledger malformed")
         for cid, rec in chains.items():
             if not _CHAIN_ID_RE.match(cid) or not isinstance(rec, dict) or set(rec) != _LEDGER_CHAIN_KEYS:

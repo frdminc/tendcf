@@ -64,6 +64,13 @@ def _sign_jcs_with_pem(doc: dict, pem_path: Path, tuf_mod, openssl_bin: str) -> 
     return tuf_mod.jcs_bytes(body)
 
 
+@pytest.fixture(autouse=True)
+def _allow_test_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These CLI flows pass `--now` to `job-b-prime` / `job-b`; production signing refuses that override unless
+    `TENDCF_ALLOW_TEST_CLOCK=1` (the refusal itself is covered in `tests/release/test_issue205_verify_patch_handoff.py`)."""
+    monkeypatch.setenv("TENDCF_ALLOW_TEST_CLOCK", "1")
+
+
 def _git(repo: Path, *args: str) -> str:
     env = {
         **os.environ,
