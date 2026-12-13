@@ -7,10 +7,13 @@ raised message, stdout or stderr.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -28,6 +31,40 @@ from tendcf.sitemodel import (
     opaque_schema_finding,
     validate_site_model,
 )
+
+
+@pytest.fixture(autouse=True)
+def _user_owned_stub_evaluator_double(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+    """Linux runs the REAL kernel-sealed memfd path for the user-owned temp stub evaluators below.
+
+    Where sealing is unavailable (macOS) Job A refuses a current-user-owned executable by design
+    (`untrusted_owner`; asserted strictly in `test_issue206_job_a_eligibility.py`). These tests cover
+    schema, L6 and compiler behaviour, not that policy, so there a double lets exactly that one refusal
+    through to a path-based identity. Set `TENDCF_TEST_SIMULATE_NO_MEMFD=1` to exercise this branch on Linux.
+    """
+    if getattr(request.function, "_strict_executable_policy", False):
+        return
+    from tendcf import release_job_a as rja  # noqa: PLC0415
+
+    if os.environ.get("TENDCF_TEST_SIMULATE_NO_MEMFD"):
+        monkeypatch.setattr(rja, "_memfd_exec_supported", lambda: False)
+    elif rja._memfd_exec_supported():
+        return
+    real = rja._authenticate_nix_executable
+
+    def double(path: Any, expected_sha256: str | None, *, keep_fd: bool = False) -> Any:
+        try:
+            return real(path, expected_sha256, keep_fd=keep_fd)
+        except rja.ReleaseJobAError as exc:
+            if str(exc) != "REFUSED: nix_executable_invalid (untrusted_owner)":
+                raise
+        resolved = os.path.realpath(path)
+        digest = "sha256:" + hashlib.sha256(Path(resolved).read_bytes()).hexdigest()
+        if expected_sha256 is not None and digest != expected_sha256:
+            raise rja.ReleaseJobAError("REFUSED: nix_executable_digest_mismatch")
+        return rja.NixExecutableIdentity(sha256=digest, real_path=resolved, fd=-1)
+
+    monkeypatch.setattr(rja, "_authenticate_nix_executable", double)
 
 SENTINEL = "SECRET_TOKEN_192_NEVER_LEAK"
 COMPILER = Path(__file__).resolve().parent.parent

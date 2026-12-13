@@ -23,6 +23,7 @@ import json
 import os
 import posixpath
 import re
+import secrets
 import shutil
 import stat
 import sys
@@ -320,6 +321,15 @@ _MESSAGE_RE = re.compile(
 _EXIT_RE = re.compile(r"^exit (?P<rc>[0-9]{1,3})\Z")
 
 
+def _findings_valid(findings: Any) -> bool:
+    """A non-empty tuple of at most five `SchemaFinding`s that each validate against the closed vocabulary."""
+    return (
+        isinstance(findings, tuple)
+        and 0 < len(findings) <= 5
+        and all(isinstance(f, SchemaFinding) and f.is_valid() for f in findings)
+    )
+
+
 class ReleaseJobAError(ValueError):
     """Job A release compilation or deterministic packaging failed closed.
 
@@ -360,13 +370,14 @@ class ReleaseJobAError(ValueError):
         self, code: str | None, reasons: tuple[str, ...], index: int | None, index_kind: str | None,
         exit_code: int | None, phrase: str | None, findings: tuple[SchemaFinding, ...] | None,
     ) -> None:
+        if findings is not None:
+            # all-or-nothing: one malformed finding (or a non-tuple collection) suppresses the WHOLE error, so an
+            # approved code or phrase passed alongside it is never rendered either
+            if not _findings_valid(findings):
+                return
+            self.findings = findings
         if phrase is not None and phrase in DIAGNOSTIC_PHRASES:
             self.phrase = phrase
-        if (
-            isinstance(findings, tuple) and findings and len(findings) <= 5
-            and all(isinstance(f, SchemaFinding) and f.is_valid() for f in findings)
-        ):
-            self.findings = findings
         if code is not None and code in DIAGNOSTIC_CODES and all(r in DIAGNOSTIC_REASONS for r in reasons):
             self.code = code
             self.reasons = tuple(reasons)
@@ -402,14 +413,17 @@ class ReleaseJobAError(ValueError):
 
     def render_public(self) -> str | None:
         """The only text that may leave the process, built from the validated typed fields; `None` if there are none."""
-        if self.phrase is not None:
-            return f"REFUSED: {self.phrase}"
         if self.findings is not None:
-            rendered = [f.render() for f in self.findings]  # re-validated at render time (vocabulary is process state)
+            # the attribute is mutable: re-validate type and content here, before any renderer is dispatched
+            if not _findings_valid(self.findings):
+                return None
+            rendered = [f.render() for f in self.findings]
             if any(r is None for r in rendered):
                 return None
             text = "REFUSED: Site Model schema validation failed: " + "; ".join(r for r in rendered if r is not None)
             return text if len(text) <= DIAGNOSTIC_MAX_CHARS else None
+        if self.phrase is not None:
+            return f"REFUSED: {self.phrase}"
         if self.code is None:
             return None
         text = f"REFUSED: {self.code}"
@@ -1861,6 +1875,10 @@ def compile_fleet_job_a(
                     pinned_out.verify_root_unchanged()
                     pinned_out.write_rel("job-a-manifest.json", manifest_bytes, mode=0o644)
                     pinned_out.verify_root_unchanged()
+                    if output_identity_out is not None:
+                        # EVERY directory of the finished tree: a bind mount of any subdirectory keeps its
+                        # (st_dev, st_ino) while its `..` leaves the tree without visiting the root
+                        output_identity_out.extend(_directory_identities_under(pinned_out.root_fd))
                 except OSError as exc:
                     raise ReleaseJobAError(
                         f"REFUSED: output_write_failed (manifest, {_output_failure_reason(exc)})"
@@ -1964,17 +1982,54 @@ def _resolve_provenance_destination(provenance_out: str | os.PathLike[str], outp
     return Path(parent_real), name
 
 
-def _assert_dir_fd_outside_output(dir_fd: int, output_identities: Sequence[tuple[int, int]]) -> None:
-    """Refuse if the directory `dir_fd` IS, or lies anywhere beneath, the compiled output directory.
+MAX_OUTPUT_TREE_DIRS = 100_000
 
-    Walks the real ancestry of the OPEN descriptor (`openat(fd, "..")` up to the
-    root, whose `..` is itself), comparing `(st_dev, st_ino)` with the identity of
-    the output directory that was pinned during compilation. No pathname is
-    resolved, so there is no window between this check and the writes through
-    `dir_fd`, and symlink, bind-mount or rename aliases cannot hide an overlap.
+
+def _directory_identities_under(root_fd: int) -> list[tuple[int, int]]:
+    """`(st_dev, st_ino)` of the directory `root_fd` and of every directory beneath it (pinned, no symlink followed)."""
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    found: list[tuple[int, int]] = []
+    pending = [os.dup(root_fd)]
+    try:
+        while pending:
+            fd = pending.pop()
+            try:
+                st = os.fstat(fd)
+                found.append((st.st_dev, st.st_ino))
+                if len(found) > MAX_OUTPUT_TREE_DIRS:
+                    raise OSError(errno.EFBIG, "too many output directories")
+                scan_fd = os.dup(fd)
+                try:
+                    with os.scandir(scan_fd) as it:
+                        names = [e.name for e in it if e.is_dir(follow_symlinks=False)]
+                finally:
+                    os.close(scan_fd)
+                for child in names:
+                    pending.append(os.open(child, flags, dir_fd=fd))
+            finally:
+                os.close(fd)
+    except BaseException:
+        for fd in pending:
+            with suppress(OSError):
+                os.close(fd)
+        raise
+    return found
+
+
+def _assert_dir_fd_outside_output(dir_fd: int, output_identities: Sequence[tuple[int, int]]) -> None:
+    """Refuse if the directory `dir_fd` IS, or lies anywhere beneath, any directory of the compiled output tree.
+
+    `output_identities` holds `(st_dev, st_ino)` of the output root AND of every
+    directory below it. The real ancestry of the OPEN descriptor is walked
+    (`openat(fd, "..")` up to the root, whose `..` is itself) and every step is
+    compared with that set, so a bind mount of an output SUBdirectory (same
+    identity, but `..` leaves the tree through its mountpoint) is caught at its
+    first step. No pathname is resolved, so there is no window between this check
+    and the writes through `dir_fd`.
     """
     if not output_identities:
         raise _prov_refusal("output_dir_unreadable")
+    output_identities = frozenset(output_identities)  # type: ignore[assignment]
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
     cur = os.dup(dir_fd)
     try:
@@ -2019,16 +2074,76 @@ def _write_provenance_file(
     }
     data = rfc8785.dumps(record)
     with PinnedOutputDir(parent) as pinned:
-        _assert_dir_fd_outside_output(pinned.root_fd, output_identities)
-        pinned.write_rel(name, data, mode=0o600)
-        pinned.verify_root_unchanged()
+        root_fd = pinned.root_fd
+        _assert_dir_fd_outside_output(root_fd, output_identities)
+        published: tuple[int, int] | None = None
         try:
-            # the directory could be moved into the output tree after the check: undo rather than leave it there
-            _assert_dir_fd_outside_output(pinned.root_fd, output_identities)
-        except ReleaseJobAError:
-            with suppress(OSError):
-                os.unlink(name, dir_fd=pinned.root_fd)
+            published = _publish_sidecar(root_fd, name, data)
+            pinned.verify_root_unchanged()
+            # the directory could have been moved into the output tree after the first check
+            _assert_dir_fd_outside_output(root_fd, output_identities)
+        except BaseException:
+            _unlink_if_published(root_fd, name, published)
             raise
+
+
+def _publish_sidecar(parent_fd: int, name: str, data: bytes) -> tuple[int, int]:
+    """Atomically publish `data` as `name` (`0600`) under `parent_fd`; return the `(st_dev, st_ino)` of THAT file."""
+    st_leaf: os.stat_result | None
+    try:
+        st_leaf = os.lstat(name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        st_leaf = None
+    if st_leaf is not None and (stat.S_ISLNK(st_leaf.st_mode) or stat.S_ISDIR(st_leaf.st_mode)):
+        raise OSError("refused preexisting symlink or directory sidecar target")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    tmp_name = ""
+    tmp_fd = -1
+    for _ in range(16):
+        cand = f".{name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+        try:
+            tmp_fd = os.open(cand, flags, 0o600, dir_fd=parent_fd)
+            tmp_name = cand
+            break
+        except FileExistsError:
+            continue
+    if tmp_fd < 0:
+        raise OSError("unable to allocate a temporary sidecar file")
+    try:
+        view = memoryview(data)
+        while view:
+            n = os.write(tmp_fd, view)
+            if n <= 0:
+                raise OSError("short write")
+            view = view[n:]
+        os.fchmod(tmp_fd, 0o600)
+        os.fsync(tmp_fd)
+        st = os.fstat(tmp_fd)
+        os.close(tmp_fd)
+        tmp_fd = -1
+        os.rename(tmp_name, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        tmp_name = ""
+        with suppress(OSError):
+            os.fsync(parent_fd)
+        return (st.st_dev, st.st_ino)
+    except BaseException:
+        if tmp_fd >= 0:
+            with suppress(OSError):
+                os.close(tmp_fd)
+        if tmp_name:
+            with suppress(OSError):
+                os.unlink(tmp_name, dir_fd=parent_fd)
+        raise
+
+
+def _unlink_if_published(parent_fd: int, name: str, published: tuple[int, int] | None) -> None:
+    """Remove `name` under `parent_fd` only if it is still the very file this invocation published."""
+    if published is None:
+        return
+    with suppress(OSError):
+        st = os.lstat(name, dir_fd=parent_fd)
+        if (st.st_dev, st.st_ino) == published:
+            os.unlink(name, dir_fd=parent_fd)
 
 
 def cmd_release_compile_fleet(args: argparse.Namespace) -> int:

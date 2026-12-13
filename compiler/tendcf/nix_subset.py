@@ -29,7 +29,11 @@ reason codes only):
   has-attribute operand (`x.${k}`, `x ? ${k}`, `x."${k}"`, `x ? "${k}"`) it is refused.
   Inside a list `[ ... ]` adjacent tokens are separate elements, not an application,
   so `import` / `builtins.readFile` directly at list level (`[ import ./a.nix ]`) is
-  refused; the application must be parenthesised (`[ (import ./a.nix) ]`). The expression
+  refused; the application must be parenthesised (`[ (import ./a.nix) ]`). Application
+  is left-associative, so `f import ./a.nix` hands `import` to `f`: `import` /
+  `builtins.readFile` is accepted only where a callee can start (file start, or after a
+  delimiter, operator or keyword such as `=`, `(`, `{`, `;`, `:`, `in`, `then`, `else`),
+  never directly after an identifier, literal, `)`, `]` or `}`. The expression
   inside is lexed and checked like any other. Interpolation inside string
   literals is tokenized and checked the same way.
 * `<NIX_PATH>` lookups, unquoted URIs, absolute and `~` paths, paths with
@@ -292,6 +296,27 @@ def _static_operand(toks: list[Tok], start: int) -> str | None:
     return None
 
 
+# Keywords after which an expression (and so a callee) starts; every other identifier ends an expression.
+_EXPR_START_KEYWORDS = frozenset({"in", "then", "else", "if", "with", "assert", "or"})
+_EXPR_END_PUNCT = frozenset({")", "]", "}"})
+
+
+def _callee_start(prev: Tok | None) -> bool:
+    """`True` when a token after `prev` can start an application chain (so it is the callee, not an argument).
+
+    Application is left-associative: in `f import ./a.nix` the operand of `import`
+    is NOT `./a.nix` (`f import` is applied to it), so `import` / `builtins.readFile`
+    is accepted only at the start of the file or after a delimiter, operator or
+    keyword, never straight after an expression token (identifier, literal,
+    `)`, `]`, `}`).
+    """
+    if prev is None:
+        return True
+    if prev.kind == "punct":
+        return prev.text not in _EXPR_END_PUNCT
+    return prev.kind == "id" and prev.text in _EXPR_START_KEYWORDS
+
+
 _OPENERS = {"(": ")", "[": "]", "{": "}", "${": "}"}
 _CLOSERS = frozenset({")", "]", "}"})
 
@@ -343,7 +368,7 @@ def _check_context(toks: list[Tok], importer_dir: str, imports: list[str], reads
             if after.text not in ALLOWED_BUILTINS:
                 raise NixSubsetError(BUILTIN)
             if after.text == "readFile":
-                if enclosing[idx] == "[":
+                if enclosing[idx] == "[" or not _callee_start(prev):
                     raise NixSubsetError(DYNAMIC)  # list elements are not applications: `[ builtins.readFile ./a ]`
                 target = _static_operand(toks, idx + 3)
                 if target is None:
@@ -355,8 +380,9 @@ def _check_context(toks: list[Tok], importer_dir: str, imports: list[str], reads
         if name == "import":
             if nxt == Tok("punct", "="):
                 continue  # a binding named `import`
-            if enclosing[idx] == "[":
-                raise NixSubsetError(DYNAMIC)  # `[ import ./a.nix ]` keeps `import` as a value; parenthesise
+            if enclosing[idx] == "[" or not _callee_start(prev):
+                # `[ import ./a.nix ]` keeps `import` as a value; `f import ./a.nix` passes it to `f`
+                raise NixSubsetError(DYNAMIC)
             target = _static_operand(toks, idx + 1)
             if target is None:
                 raise NixSubsetError(DYNAMIC)

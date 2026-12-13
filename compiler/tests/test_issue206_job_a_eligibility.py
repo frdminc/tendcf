@@ -28,6 +28,47 @@ from tendcf.cli import main as cli_main
 from tendcf.plugins import load_plugin
 from tendcf.release_job_a import ReleaseJobAError, compile_fleet_job_a, public_diagnostic
 
+
+def _strict_executable_policy(fn: Any) -> Any:
+    """Mark a test of the executable-ownership policy itself: the user-owned stub double never applies."""
+    fn._strict_executable_policy = True
+    return fn
+
+
+@pytest.fixture(autouse=True)
+def _user_owned_stub_evaluator_double(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+    """Linux runs the REAL kernel-sealed memfd path for the user-owned temp stub evaluators below.
+
+    Where sealing is unavailable (macOS) Job A refuses a current-user-owned executable by design
+    (`untrusted_owner`). These tests cover
+    schema, L6 and compiler behaviour, not that policy, so there a double lets exactly that one refusal
+    through to a path-based identity. Tests of the executable policy itself carry `@_strict_executable_policy` and are
+    never doubled. Set `TENDCF_TEST_SIMULATE_NO_MEMFD=1` to exercise this branch on Linux.
+    """
+    if getattr(request.function, "_strict_executable_policy", False):
+        return
+    from tendcf import release_job_a as rja  # noqa: PLC0415
+
+    if os.environ.get("TENDCF_TEST_SIMULATE_NO_MEMFD"):
+        monkeypatch.setattr(rja, "_memfd_exec_supported", lambda: False)
+    elif rja._memfd_exec_supported():
+        return
+    real = rja._authenticate_nix_executable
+
+    def double(path: Any, expected_sha256: str | None, *, keep_fd: bool = False) -> Any:
+        try:
+            return real(path, expected_sha256, keep_fd=keep_fd)
+        except rja.ReleaseJobAError as exc:
+            if str(exc) != "REFUSED: nix_executable_invalid (untrusted_owner)":
+                raise
+        resolved = os.path.realpath(path)
+        digest = "sha256:" + hashlib.sha256(Path(resolved).read_bytes()).hexdigest()
+        if expected_sha256 is not None and digest != expected_sha256:
+            raise rja.ReleaseJobAError("REFUSED: nix_executable_digest_mismatch")
+        return rja.NixExecutableIdentity(sha256=digest, real_path=resolved, fd=-1)
+
+    monkeypatch.setattr(rja, "_authenticate_nix_executable", double)
+
 SENTINEL = "SECRET_TOKEN_206_NEVER_LEAK"
 COMPILER = Path(__file__).resolve().parent.parent
 REPO = COMPILER.parent
@@ -239,6 +280,16 @@ def _entry(content: str):
     (_entry("[ builtins.readFile ./a.json ]\n"), "recipe_dynamic_construct"),
     (_entry("[ builtins.readFile (./a.json) ]\n"), "recipe_dynamic_construct"),
     (_entry("[ (import) ./a.nix ]\n"), "recipe_dynamic_construct"),
+    # left-associative application: `f import ./a.nix` hands `import` to `f` (`(f import) ./a.nix`)
+    (_entry("let f = x: y: y; in f import ./a.nix\n"), "recipe_dynamic_construct"),
+    (_entry("let f = x: y: y; in f builtins.readFile ./a.json\n"), "recipe_dynamic_construct"),
+    (_entry("let f = x: y: y; in (f x) import ./a.nix\n"), "recipe_dynamic_construct"),
+    (_entry("let f = x: y: y; in f 1 builtins.readFile ./a.json\n"), "recipe_dynamic_construct"),
+    (_entry('let f = x: y: y; in f "s" import ./a.nix\n'), "recipe_dynamic_construct"),
+    (_entry("let f = x: y: y; in f ./p import ./a.nix\n"), "recipe_dynamic_construct"),
+    (_entry("let f = x: y: y; in {} import ./a.nix\n"), "recipe_dynamic_construct"),
+    (_entry("let f = x: y: y; in [] builtins.readFile ./a.json\n"), "recipe_dynamic_construct"),
+    (_entry("let f = x: y: y; s = {}; in f s.a import ./a.nix\n"), "recipe_dynamic_construct"),
     # `..` may not leave the staged root, however it is spelled
     (_entry("import ../outside.nix\n"), "recipe_path_escape"),
     (_entry("import ./a/../../outside.nix\n"), "recipe_path_escape"),
@@ -292,6 +343,16 @@ def _write(site: Path, files: dict[str, str]) -> None:
     ('let s = { x = 1; }; in s."x"\n', {}),
     # an application parenthesised inside a list is a real application; braces inside a list start a new context
     ("[ (import ./a.nix) (builtins.readFile ./x.json) ]\n", {"a.nix": "{}\n", "x.json": "{}"}),
+    # `import` / `readFile` where a callee can start: after `=`, `(`, `{`, `;`, `:`, `in`, `then`, `else`, an operator
+    ("{ x = import ./a.nix; }\n", {"a.nix": "{}\n"}),
+    ("let f = x: x; in f (import ./a.nix)\n", {"a.nix": "{}\n"}),
+    ("let a = import ./a.nix; in a\n", {"a.nix": "{}\n"}),
+    ("if true then import ./a.nix else import ./b.nix\n", {"a.nix": "{}\n", "b.nix": "{}\n"}),
+    ("let f = x: builtins.readFile ./x.json; in f 1\n", {"x.json": "{}"}),
+    ("{ a = 1; b = import ./a.nix; } // import ./a.nix\n", {"a.nix": "{}\n"}),
+    ("with import ./a.nix; {}\n", {"a.nix": "{}\n"}),
+    ('{ "x" = builtins.readFile ./x.json + "y"; }\n', {"x.json": "{}"}),
+    ("import ./a.nix ./b.nix\n", {"a.nix": "x: x\n", "b.nix": "{}\n"}),
     ("[ { a = import ./a.nix; b = builtins.readFile ./x.json; } ]\n", {"a.nix": "{}\n", "x.json": "{}"}),
     # `..` that stays inside the staged root, from a nested file
     ("import ./nix/custom.nix\n", {"nix/custom.nix": "import ../shared.nix\n", "shared.nix": "{}\n"}),
@@ -575,6 +636,7 @@ def test_yaml_oversized_input_is_refused(tmp_path: Path) -> None:
 # --- (3) E11: executable identity ------------------------------------------------------------------
 
 
+@_strict_executable_policy
 def test_executable_digest_pin_mismatch_is_refused_before_nix_runs(tmp_path: Path) -> None:
     site = _site(tmp_path)
     stub, ran = _stub(tmp_path, _model())
@@ -594,6 +656,7 @@ def test_malformed_pins_are_refused(tmp_path: Path, kw: dict[str, str], code: st
     assert not ran.exists()
 
 
+@_strict_executable_policy
 def test_pins_require_the_nix_frontend(tmp_path: Path) -> None:
     site = _site(tmp_path)
     text = _refused(_kwargs(site, tmp_path / "out", nix_executable_sha256="sha256:" + "1" * 64))
@@ -607,6 +670,7 @@ def _auth(path: Path | str, pin: str | None = None):
     return identity
 
 
+@_strict_executable_policy
 def test_relative_and_traversal_executable_paths_are_refused(tmp_path: Path) -> None:
     for bad, reason in (("nix-instantiate", "not_absolute"), (str(tmp_path / "a" / ".." / "b"), "traversal")):
         with pytest.raises(ReleaseJobAError) as err:
@@ -614,6 +678,7 @@ def test_relative_and_traversal_executable_paths_are_refused(tmp_path: Path) -> 
         assert str(err.value) == f"REFUSED: nix_executable_invalid ({reason})"
 
 
+@_strict_executable_policy
 @pytest.mark.parametrize(("mode", "reason"), [
     (0o700, "writable"),        # owner-writable: the owner (or a same-uid process) could rewrite it in place
     (0o200 | 0o500, "writable"),
@@ -630,6 +695,7 @@ def test_executable_must_be_a_non_writable_executable_regular_file(tmp_path: Pat
     assert str(err.value) == f"REFUSED: nix_executable_invalid ({reason})"
 
 
+@_strict_executable_policy
 def test_directory_and_missing_executables_are_refused(tmp_path: Path) -> None:
     with pytest.raises(ReleaseJobAError, match=r"not_executable_regular_file"):
         _auth(tmp_path)
@@ -638,6 +704,7 @@ def test_directory_and_missing_executables_are_refused(tmp_path: Path) -> None:
     assert str(err.value) == "REFUSED: nix_executable_invalid (unreadable)"
 
 
+@_strict_executable_policy
 def test_fifo_executable_is_refused_without_blocking(tmp_path: Path) -> None:
     fifo = tmp_path / "nix-fifo"
     os.mkfifo(fifo, 0o500)
@@ -646,6 +713,7 @@ def test_fifo_executable_is_refused_without_blocking(tmp_path: Path) -> None:
     assert str(err.value) == "REFUSED: nix_executable_invalid (not_executable_regular_file)"
 
 
+@_strict_executable_policy
 def test_symlinked_executable_hashes_the_resolved_target_bytes(tmp_path: Path) -> None:
     stub, _ = _stub(tmp_path, {})
     link_dir = tmp_path / "bin"
@@ -658,6 +726,7 @@ def test_symlinked_executable_hashes_the_resolved_target_bytes(tmp_path: Path) -
     assert _auth(stub, _sha(stub)).sha256 == _sha(stub)
 
 
+@_strict_executable_policy
 def test_group_or_world_writable_ancestor_is_refused_unless_sticky(tmp_path: Path) -> None:
     shared = tmp_path / "shared"
     shared.mkdir()
@@ -676,6 +745,7 @@ def test_group_or_world_writable_ancestor_is_refused_unless_sticky(tmp_path: Pat
     assert _auth(inside).sha256 == _sha(stub)
 
 
+@_strict_executable_policy
 def test_symlink_hop_in_an_untrusted_directory_is_refused(tmp_path: Path) -> None:
     stub, _ = _stub(tmp_path, {})
     open_dir = tmp_path / "open"
@@ -686,6 +756,7 @@ def test_symlink_hop_in_an_untrusted_directory_is_refused(tmp_path: Path) -> Non
         _auth(open_dir / "nix")
 
 
+@_strict_executable_policy
 def test_components_and_symlinks_owned_by_other_accounts_are_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -698,6 +769,7 @@ def test_components_and_symlinks_owned_by_other_accounts_are_refused(
         _auth(link_dir / "nix")
 
 
+@_strict_executable_policy
 def test_retargeting_a_symlink_hop_between_verification_and_use_is_detected(tmp_path: Path) -> None:
     stub1, _ = _stub(tmp_path, {}, name="nix-one")
     stub2, _ = _stub(tmp_path, {"other": 1}, name="nix-two")
@@ -712,6 +784,7 @@ def test_retargeting_a_symlink_hop_between_verification_and_use_is_detected(tmp_
         _auth(link, ident.sha256)
 
 
+@_strict_executable_policy
 def test_retargeting_the_symlink_during_evaluation_cannot_change_what_runs(tmp_path: Path, fake_compile: None) -> None:
     """Linux: the verified inode is executed through its descriptor, so a path swap mid-run is harmless."""
     link_dir = tmp_path / "bin"
@@ -728,6 +801,7 @@ def test_retargeting_the_symlink_during_evaluation_cannot_change_what_runs(tmp_p
     assert provenance["nix_executable_sha256"] == _sha(stub1)
 
 
+@_strict_executable_policy
 def test_in_place_modification_of_the_original_cannot_change_the_executed_bytes(
     tmp_path: Path, fake_compile: None
 ) -> None:
@@ -747,6 +821,7 @@ def test_in_place_modification_of_the_original_cannot_change_the_executed_bytes(
     assert provenance["nix_executable_sha256"] == original, "provenance names the bytes that actually ran"
 
 
+@_strict_executable_policy
 def test_a_changed_executed_object_after_evaluation_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_compile: None
 ) -> None:
@@ -763,6 +838,7 @@ def test_a_changed_executed_object_after_evaluation_is_refused(
 needs_memfd = pytest.mark.skipif(not release_job_a._memfd_exec_supported(), reason="needs Linux memfd sealing")
 
 
+@_strict_executable_policy
 @needs_memfd
 def test_user_owned_executable_is_sealed_in_a_memfd_and_cannot_be_changed(tmp_path: Path) -> None:
     import fcntl  # noqa: PLC0415
@@ -798,6 +874,7 @@ def test_user_owned_executable_is_sealed_in_a_memfd_and_cannot_be_changed(tmp_pa
         identity.close()
 
 
+@_strict_executable_policy
 @needs_memfd
 def test_the_sealed_copy_is_what_runs_even_after_the_original_is_replaced(tmp_path: Path) -> None:
     import subprocess  # noqa: PLC0415
@@ -816,6 +893,7 @@ def test_the_sealed_copy_is_what_runs_even_after_the_original_is_replaced(tmp_pa
         identity.close()
 
 
+@_strict_executable_policy
 @needs_memfd
 def test_a_pin_is_checked_against_the_sealed_bytes(tmp_path: Path) -> None:
     stub, _ = _stub(tmp_path, _model())
@@ -826,6 +904,7 @@ def test_a_pin_is_checked_against_the_sealed_bytes(tmp_path: Path) -> None:
     ok.close()
 
 
+@_strict_executable_policy
 @needs_memfd
 def test_a_failed_seal_verification_refuses_and_leaks_no_descriptor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -845,6 +924,7 @@ def test_a_failed_seal_verification_refuses_and_leaks_no_descriptor(
     assert set(os.listdir("/proc/self/fd")) - before <= set(), "no descriptor leaked"
 
 
+@_strict_executable_policy
 def test_a_root_owned_executable_takes_the_immutable_inode_path_not_a_copy() -> None:
     real = shutil.which("nix-instantiate")
     if real is None or not os.path.realpath(real).startswith("/nix/store/"):
@@ -861,6 +941,7 @@ def test_a_root_owned_executable_takes_the_immutable_inode_path_not_a_copy() -> 
         identity.close()
 
 
+@_strict_executable_policy
 def test_a_root_owned_executable_in_a_user_writable_directory_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -908,6 +989,7 @@ def test_replacing_the_verified_file_before_spawn_still_executes_the_authenticat
     assert not ran_evil.exists(), "the replacement must never run"
 
 
+@_strict_executable_policy
 def test_without_descriptor_execution_a_user_owned_executable_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -922,6 +1004,7 @@ def test_without_descriptor_execution_a_user_owned_executable_is_refused(
     assert not ran.exists()
 
 
+@_strict_executable_policy
 def test_user_owned_executable_in_a_root_owned_parent_is_refused_without_memfd_sealing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -937,6 +1020,7 @@ def test_user_owned_executable_in_a_root_owned_parent_is_refused_without_memfd_s
     assert not ran.exists()
 
 
+@_strict_executable_policy
 @pytest.mark.skipif(not Path("/nix/store").is_dir(), reason="needs an immutable root-owned path (/nix/store)")
 def test_without_descriptor_execution_an_immutable_store_path_is_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
     real = shutil.which("nix-instantiate")
@@ -947,6 +1031,7 @@ def test_without_descriptor_execution_an_immutable_store_path_is_accepted(monkey
     assert identity.fd < 0 and identity.real_path.startswith("/nix/store/")
 
 
+@_strict_executable_policy
 @pytest.mark.skipif(shutil.which("nix-instantiate") is None, reason="needs a real nix-instantiate")
 def test_real_nix_runs_through_the_authenticated_descriptor_with_multicall_argv0(
     tmp_path: Path, fake_compile: None
@@ -1249,6 +1334,7 @@ MANIFEST_KEYS = {"schema_version", "artifact_kind", "site_repo", "head_commit", 
                  "site_lock_sha256", "tendcf_rev", "tendcf_tree", "artifacts"}
 
 
+@_strict_executable_policy
 def test_nix_job_a_records_verified_provenance_without_changing_the_manifest(tmp_path: Path, fake_compile: None) -> None:
     site = _full_nix_site(tmp_path)
     stub, ran = _stub(tmp_path, _model())
@@ -1303,6 +1389,7 @@ def _cli_argv(site: Path, stub: Path, out: Path, *extra: str, command: tuple[str
     ]
 
 
+@_strict_executable_policy
 @pytest.mark.parametrize("entry_point", ["tendcf.cli", "release_job_a.main"])
 def test_cli_writes_owner_only_provenance_bound_to_the_manifest(
     tmp_path: Path, fake_compile: None, capsys: pytest.CaptureFixture[str], entry_point: str
@@ -1580,7 +1667,7 @@ def test_the_pinned_output_identity_is_retained_from_compilation(tmp_path: Path,
     stub, _ = _stub(tmp_path, _model())
     sink: list[tuple[int, int]] = []
     compile_fleet_job_a(**_nix_kwargs(tmp_path, site, stub, output_identity_out=sink))
-    assert sink == [_ident(tmp_path / "out")]
+    assert sink[0] == _ident(tmp_path / "out")  # the root identity is retained first (and again with every subdirectory)
 
 
 def test_descriptor_ancestry_check_covers_the_output_dir_its_descendants_and_aliases(tmp_path: Path) -> None:
@@ -1665,6 +1752,149 @@ def test_provenance_write_without_a_swap_is_owner_only(tmp_path: Path) -> None:
     release_job_a._write_provenance_file((side, "prov.json"), {"frontend": "nix"}, {"k": "v"}, out, [_ident(out)])
     assert stat.S_IMODE((side / "prov.json").stat().st_mode) == 0o600
     assert json.loads((side / "prov.json").read_bytes())["frontend"] == "nix"
+
+
+def test_directory_identities_cover_every_output_subdirectory(tmp_path: Path) -> None:
+    root = tmp_path / "out"
+    (root / "targets" / "blobs").mkdir(parents=True)
+    (root / "targets" / "trees").mkdir()
+    (root / "empty").mkdir()
+    (root / "f.txt").write_text("x", encoding="utf-8")
+    (root / "link").symlink_to(root / "empty", target_is_directory=True)
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        found = release_job_a._directory_identities_under(fd)
+    finally:
+        os.close(fd)
+    expected = {_ident(root / p) for p in ("", "targets", "targets/blobs", "targets/trees", "empty")}
+    assert set(found) == expected and len(found) == len(expected)
+
+
+def test_compilation_retains_the_identity_of_every_output_directory(tmp_path: Path, fake_compile: None) -> None:
+    site = _full_nix_site(tmp_path)
+    stub, _ = _stub(tmp_path, _model())
+    sink: list[tuple[int, int]] = []
+    compile_fleet_job_a(**_nix_kwargs(tmp_path, site, stub, output_identity_out=sink))
+    out = tmp_path / "out"
+    dirs = [out] + sorted(p for p in out.rglob("*") if p.is_dir())
+    assert len(dirs) > 1 and {_ident(d) for d in dirs} <= set(sink)
+
+
+def test_a_bind_mounted_output_subdirectory_is_refused_whose_parent_leaves_the_tree(tmp_path: Path) -> None:
+    """A bind mount of `out/sub` elsewhere: its identity is `out/sub`'s, but `..` goes to the mountpoint's parent.
+
+    Simulated by making the `..` walk see the mountpoint parent (a directory outside the output tree) while the
+    descriptor under test carries the identity of the output subdirectory.
+    """
+    out = tmp_path / "out"
+    (out / "sub").mkdir(parents=True)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    ids = release_job_a._directory_identities_under(os.open(out, os.O_RDONLY | os.O_DIRECTORY))
+    sub_fd = os.open(out / "sub", os.O_RDONLY | os.O_DIRECTORY)
+    other_fd = os.open(elsewhere, os.O_RDONLY | os.O_DIRECTORY)
+    real_open, real_fstat = os.open, os.fstat
+    sub_ident = _ident(out / "sub")
+
+    def fake_open(path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        if path == ".." and dir_fd is not None and real_fstat(dir_fd).st_ino == sub_ident[1]:
+            return real_open(elsewhere, flags)  # the mountpoint's parent: outside the output tree
+        return real_open(path, flags, mode, dir_fd=dir_fd) if dir_fd is not None else real_open(path, flags, mode)
+
+    try:
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(release_job_a.os, "open", fake_open)
+            # root-only identities (the round-4 behaviour) would walk sub -> elsewhere -> tmp -> / and accept it
+            with pytest.raises(ReleaseJobAError) as err:
+                release_job_a._assert_dir_fd_outside_output(sub_fd, ids)
+            assert str(err.value) == "REFUSED: provenance_out_invalid (inside_output_dir)"
+            release_job_a._assert_dir_fd_outside_output(sub_fd, [_ident(out)])  # documents the old blind spot
+    finally:
+        os.close(sub_fd)
+        os.close(other_fd)
+
+
+def test_provenance_directory_really_renamed_into_the_output_tree_is_refused_and_unlinked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / "out"
+    out.mkdir()
+    side = tmp_path / "side"
+    side.mkdir()
+    real_publish = release_job_a._publish_sidecar
+
+    def publish_then_move(parent_fd: int, name: str, data: bytes) -> tuple[int, int]:
+        ident = real_publish(parent_fd, name, data)
+        os.rename(side, out / "moved")  # a REAL rename: the old pathname disappears
+        return ident
+
+    monkeypatch.setattr(release_job_a, "_publish_sidecar", publish_then_move)
+    with pytest.raises(OSError):  # verify_root_unchanged: the pathname is gone (the CLI maps this to write_failed)
+        release_job_a._write_provenance_file((side, "prov.json"), {"frontend": "nix"}, {"k": "v"}, out, [_ident(out)])
+    assert (out / "moved").is_dir() and list((out / "moved").iterdir()) == [], "our published sidecar was unlinked"
+
+
+def test_provenance_cleanup_removes_only_the_file_this_invocation_published(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / "out"
+    out.mkdir()
+    side = tmp_path / "side"
+    side.mkdir()
+    real_publish = release_job_a._publish_sidecar
+
+    def publish_replace_move(parent_fd: int, name: str, data: bytes) -> tuple[int, int]:
+        ident = real_publish(parent_fd, name, data)
+        (side / "other").write_text("someone else's", encoding="utf-8")
+        os.replace(side / "other", side / name)  # a different inode now sits at the name
+        os.rename(side, out / "moved")
+        return ident
+
+    monkeypatch.setattr(release_job_a, "_publish_sidecar", publish_replace_move)
+    with pytest.raises(OSError):
+        release_job_a._write_provenance_file((side, "prov.json"), {"frontend": "nix"}, {"k": "v"}, out, [_ident(out)])
+    assert (out / "moved" / "prov.json").read_text(encoding="utf-8") == "someone else's"
+
+
+def test_a_failing_publication_leaves_no_temporary_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    out = tmp_path / "out"
+    out.mkdir()
+    side = tmp_path / "side"
+    side.mkdir()
+    monkeypatch.setattr(release_job_a.os, "rename", lambda *a, **k: (_ for _ in ()).throw(OSError("boom")))
+    with pytest.raises(OSError):
+        release_job_a._write_provenance_file((side, "prov.json"), {"frontend": "nix"}, {"k": "v"}, out, [_ident(out)])
+    assert list(side.iterdir()) == []
+
+
+def test_error_with_a_mixed_valid_and_invalid_finding_is_suppressed_as_a_whole(schema_vocab: None) -> None:
+    good = release_job_a.SchemaFinding.parse(REAL_FINDING)
+    bad = release_job_a.SchemaFinding("services", "type", pointer=(PRIVATE_HOST,))
+    for kwargs in (
+        {"code": "nix_site_model_invalid", "findings": (good, bad)},
+        {"phrase": "unsupported Job A frontend", "findings": (good, bad)},
+        {"code": "nix_site_model_invalid", "findings": (good, "raw_secret")},
+        {"code": "nix_site_model_invalid", "findings": [good]},       # not a tuple
+        {"code": "nix_site_model_invalid", "findings": ()},           # empty
+        {"code": "nix_site_model_invalid", "findings": "raw_secret"},
+    ):
+        exc = ReleaseJobAError("x", **kwargs)
+        assert (exc.code, exc.phrase, exc.reasons, exc.findings) == (None, None, (), None), kwargs
+        assert exc.render_public() is None
+        assert public_diagnostic(exc) == "REFUSED: job_a_diagnostic_suppressed"
+
+
+def test_findings_mutated_after_construction_are_suppressed_without_an_exception(schema_vocab: None) -> None:
+    good = release_job_a.SchemaFinding.parse(REAL_FINDING)
+    exc = ReleaseJobAError("x", findings=(good,))
+    assert public_diagnostic(exc).startswith("REFUSED: Site Model schema validation failed: site-model#services:")
+    for mutated in (("raw_secret",), [good], (good, object()), (), "raw_secret", 5):
+        exc.findings = mutated  # type: ignore[assignment]
+        assert exc.render_public() is None
+        assert public_diagnostic(exc) == "REFUSED: job_a_diagnostic_suppressed"
+    exc2 = ReleaseJobAError("x", code="nix_site_model_invalid", findings=(good,))
+    exc2.findings = ("raw_secret",)  # type: ignore[assignment]
+    assert public_diagnostic(exc2) == "REFUSED: job_a_diagnostic_suppressed"
 
 
 # --- (6) argparse errors never reach the terminal: both entry points -------------------------------

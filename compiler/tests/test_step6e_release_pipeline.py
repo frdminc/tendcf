@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
 import importlib.util
 import json
 import os
@@ -10,6 +11,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 import rfc8785
@@ -34,6 +36,40 @@ from tendcf.release_job_a import (
     compile_fleet_job_a,
     load_fleet_manifest,
 )
+
+
+@pytest.fixture(autouse=True)
+def _user_owned_stub_evaluator_double(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+    """Linux runs the REAL kernel-sealed memfd path for the user-owned temp stub evaluators below.
+
+    Where sealing is unavailable (macOS) Job A refuses a current-user-owned executable by design
+    (`untrusted_owner`; asserted strictly in `test_issue206_job_a_eligibility.py`). These tests cover
+    schema, L6 and compiler behaviour, not that policy, so there a double lets exactly that one refusal
+    through to a path-based identity. Set `TENDCF_TEST_SIMULATE_NO_MEMFD=1` to exercise this branch on Linux.
+    """
+    if getattr(request.function, "_strict_executable_policy", False):
+        return
+    from tendcf import release_job_a as rja  # noqa: PLC0415
+
+    if os.environ.get("TENDCF_TEST_SIMULATE_NO_MEMFD"):
+        monkeypatch.setattr(rja, "_memfd_exec_supported", lambda: False)
+    elif rja._memfd_exec_supported():
+        return
+    real = rja._authenticate_nix_executable
+
+    def double(path: Any, expected_sha256: str | None, *, keep_fd: bool = False) -> Any:
+        try:
+            return real(path, expected_sha256, keep_fd=keep_fd)
+        except rja.ReleaseJobAError as exc:
+            if str(exc) != "REFUSED: nix_executable_invalid (untrusted_owner)":
+                raise
+        resolved = os.path.realpath(path)
+        digest = "sha256:" + hashlib.sha256(Path(resolved).read_bytes()).hexdigest()
+        if expected_sha256 is not None and digest != expected_sha256:
+            raise rja.ReleaseJobAError("REFUSED: nix_executable_digest_mismatch")
+        return rja.NixExecutableIdentity(sha256=digest, real_path=resolved, fd=-1)
+
+    monkeypatch.setattr(rja, "_authenticate_nix_executable", double)
 
 REPO = Path(__file__).resolve().parent.parent.parent
 TENDCF_URL = "https://github.com/frdminc/tendcf"
@@ -593,6 +629,40 @@ def test_nix_job_a_refuses_evaluator_stdout_without_leaking(
     assert str(site) not in captured.out + captured.err
     assert captured.out == ""
     assert captured.err == "REFUSED: nix_site_model_invalid (unknown_sections)\n"
+
+
+def _strict_executable_policy(fn: Any) -> Any:
+    fn._strict_executable_policy = True  # never replaced by the user-owned stub double (see the autouse fixture)
+    return fn
+
+
+@_strict_executable_policy
+def test_nix_job_a_user_owned_stub_is_refused_where_memfd_sealing_is_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The platform refusal (macOS): a current-user-owned evaluator is never executed, only a root-owned one is."""
+    from tendcf import release_job_a as rja  # noqa: PLC0415
+
+    monkeypatch.delenv("TENDCF_DIR", raising=False)
+    monkeypatch.setattr(rja, "_memfd_exec_supported", lambda: False)
+    site = tmp_path / "site"
+    site.mkdir()
+    (site / "site.nix").write_text("{ services = {}; roles = {}; launchd_writers = {}; }\n", encoding="utf-8")
+    ran = tmp_path / "ran"
+    stub = tmp_path / "nix-instantiate"
+    stub.write_text(f"#!{sys.executable}\nimport pathlib\npathlib.Path({str(ran)!r}).touch()\nprint('{{}}')\n", encoding="utf-8")
+    stub.chmod(0o500)
+    output = tmp_path / "output"
+    rc = cli_main([
+        "release-job-a", "--frontend", "nix", "--nix-instantiate", str(stub),
+        "--site", str(site), "--fleet", str(site / "unused-fleet.yml"),
+        "--site-lock", str(REPO / "examples" / "site-lock.json"), "--output-dir", str(output),
+        "--site-repo", "https://github.com/example/tendcf-private-home",
+        "--head-commit", "a" * 40, "--head-tree", "b" * 40, "--job-a-run-id", "gha-1-1",
+    ])
+    assert rc != 0
+    assert capsys.readouterr().err == "REFUSED: nix_executable_invalid (untrusted_owner)\n"
+    assert not ran.exists() and not output.exists()
 
 
 @pytest.mark.parametrize("command", [("release-job-a",), ("release", "compile-fleet")])
