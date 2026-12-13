@@ -133,6 +133,9 @@ def _normalize_tree_file_mode(raw_mode: int) -> int:
 MANAGED_LINKS_HEADER = (
     "# tendcf-managed-links-v1\tdest_path\tdomain\ttree_id\ttree_sha256\trelpath\texpected_target\towner"
 )
+# #197 G3: any C0 control other than TAB (the column separator) and LF (the row separator), DEL, and the extra
+# separators `str.splitlines` honors (NEL, LS, PS) are never legitimate in the ledger, in any column.
+_LEDGER_FORBIDDEN_TEXT_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f\x85\u2028\u2029]")
 
 _F_GETPATH = getattr(fcntl, "F_GETPATH", 50 if sys.platform == "darwin" else None)
 _F_FULLFSYNC = getattr(fcntl, "F_FULLFSYNC", 51 if sys.platform == "darwin" else None)
@@ -2319,6 +2322,11 @@ def _kernel_path_from_fd(fd: int, fallback: str) -> str:
     return fallback
 
 
+def _is_unsafe_writable_dir_mode(mode: int) -> bool:
+    """True iff a directory `st_mode` is group- or world-writable WITHOUT the sticky bit (#197 G2 policy)."""
+    return (mode & 0o022) != 0 and not (mode & stat.S_ISVTX)
+
+
 def open_parent_nofollow_verified(
     dest_path: str,
     *,
@@ -2336,6 +2344,8 @@ def open_parent_nofollow_verified(
 
     Refuses:
       - Any symlink in ANY intermediate parent component (defeats `~/foo -> ~/.ssh`).
+      - Any walked parent component (immediate parent included) that is group/world-writable WITHOUT the sticky
+        bit (`unsafe_parent_mode`, #197 G2); sticky shared directories such as `/tmp` stay allowed. Never chmods.
       - Any resolved kernel path targeting validator state directories or their ancestors.
       - Any resolved kernel path that targets a privileged surface when `allow_privileged=False`,
         OR that escalates from a syntactically ordinary `dest_path` to a privileged kernel path (H3)!
@@ -2527,6 +2537,16 @@ def open_parent_nofollow_verified(
             st_mid = os.fstat(cur_fd)
             if not stat.S_ISDIR(st_mid.st_mode):
                 raise V11Stage4Error(f"parent /{'/'.join(walked)} is not a directory", code="parent_symlink_escape")
+            # #197 G2 (operator ruling 2026-12-13): refuse a non-sticky group- or world-writable directory anywhere on
+            # the walked parent chain (the immediate destination parent included): whoever holds that write bit can
+            # rename or swap the subtree below it. Sticky shared directories (`/tmp`, `/dev/shm`: `01777`) stay allowed.
+            # Never chmod the directory here; the owner reviews and fixes the mode.
+            if _is_unsafe_writable_dir_mode(st_mid.st_mode):
+                raise V11Stage4Error(
+                    f"parent directory /{'/'.join(walked)} has mode {stat.S_IMODE(st_mid.st_mode):04o}: "
+                    "group/world-writable without the sticky bit",
+                    code="unsafe_parent_mode",
+                )
 
         st_parent = os.fstat(cur_fd)
         syntactic_parent = "/" + "/".join(parent_parts) if parent_parts else "/"
@@ -2600,20 +2620,51 @@ def read_managed_links_ledger(state_dir: Path) -> list[ManagedLinkRow]:
             return []
     finally:
         os.close(state_dfd)
+    # G3 (#197): a NUL anywhere in the raw bytes is corruption (never a path-only concern); reject BEFORE decoding or
+    # splitting so no later parsing step can mask it.
+    if b"\x00" in raw:
+        raise V11Stage4Error("managed-links.tsv contains NUL byte", code="ledger_corrupt")
+    # G1 (#197): every complete write ends in "\n" (`write_managed_links_ledger`); a non-empty ledger without its
+    # trailing newline is a torn/truncated final write and is ALWAYS corrupt (an empty file stays "no rows").
+    if raw and not raw.endswith(b"\n"):
+        raise V11Stage4Error("managed-links.tsv is truncated (no trailing newline)", code="ledger_corrupt")
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise V11Stage4Error("managed-links.tsv is not valid UTF-8", code="ledger_corrupt") from exc
+    if _LEDGER_FORBIDDEN_TEXT_RE.search(text):
+        raise V11Stage4Error("managed-links.tsv contains a control or line-separator character", code="ledger_corrupt")
     rows: list[ManagedLinkRow] = []
-    for lineno, line in enumerate(text.splitlines(), start=1):
-        if not line or line.startswith("#"):
+    header_declares_owner = False
+    seen_widths: set[int] = set()
+    # Split on "\n" ONLY (never `str.splitlines`, which also breaks on \x0b/\x0c/\x85/U+2028 inside a column).
+    for lineno, line in enumerate(text[:-1].split("\n") if text else [], start=1):
+        if not line:
+            continue
+        if line.startswith("#"):
+            if line == MANAGED_LINKS_HEADER:
+                header_declares_owner = True
             continue
         cols = line.split("\t")
         if len(cols) not in (6, 7):
             raise V11Stage4Error(f"managed-links.tsv:{lineno} expected 6 or 7 tab columns", code="ledger_corrupt")
+        seen_widths.add(len(cols))
+        if len(seen_widths) > 1:
+            raise V11Stage4Error(f"managed-links.tsv:{lineno} mixes 6- and 7-column rows", code="ledger_corrupt")
+        if header_declares_owner and len(cols) != 7:
+            raise V11Stage4Error(
+                f"managed-links.tsv:{lineno} has {len(cols)} columns under the 7-column header", code="ledger_corrupt"
+            )
         dest_path, domain, tree_id, tree_sha, relpath, expected_target = cols[:6]
         owner = cols[6] if len(cols) == 7 else ""
-        if not _V11C.is_valid_non_root_abs_path(dest_path) or not _V11C.SHA256_RE.match(tree_sha):
+        if (
+            not _V11C.is_valid_non_root_abs_path(dest_path)
+            or not _V11C.SHA256_RE.match(tree_sha)
+            or not domain
+            or not tree_id
+            or not _V11C.is_valid_rel_path(relpath)
+            or not _V11C.is_valid_non_root_abs_path(expected_target)
+        ):
             raise V11Stage4Error(f"managed-links.tsv:{lineno} invalid row values", code="ledger_corrupt")
         rows.append(
             ManagedLinkRow(
@@ -2634,7 +2685,7 @@ def write_managed_links_ledger(state_dir: Path, rows: Sequence[ManagedLinkRow]) 
     lines = [MANAGED_LINKS_HEADER]
     for r in sorted(rows, key=lambda x: (_V11C.darwin_norm_key(x.dest_path), x.dest_path)):
         for value in (r.dest_path, r.domain, r.tree_id, r.tree_sha256, r.relpath, r.expected_target, r.owner):
-            if "\t" in value or "\n" in value or "\r" in value:
+            if "\t" in value or "\n" in value or _LEDGER_FORBIDDEN_TEXT_RE.search(value):
                 raise V11Stage4Error(f"invalid control char in managed-links row {r.dest_path!r}", code="ledger_corrupt")
         lines.append(
             f"{r.dest_path}\t{r.domain}\t{r.tree_id}\t{r.tree_sha256}\t{r.relpath}\t{r.expected_target}\t{r.owner}"
@@ -4855,6 +4906,7 @@ _DOCTOR_INTEGRITY_CODES: frozenset[str] = frozenset(
         "unknown_artifact_tree",
         "unknown_owner_or_group",
         "unmanaged_target_conflict",
+        "unsafe_parent_mode",
         "validator_state_protected",
     }
 )
