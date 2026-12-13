@@ -7,6 +7,7 @@ Every test drives `plugins/frontends/nix/eval.py` through a fast fake
 from __future__ import annotations
 
 import errno
+import json
 import os
 import signal
 import subprocess
@@ -796,3 +797,186 @@ def test_replay_continues_to_a_terminating_signal_after_a_raising_handler(
     with pytest.raises(RuntimeError, match="first handler raised"):
         nix.eval_nix_file(entry, recipe_dir=site, nix_instantiate=_fake_nix(tmp_path, "pass\n"))
     assert delivered == [signal.SIGHUP, signal.SIGTERM]
+
+
+# --- Round 6: parent liveness, non-blocking config upload, strict report validation ---
+
+
+@pytest.mark.parametrize(
+    "report",
+    [
+        b'{"v": 1, "error": ["bad"], "rc": null, "stream": null, "out_len": 0}\n',
+        b'{"v": 1, "error": {"a": 1}, "rc": null, "out_len": 0}\n',
+        b'{"v": 1}\n',
+        b'{"v": 1, "rc": 0, "out_len": 0}\n',
+        b"[]\n",
+        b"null\n",
+        b'"text"\n',
+        b'{"v": 2, "error": null, "rc": 0, "out_len": 0}\n',
+        b'{"v": true, "error": null, "rc": 0, "out_len": 0}\n',
+        b'{"v": 1, "error": "unknown-reason", "rc": null, "out_len": 0}\n',
+        b'{"v": 1, "error": null, "rc": "0", "out_len": 0}\n',
+        b'{"v": 1, "error": null, "rc": true, "out_len": 0}\n',
+        b'{"v": 1, "error": null, "rc": [0], "out_len": 0}\n',
+        b'{"v": 1, "error": null, "rc": 0, "out_len": "0"}\n',
+        b'{"v": 1, "error": null, "rc": 0, "out_len": false}\n',
+        b'{"v": 1, "error": null, "rc": 0}\n',
+        b'{"v": 1, "error": null, "rc": 0, "out_len": 5}\n',
+        b'{"v": 1, "error": "output_limit", "rc": null, "stream": ["stdout"], "out_len": 0}\n',
+        b'{"v": 1, "error": "output_limit", "rc": null, "stream": "elsewhere", "out_len": 0}\n',
+        b'{"v": 1, "error": "bad_config", "rc": null, "out_len": 0}\n',
+        b'{"v": 1, "error": null, "rc": null, "out_len": 0}\n',
+        b"not json\n",
+        b'{"v": 1, "error": null, "rc": 0, "out_len": 0}',  # no newline
+        b"\xff\xfe\n",
+        b"[" * 100000 + b"\n",
+        b"",
+    ],
+)
+def test_malformed_supervisor_reports_fail_closed_with_a_typed_error(report: bytes) -> None:
+    with pytest.raises(nix.NixEvalError) as err:
+        nix._decode_frame(report, 30.0)
+    assert err.value.code == "nix_eval_failed"
+
+
+def test_wellformed_supervisor_reports_still_decode() -> None:
+    assert nix._decode_frame(b'{"v": 1, "error": null, "rc": 0, "stream": null, "out_len": 2}\n{}', 30.0) == b"{}"
+    for body, code in (
+        ('"error": "timeout", "rc": null', "nix_eval_timeout"),
+        ('"error": "interrupted", "rc": null', "nix_eval_interrupted"),
+        ('"error": "os_error", "rc": null', "nix_eval_failed"),
+        ('"error": null, "rc": 3', "nix_eval_failed"),
+        ('"error": "output_limit", "rc": null, "stream": "stderr"', "nix_eval_output_limit"),
+    ):
+        with pytest.raises(nix.NixEvalError) as err:
+            nix._decode_frame(('{"v": 1, ' + body + ', "out_len": 0}\n').encode(), 30.0)
+        assert err.value.code == code
+
+
+def test_supervisor_cancels_when_its_parent_is_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Once the evaluation is running, a changed parent pid (reparenting) cancels it."""
+    stub, leader_pid, child_pid = _sleeper_with_descendant(tmp_path)
+    real_parent = os.getppid()
+    monkeypatch.setattr(nix.os, "getppid", lambda: real_parent + 1 if child_pid.exists() and leader_pid.exists() else real_parent)
+    cfg = _cfg(stub, tmp_path, timeout=120)
+    cfg["parent_pid"] = real_parent
+    started = time.monotonic()
+    try:
+        header, out = nix._supervise(cfg, None, None)
+        assert header["error"] == "interrupted" and out == b""
+        assert time.monotonic() - started < 30
+        assert _wait_dead(int(leader_pid.read_text())) and _wait_dead(int(child_pid.read_text()))
+    finally:
+        if child_pid.exists():
+            _reap_if_alive(int(child_pid.read_text()))
+
+
+@pytest.mark.parametrize("bad", [None, 0, -1, "1", True, 1.5])
+def test_supervisor_requires_a_valid_parent_pid(bad: Any) -> None:
+    cfg = {"v": 1, "argv": ["x"], "env": {}, "cwd": "/", "timeout": 1, "max_stdout": 1, "max_stderr": 1}
+    if bad is not None:
+        cfg["parent_pid"] = bad
+    r, w = os.pipe()
+    os.write(w, json.dumps(cfg).encode() + b"\n")
+    try:
+        with pytest.raises(ValueError, match="parent_pid"):
+            nix._read_config_line(r, time.monotonic() + 5)
+    finally:
+        os.close(r)
+        os.close(w)
+
+
+def test_caller_death_with_a_forked_sibling_holding_the_control_pipe_still_cancels(
+    tmp_path: Path, recipe: tuple[Path, Path]
+) -> None:
+    """A surviving fork child keeps the control pipe's write end open, so EOF never comes."""
+    site, entry = recipe
+    stub, leader_pid, child_pid = _sleeper_with_descendant(tmp_path)
+    sibling_pid = tmp_path / "sibling.pid"
+    runner = tmp_path / "runner.py"
+    runner.write_text(
+        textwrap.dedent(
+            f"""
+            import os, time
+            from pathlib import Path
+            from tendcf.plugins import load_plugin
+            nix = load_plugin("frontend", "nix")
+            real_popen = nix.subprocess.Popen
+
+            class ForkingPopen(real_popen):
+                def __init__(self, *a, **k):
+                    super().__init__(*a, **k)
+                    pid = os.fork()
+                    if pid == 0:  # sibling: inherits proc.stdin's write end, never closes it
+                        time.sleep(120)
+                        os._exit(0)
+                    Path({str(sibling_pid)!r}).write_text(str(pid))
+
+            nix.subprocess.Popen = ForkingPopen
+            nix.eval_nix_file(Path({str(entry)!r}), recipe_dir=Path({str(site)!r}),
+                              nix_instantiate={str(stub)!r}, timeout=300)
+            """
+        ),
+        encoding="utf-8",
+    )
+    proc = subprocess.Popen([sys.executable, str(runner)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    sibling = 0
+    try:
+        leader, child = int(_wait_for(leader_pid)), int(_wait_for(child_pid))
+        sibling = int(_wait_for(sibling_pid))
+        os.kill(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=30)
+        assert _alive(sibling), "the test needs the sibling to outlive the caller and hold the pipe"
+        assert _wait_dead(leader, 10), "nix survived: EOF never arrived and no liveness check ran"
+        assert _wait_dead(child, 10), "descendant survived the caller's death"
+        assert _alive(sibling), "sibling must still be alive when nix is gone"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        for pid in (sibling, *(int(f.read_text()) for f in (child_pid, leader_pid) if f.exists())):
+            if pid:
+                _reap_if_alive(pid)
+
+
+def _stalled_supervisor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A supervisor that never reads its stdin and never reports (bounded sleep)."""
+    monkeypatch.setattr(
+        nix, "_supervisor_command", lambda: [sys.executable, "-c", "import time; time.sleep(12)"]
+    )
+    monkeypatch.setattr(nix, "_SUPERVISOR_GRACE_SECONDS", 1.0)
+
+
+def test_stalled_supervisor_cannot_hold_a_large_config_upload_past_the_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stalled_supervisor(monkeypatch)
+    guard = nix._CallerSignalGuard()
+    big_argv = ["x" * (1024 * 1024)]  # far beyond the pipe capacity
+    started = time.monotonic()
+    with guard.installed():
+        with pytest.raises(nix.NixEvalError) as err:
+            nix._run_nix_guarded(big_argv, {}, str(tmp_path), 1.5, guard)
+    assert err.value.code == "nix_eval_timeout"
+    assert time.monotonic() - started < 10, "the blocked upload ignored the deadline"
+
+
+def test_stalled_supervisor_large_upload_responds_to_a_caller_signal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stalled_supervisor(monkeypatch)
+    seen: list[int] = []
+    previous = signal.signal(signal.SIGTERM, lambda signum, _frame: seen.append(signum))
+    big_argv = ["x" * (1024 * 1024)]
+    threading.Timer(0.5, lambda: os.kill(os.getpid(), signal.SIGTERM)).start()
+    started = time.monotonic()
+    try:
+        with pytest.raises(nix.NixEvalError) as err:
+            nix._run_nix(big_argv, {}, str(tmp_path), 120.0)
+        assert err.value.code == "nix_eval_interrupted"
+        assert seen == [signal.SIGTERM]
+        assert time.monotonic() - started < 10, "the blocked upload ignored the caller signal"
+    finally:
+        signal.signal(signal.SIGTERM, previous)

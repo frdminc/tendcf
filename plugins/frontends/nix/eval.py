@@ -411,6 +411,7 @@ _SUPERVISOR_CONFIG_SECONDS = 10.0
 _MAX_CONFIG_BYTES = 1024 * 1024
 _MAX_HEADER_BYTES = 4096
 _SUPERVISOR_FLAG = "--supervise"
+_PARENT_POLL_SECONDS = 0.1
 
 
 def _supervise(
@@ -426,6 +427,7 @@ def _supervise(
     """
     header: dict[str, Any] = {"v": _FRAME_VERSION, "error": None, "rc": None, "stream": None}
     deadline = time.monotonic() + float(cfg["timeout"])
+    parent_pid = cfg.get("parent_pid")  # `None`: no liveness check (in-process tests)
     limits = {"stdout": int(cfg["max_stdout"]), "stderr": int(cfg["max_stderr"])}
     sizes = {"stdout": 0, "stderr": 0}
     stdout = bytearray()
@@ -452,13 +454,18 @@ def _supervise(
                 if remaining <= 0:
                     error = "timeout"
                     break
-                wait_for = remaining
+                if parent_pid is not None and os.getppid() != parent_pid:
+                    # The caller is gone but a forked sibling may still hold the
+                    # control pipe's write end open, so EOF alone cannot be relied on.
+                    error = "interrupted"
+                    break
+                wait_for = remaining if parent_pid is None else min(remaining, _PARENT_POLL_SECONDS)
                 if open_streams == 0:
                     returncode = proc.poll()
                     if returncode is not None:
                         header["rc"] = returncode
                         break
-                    wait_for = min(remaining, 0.05)
+                    wait_for = min(wait_for, 0.05)
                 for key, _ in selector.select(wait_for):
                     kind = key.data
                     if kind == "wake":
@@ -515,8 +522,12 @@ def _read_config_line(fd: int, deadline: float) -> dict[str, Any]:
                 raise ValueError("config eof")
             data.extend(chunk)
     cfg = json.loads(bytes(data).split(b"\n", 1)[0].decode("utf-8"))
-    if not isinstance(cfg, dict) or cfg.get("v") != _FRAME_VERSION:
+    version = cfg.get("v") if isinstance(cfg, dict) else None
+    if not isinstance(version, int) or isinstance(version, bool) or version != _FRAME_VERSION:
         raise ValueError("config version")
+    parent_pid = cfg.get("parent_pid")
+    if not isinstance(parent_pid, int) or isinstance(parent_pid, bool) or parent_pid <= 0:
+        raise ValueError("config parent_pid")
     return cfg
 
 
@@ -569,18 +580,24 @@ def _decode_frame(frame: bytes, timeout: float) -> bytearray:
         raise failed
     try:
         header = json.loads(frame[:newline].decode("ascii"))
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
         raise failed from None
     out = frame[newline + 1:]
-    if (
-        not isinstance(header, dict)
-        or header.get("v") != _FRAME_VERSION
-        or header.get("out_len") != len(out)
-        or header.get("error") not in _SUPERVISOR_ERRORS | {None}
-        or not (header.get("rc") is None or (isinstance(header["rc"], int) and not isinstance(header["rc"], bool)))
-    ):
+
+    def is_int(value: Any) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool)
+
+    if not isinstance(header, dict) or not is_int(header.get("v")) or header["v"] != _FRAME_VERSION:
         raise failed
-    error = header["error"]
+    if "error" not in header:
+        raise failed
+    error, rc, stream = header["error"], header.get("rc"), header.get("stream")
+    if not (error is None or (isinstance(error, str) and error in _SUPERVISOR_ERRORS)):
+        raise failed
+    if not (rc is None or is_int(rc)) or not (stream is None or isinstance(stream, str)):
+        raise failed
+    if not is_int(header.get("out_len")) or header["out_len"] != len(out):
+        raise failed
     if error == "timeout":
         raise NixEvalError(f"nix-instantiate timed out after {timeout}s", code="nix_eval_timeout")
     if error == "output_limit":
@@ -662,9 +679,11 @@ def _run_nix_guarded(
         {
             "v": _FRAME_VERSION, "argv": list(argv), "env": dict(env), "cwd": cwd,
             "timeout": timeout, "max_stdout": MAX_STDOUT_BYTES, "max_stderr": MAX_STDERR_BYTES,
+            "parent_pid": os.getpid(),
         }
     ).encode("ascii") + b"\n"
-    hard_deadline = time.monotonic() + timeout + _SUPERVISOR_GRACE_SECONDS
+    deadline = time.monotonic() + timeout  # also bounds the config upload, which the supervisor cannot police yet
+    hard_deadline = deadline + _SUPERVISOR_GRACE_SECONDS
     try:
         proc = subprocess.Popen(
             _supervisor_command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -675,37 +694,56 @@ def _run_nix_guarded(
         raise NixEvalError("failed to run nix-instantiate", code="nix_eval_failed") from exc
     frame = bytearray()
     try:
+        limit = MAX_STDOUT_BYTES + _MAX_HEADER_BYTES
+        pending = memoryview(config)
         try:
-            proc.stdin.write(config)
-            proc.stdin.flush()
+            stdin_fd = proc.stdin.fileno()
+            os.set_blocking(stdin_fd, False)  # a supervisor that never reads cannot block us
         except OSError as exc:
             raise NixEvalError("failed to run nix-instantiate", code="nix_eval_failed") from exc
-        limit = MAX_STDOUT_BYTES + _MAX_HEADER_BYTES
         with selectors.DefaultSelector() as selector:
             selector.register(proc.stdout, selectors.EVENT_READ, "frame")
+            selector.register(stdin_fd, selectors.EVENT_WRITE, "config")
             if guard.wake_fd is not None:
                 selector.register(guard.wake_fd, selectors.EVENT_READ, "wake")
             guard.check()  # delivered between spawn and here
             eof = False
             while not eof:
-                remaining = hard_deadline - time.monotonic()
-                if remaining <= 0:
+                now = time.monotonic()
+                # Until the whole config is delivered the supervisor has not started the
+                # evaluation, so the caller's own deadline applies; afterwards the
+                # supervisor enforces it and gets a grace period to report.
+                limit_at = deadline if pending else hard_deadline
+                if limit_at - now <= 0:
                     raise NixEvalError(
-                        "nix-instantiate supervisor did not report in time", code="nix_eval_failed"
+                        f"nix-instantiate timed out after {timeout}s", code="nix_eval_timeout"
                     )
-                for key, _ in selector.select(remaining):
-                    if key.data == "wake":
+                for key, _ in selector.select(limit_at - now):
+                    kind = key.data
+                    if kind == "wake":
                         guard.drain_wake()
-                        continue
-                    chunk = os.read(key.fd, 64 * 1024)
-                    if not chunk:
-                        eof = True
-                        continue
-                    frame.extend(chunk)
-                    if len(frame) > limit:
-                        raise NixEvalError(
-                            "nix-instantiate supervisor report exceeded its limit", code="nix_eval_failed"
-                        )
+                    elif kind == "config":
+                        try:
+                            pending = pending[os.write(stdin_fd, pending):]
+                        except (BlockingIOError, InterruptedError):
+                            continue
+                        except OSError as exc:
+                            raise NixEvalError(
+                                "failed to run nix-instantiate", code="nix_eval_failed"
+                            ) from exc
+                        if not pending:
+                            selector.unregister(stdin_fd)  # keep the pipe open as the control channel
+                    else:
+                        chunk = os.read(key.fd, 64 * 1024)
+                        if not chunk:
+                            eof = True
+                            continue
+                        frame.extend(chunk)
+                        if len(frame) > limit:
+                            raise NixEvalError(
+                                "nix-instantiate supervisor report exceeded its limit",
+                                code="nix_eval_failed",
+                            )
                 guard.check()
     finally:
         _finish_supervisor(proc)
