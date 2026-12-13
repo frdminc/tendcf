@@ -35,6 +35,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import secrets
 import selectors
 import shutil
 import signal
@@ -412,6 +413,8 @@ _MAX_CONFIG_BYTES = 1024 * 1024
 _MAX_HEADER_BYTES = 4096
 _SUPERVISOR_FLAG = "--supervise"
 _PARENT_POLL_SECONDS = 0.1
+_MAX_HELLO_BYTES = 128
+_HELLO_ALPHABET = frozenset(b"0123456789abcdef")
 
 
 def _supervise(
@@ -507,6 +510,39 @@ def _supervise(
     return header, (bytes(stdout) if header["rc"] == 0 else b"")
 
 
+def _read_hello_line(fd: int, deadline: float, parent_pid: int) -> bytes:
+    """Read the caller's identity nonce (one short hex line), consuming exactly that line.
+
+    The caller sends it only after it has opened its pidfd on this process; echoing
+    it back proves to the caller that this process was alive after that moment, so
+    the pidfd cannot be bound to a recycled pid.
+    """
+    os.set_blocking(fd, False)
+    data = bytearray()
+    with selectors.DefaultSelector() as selector:
+        selector.register(fd, selectors.EVENT_READ)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or os.getppid() != parent_pid:
+                raise ValueError("hello")
+            if not selector.select(min(remaining, _PARENT_POLL_SECONDS)):
+                continue
+            try:
+                byte = os.read(fd, 1)
+            except BlockingIOError:
+                continue
+            if not byte:
+                raise ValueError("hello eof")
+            if byte == b"\n":
+                break
+            data.extend(byte)
+            if len(data) >= _MAX_HELLO_BYTES:
+                raise ValueError("hello too long")
+    if not data or not all(c in _HELLO_ALPHABET for c in data):
+        raise ValueError("hello")
+    return bytes(data)
+
+
 def _read_config_line(fd: int, deadline: float, parent_pid: int | None = None) -> dict[str, Any]:
     """Read the one-line JSON config; give up on EOF, the deadline, or a vanished parent.
 
@@ -588,6 +624,8 @@ def _supervisor_main() -> int:
         signal.signal(signum, on_signal)
     parent_pid: int | None = started_under
     try:
+        hello = _read_hello_line(0, time.monotonic() + _SUPERVISOR_CONFIG_SECONDS, started_under)
+        _write_report(1, hello + b"\n", started_under, time.monotonic() + _SUPERVISOR_CONFIG_SECONDS)
         cfg = _read_config_line(0, time.monotonic() + _SUPERVISOR_CONFIG_SECONDS, started_under)
         parent_pid = cfg["parent_pid"]
         header, out = _supervise(cfg, 0, wake_r)
@@ -666,13 +704,14 @@ def _kill_stalled_supervisor(proc: subprocess.Popen[bytes], pidfd: int | None) -
     """SIGKILL a supervisor that never read a complete config (no `nix-instantiate` exists).
 
     This is the only signal the caller ever sends, and only in that case: there is
-    no evaluator or process group to protect, so nothing else is lost. It goes
-    through the pidfd only: the kernel guarantees the signal cannot reach a recycled
-    pid, even under `SIGCHLD=SIG_IGN` or a `waitpid(-1)` reaper on any thread.
-    Without a pidfd (macOS, or `pidfd_open` failed) no raw pid signal is ever sent,
-    not even `Popen.kill`: another thread could reap the child between a `poll()`
-    and the signal and the pid could be recycled. The caller has already closed the
-    control pipe, so a real supervisor exits on that EOF, and every wait is bounded.
+    no evaluator or process group to protect, so nothing else is lost. `pidfd` is
+    passed only once the identity handshake has proved the supervisor was alive
+    after the pidfd was opened (so the pidfd cannot name a recycled pid); the kernel
+    then guarantees the signal reaches that process, even under `SIGCHLD=SIG_IGN` or
+    a `waitpid(-1)` reaper on any thread. With `pidfd` `None` (no pidfd on this
+    platform, `pidfd_open` failed, or identity not proved yet) no pid signal of any
+    kind is sent, not even `Popen.kill`: the caller has already closed the control
+    pipe, so a real supervisor exits on that EOF, and every wait is bounded.
     """
     if pidfd is not None:
         with suppress(OSError):
@@ -761,7 +800,15 @@ def _run_nix_guarded(
         raise NixEvalError("failed to run nix-instantiate", code="nix_eval_failed") from exc
     frame = bytearray()
     pidfd = _open_pidfd(proc.pid)
-    pending = memoryview(config)
+    # Identity handshake, strictly after the pidfd exists: the supervisor echoes this
+    # nonce, which proves it was alive after `pidfd_open` returned, so the pidfd names
+    # it and not a recycled pid. Only then may the pidfd be used to signal.
+    hello = secrets.token_hex(16).encode("ascii") + b"\n"
+    hello_out = memoryview(hello)
+    pending = memoryview(config)  # sent only once the handshake completed
+    handshaken = False
+    handshake_failed = False
+    stdin_fd = -1
     try:
         limit = MAX_STDOUT_BYTES + _MAX_HEADER_BYTES
         try:
@@ -771,17 +818,19 @@ def _run_nix_guarded(
             raise NixEvalError("failed to run nix-instantiate", code="nix_eval_failed") from exc
         with selectors.DefaultSelector() as selector:
             selector.register(proc.stdout, selectors.EVENT_READ, "frame")
-            selector.register(stdin_fd, selectors.EVENT_WRITE, "config")
+            selector.register(stdin_fd, selectors.EVENT_WRITE, "stdin")
+            stdin_registered = True
             if guard.wake_fd is not None:
                 selector.register(guard.wake_fd, selectors.EVENT_READ, "wake")
             guard.check()  # delivered between spawn and here
             eof = False
             while not eof:
                 now = time.monotonic()
-                # Until the whole config is delivered the supervisor has not started the
-                # evaluation, so the caller's own deadline applies; afterwards the
-                # supervisor enforces it and gets a grace period to report.
-                limit_at = deadline if pending else hard_deadline
+                # Until the handshake and the whole config are delivered the supervisor
+                # has not started the evaluation, so the caller's own deadline applies;
+                # afterwards the supervisor enforces it and gets a grace period to report.
+                incomplete = bool(hello_out) or bool(pending) or not (handshaken or handshake_failed)
+                limit_at = deadline if incomplete and not handshake_failed else hard_deadline
                 if limit_at - now <= 0:
                     raise NixEvalError(
                         f"nix-instantiate timed out after {timeout}s", code="nix_eval_timeout"
@@ -790,17 +839,23 @@ def _run_nix_guarded(
                     kind = key.data
                     if kind == "wake":
                         guard.drain_wake()
-                    elif kind == "config":
+                    elif kind == "stdin":
+                        outbound = hello_out if hello_out else pending
                         try:
-                            pending = pending[os.write(stdin_fd, pending):]
+                            sent = os.write(stdin_fd, outbound)
                         except (BlockingIOError, InterruptedError):
                             continue
                         except OSError as exc:
                             raise NixEvalError(
                                 "failed to run nix-instantiate", code="nix_eval_failed"
                             ) from exc
-                        if not pending:
+                        if hello_out:
+                            hello_out = hello_out[sent:]
+                        else:
+                            pending = pending[sent:]
+                        if not hello_out and not (handshaken and pending):
                             selector.unregister(stdin_fd)  # keep the pipe open as the control channel
+                            stdin_registered = False
                     else:
                         chunk = os.read(key.fd, 64 * 1024)
                         if not chunk:
@@ -812,10 +867,32 @@ def _run_nix_guarded(
                                 "nix-instantiate supervisor report exceeded its limit",
                                 code="nix_eval_failed",
                             )
+                        if not handshaken and not handshake_failed:
+                            newline = frame.find(b"\n")
+                            if newline < 0 and len(frame) <= _MAX_HELLO_BYTES:
+                                continue
+                            if newline >= 0 and bytes(frame[: newline + 1]) == hello:
+                                del frame[: newline + 1]
+                                handshaken = True
+                                hello_out = hello_out[len(hello_out):]
+                                if pending and not stdin_registered:
+                                    selector.register(stdin_fd, selectors.EVENT_WRITE, "stdin")
+                                    stdin_registered = True
+                            else:
+                                # Not the echo (e.g. an early typed report): identity is not
+                                # proved, so nothing is uploaded and no signal will be sent.
+                                handshake_failed = True
+                                if stdin_registered:
+                                    selector.unregister(stdin_fd)
+                                    stdin_registered = False
                 guard.check()
     finally:
         try:
-            _finish_supervisor(proc, pidfd, config_delivered=not pending)
+            # The pidfd may signal only once the handshake proved the supervisor's identity.
+            _finish_supervisor(
+                proc, pidfd if handshaken else None,
+                config_delivered=handshaken and not pending,
+            )
         finally:
             if pidfd is not None:
                 with suppress(OSError):
