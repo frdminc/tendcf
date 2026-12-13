@@ -243,6 +243,8 @@ class _SimValidator:
         (st / "device-config.json").write_text(json.dumps(cfg))
         for sub in ("gen", "rejects", "roots", "staging"):
             (st / sub).mkdir()
+        self._write(st / "trusted-root.json", b'{"signed":{"_type":"root"}}', 0o600)
+        self._write(st / "roots" / "1.root.json", b'{"signed":{"_type":"root","version":1}}', 0o600)
         anchor = self._opt(args, "--rollback-anchor")
         self._write(Path(anchor), b"0", 0o600)
         return {"status": "initialized", **cfg}
@@ -334,6 +336,13 @@ class _SimValidator:
             self._write(gen / w4a.SKILL_MEMBER, rel["skill"], 0o444)
             self._write(gen / w4a.HOOK_RELPATH, rel["hook"], 0o444)
         (st / "hwm.json").write_text(json.dumps({"targets_version": rel["version"]}))
+        gen_active = st / "gen" / f"{rel['version']}-x"
+        gen_active.mkdir(exist_ok=True)
+        self._write(gen_active / "targets.json", f'{{"signed":{{"version":{rel["version"]}}}}}'.encode(), 0o600)
+        cur = st / "current"
+        if cur.is_symlink():
+            cur.unlink()
+        os.symlink(f"gen/{rel['version']}-x", cur)
 
     def _reconcile(self, args: list[str]) -> dict:
         st = self._state(args)
@@ -415,7 +424,7 @@ class _SimValidator:
     def _doctor(self, args: list[str], env: dict[str, str]):
         st = self._state(args)
         now = self._opt(args, "--now")
-        if now is not None and env.get("TENDCF_ALLOW_TEST_CLOCK") != "1":
+        if now is not None and env.get("TENDCF_ALLOW_TEST_CLOCK") != "1" and not self.w.now_ignores_optin:
             raise _Refused("usage_error", rc=2)
         self._ledger_rows(st)
         self._integrity(st)
@@ -448,6 +457,10 @@ class _SimValidator:
         if now is not None and now > "2030":
             findings = [{"code": "tuf_expired", "role": "root"}, {"code": "tuf_expired", "role": "targets"}]
             halt = "needs-release"
+        if findings and version == 2 and self.w.doctor_mutates_target:
+            self._poke(st, self.w.doctor_mutates_target)
+        if findings and version == 2 and self.w.doctor_repairs_mode_at_hwm2 and helper.exists():
+            os.chmod(helper, 0o755)
         if findings:
             return drv.Result(
                 1,
@@ -455,6 +468,21 @@ class _SimValidator:
             )
         halt_clean = self.w.clean_halt_status
         return {"status": "ok", "finding_count": 0, "findings": [], "halt_status": halt_clean}
+
+    def _poke(self, st: Path, what: str) -> None:
+        """Mutate one read-only input in place (a faulty `doctor`), keeping its mode."""
+        gen = self._gen(self.rel["rel2"]["tree"])
+        target = {
+            "blob": st / "blobs" / f"sha256-{_sha(w4a.HELPER_V2_BYTES)}",
+            "tree": gen / w4a.SKILL_MEMBER,
+            "root": st / "trusted-root.json",
+            "targets": st / "current" / "targets.json",
+        }[what]
+        mode = target.stat().st_mode & 0o7777
+        os.chmod(target, 0o600)
+        with open(target, "ab") as fh:
+            fh.write(b"x")
+        os.chmod(target, mode)
 
 
 # ------------------------------------------------------------------------------------------ fake world
@@ -478,6 +506,11 @@ class Wave4aFakeWorld(FakeWorld):
         self.doctor_halt_swap: str | None = None
         self.clean_halt_status: str | None = None
         self.doctor_mutates = False
+        self.doctor_repairs_mode_at_hwm2 = False
+        self.doctor_mutates_target: str | None = None
+        self.now_ignores_optin = False
+        self.all_remote: list[list[str]] = []
+        self.validator_full: list[list[str]] = []
         self.apply_touches_unmanaged = False
         self.tombstone_leaves_helper = False
         self.tombstone_leaves_legacy = False
@@ -500,6 +533,7 @@ class Wave4aFakeWorld(FakeWorld):
     def _ssh(self, argv, stdin, env):
         data = self._input_bytes
         r = shlex.split(argv[-1])
+        self.all_remote.append(r)
         if r and r[0] == "sudo" and any("tendcf_validate" in t or "wave4a" in t or w4a.CAPSULE_HOME in t for t in r):
             self.sudo_calls.append(r)
         if r == ["/bin/sh", "-c", drv.V11_STAGE_UPLOAD_SH]:
@@ -520,6 +554,7 @@ class Wave4aFakeWorld(FakeWorld):
         if r[:2] == ["/bin/sh", "-c"] and STAGE_DIR in r:
             return drv.Result(0 if self.w4a_stage_removed else 1, "")
         if r[:2] == ["/usr/bin/env", "TENDCF_ALLOW_SIMULATED_ANCHOR=1"]:
+            self.validator_full.append(list(r))
             rest = r[2:]
             env_extra: dict[str, str] = {}
             while rest and "=" in rest[0] and not rest[0].startswith("/"):
@@ -647,9 +682,39 @@ class Wave4aCapsuleCanaryTests(_SandboxMixin, Base):
         self.assertIn("needs-reconverge", steps["w4"]["evidence"])
         self.assertIn("integrity", steps["w4"]["evidence"])
 
-    def test_every_validator_call_runs_isolated_with_simulated_anchor_only_in_guest(self):
-        _rc, _summary, world, _pack = self._run()
-        self.assertTrue(all(c[0] != "sudo" for c in world.validator_calls))
+    def test_every_validator_call_runs_isolated_with_exact_env_and_no_sudo(self):
+        rc, summary, world, _pack = self._run()
+        self.assertEqual(rc, 0, json.dumps(summary, indent=2))
+        self.assertGreater(len(world.validator_full), 0, "the validator was never invoked")
+        isolated = ["/usr/bin/env", "TENDCF_ALLOW_SIMULATED_ANCHOR=1"]
+        clock_calls = []
+        for cmd in world.validator_full:
+            self.assertNotIn("sudo", cmd, cmd)
+            self.assertEqual(cmd[:2], isolated, cmd)
+            env_tokens = []
+            rest = cmd[2:]
+            while rest and "=" in rest[0] and not rest[0].startswith("/"):
+                env_tokens.append(rest.pop(0))
+            self.assertLessEqual(set(env_tokens), {"TENDCF_ALLOW_TEST_CLOCK=1"}, cmd)
+            self.assertEqual(rest[:5], [drv.GUEST_PYTHON, "-I", "-S", "-W", "error"], cmd)
+            tail = rest[5:]
+            if tail[0] == "-c":
+                self.assertEqual(tail[1], drv.WAVE4A_INTERRUPTER_PY, cmd)
+                self.assertEqual(tail[2:4], [STAGE_DIR, w4a.CAPSULE_STATE_DIR], cmd)
+            else:
+                self.assertEqual(tail[0], f"{STAGE_DIR}/tools/tendcf_validate.py", cmd)
+            if env_tokens:
+                clock_calls.append(cmd)
+        self.assertEqual(len(clock_calls), 1, "the test clock opt-in must appear on exactly one call")
+        call = clock_calls[0]
+        self.assertIn("doctor", call)
+        self.assertEqual(call[call.index("--now") + 1], world.pack.expiry_probe_now)
+        # the --now call WITHOUT the opt-in exists too, and carries no clock env
+        bare = [c for c in world.validator_full if "--now" in c and not any(t.startswith("TENDCF_ALLOW_TEST_CLOCK") for t in c)]
+        self.assertEqual(len(bare), 1, bare)
+        for cmd in world.all_remote:
+            if cmd and cmd[0] == "sudo":
+                self.assertFalse(any(w4a.CAPSULE_HOME in t or "tendcf_validate" in t for t in cmd), cmd)
 
     # ---- preflight
     def test_combined_with_v11_user_scope_is_refused_before_any_clone(self):
@@ -758,7 +823,7 @@ class Wave4aCapsuleCanaryTests(_SandboxMixin, Base):
     def test_doctor_that_mutates_fails_w2(self):
         rc, summary, *_ = self._run(lambda w: setattr(w, "doctor_mutates", True))
         self.assertEqual(rc, 1)
-        self._assert_fails_at(summary, "w2", "doctor on 0777 helper mutated live state")
+        self._assert_fails_at(summary, "w2", "read-only doctor")
 
     def test_apply_touching_unmanaged_neighbor_fails_w2(self):
         rc, summary, *_ = self._run(lambda w: setattr(w, "apply_touches_unmanaged", True))
@@ -769,6 +834,23 @@ class Wave4aCapsuleCanaryTests(_SandboxMixin, Base):
         rc, summary, *_ = self._run(lambda w: setattr(w, "tombstone_leaves_legacy", True))
         self.assertEqual(rc, 1)
         self._assert_fails_at(summary, "w2", "legacy link")
+
+    def test_honoring_now_without_clock_optin_fails_w4(self):
+        rc, summary, *_ = self._run(lambda w: setattr(w, "now_ignores_optin", True))
+        self.assertEqual(rc, 1)
+        self._assert_fails_at(summary, "w4", "must exit 2")
+
+    def test_doctor_that_repairs_the_0777_mode_in_w4_fails_w4(self):
+        rc, summary, *_ = self._run(lambda w: setattr(w, "doctor_repairs_mode_at_hwm2", True))
+        self.assertEqual(rc, 1)
+        self._assert_fails_at(summary, "w4", "read-only doctor")
+
+    def test_doctor_mutating_a_tracked_input_fails_w4_for_each_input(self):
+        for target in ("blob", "tree", "root", "targets"):
+            with self.subTest(target=target):
+                rc, summary, *_ = self._run(lambda w, t=target: setattr(w, "doctor_mutates_target", t))
+                self.assertEqual(rc, 1)
+                self._assert_fails_at(summary, "w4", "read-only doctor")
 
     def test_interruption_that_commits_hwm_fails_w3(self):
         rc, summary, *_ = self._run(lambda w: setattr(w, "interrupt_commits_hwm", True))
@@ -955,25 +1037,128 @@ class Wave4aPackTests(unittest.TestCase):
             for d in created:
                 shutil.rmtree(d, ignore_errors=True)
 
+    def test_accepted_collision_fails_the_build_instead_of_skipping(self):
+        try:
+            v11pack._load_tool_module("_tendcf_canary_tuf", "tuf_release.py")._find_openssl_ed25519()
+        except Exception as exc:  # noqa: BLE001
+            self.skipTest(f"prerequisite missing: OpenSSL 3+ Ed25519 ({exc})")
+        created: list[Path] = []
+        orig = tempfile.mkdtemp
 
-@unittest.skipUnless(shutil.which("uv"), "uv is required for the real compile-and-sign build")
+        def _track(*a, **k):
+            d = orig(*a, **k)
+            if k.get("prefix") == "tendcf-wave4a-capsule-host-":
+                created.append(Path(d))
+            return d
+
+        accepted = lambda argv, *, env, **kw: (0, "goal bytes", "")  # noqa: E731 - compiler accepted a collision
+        try:
+            with mock.patch.object(w4a.tempfile, "mkdtemp", side_effect=_track):
+                with self.assertRaises(w4a.Wave4aCapsulePackError) as cm:
+                    w4a.build_wave4a_capsule_pack(collision_cli_runner=accepted)
+            self.assertIn("collision proof", str(cm.exception))
+            self.assertEqual(len(created), 1)
+            self.assertFalse(created[0].exists(), "keypack dir must be removed when the proof fails")
+        finally:
+            for d in created:
+                shutil.rmtree(d, ignore_errors=True)
+
+    def test_real_build_setup_propagates_build_errors_instead_of_skipping(self):
+        with mock.patch.object(w4a, "build_wave4a_capsule_pack", side_effect=w4a.Wave4aCapsulePackError("signing failed")):
+            try:
+                Wave4aRealBuildTests.setUpClass.__func__(Wave4aRealBuildTests)
+            except unittest.SkipTest as skip:
+                self.assertIn("prerequisite missing", str(skip))
+                self.skipTest(str(skip))
+            except w4a.Wave4aCapsulePackError as err:
+                self.assertIn("signing failed", str(err))
+            else:
+                self.fail("a build error must propagate out of setUpClass")
+
+
+def _real_build_prerequisites() -> None:
+    """Skip ONLY when an environment prerequisite is missing; never because a build or validation failed."""
+    if not shutil.which("uv"):
+        raise unittest.SkipTest("prerequisite missing: uv is not on PATH")
+    if not shutil.which("git"):
+        raise unittest.SkipTest("prerequisite missing: git is not on PATH")
+    try:
+        tuf = v11pack._load_tool_module("_tendcf_canary_tuf", "tuf_release.py")
+        tuf._find_openssl_ed25519()
+    except Exception as exc:  # noqa: BLE001 - any failure to locate OpenSSL 3+ Ed25519 is a missing prerequisite
+        raise unittest.SkipTest(f"prerequisite missing: OpenSSL 3+ Ed25519 ({exc})") from exc
+    env = {k: v for k, v in os.environ.items() if k != "TENDCF_DIR"}
+    probe = subprocess.run(
+        [shutil.which("uv"), "--project", str(v11pack.COMPILER_DIR), "run", "--locked", "python", "-c",
+         "import tendcf, yaml, rfc8785"],
+        capture_output=True, text=True, env=env, timeout=600, check=False,
+    )
+    if probe.returncode != 0:
+        raise unittest.SkipTest(
+            f"prerequisite missing: locked compiler environment unavailable: {probe.stderr.strip()[-200:]}"
+        )
+
+
 class Wave4aRealBuildTests(unittest.TestCase):
-    """The real packer: real negative `tendcf compile` proofs, real compile, real TUF signing."""
+    """The real packer: real negative `tendcf compile` proofs, real compile, production Job B' / Job B signing.
+
+    Any build or validation error is a TEST FAILURE: `setUpClass` skips only when a prerequisite is missing.
+    """
+
+    pack: w4a.Wave4aCapsulePack
+    job_b_calls: list[dict]
+    job_b_prime_calls: list[dict]
 
     @classmethod
     def setUpClass(cls) -> None:
+        _real_build_prerequisites()
+        rp = v11pack._load_tool_module("_tendcf_wave4a_release_pipeline", "release_pipeline.py")
+        cls.job_b_calls, cls.job_b_prime_calls = [], []
+        real_b, real_bp = rp.run_job_b, rp.run_job_b_prime
+
+        def spy_b(**kw):
+            cls.job_b_calls.append(dict(kw))
+            return real_b(**kw)
+
+        def spy_bp(**kw):
+            cls.job_b_prime_calls.append(dict(kw))
+            return real_bp(**kw)
+
+        patches = [
+            mock.patch.object(rp, "run_job_b", spy_b),
+            mock.patch.object(rp, "run_job_b_prime", spy_bp),
+        ]
+        for p in patches:
+            p.start()
         try:
             cls.pack = w4a.build_wave4a_capsule_pack()
-        except w4a.Wave4aCapsulePackError as e:
-            raise unittest.SkipTest(f"real build unavailable here: {e}") from e
-        except (subprocess.TimeoutExpired, OSError) as e:
-            raise unittest.SkipTest(f"real build unavailable here: {e}") from e
+        finally:
+            for p in patches:
+                p.stop()
 
     @classmethod
     def tearDownClass(cls) -> None:
         pack = getattr(cls, "pack", None)
         if pack is not None and pack.workdir.exists():
             pack.cleanup()
+
+    def test_signing_goes_through_production_job_b_prime_and_job_b(self):
+        self.assertEqual(len(self.job_b_calls), 3)
+        self.assertGreaterEqual(len(self.job_b_prime_calls), 3)
+        for n, call in enumerate(self.job_b_calls, start=1):
+            self.assertFalse(call.get("break_glass", False), "canary releases must not be break-glass")
+            self.assertIsNotNone(call["approval_path"])
+            self.assertIsNotNone(call["human_review_path"])
+            self.assertEqual(call["previous_release_version"], n - 1)
+            if n > 1:
+                self.assertIsNotNone(call["previous_hwm"])
+        with tarfile.open(fileobj=io.BytesIO(self.pack.stage_tar_gz), mode="r:gz") as tf:
+            for n in (1, 2, 3):
+                doc = json.loads(tf.extractfile(f"releases/rel{n}/targets.json").read())
+                custom = json.dumps(doc)
+                self.assertIn(f"canary-wave4a-bp-rel{n}", custom)
+                self.assertIn(f"canary-wave4a-rel{n}", custom)
+                self.assertIn('"break_glass": false', custom)
 
     def test_collision_proofs_are_real_compiler_refusals(self):
         labels = [p.label for p in self.pack.collision_proofs]

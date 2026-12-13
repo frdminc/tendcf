@@ -46,6 +46,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -142,7 +143,9 @@ COLLISION_CASES: tuple[tuple[str, str], ...] = (
     ("duplicate-destination", "conflicting user-scope destination"),
 )
 
-_ROLE_KEYS = ("root1", "root2", "root3", "targets", "snapshot", "timestamp", "host", "owner")
+_ROLE_KEYS = (
+    "root1", "root2", "root3", "targets", "snapshot", "timestamp", "host", "owner", "attest", "ceremony",
+)
 _RELEASE_NAMES = ("rel1", "rel2", "rel3")
 TAMPERED_RELEASE_NAME = "rel2-tampered"
 
@@ -255,19 +258,26 @@ def _write_payload(private_dir: Path, *, skill: bytes, hook: bytes, helper: byte
     (private_dir / cap.HELPER_BLOB_REL).write_bytes(helper)
 
 
-def _prepare_release_site(ws: Any, release: int) -> None:
+def _prepare_release_site(
+    ws: Any,
+    release: int,
+    *,
+    tendcf_rev: str = cap.FAKE_TENDCF_REV,
+    tendcf_tree: str = cap.FAKE_TENDCF_TREE,
+) -> None:
     """Rewrite the workspace's private site for capsule release `release` (1, 2 or 3 of this canary)."""
     host_id = ws.host.host_id
+    pin = {"tendcf_rev": tendcf_rev, "tendcf_tree": tendcf_tree}
     if release == 1:
-        cap.select_release(ws, 2)
+        cap.select_release(ws, 2, **pin)
         _merge_legacy_tombstones(ws.private_dir / "user-scope.yml", host_id)
     elif release == 2:
-        cap.select_release(ws, 2)
+        cap.select_release(ws, 2, **pin)
         _merge_legacy_tombstones(ws.private_dir / "user-scope.yml", host_id)
         _allow_helper_update(ws.private_dir / "user-scope.yml")
         _write_payload(ws.private_dir, skill=SKILL_V2_BYTES, hook=HOOK_V2_BYTES, helper=HELPER_V2_BYTES)
     elif release == 3:
-        cap.select_release(ws, 3)
+        cap.select_release(ws, 3, **pin)
         _merge_legacy_tombstones(ws.private_dir / "user-scope.yml", host_id)
     else:  # pragma: no cover - internal misuse
         raise Wave4aCapsulePackError(f"unknown capsule canary release {release!r}")
@@ -384,6 +394,234 @@ def _format_ts(tuf_mod: Any, when: datetime.datetime) -> str:
     return str(tuf_mod.format_utc_timestamp(when))
 
 
+class _JobBHandoff:
+    """Routes each Job A output through the production Job B' attestation and Job B signing of
+    `tools/release_pipeline.py` (`run_job_b_prime` -> signed human-preview approval -> `run_job_b`), with
+    throwaway signers, a local `tendcf` git mirror pin and a synthetic protected-base trust root.
+
+    Nothing here substitutes for those entry points: the canary's TUF metadata is only ever produced by
+    `run_job_b`, so the device validates exactly what production Job B would sign.
+    """
+
+    def __init__(
+        self,
+        *,
+        workdir: Path,
+        rp: Any,
+        tuf_mod: Any,
+        ws: Any,
+        signers: Mapping[str, Any],
+        tuf_root_bytes: bytes,
+        now: datetime.datetime,
+    ) -> None:
+        self.rp, self.tuf, self.ws, self.signers, self.now = rp, tuf_mod, ws, signers, now
+        self.root = workdir / "handoff"
+        self.root.mkdir(mode=0o700)
+        mirror = self.root / "tendcf-git"
+        mirror.mkdir(mode=0o700)
+        try:
+            cap.git(mirror, "init", "-b", "master")
+            (mirror / "README.md").write_text("wave4a canary tendcf mirror\n", encoding="utf-8")
+            pin = cap.commit_repo(mirror)
+            cap.git(mirror, "remote", "add", "origin", cap.TENDCF_URL)
+            cap.git(mirror, "update-ref", "refs/remotes/origin/master", pin.rev)
+        except (subprocess.CalledProcessError, OSError, cap.CapsuleFixtureError) as exc:
+            raise Wave4aCapsulePackError(f"cannot create the local tendcf git mirror pin: {exc}") from exc
+        self.mirror = mirror
+        self.tendcf_rev, self.tendcf_tree = pin.rev, pin.tree
+        self.tuf_root_path = self.root / "tuf-root.json"
+        self.tuf_root_path.write_bytes(tuf_root_bytes)
+        self.trust_root_path = self.root / "site-trust-root.json"
+        self.trust_root_path.write_bytes(
+            tuf_mod.jcs_bytes(
+                {
+                    "schema_version": 1,
+                    "tendcf": {"url": cap.TENDCF_URL, "branches": [cap.TENDCF_REF]},
+                    "external_import": {"without_ai": "require-human-ack"},
+                    "ceremony_keys": [signers["ceremony"].keyid],
+                    "attestation_keys": [signers["attest"].keyid],
+                }
+            )
+        )
+        self.prev_version = 0
+        self.prev_dir: Path | None = None
+        self.prev_merge = "1" * 40
+
+    def _stamp(self, delta: datetime.timedelta) -> str:
+        return str(self.tuf.format_utc_timestamp(self.now + delta))
+
+    def _sign_doc(self, doc: Mapping[str, Any], signer: Any) -> bytes:
+        body = {k: v for k, v in doc.items() if k != "signature"}
+        body["signer"] = signer.keyid
+        body["sig_alg"] = "ed25519"
+        body["signature"] = signer.sign(self.tuf.jcs_bytes(body))
+        return bytes(self.tuf.jcs_bytes(body))
+
+    def _marker(self, path: Path, *, release: int, site_repo: str, head: str, preview_sha: str) -> Path:
+        path.write_bytes(
+            self._sign_doc(
+                {
+                    "schema_version": 1,
+                    "attestation_kind": "gate5-ceremony-marker",
+                    "marker_id": f"wave4a-rel{release}-{preview_sha[-8:]}",
+                    "site_repo": site_repo,
+                    "head_commit": head,
+                    "issued_at": self._stamp(-datetime.timedelta(minutes=1)),
+                    "expires_at": self._stamp(datetime.timedelta(hours=12)),
+                    "admits": {"privileged_preview_sha256": preview_sha},
+                },
+                self.signers["ceremony"],
+            )
+        )
+        return path
+
+    def run(
+        self,
+        *,
+        release: int,
+        job_a_out: Path,
+        manifest_path: Path,
+        site_repo: str,
+        head_commit: str,
+        head_tree: str,
+        job_a_run_id: str,
+        release_out: Path,
+        prev_hwm: Any,
+    ) -> Any:
+        rp, ws, sg = self.rp, self.ws, self.signers
+        bp_run = f"canary-wave4a-bp-rel{release}"
+        merge = f"{release}3" * 20
+        hdir = self.root / f"rel{release}"
+        hdir.mkdir(mode=0o700)
+        common: dict[str, Any] = {
+            "site_repo": site_repo,
+            "gate_tools_tendcf_rev": self.tendcf_rev,
+            "expected_gate_tools_tree": self.tendcf_tree,
+            "base_trust_root_path": self.trust_root_path,
+            "trusted_tuf_root_path": self.tuf_root_path,
+            "site_lock_path": ws.site_lock_path,
+            "manifest_path": manifest_path,
+            "artifacts_dir": job_a_out,
+            "previous_release_version": self.prev_version,
+            "plugins_toml_path": ws.plugins_path,
+            "pin_repos": {"tendcf": self.mirror},
+            "host_ceilings": {ws.host.host_key: 11},
+            "require_host_ceilings": True,
+            "expected_job_a_run_id": job_a_run_id,
+        }
+        if self.prev_version == 0:
+            bootstrap = hdir / "bootstrap.json"
+            bootstrap.write_bytes(
+                self._sign_doc(
+                    {
+                        "schema_version": 1,
+                        "attestation_kind": "job-b-prime-first-release-bootstrap",
+                        "site_repo": site_repo,
+                        "head_commit": head_commit,
+                        "job_b_prime_run_id": bp_run,
+                        "tendcf_url": cap.TENDCF_URL,
+                        "tendcf_branch": cap.TENDCF_REF,
+                        "resolved_tendcf_rev": self.tendcf_rev,
+                        "resolved_tendcf_tree": self.tendcf_tree,
+                        "resolved_at": self._stamp(-datetime.timedelta(minutes=2)),
+                    },
+                    sg["attest"],
+                )
+            )
+            common["first_release_bootstrap_path"] = bootstrap
+            common["expected_bootstrap_run_id"] = bp_run
+        else:
+            common["previous_release_dir"] = self.prev_dir
+            common["previous_hwm"] = prev_hwm
+            common["previous_site_lock_path"] = ws.site_lock_path
+            common["previous_plugins_toml_path"] = ws.plugins_path
+
+        def run_bp(out: Path, marker: Path | None) -> Any:
+            return rp.run_job_b_prime(
+                head_commit=head_commit,
+                head_tree=head_tree,
+                base_commit=self.prev_merge,
+                job_b_prime_run_id=bp_run,
+                output_dir=out,
+                attestation_signer=sg["attest"],
+                ceremony_marker_path=marker,
+                now=self.now,
+                **common,
+            )
+
+        marker: Path | None = None
+        plain = hdir / "jbp-plain"
+        try:
+            evaluation, _ = run_bp(plain, None)
+            bp_out = plain
+        except rp.ReleasePipelineError as exc:
+            if "privileged_hunks_or_policy_tree_changed" not in str(exc):
+                raise
+            # Privileged capsule content needs the Gate 5 ceremony marker: probe for the preview digest the
+            # pipeline demands, then admit exactly that digest (never a blanket marker).
+            probe = self._marker(
+                hdir / "cm-probe.json", release=release, site_repo=site_repo, head=head_commit,
+                preview_sha="sha256:" + "00" * 32,
+            )
+            try:
+                run_bp(hdir / "jbp-probe", probe)
+            except rp.ReleasePipelineError as probe_exc:
+                found = re.search(r"expected sha256:([0-9a-f]{64})", str(probe_exc))
+                if found is None:
+                    raise Wave4aCapsulePackError(f"Job B' did not name the preview digest to admit: {probe_exc}") from probe_exc
+            else:
+                raise Wave4aCapsulePackError("Job B' accepted a ceremony marker admitting a bogus preview digest")
+            marker = self._marker(
+                hdir / "cm.json", release=release, site_repo=site_repo, head=head_commit,
+                preview_sha="sha256:" + found.group(1),
+            )
+            evaluation, _ = run_bp(hdir / "jbp-marked", marker)
+            bp_out = hdir / "jbp-marked"
+
+        review = hdir / "human-review.json"
+        review.write_bytes(
+            self._sign_doc(
+                {
+                    "schema_version": 1,
+                    "attestation_kind": "human-preview-approval",
+                    "site_repo": site_repo,
+                    "head_commit": head_commit,
+                    "head_tree": head_tree,
+                    "job_a_run_id": job_a_run_id,
+                    "job_b_prime_run_id": bp_run,
+                    "preview_sha256": evaluation.preview_sha256,
+                    "approved_at": self._stamp(-datetime.timedelta(minutes=1)),
+                    "expires_at": self._stamp(datetime.timedelta(hours=12)),
+                },
+                sg["ceremony"],
+            )
+        )
+        verified = rp.run_job_b(
+            approved_head_commit=head_commit,
+            merge_commit=merge,
+            merged_tree=head_tree,
+            output_release_dir=release_out,
+            targets_signers=(sg["targets"],),
+            snapshot_signers=(sg["snapshot"],),
+            timestamp_signers=(sg["timestamp"],),
+            expected_base_commit=self.prev_merge,
+            expected_job_b_prime_run_id=bp_run,
+            approval_path=bp_out / "job-b-prime-approval.json",
+            human_review_path=review,
+            ceremony_marker_path=marker,
+            now=self.now,
+            signer_backend="unix-user",
+            signer_path="unix-user-local",
+            **common,
+        )
+        if verified.targets.version != release:
+            raise Wave4aCapsulePackError(f"Job B signed version {verified.targets.version}, expected {release}")
+        self.prev_version = release
+        self.prev_dir = release_out
+        self.prev_merge = merge
+        return verified
+
+
 def build_wave4a_capsule_pack(
     *,
     compile_runner: Callable[..., None] | None = None,
@@ -397,7 +635,10 @@ def build_wave4a_capsule_pack(
     host-local rehearsal may pass another account. The default compile runner is the same Job A runner the
     v11 canary uses (`tendcf release compile-fleet`).
     """
-    tuf_mod = _v11._load_tool_module("_tendcf_canary_tuf", "tuf_release.py")
+    # The production Job B' / Job B entry points (`tools/release_pipeline.py`) sign every release; its own
+    # `tuf_release` instance is used throughout so signer, root and high-water-mark types are one family.
+    rp = _v11._load_tool_module("_tendcf_wave4a_release_pipeline", "release_pipeline.py")
+    tuf_mod = rp._TUF
     approval_mod = _v11._load_tool_module("_tendcf_canary_approval", "approval_enforce.py")
     owner_name, group_name, home_path = account or (CAPSULE_USER, CAPSULE_GROUP, CAPSULE_HOME)
 
@@ -471,20 +712,34 @@ def build_wave4a_capsule_pack(
         blob_sha: dict[int, str] = {}
         helper_abs = host.abs_path(cap.HELPER_REL)
 
+        handoff = _JobBHandoff(
+            workdir=workdir,
+            rp=rp,
+            tuf_mod=tuf_mod,
+            ws=ws,
+            signers=signers,
+            tuf_root_bytes=root_bytes,
+            now=current_time,
+        )
+
         for rel_ver in (1, 2, 3):
             rel_name = f"rel{rel_ver}"
-            _prepare_release_site(ws, rel_ver)
-            rel_out = releases_root / rel_name
-            rel_out.mkdir(mode=0o700)
+            _prepare_release_site(ws, rel_ver, tendcf_rev=handoff.tendcf_rev, tendcf_tree=handoff.tendcf_tree)
+            job_a_out = workdir / "job-a" / rel_name
+            job_a_out.parent.mkdir(mode=0o700, exist_ok=True)
+            job_a_out.mkdir(mode=0o700)
+            rel_out = releases_root / rel_name  # Job B creates it; nothing but signed Job B output lands here
             job_a_run_id = f"canary-wave4a-rel{rel_ver}"
+            head_commit = f"{rel_ver}2" * 20
+            head_tree = f"{rel_ver}4" * 20
             try:
                 runner(
                     site_dir=ws.private_dir,
                     fleet_path=ws.fleet_path,
                     site_lock_path=ws.site_lock_path,
-                    output_dir=rel_out,
-                    head_commit=f"{rel_ver}" * 40,
-                    head_tree=f"a{rel_ver}" * 20,
+                    output_dir=job_a_out,
+                    head_commit=head_commit,
+                    head_tree=head_tree,
                     job_a_run_id=job_a_run_id,
                 )
             except _v11.V11CanaryPackError:
@@ -492,7 +747,7 @@ def build_wave4a_capsule_pack(
             except (subprocess.TimeoutExpired, OSError, RuntimeError, ValueError) as exc:
                 raise Wave4aCapsulePackError(f"compile runner failed for {job_a_run_id}: {exc}") from exc
 
-            manifest_path = rel_out / "job-a-manifest.json"
+            manifest_path = job_a_out / "job-a-manifest.json"
             if not manifest_path.is_file():
                 raise Wave4aCapsulePackError(f"compile-fleet did not emit {manifest_path}")
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -507,6 +762,23 @@ def build_wave4a_capsule_pack(
             target_digests: dict[str, tuple[int, str]] = {}
             for tpath, meta in sorted(artifacts.items()):
                 target_digests[tpath] = (int(meta["length"]), str(meta["sha256"]))
+
+            try:
+                verified = handoff.run(
+                    release=rel_ver,
+                    job_a_out=job_a_out,
+                    manifest_path=manifest_path,
+                    site_repo=str(manifest["site_repo"]),
+                    head_commit=head_commit,
+                    head_tree=head_tree,
+                    job_a_run_id=job_a_run_id,
+                    release_out=rel_out,
+                    prev_hwm=prev_hwm,
+                )
+            except Wave4aCapsulePackError:
+                raise
+            except Exception as exc:
+                raise Wave4aCapsulePackError(f"Job B' / Job B handoff failed for {rel_name}: {exc}") from exc
 
             goal_path = rel_out / "targets" / f"{host.host_id}.goal.json"
             goal_doc = json.loads(goal_path.read_text(encoding="utf-8"))
@@ -534,38 +806,6 @@ def build_wave4a_capsule_pack(
                             raise Wave4aCapsulePackError(f"release 3 must tombstone {link}")
             except (KeyError, TypeError) as exc:
                 raise Wave4aCapsulePackError(f"unexpected compiled goal shape for {rel_name}: {exc!r}") from exc
-
-            custom = {
-                "site_repo": manifest["site_repo"],
-                "site_private_commit": manifest["head_commit"],
-                "site_private_tree": manifest["head_tree"],
-                "site_lock_sha256": manifest["site_lock_sha256"],
-                "tendcf_rev": manifest["tendcf_rev"],
-                "tendcf_tree": manifest["tendcf_tree"],
-                "gate_tools_tendcf_rev": manifest["tendcf_rev"],
-                "plugin_set": {"in_tree": ["yaml"], "out_of_tree": []},
-                "signer_backend": "unix-user",
-                "signer_path": "unix-user-local",
-                "break_glass": False,
-                "job_a_run_id": manifest["job_a_run_id"],
-                "job_b_prime_run_id": f"canary-wave4a-sign-rel{rel_ver}",
-                "ceremony_marker_id": None,
-            }
-            try:
-                verified = tuf_mod.build_and_sign_tuf_release(
-                    trusted_root_bytes=root_bytes,
-                    release_dir=rel_out,
-                    target_digests=target_digests,
-                    custom=custom,
-                    release_version=rel_ver,
-                    targets_signers=(signers["targets"],),
-                    snapshot_signers=(signers["snapshot"],),
-                    timestamp_signers=(signers["timestamp"],),
-                    previous_hwm=prev_hwm,
-                    now=current_time,
-                )
-            except Exception as exc:
-                raise Wave4aCapsulePackError(f"failed to TUF-sign {rel_name}: {exc}") from exc
 
             hwm = verified.next_high_water_mark
             prev_hwm = hwm

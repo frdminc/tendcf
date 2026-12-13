@@ -3749,6 +3749,7 @@ finally:
 os.chmod(p, mode)
 """
 WAVE4A_INTERRUPTED_RC = 73
+WAVE4A_EXIT_USAGE = 2  # tendcf_validate.EXIT_USAGE: the usage/clock-gate refusal exit code
 WAVE4A_PREP_RM_SH = 'set -eu; for p in "$@"; do chmod -R u+rwX "$p" 2>/dev/null || true; rm -rf "$p"; done'
 WAVE4A_PREP_MK_SH = (
     "set -eu; "
@@ -3969,7 +3970,34 @@ def run_wave4a_capsule_steps(
         hwm_path,
         anchor,
         f"{state}/current",
+        # Read-only inputs `doctor` must never touch: persisted TUF metadata (trusted root, the active
+        # generation's signed targets.json via `current`), the staged content-addressed blobs, and the staged
+        # tree members behind the managed links.
+        f"{state}/trusted-root.json",
+        f"{state}/roots/1.root.json",
+        f"{state}/current/targets.json",
+        f"{state}/blobs/sha256-{pack.rel1_blob_sha256.split(':', 1)[1]}",
+        f"{state}/blobs/sha256-{pack.rel2_blob_sha256.split(':', 1)[1]}",
+        *(
+            f"{state}/generations/sha256-{hexd}/{member}"
+            for hexd in (tree1_hex, tree2_hex)
+            for member in (wp.SKILL_MEMBER, wp.HOOK_RELPATH)
+        ),
     ]
+
+    def doctor_clean(label: str) -> None:
+        """Read-only `doctor` that must be clean AND leave every tracked live/state input byte-identical."""
+        before = wave4a_snapshot(ctx, t, tracked)
+        wave4a_expect_clean(wave4a_doctor(ctx, t, stage, state), label=label)
+        wave4a_assert_same(before, wave4a_snapshot(ctx, t, tracked), label=f"{label} (read-only doctor)")
+
+    def doctor_findings(*, label: str, status: str, codes: list[str], halt: str) -> None:
+        """Read-only `doctor` with the exact expected findings/halt_status and zero mutation of tracked inputs."""
+        before = wave4a_snapshot(ctx, t, tracked)
+        wave4a_expect_findings(
+            wave4a_doctor(ctx, t, stage, state), label=label, status=status, codes=codes, halt=halt
+        )
+        wave4a_assert_same(before, wave4a_snapshot(ctx, t, tracked), label=f"{label} (read-only doctor)")
     stage = ""
     seq = 0  # last approval_seq the device consumed (a committed accept or an aborted attempt)
 
@@ -4334,7 +4362,7 @@ def run_wave4a_capsule_steps(
         assert_neighbors(snap, label="rel1")
         if read_ledger_rows() != expected_rows(pack.rel1_tree_sha256):
             raise StepFail("managed-links.tsv rel1 rows do not match the declared managed symlinks")
-        wave4a_expect_clean(wave4a_doctor(ctx, t, stage, state), label="rel1 doctor")
+        doctor_clean("rel1 doctor")
 
         # Mode safety under `conflict_policy: refuse`: a group/world-writable helper is flagged and refused,
         # never silently chmodded; the owner restores the declared mode by hand.
@@ -4342,8 +4370,7 @@ def run_wave4a_capsule_steps(
         if chmod.rc != 0:
             raise StepFail(f"cannot plant unsafe helper mode (rc {chmod.rc})")
         before = wave4a_snapshot(ctx, t, tracked)
-        wave4a_expect_findings(
-            wave4a_doctor(ctx, t, stage, state),
+        doctor_findings(
             label="rel1 0777 helper",
             status="findings",
             codes=["mode_mismatch"],
@@ -4355,7 +4382,7 @@ def run_wave4a_capsule_steps(
         if rssh(ctx, t, ["/bin/chmod", "0755", helper]).rc != 0:
             raise StepFail("cannot restore declared helper mode")
         wave4a_assert_same(snap, wave4a_snapshot(ctx, t, tracked), label="owner mode restore")
-        wave4a_expect_clean(wave4a_doctor(ctx, t, stage, state), label="rel1 doctor after mode restore")
+        doctor_clean("rel1 doctor after mode restore")
         return (
             f"rel1 baseline consent apply (owner-signed per-change record, briefing_sha256 bound, HWM 1): helper "
             f"{want_owner}:{want_group} 755 nlink 1, tree members nlink 1, "
@@ -4370,8 +4397,10 @@ def run_wave4a_capsule_steps(
         # The rollback anchor legitimately records the in-flight intent of a pending accept, so the
         # "live files untouched" comparisons across the interruption cover every tracked path except it;
         # the HWM file (the commit point) and the doctor findings below are what prove nothing committed.
-        live_paths = [p for p in tracked if p != anchor]
+        # Content staged ahead of activation (the next release's blob, its tree members) may legitimately
+        # appear while an accept is in flight; every input that already existed must stay byte-identical.
         base = wave4a_snapshot(ctx, t, tracked)
+        live_paths = [p for p in tracked if p != anchor and base[p] is not None]
         hwm_sha_before = base[hwm_path]
 
         def live(snap: dict[str, dict[str, object] | None]) -> dict[str, dict[str, object] | None]:
@@ -4394,7 +4423,7 @@ def run_wave4a_capsule_steps(
         wave4a_assert_same(base, wave4a_snapshot(ctx, t, tracked), label="refused tampered propose")
         if wave4a_hwm_version(ctx, t, state) != 1:
             raise StepFail("tampered propose moved the HWM")
-        wave4a_expect_clean(wave4a_doctor(ctx, t, stage, state), label="doctor after tampered propose")
+        doctor_clean("doctor after tampered propose")
 
         # Uncommitted pre-activation interruption: kill `accept` after the prepared generation is populated and
         # right before the HWM commit.
@@ -4445,7 +4474,7 @@ def run_wave4a_capsule_steps(
         wave4a_assert_same(
             live(base), live(wave4a_snapshot(ctx, t, tracked)), label="reconcile (live files + HWM never rewound)"
         )
-        wave4a_expect_clean(wave4a_doctor(ctx, t, stage, state), label="doctor after reconcile")
+        doctor_clean("doctor after reconcile")
         # The aborted attempt consumed its nonce and sequence: the old record can never be replayed.
         wave4a_refusal(
             run_wave4a_validator(ctx, t, stage, accept_args("rel2", aborted_path, confirm=False)),
@@ -4473,7 +4502,7 @@ def run_wave4a_capsule_steps(
         assert_neighbors(snap, label="rel2")
         if read_ledger_rows() != expected_rows(pack.rel2_tree_sha256):
             raise StepFail("managed-links.tsv rel2 rows mismatch")
-        wave4a_expect_clean(wave4a_doctor(ctx, t, stage, state), label="rel2 doctor")
+        doctor_clean("rel2 doctor")
         return (
             "tampered rel2 refused at staging (blob_digest_mismatch, zero live mutation); accept interrupted at the "
             f"HWM-commit boundary (rc {WAVE4A_INTERRUPTED_RC}): live rel1 files + HWM 1 untouched, "
@@ -4491,7 +4520,7 @@ def run_wave4a_capsule_steps(
 
         def restored(label: str) -> None:
             wave4a_assert_same(base, wave4a_snapshot(ctx, t, tracked), label=f"{label}: restore")
-            wave4a_expect_clean(wave4a_doctor(ctx, t, stage, state), label=f"{label}: doctor after restore")
+            doctor_clean(f"{label}: doctor after restore")
 
         # 1. managed-links.tsv corruption: doctor refuses (integrity), nothing is rewritten.
         rows = good_ledger.splitlines()
@@ -4500,6 +4529,7 @@ def run_wave4a_capsule_steps(
         write_guest_user_file(ctx, t, ledger_path, bad_ledger.encode("utf-8"))
         planted = wave4a_snapshot(ctx, t, tracked)
         d1 = wave4a_doctor(ctx, t, stage, state)
+        wave4a_assert_same(planted, wave4a_snapshot(ctx, t, tracked), label="doctor on corrupt ledger")
         if d1.rc != 1 or d1.status != "refused" or d1.codes != ["ledger_corrupt"] or d1.halt != "integrity":
             raise StepFail(f"ledger corruption: doctor must refuse ledger_corrupt/integrity, got {d1.rc} {d1.codes} {d1.halt!r}")
         refused_apply_user("apply-user on corrupt ledger", "ledger_corrupt")
@@ -4516,8 +4546,7 @@ def run_wave4a_capsule_steps(
             if rssh(ctx, t, cmd).rc != 0:
                 raise StepFail(f"cannot plant redirected link ({cmd[0]})")
         planted = wave4a_snapshot(ctx, t, tracked)
-        wave4a_expect_findings(
-            wave4a_doctor(ctx, t, stage, state),
+        doctor_findings(
             label="redirected link",
             status="findings",
             codes=["target_mismatch"],
@@ -4534,8 +4563,7 @@ def run_wave4a_capsule_steps(
             if rssh(ctx, t, cmd).rc != 0:
                 raise StepFail("cannot plant dangling generation link")
         planted = wave4a_snapshot(ctx, t, tracked)
-        wave4a_expect_findings(
-            wave4a_doctor(ctx, t, stage, state),
+        doctor_findings(
             label="dangling generation link",
             status="findings",
             codes=["target_mismatch"],
@@ -4553,8 +4581,7 @@ def run_wave4a_capsule_steps(
                 raise StepFail("cannot clear the hook link for the collision probe")
         write_guest_user_file(ctx, t, hook_link, occupant)
         planted = wave4a_snapshot(ctx, t, tracked)
-        wave4a_expect_findings(
-            wave4a_doctor(ctx, t, stage, state),
+        doctor_findings(
             label="occupied destination",
             status="findings",
             codes=["type_mismatch"],
@@ -4580,8 +4607,7 @@ def run_wave4a_capsule_steps(
         if rssh(ctx, t, ["/bin/chmod", "0644", helper]).rc != 0:
             raise StepFail("cannot plant 0644 drift")
         planted = wave4a_snapshot(ctx, t, tracked)
-        wave4a_expect_findings(
-            wave4a_doctor(ctx, t, stage, state),
+        doctor_findings(
             label="0644 mode drift",
             status="findings",
             codes=["mode_mismatch"],
@@ -4592,8 +4618,7 @@ def run_wave4a_capsule_steps(
         restored("fixture 4a")
         if rssh(ctx, t, ["/bin/chmod", "0777", helper]).rc != 0:
             raise StepFail("cannot plant 0777 mode")
-        wave4a_expect_findings(
-            wave4a_doctor(ctx, t, stage, state),
+        doctor_findings(
             label="0777 mode",
             status="findings",
             codes=["mode_mismatch"],
@@ -4609,6 +4634,7 @@ def run_wave4a_capsule_steps(
             raise StepFail("cannot tamper the active staged blob")
         planted = wave4a_snapshot(ctx, t, tracked)
         d5 = wave4a_doctor(ctx, t, stage, state)
+        wave4a_assert_same(planted, wave4a_snapshot(ctx, t, tracked), label="doctor on tampered blob")
         if d5.rc != 1 or d5.status != "refused" or d5.codes != ["integrity_error"] or d5.halt != "integrity":
             raise StepFail(f"tampered blob: doctor must refuse integrity_error/integrity, got {d5.rc} {d5.codes} {d5.halt!r}")
         refused_apply_user("apply-user on tampered blob", "integrity_error")
@@ -4637,10 +4663,22 @@ def run_wave4a_capsule_steps(
         no_optin = run_wave4a_validator(
             ctx, t, stage, ["doctor", "--state-dir", state, "--now", pack.expiry_probe_now]
         )
-        if no_optin.rc == 0:
-            raise StepFail("doctor --now without TENDCF_ALLOW_TEST_CLOCK=1 unexpectedly succeeded")
+        # The production CLI must refuse the clock override with its exact usage exit code and structured
+        # `usage_error` refusal (never merely "some non-zero rc": an honored override, a transport failure
+        # or another refusal must not pass).
+        if no_optin.rc != WAVE4A_EXIT_USAGE:
+            raise StepFail(
+                f"doctor --now without TENDCF_ALLOW_TEST_CLOCK=1 must exit {WAVE4A_EXIT_USAGE} (usage refusal), "
+                f"got rc {no_optin.rc}: {clip(no_optin.stderr or no_optin.stdout, 200)}"
+            )
+        usage = _parse_v11_json(no_optin.stderr, label="doctor --now refusal stderr")
+        if usage.get("status") != "refused" or usage.get("code") != "usage_error":
+            raise StepFail(
+                f"doctor --now without the opt-in must be refused with code 'usage_error', got {clip(json.dumps(usage), 200)}"
+            )
+        wave4a_assert_same(before, wave4a_snapshot(ctx, t, tracked), label="refused doctor --now (read-only)")
         ops.append("expiry tuf_expired -> halt needs-release")
-        wave4a_expect_clean(wave4a_doctor(ctx, t, stage, state), label="final rel2 doctor")
+        doctor_clean("final rel2 doctor")
         return "; ".join(ops) + "; final doctor rc=0 halt_status=None"
 
     # ------------------------------------------------------------ w5
@@ -4661,7 +4699,7 @@ def run_wave4a_capsule_steps(
         assert_neighbors(snap, label="rel3")
         if read_ledger_rows():
             raise StepFail("managed-links.tsv still has active rows after rel3")
-        wave4a_expect_clean(wave4a_doctor(ctx, t, stage, state), label="rel3 doctor")
+        doctor_clean("rel3 doctor")
         return (
             f"rel3 separately signed removal (approval_seq {seq}, HWM 3): helper and both managed links absent, "
             "managed-links.tsv has 0 active rows, neighbors byte-identical, doctor rc=0 halt_status=None"
@@ -4709,8 +4747,11 @@ def run_wave4a_post_reboot_step(
     neighbors = [wp.CAPSULE_PASEO_LINK, wp.CAPSULE_STILL_IMPERATIVE_LINK]
 
     def step_w6() -> str:
+        watched = [*gone, *neighbors, wp.CAPSULE_UNMANAGED_FILE, f"{state}/hwm.json", f"{state}/managed-links.tsv"]
+        before = wave4a_snapshot(ctx, t, watched)
         wave4a_expect_clean(wave4a_doctor(ctx, t, stage, state), label="post-reboot doctor")
-        snap = wave4a_snapshot(ctx, t, [*gone, *neighbors, wp.CAPSULE_UNMANAGED_FILE])
+        snap = wave4a_snapshot(ctx, t, watched)
+        wave4a_assert_same(before, snap, label="post-reboot doctor (read-only)")
         left = [p for p in gone if snap[p] is not None]
         if left:
             raise StepFail(f"post-reboot removed capsule paths reappeared: {left!r}")
