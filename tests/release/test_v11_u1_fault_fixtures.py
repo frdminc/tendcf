@@ -27,6 +27,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -420,14 +421,6 @@ class _Base(unittest.TestCase):
             env={**os.environ, "TENDCF_ALLOW_SIMULATED_ANCHOR": "1"},
         )
 
-    def _doctor_outcome(self) -> tuple[Any, ...]:
-        """`("ok"|"findings", count)` or `("refused", code)`; any other exception propagates and errors the test."""
-        try:
-            doc = self.env.doctor()
-        except _DV.DeviceValidateError as exc:
-            return ("refused", exc.code)
-        return (doc["status"], doc["finding_count"])
-
     def cli_refusal(self, code: str, *args: str) -> dict[str, Any]:
         """Run the CLI and require the exact structured refusal: exit 1, empty stdout, one JSON object on stderr."""
         res = self.cli(*args)
@@ -588,6 +581,9 @@ class TestFixture1ManagedLinksLedgerCorruption(_Base):
         self._assert_ledger_corrupt_everywhere(build(head, [rows[0][:6], *rows[1:]]), expect_in_error="column")
         # Every row 6 columns while the header declares the 7-column schema: still corrupt.
         self._assert_ledger_corrupt_everywhere(build(head, [r[:6] for r in rows]), expect_in_error="column")
+        # A 7-column header that appears only AFTER 6-column rows is corrupt too (post-loop check).
+        late = ("\n".join([*("\t".join(r[:6]) for r in rows), head]) + "\n").encode("utf-8")
+        self._assert_ledger_corrupt_everywhere(late, expect_in_error="7-column header")
         # Mixed 6/7 columns with the header replaced by a comment: mixing alone is corrupt.
         self._assert_ledger_corrupt_everywhere(
             build("# tampered header", [rows[0][:6], *rows[1:]]), expect_in_error="mixes"
@@ -916,7 +912,7 @@ class TestFixture4WrongFileOrDirectoryMode(_Base):
     # -- frdminc/tendcf#197 (G2, operator ruling 2026-12-13): refuse any non-sticky group/world-writable destination
     # parent (immediate parent or any walked ancestor); sticky shared directories (`01777`) stay allowed; never chmod.
 
-    def _planted(self, rel: str, mode: int) -> str:
+    def _planted(self, rel: str) -> str:
         return os.fspath(self.env.home / rel) if rel else os.fspath(self.env.home)
 
     def _assert_unsafe_parent(self, plant: dict[str, int], *, expect_paths: set[str] | None = None) -> None:
@@ -958,7 +954,7 @@ class TestFixture4WrongFileOrDirectoryMode(_Base):
         for rel in (".local/libexec", ".local", ""):
             for live_mode in (0o777, 0o775):
                 with self.subTest(ancestor=rel or "<home>", mode=oct(live_mode)):
-                    self._assert_unsafe_parent({self._planted(rel, live_mode): live_mode}, expect_paths={env.file_path})
+                    self._assert_unsafe_parent({self._planted(rel): live_mode}, expect_paths={env.file_path})
 
     def test_issue197_g2_symlink_parent_and_multiple_unsafe_parents_report_every_finding(self) -> None:
         env = self.env
@@ -972,7 +968,7 @@ class TestFixture4WrongFileOrDirectoryMode(_Base):
     def test_issue197_g2_sticky_shared_parent_or_ancestor_is_still_allowed(self) -> None:
         env = self.env
         for rel, extra in ((".local/libexec/ade", 0o1777), (".local/libexec/ade", 0o1775), (".local/libexec", 0o1777), (".local", 0o1777)):
-            path = self._planted(rel, extra)
+            path = self._planted(rel)
             original = stat.S_IMODE(os.stat(path).st_mode)
             with self.subTest(path=rel, mode=oct(extra)):
                 os.chmod(path, extra)
@@ -988,6 +984,168 @@ class TestFixture4WrongFileOrDirectoryMode(_Base):
                 finally:
                     os.chmod(path, original)
                 self.assert_clean()
+
+
+class TestIssue197Round2ParentPreflightAndDerivedPaths(_Base):
+    """#197 round 2: derived `expected_target` length, `/` descriptor mode, apply-user preflight, `parent_mode`."""
+
+    def test_issue197_p1_derived_expected_target_over_1024_chars_round_trips_through_ledger_doctor_and_apply_user(self) -> None:
+        # The goal projection caps a *propose-time* generation symlink target at 1,024 chars, but the ledger row's
+        # `expected_target` is derived again at apply time from the (possibly realpath-longer) generations root, so a row
+        # above 1,024 chars must still round-trip through the reader and writer instead of becoming `ledger_corrupt`.
+        env = self.env
+        rows = _S4._V11S4.read_managed_links_ledger(env.state)
+        self.assertEqual(len(rows), 2)
+        long_rel = "/".join(["seg" + "x" * 12] * 62)  # 62 short segments, ~990 chars, valid relpath
+        self.assertTrue(_S4._V11S4._V11C.is_valid_rel_path(long_rel), len(long_rel))
+        long_target = env.gen_link_target(env.tsha1, long_rel)
+        self.assertGreater(len(long_target), 1024)
+        stale_dir = env.home / ".claude" / "stale"
+        stale_dir.mkdir(mode=0o755)
+        os.chmod(stale_dir, 0o755)
+        stale = _S4._V11S4.ManagedLinkRow(
+            os.fspath(stale_dir / "old-link"), "dotfiles", TREE, env.tsha1, long_rel, long_target, rows[0].owner
+        )
+        _S4._V11S4.write_managed_links_ledger(env.state, [*rows, stale])  # writer accepts it
+        os.chmod(env.state / "managed-links.tsv", 0o600)
+        self.assertEqual(_S4._V11S4.read_managed_links_ledger(env.state), sorted([*rows, stale], key=lambda r: r.dest_path))
+        planted_ledger = env.ledger()
+        before = env.snap()
+        doc = env.doctor()  # must not refuse `ledger_corrupt`; the stale row is merely an orphan finding
+        self.assertEqual(env.snap(), before)
+        self.assertNotIn("ledger_corrupt", codes(doc), doc)
+        self.assertEqual(env.ledger(), planted_ledger)
+        self.assertEqual(env.apply()["status"], "applied")  # ... and apply-user converges over it
+        doc = env.doctor()
+        self.assertEqual((doc["status"], doc["finding_count"]), ("ok", 0), doc)
+
+    def test_issue197_p1_derived_path_helper_bounds_and_shape(self) -> None:
+        ok = _S4._V11S4._is_valid_derived_abs_path
+        limit = _S4._V11S4.MAX_DERIVED_PATH_BYTES
+        self.assertGreaterEqual(limit, 4096)
+        self.assertTrue(ok("/" + "a" * 1500))
+        self.assertTrue(ok("/" + "a" * (limit - 1)))
+        self.assertFalse(ok("/" + "a" * limit))
+        for bad in ("", "/", "rel/x", "/a//b", "/a/./b", "/a/../b", "/a/b/", "/a\x00b", "/a\nb", "/a\tb", "/a\x7fb", None, 5):
+            with self.subTest(bad=bad):
+                self.assertFalse(ok(bad))
+        row = _S4._V11S4.ManagedLinkRow("/d/x", "dotfiles", "t", "sha256:" + "0" * 64, "a", "/g/" + "a" * limit, "u")
+        with self.assertRaises(_S4._V11S4.V11Stage4Error) as cm:
+            _S4._V11S4.write_managed_links_ledger(self.env.state, [row])
+        self.assertEqual(cm.exception.code, "ledger_corrupt")
+
+    def _refused_with_snapshot(self, expect_code: str) -> None:
+        before = self.env.snap()
+        self.refused(self.env.apply, expect_code, snap=before)
+        self.assertEqual(self.env.snap(), before)
+        self.assertEqual(self.env.ledger(), self.pristine_ledger)
+
+    def test_issue197_p3_earlier_repair_is_not_applied_when_a_later_symlink_parent_is_unsafe(self) -> None:
+        env = self.env
+        link_parent = os.path.dirname(env.steps_path)
+        os.unlink(env.file_path)  # an earlier entry (files sort before symlinks) that apply-user would repair
+        os.chmod(link_parent, 0o777)
+        try:
+            self._refused_with_snapshot("unsafe_parent_mode")
+            self.assertFalse(os.path.lexists(env.file_path), "the earlier file must NOT have been re-created")
+            self.assertEqual(stat.S_IMODE(os.stat(link_parent).st_mode), 0o777)
+        finally:
+            os.chmod(link_parent, 0o755)
+        # Owner fixes the parent: now apply-user repairs everything.
+        self.assertEqual(env.apply()["status"], "applied")
+        self.assertEqual(Path(env.file_path).read_bytes(), FILE_V1)
+        self.assert_clean()
+
+    def test_issue197_p3_earlier_repair_is_not_applied_when_a_stale_ledger_sweep_parent_is_unsafe(self) -> None:
+        env = self.env
+        stale_parent = env.home / ".claude" / "stale"
+        stale_parent.mkdir(mode=0o755)
+        os.chmod(stale_parent, 0o755)
+        rows = _S4._V11S4.read_managed_links_ledger(env.state)
+        stale = _S4._V11S4.ManagedLinkRow(
+            os.fspath(stale_parent / "old-link"), "dotfiles", TREE, env.tsha1, STEPS_RELPATH,
+            env.gen_link_target(env.tsha1, STEPS_RELPATH), rows[0].owner,
+        )
+        _S4._V11S4.write_managed_links_ledger(env.state, [*rows, stale])
+        os.chmod(env.state / "managed-links.tsv", 0o600)
+        stale_ledger = env.ledger()
+        os.unlink(env.file_path)
+        os.chmod(stale_parent, 0o777)
+        try:
+            before = env.snap()
+            self.refused(env.apply, "unsafe_parent_mode", snap=before)
+            self.assertEqual(env.snap(), before)
+            self.assertEqual(env.ledger(), stale_ledger)
+            self.assertFalse(os.path.lexists(env.file_path))
+        finally:
+            os.chmod(stale_parent, 0o755)
+
+    def _call_with_fake_root_mode(self, fake_mode: int, dest: str, **kw: Any) -> None:
+        """Run `open_parent_nofollow_verified` with ONLY the initial `/` descriptor's `fstat` mode faked (never chmods `/`)."""
+        real_open, real_fstat, real_close = os.open, os.fstat, os.close
+        root_fds: set[int] = set()
+
+        def fake_open(path: Any, *a: Any, **k: Any) -> int:
+            fd = real_open(path, *a, **k)
+            if path == "/" and k.get("dir_fd") is None:
+                root_fds.add(fd)
+            return fd
+
+        def fake_fstat(fd: int) -> os.stat_result:
+            st = real_fstat(fd)
+            if fd in root_fds:
+                return os.stat_result((fake_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, st.st_size, 0, 0, 0))
+            return st
+
+        def fake_close(fd: int) -> None:
+            root_fds.discard(fd)
+            real_close(fd)
+
+        with mock.patch.object(os, "open", fake_open), mock.patch.object(os, "fstat", fake_fstat), mock.patch.object(
+            os, "close", fake_close
+        ), mock.patch.object(os, "mkdir") as mkdir:
+            try:
+                handle = _S4._V11S4.open_parent_nofollow_verified(dest, state_dir=Path(self._td.name) / "no-state", **kw)
+            except BaseException:
+                self.assertEqual(mkdir.call_count, 0, "nothing may be created before the `/` check refuses")
+                raise
+            else:
+                real_close(handle.dir_fd)
+
+    def test_issue197_p2_initial_root_descriptor_mode_is_checked_for_direct_child_and_deeper_paths(self) -> None:
+        fds_before = sorted(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else None
+        for dest in ("/direct-child", "/a/b/c"):
+            for create in (False, True):
+                for fake in (0o40777, 0o40775, 0o40722):
+                    with self.subTest(dest=dest, create=create, mode=oct(fake)):
+                        with self.assertRaises(_S4._V11S4.V11Stage4Error) as cm:
+                            self._call_with_fake_root_mode(fake, dest, create_missing_parents=create)
+                        self.assertEqual(cm.exception.code, "unsafe_parent_mode")
+                        self.assertIn("parent directory /", str(cm.exception))
+        if fds_before is not None:
+            self.assertEqual(sorted(os.listdir("/proc/self/fd")), fds_before, "descriptor leaked on refusal")
+
+    def test_issue197_p2_sticky_or_ordinary_root_descriptor_is_not_refused_by_the_mode_check(self) -> None:
+        for fake in (0o41777, 0o40755, 0o40700):
+            with self.subTest(mode=oct(fake)):
+                with self.assertRaises(_S4._V11S4.V11Stage4Error) as cm:
+                    self._call_with_fake_root_mode(fake, "/no-such-top-level-dir-197/leaf")
+                self.assertEqual(cm.exception.code, "missing_parent")
+
+    def test_issue197_polish_unsafe_parent_mode_argument_is_refused_before_creating_anything(self) -> None:
+        for bad in (0o777, 0o775, 0o757):
+            with self.subTest(parent_mode=oct(bad)), mock.patch.object(os, "mkdir") as mkdir:
+                with self.assertRaises(_S4._V11S4.V11Stage4Error) as cm:
+                    _S4._V11S4.open_parent_nofollow_verified(
+                        os.fspath(self.env.home / "new-a" / "new-b" / "leaf"),
+                        state_dir=self.env.state,
+                        create_missing_parents=True,
+                        parent_mode=bad,
+                    )
+                self.assertEqual(cm.exception.code, "unsafe_parent_mode")
+                self.assertEqual(mkdir.call_count, 0)
+        self.assertFalse(os.path.lexists(self.env.home / "new-a"))
+        self.assert_unchanged(self.pristine)
 
 
 class TestFixture5StagingDigestMismatch(_Base):

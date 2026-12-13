@@ -136,6 +136,23 @@ MANAGED_LINKS_HEADER = (
 # #197 G3: any C0 control other than TAB (the column separator) and LF (the row separator), DEL, and the extra
 # separators `str.splitlines` honors (NEL, LS, PS) are never legitimate in the ledger, in any column.
 _LEDGER_FORBIDDEN_TEXT_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f\x85\u2028\u2029]")
+# #197 round 2 (P1): `expected_target` is DERIVED (`<generations_root>/sha256-<64-hex>/<relpath>`), so the 1,024-char
+# contract-input cap of `is_valid_non_root_abs_path` does not apply; a valid 1,024-char relpath under a long state dir
+# must round-trip. 4096 is PATH_MAX on Linux (the longest path the OS can name); reader and writer share this ceiling.
+MAX_DERIVED_PATH_BYTES = 4096
+_DERIVED_PATH_FORBIDDEN_RE = re.compile("[\x00-\x1f\x7f\x85\u2028\u2029]")
+
+
+def _is_valid_derived_abs_path(path: Any) -> bool:
+    """Shared reader/writer rule for a DERIVED absolute path (`expected_target`): non-root, normalized, no controls."""
+    if not isinstance(path, str) or len(path) < 2 or not path.startswith("/"):
+        return False
+    if len(path.encode("utf-8", errors="surrogatepass")) > MAX_DERIVED_PATH_BYTES:
+        return False
+    if _DERIVED_PATH_FORBIDDEN_RE.search(path):
+        return False
+    segs = path[1:].split("/")
+    return all(seg and seg not in (".", "..") for seg in segs)
 
 _F_GETPATH = getattr(fcntl, "F_GETPATH", 50 if sys.platform == "darwin" else None)
 _F_FULLFSYNC = getattr(fcntl, "F_FULLFSYNC", 51 if sys.platform == "darwin" else None)
@@ -2374,9 +2391,23 @@ def open_parent_nofollow_verified(
     if leaf in ("", ".", ".."):
         raise V11Stage4Error(f"invalid leaf name {leaf!r}", code="invalid_path")
 
+    if create_missing_parents and _is_unsafe_writable_dir_mode(parent_mode):
+        raise V11Stage4Error(
+            f"parent_mode {parent_mode:04o} for created directories is group/world-writable without the sticky bit",
+            code="unsafe_parent_mode",
+        )
+
     cur_fd = os.open("/", _O_DIR_NOFOLLOW)
     walked: list[str] = []
     try:
+        # #197 round 2 (P2): the initial `/` descriptor is part of the chain too (a direct child of `/` has no loop
+        # iteration); check it BEFORE any traversal or mkdir. Never chmod.
+        st_root = os.fstat(cur_fd)
+        if _is_unsafe_writable_dir_mode(st_root.st_mode):
+            raise V11Stage4Error(
+                f"parent directory / has mode {stat.S_IMODE(st_root.st_mode):04o}: group/world-writable without the sticky bit",
+                code="unsafe_parent_mode",
+            )
         for comp in parent_parts:
             try:
                 nxt_fd = os.open(comp, _O_DIR_NOFOLLOW, dir_fd=cur_fd)
@@ -2663,7 +2694,7 @@ def read_managed_links_ledger(state_dir: Path) -> list[ManagedLinkRow]:
             or not domain
             or not tree_id
             or not _V11C.is_valid_rel_path(relpath)
-            or not _V11C.is_valid_non_root_abs_path(expected_target)
+            or not _is_valid_derived_abs_path(expected_target)
         ):
             raise V11Stage4Error(f"managed-links.tsv:{lineno} invalid row values", code="ledger_corrupt")
         rows.append(
@@ -2677,6 +2708,9 @@ def read_managed_links_ledger(state_dir: Path) -> list[ManagedLinkRow]:
                 owner=owner,
             )
         )
+    if header_declares_owner and seen_widths and seen_widths != {7}:
+        # A 7-column header that appears AFTER 6-column rows (the in-loop check only sees headers seen so far).
+        raise V11Stage4Error("managed-links.tsv has rows that are not 7-column under its 7-column header", code="ledger_corrupt")
     return rows
 
 
@@ -2687,6 +2721,8 @@ def write_managed_links_ledger(state_dir: Path, rows: Sequence[ManagedLinkRow]) 
         for value in (r.dest_path, r.domain, r.tree_id, r.tree_sha256, r.relpath, r.expected_target, r.owner):
             if "\t" in value or "\n" in value or _LEDGER_FORBIDDEN_TEXT_RE.search(value):
                 raise V11Stage4Error(f"invalid control char in managed-links row {r.dest_path!r}", code="ledger_corrupt")
+        if not _is_valid_derived_abs_path(r.expected_target):
+            raise V11Stage4Error(f"invalid expected_target in managed-links row {r.dest_path!r}", code="ledger_corrupt")
         lines.append(
             f"{r.dest_path}\t{r.domain}\t{r.tree_id}\t{r.tree_sha256}\t{r.relpath}\t{r.expected_target}\t{r.owner}"
         )
@@ -3882,6 +3918,115 @@ def _backup_displaced_entry(
                 os.close(fd)
 
 
+def _preflight_unsafe_parent_chain(dest_path: str, checked: set[str]) -> None:
+    """READ-ONLY: raise `unsafe_parent_mode` if any EXISTING directory on `dest_path`'s parent chain (`/` included) is unsafe.
+
+    Walks with `O_NOFOLLOW` and stops quietly at the first missing, non-directory or unreadable component (the real
+    `open_parent_nofollow_verified` at the point of use reports every other failure with its own code). Never mutates.
+    """
+    if not _V11C.is_valid_non_root_abs_path(dest_path):
+        return
+    parent_parts = dest_path.strip("/").split("/")[:-1]
+    key = "/" + "/".join(parent_parts)
+    if key in checked:
+        return
+    fd = os.open("/", _O_DIR_NOFOLLOW)
+    try:
+        trail: list[str] = []
+        while True:
+            st = os.fstat(fd)
+            if _is_unsafe_writable_dir_mode(st.st_mode):
+                raise V11Stage4Error(
+                    f"parent directory /{'/'.join(trail)} (of {dest_path!r}) has mode {stat.S_IMODE(st.st_mode):04o}: "
+                    "group/world-writable without the sticky bit",
+                    code="unsafe_parent_mode",
+                )
+            if len(trail) == len(parent_parts):
+                break
+            comp = parent_parts[len(trail)]
+            try:
+                nxt = os.open(comp, _O_DIR_NOFOLLOW, dir_fd=fd)
+            except OSError:
+                break
+            os.close(fd)
+            fd = nxt
+            trail.append(comp)
+    finally:
+        os.close(fd)
+    checked.add(key)
+
+
+def _preflight_pending_claim_dests(state_dir: Path) -> list[str]:
+    """READ-ONLY best-effort list of `dest_path`s recorded in `<state_dir>/claims/claim-*/meta.json` (claimed slots only)."""
+    dests: list[str] = []
+    try:
+        state_dfd, state_st, state_mnt = _open_trusted_root_dfd(state_dir, label="state_dir")
+    except V11Stage4Error:
+        return dests
+    claims_dfd: int | None = None
+    try:
+        try:
+            os.lstat("claims", dir_fd=state_dfd)
+            claims_dfd, _cst = _open_or_create_subdir_at_dfd(
+                state_dfd, "claims", mode=0o700, expected_dev=state_st.st_dev, expected_mnt_id=state_mnt,
+                label="claims", create=False,
+            )
+            names = sorted(os.listdir(claims_dfd))
+        except (OSError, V11Stage4Error):
+            return dests
+        for name in names:
+            if not name.startswith("claim-"):
+                continue
+            try:
+                slot_dfd, _sst = _open_or_create_subdir_at_dfd(
+                    claims_dfd, name, mode=0o700, expected_dev=state_st.st_dev, expected_mnt_id=state_mnt,
+                    label=f"claims/{name}", create=False,
+                )
+            except (OSError, V11Stage4Error):
+                continue
+            try:
+                if _classify_claim_slot_contents(slot_dfd, sorted(os.listdir(slot_dfd))) != "claimed":
+                    continue
+                dest = _load_claim_slot_meta(slot_dfd, name).get("dest_path")
+                if isinstance(dest, str):
+                    dests.append(dest)
+            except (OSError, V11Stage4Error):
+                continue
+            finally:
+                os.close(slot_dfd)
+    finally:
+        if claims_dfd is not None:
+            os.close(claims_dfd)
+        os.close(state_dfd)
+    return dests
+
+
+def _preflight_unsafe_parents(state_dir: Path, goal_doc: Mapping[str, Any], ledger_rows: Sequence[ManagedLinkRow]) -> None:
+    """#197 round 2 (P3): refuse `unsafe_parent_mode` BEFORE the first mutation of `apply_v11_user_entries`.
+
+    Covers every declared present/absent file and symlink destination, every existing ledger (sweep) destination and
+    every pending-claim destination. Read-only; descriptor-level checks in `open_parent_nofollow_verified` remain.
+    """
+    dests: list[str] = []
+    domains = goal_doc.get("domains") or {}
+    for dom_name in sorted(domains.keys()):
+        if dom_name == "device-trust":
+            continue
+        dom = domains[dom_name]
+        entries = dom.get("entries") if isinstance(dom, Mapping) else None
+        if not isinstance(entries, Mapping):
+            continue
+        for kind in ("file", "symlink"):
+            group = entries.get(kind) or {}
+            if isinstance(group, Mapping):
+                dests.extend(k for k in sorted(group.keys()) if isinstance(k, str))
+    dests.extend(r.dest_path for r in ledger_rows)
+    dests.extend(_preflight_pending_claim_dests(state_dir))
+    checked: set[str] = set()
+    for dest in dests:
+        _preflight_unsafe_parent_chain(dest, checked)
+
+
 def apply_v11_user_entries(
     state_dir: Path,
     goal_doc: Mapping[str, Any],
@@ -3957,6 +4102,10 @@ def apply_v11_user_entries(
 
     prev_rows = read_managed_links_ledger(state_dir)
     prev_by_norm = {_V11C.darwin_norm_key(r.dest_path): r for r in prev_rows}
+
+    # #197 round 2 (P3): read-only preflight of every existing destination ancestor chain BEFORE claim recovery,
+    # work-dir setup or any live/ledger mutation, so a later unsafe parent never leaves an earlier entry repaired.
+    _preflight_unsafe_parents(state_dir, goal_doc, prev_rows)
 
     # H1/H2/H5/M1/M2/M3/M4: Reconcile any interrupted exclusive claims under `<state_dir>/claims/` BEFORE retrying mutations!
     recovered_claims, restored_conflicts = _reconcile_interrupted_claims(
