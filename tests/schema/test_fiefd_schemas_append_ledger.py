@@ -354,11 +354,13 @@ class ReuseEvaluatorTests(unittest.TestCase):
             ("*", "docs/README.md", False),
             ("a/**/c", "a/b/b/c", True),
             ("a/**/c", "a/c", True),
-            ("a/**/c", "a/xc", False),
+            ("a/**/c", "a/xc", True),  # REUSE 6.3.0 turns `**/` into `.*`
             ("a/**/c", "ab/c", False),
             ("**/LICENSE", "LICENSE", True),
             ("**/LICENSE", "x/y/LICENSE", True),
-            ("**/LICENSE", "x/NOTLICENSE", False),
+            ("**/LICENSE", "x/NOTLICENSE", True),  # REUSE 6.3.0 turns `**/` into `.*`
+            ("schema/**/ENSE", "schema/LICENSE", True),
+            ("schema/**/ENSE", "schema/ENS", False),
             ("a/b\\*c", "a/b*c", True),
             ("a/b\\*c", "a/bxc", False),
             ("tools/**", "toolsx/a", False),
@@ -386,6 +388,11 @@ class ReuseEvaluatorTests(unittest.TestCase):
             "SPDX-FileCopyrightText": "x",
             "SPDX-License-Identifier": "GPL-3.0-or-later",
         }
+        gpl_ense = {
+            "path": [f"{VENDOR_REUSE_GLOB[:-2]}**/ENSE"],  # `**/` is `.*` in REUSE 6.3.0: eats "LIC"
+            "SPDX-FileCopyrightText": "x",
+            "SPDX-License-Identifier": "GPL-3.0-or-later",
+        }
         cases = {
             "apache before the broad GPL": [self.ANN_APACHE, self.ANN_GPL_ALL],
             "later GPL annotation over vectors": [self.ANN_GPL_ALL, self.ANN_APACHE, gpl_vectors],
@@ -394,6 +401,11 @@ class ReuseEvaluatorTests(unittest.TestCase):
                 self.ANN_GPL_ALL,
                 self.ANN_APACHE,
                 gpl_license_file,
+            ],
+            "later GPL `**/ENSE` (`.*` eats LIC) over the top-level LICENSE": [
+                self.ANN_GPL_ALL,
+                self.ANN_APACHE,
+                gpl_ense,
             ],
             "only GPL": [self.ANN_GPL_ALL],
             "no precedence": [self.ANN_GPL_ALL, no_override],
@@ -567,27 +579,49 @@ class VectorStructureTests(unittest.TestCase):
 # REUSE.toml: effective license of the vendored paths (pure stdlib)
 # ---------------------------------------------------------------------------
 def reuse_glob_regex(pattern: str) -> "re.Pattern[str]":
-    """REUSE 3.3 path glob: `*` is any run without `/`, `**` any run including `/`, `**/` zero or more directories, `\\` escapes."""
-    out: list[str] = []
-    i = 0
-    while i < len(pattern):
-        ch = pattern[i]
-        if ch == "\\" and i + 1 < len(pattern):
-            out.append(re.escape(pattern[i + 1]))
-            i += 2
-        elif pattern.startswith("**/", i):
-            out.append("(?:.*/)?")  # zero or more whole directory segments
-            i += 3
-        elif pattern.startswith("**", i):
-            out.append(".*")
-            i += 2
+    """The path glob of REUSE.toml as the REUSE tool CI pins (6.3.0) translates it.
+
+    CI runs `reuse lint` from `.github/reuse-requirements.txt` (reuse 6.3.0), so
+    this mirrors that translator's behaviour (fsfe/reuse-tool v6.3.0,
+    `global_licensing.py`, `_paths_regex`; GPL-3.0-or-later OR Apache-2.0),
+    quirks included, rather than the spec prose: `*` is a run without `/`, `**`
+    is `.*`, and the `/` right after `**` is swallowed, so `**/` is also just
+    `.*` (`a/**/c` matches `a/xc`, `**/LICENSE` matches `x/NOTLICENSE`); a
+    backslash escapes `*` or itself.
+    """
+    blocks: list[str] = []
+    escaping = globstar = False
+    previous = ""
+    for ch in pattern:
+        if ch == "\\":
+            if previous == "\\" and escaping:
+                escaping = False
+                blocks.append("\\\\")
+            else:
+                escaping = True
         elif ch == "*":
-            out.append("[^/]*")
-            i += 1
+            if escaping:
+                blocks.append(re.escape("*"))
+                escaping = False
+            elif previous == "*" and not globstar:
+                globstar = True
+                blocks.append(".*")
+        elif ch == "/":
+            if not globstar:
+                if previous == "*":
+                    blocks.append("[^/]*")
+                blocks.append("/")
+            escaping = False
         else:
-            out.append(re.escape(ch))
-            i += 1
-    return re.compile("".join(out))
+            if previous == "*" and not globstar:
+                blocks.append("[^/]*")
+            blocks.append(re.escape(ch))
+            globstar = False
+            escaping = False
+        previous = ch
+    if previous == "*" and not globstar:
+        blocks.append("[^/]*")
+    return re.compile("".join(blocks))
 
 
 def _annotation_paths(annotation: dict[str, Any]) -> list[str]:
