@@ -666,26 +666,17 @@ def _kill_stalled_supervisor(proc: subprocess.Popen[bytes], pidfd: int | None) -
     """SIGKILL a supervisor that never read a complete config (no `nix-instantiate` exists).
 
     This is the only signal the caller ever sends, and only in that case: there is
-    no evaluator or process group to protect, so nothing else is lost. With a pidfd
-    the kernel guarantees the signal cannot reach a recycled pid, even under
-    `SIGCHLD=SIG_IGN` or a caller `waitpid(-1)` reaper. Without one, a raw pid
-    signal is only safe when this thread exclusively owns the reap: the main thread
-    (no other thread can change the disposition) with `SIGCHLD` at `SIG_DFL`, so
-    the zombie stays until our own `wait()` and the pid cannot be recycled. In any
-    other case nothing is signalled: the closed stdin already makes a real
-    supervisor exit on EOF, and a recycled pid must never be killed.
+    no evaluator or process group to protect, so nothing else is lost. It goes
+    through the pidfd only: the kernel guarantees the signal cannot reach a recycled
+    pid, even under `SIGCHLD=SIG_IGN` or a `waitpid(-1)` reaper on any thread.
+    Without a pidfd (macOS, or `pidfd_open` failed) no raw pid signal is ever sent,
+    not even `Popen.kill`: another thread could reap the child between a `poll()`
+    and the signal and the pid could be recycled. The caller has already closed the
+    control pipe, so a real supervisor exits on that EOF, and every wait is bounded.
     """
     if pidfd is not None:
         with suppress(OSError):
             signal.pidfd_send_signal(pidfd, signal.SIGKILL)
-        return
-    exclusive_reap = (
-        threading.current_thread() is threading.main_thread()
-        and signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL
-    )
-    if exclusive_reap and proc.poll() is None:
-        with suppress(OSError):
-            proc.kill()
 
 
 def _finish_supervisor(
@@ -696,7 +687,7 @@ def _finish_supervisor(
     Closing stdin is the only cancellation signal; the supervisor then kills and
     reaps `nix-instantiate` itself. A supervisor that never received the whole
     config (`config_delivered` false) has not started anything, so if it does not
-    exit promptly on the EOF it is killed (`_kill_stalled_supervisor`). Every wait
+    exit promptly on the EOF it is killed through its pidfd (`_kill_stalled_supervisor`). Every wait
     here is bounded.
     """
     with suppress(OSError):
