@@ -3123,8 +3123,11 @@ def _doctor_claim_slot_recoverable(
             create_missing_parents=False,
         )
         try:
-            if os.fstat(ph.dir_fd).st_dev != expected_dev:
-                return False  # cross-device restore: `renameat` would fail with EXDEV
+            try:
+                # Same device AND same Linux mount (a bind mount shares `st_dev` but `renameat` still fails with EXDEV).
+                _assert_same_mount(expected_dev, expected_mnt_id, ph.dir_fd, label="claim destination parent")
+            except V11Stage4Error:
+                return False
             try:
                 os.lstat(ph.leaf, dir_fd=ph.dir_fd)
             except FileNotFoundError:

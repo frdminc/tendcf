@@ -717,7 +717,7 @@ class TestRunV11DoctorHaltStatus(unittest.TestCase):
             shutil.rmtree(d, ignore_errors=True)
 
     def test_claim_whose_destination_parent_is_on_another_device_is_unrecoverable(self) -> None:
-        """`renameat` cannot restore across devices (EXDEV), so doctor must not call such a claim a routine reconvergence."""
+        """`renameat` cannot restore across a device or Linux mount boundary (EXDEV), so doctor must not call it routine."""
         self.dest.write_bytes(self.blob)
         os.chmod(self.dest, 0o644)
         slot = self.state / "claims" / "claim-valid"
@@ -727,6 +727,7 @@ class TestRunV11DoctorHaltStatus(unittest.TestCase):
         self.dest.unlink()
         self.assertEqual(self._run()["halt_status"], "needs-reconverge")  # baseline: same device is recoverable
         real_open, real_fstat, real_rec = _V11S4.open_parent_nofollow_verified, os.fstat, _V11S4._doctor_claim_slot_recoverable
+        real_mnt = _V11S4._read_linux_fd_mount_id
         opened: list[int] = []
         inside = [False]
 
@@ -744,6 +745,12 @@ class TestRunV11DoctorHaltStatus(unittest.TestCase):
                 return os.stat_result(vals)
             return st
 
+        def other_mount_id(fd: int) -> int | None:
+            mid = real_mnt(fd)
+            if inside[0] and fd in opened and mid is not None:
+                return mid + 1  # same st_dev, different mount: a bind-mount boundary
+            return mid
+
         def scoped_recoverable(*a: Any, **kw: Any) -> bool:
             inside[0] = True
             try:
@@ -751,12 +758,22 @@ class TestRunV11DoctorHaltStatus(unittest.TestCase):
             finally:
                 inside[0] = False
 
-        with mock.patch.object(_V11S4, "open_parent_nofollow_verified", recording_open), \
-                mock.patch.object(_V11S4, "_doctor_claim_slot_recoverable", scoped_recoverable), \
-                mock.patch.object(_V11S4.os, "fstat", other_device_fstat):
-            rep = self._run()
-        self.assertEqual(rep["halt_status"], "integrity", rep)
-        self.assertIn("pending_claim_recovery_required", [f["code"] for f in rep["findings"]])
+        cases = [("distinct st_dev", mock.patch.object(_V11S4.os, "fstat", other_device_fstat))]
+        probe_fd = os.open(os.fspath(self.state), os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            has_mnt_id = real_mnt(probe_fd) is not None
+        finally:
+            os.close(probe_fd)
+        if has_mnt_id:
+            cases.append(("same st_dev, distinct mnt_id", mock.patch.object(_V11S4, "_read_linux_fd_mount_id", other_mount_id)))
+        for label, boundary in cases:
+            with self.subTest(boundary=label):
+                with mock.patch.object(_V11S4, "open_parent_nofollow_verified", recording_open), \
+                        mock.patch.object(_V11S4, "_doctor_claim_slot_recoverable", scoped_recoverable), boundary:
+                    rep = self._run()
+                self.assertEqual(rep["halt_status"], "integrity", rep)
+                self.assertIn("pending_claim_recovery_required", [f["code"] for f in rep["findings"]])
+        self.assertEqual(self._run()["halt_status"], "needs-reconverge")  # unpatched: still routine
         shutil.rmtree(self.state / "claims", ignore_errors=True)
 
     def test_legacy_quarantine_claim_and_symlink_drift_escalate_to_integrity(self) -> None:
