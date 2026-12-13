@@ -26,7 +26,10 @@ reason codes only):
 * An interpolation `${...}` outside a string is allowed only in attribute-set
   KEY position (`{ "${k}" = v; }` / `{ ${k} = v; }`, i.e. directly after `{` or
   `;`), where it merely names an attribute; as an attribute SELECTION or
-  has-attribute operand (`x.${k}`, `x ? ${k}`) it is refused. The expression
+  has-attribute operand (`x.${k}`, `x ? ${k}`, `x."${k}"`, `x ? "${k}"`) it is refused.
+  Inside a list `[ ... ]` adjacent tokens are separate elements, not an application,
+  so `import` / `builtins.readFile` directly at list level (`[ import ./a.nix ]`) is
+  refused; the application must be parenthesised (`[ (import ./a.nix) ]`). The expression
   inside is lexed and checked like any other. Interpolation inside string
   literals is tokenized and checked the same way.
 * `<NIX_PATH>` lookups, unquoted URIs, absolute and `~` paths, paths with
@@ -111,31 +114,34 @@ class NixSubsetError(ValueError):
 
 @dataclass(frozen=True)
 class Tok:
-    kind: str  # id | path | str | num | punct
+    kind: str  # id | path | str | istr (string with ${...}) | num | punct
     text: str = ""
 
 
-def _lex_string(src: str, i: int, out_contexts: list[list[Tok]], depth: int) -> int:
-    """`src[i] == '"'`; return the index after the closing quote, lexing `${...}` as nested expressions."""
+def _lex_string(src: str, i: int, out_contexts: list[list[Tok]], depth: int) -> tuple[int, bool]:
+    """`src[i] == '"'`; return `(index after the closing quote, interpolated)`, lexing `${...}` as nested expressions."""
     n = len(src)
     i += 1
+    interpolated = False
     while i < n:
         c = src[i]
         if c == "\\":
             i += 2
         elif c == '"':
-            return i + 1
+            return i + 1, interpolated
         elif c == "$" and src.startswith("${", i):
+            interpolated = True
             i = _lex_expr(src, i + 2, out_contexts, depth + 1, until_brace=True)
         else:
             i += 1
     raise NixSubsetError(LEX)
 
 
-def _lex_indented(src: str, i: int, out_contexts: list[list[Tok]], depth: int) -> int:
-    """`src[i:i+2] == "''"`; return the index after the closing `''`."""
+def _lex_indented(src: str, i: int, out_contexts: list[list[Tok]], depth: int) -> tuple[int, bool]:
+    """`src[i:i+2] == "''"`; return `(index after the closing `''`, interpolated)`."""
     n = len(src)
     i += 2
+    interpolated = False
     while i < n:
         if src.startswith("''", i):
             nxt = src[i + 2 : i + 3]
@@ -146,8 +152,9 @@ def _lex_indented(src: str, i: int, out_contexts: list[list[Tok]], depth: int) -
             elif nxt == "\\":
                 i += 4
             else:
-                return i + 2
+                return i + 2, interpolated
         elif src.startswith("${", i):
+            interpolated = True
             i = _lex_expr(src, i + 2, out_contexts, depth + 1, until_brace=True)
         else:
             i += 1
@@ -179,11 +186,11 @@ def _lex_expr(src: str, i: int, out_contexts: list[list[Tok]], depth: int, *, un
                 raise NixSubsetError(LEX)
             i = j + 2
         elif c == '"':
-            i = _lex_string(src, i, out_contexts, depth)
-            toks.append(Tok("str"))
+            i, interp = _lex_string(src, i, out_contexts, depth)
+            toks.append(Tok("istr" if interp else "str"))
         elif src.startswith("''", i):
-            i = _lex_indented(src, i, out_contexts, depth)
-            toks.append(Tok("str"))
+            i, interp = _lex_indented(src, i, out_contexts, depth)
+            toks.append(Tok("istr" if interp else "str"))
         elif src.startswith("${", i):
             toks.append(Tok("punct", "${"))
             i = _lex_expr(src, i + 2, out_contexts, depth + 1, until_brace=True)
@@ -285,11 +292,35 @@ def _static_operand(toks: list[Tok], start: int) -> str | None:
     return None
 
 
+_OPENERS = {"(": ")", "[": "]", "{": "}", "${": "}"}
+_CLOSERS = frozenset({")", "]", "}"})
+
+
+def _innermost_brackets(toks: list[Tok]) -> list[str]:
+    """For each token index, the innermost enclosing opener (`(`, `[`, `{`, `${`) or `""` at top level."""
+    stack: list[str] = []
+    out: list[str] = []
+    for tok in toks:
+        if tok.kind == "punct" and tok.text in _CLOSERS:
+            out.append(stack[-1] if stack else "")
+            if stack:
+                stack.pop()
+            continue
+        out.append(stack[-1] if stack else "")
+        if tok.kind == "punct" and tok.text in _OPENERS:
+            stack.append(tok.text)
+    return out
+
+
 def _check_context(toks: list[Tok], importer_dir: str, imports: list[str], reads: list[str]) -> None:
     n = len(toks)
+    enclosing = _innermost_brackets(toks)
     for idx, tok in enumerate(toks):
         nxt = toks[idx + 1] if idx + 1 < n else None
         prev = toks[idx - 1] if idx > 0 else None
+        if tok.kind == "istr" and prev in (Tok("punct", "."), Tok("punct", "?")):
+            # `x."${k}"` / `x ? "${k}"`: a dynamic attribute selector; declaration keys (`{ "${k}" = v; }`) are fine
+            raise NixSubsetError(DYNAMIC)
         if tok == Tok("punct", "${"):
             # attribute-set KEY position only; `x.${k}` / `x ? ${k}` select dynamically
             if prev not in (Tok("punct", "{"), Tok("punct", ";")):
@@ -312,6 +343,8 @@ def _check_context(toks: list[Tok], importer_dir: str, imports: list[str], reads
             if after.text not in ALLOWED_BUILTINS:
                 raise NixSubsetError(BUILTIN)
             if after.text == "readFile":
+                if enclosing[idx] == "[":
+                    raise NixSubsetError(DYNAMIC)  # list elements are not applications: `[ builtins.readFile ./a ]`
                 target = _static_operand(toks, idx + 3)
                 if target is None:
                     raise NixSubsetError(DYNAMIC)
@@ -322,6 +355,8 @@ def _check_context(toks: list[Tok], importer_dir: str, imports: list[str], reads
         if name == "import":
             if nxt == Tok("punct", "="):
                 continue  # a binding named `import`
+            if enclosing[idx] == "[":
+                raise NixSubsetError(DYNAMIC)  # `[ import ./a.nix ]` keeps `import` as a value; parenthesise
             target = _static_operand(toks, idx + 1)
             if target is None:
                 raise NixSubsetError(DYNAMIC)

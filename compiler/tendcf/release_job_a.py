@@ -15,6 +15,7 @@ Implements the untrusted, zero-secret compile half of the two-job release split
 from __future__ import annotations
 
 import argparse
+import errno
 import functools
 import hashlib
 import io
@@ -27,7 +28,7 @@ import stat
 import sys
 import tarfile
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -41,7 +42,16 @@ from .input_cache import InputCacheError, assert_isolated_input_cache_path
 from .lockfile import LockfileError, load_site_lock, open_trusted_dir_fd
 from .nix_subset import NixSubsetError, validate_closure
 from .plugins import PluginError, in_tree_tendcf_for_file, load_plugin
-from .sitemodel import SITE_FILES, Document, Schemas, SiteModel, SiteModelError, validate_site_model
+from .sitemodel import (
+    SCHEMA_FOR,
+    SITE_FILES,
+    Document,
+    Schemas,
+    SiteModel,
+    SiteModelError,
+    _opaque_token,
+    validate_site_model,
+)
 from .user_scope import (
     MAX_RELEASE_V11_TOTAL_BYTES,
     HostUser,
@@ -51,6 +61,11 @@ from .user_scope import (
     atomic_write_rel_nofollow,
     parse_host_users_mapping,
 )
+
+try:  # POSIX only; without it a user-owned executable cannot be sealed and is refused
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
 
 GIT_HASH_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}\Z")
@@ -94,7 +109,7 @@ DIAGNOSTIC_CODES = frozenset(
         "nix_site_model_invalid", "nix_site_model_load_failed", "output_write_failed", "pinned_read_failed",
         "policy_tree_unreadable", "provenance_out_invalid", "recipe_tree_changed_during_evaluation",
         "recipe_tree_digest_mismatch", "recipe_tree_pin_invalid", "relpath_invalid", "schemas_load_failed",
-        "site_lock_load_failed", "v11_budget_invalid", "yaml_site_model_load_failed",
+        "site_lock_load_failed", "site_model_schema_invalid", "v11_budget_invalid", "yaml_site_model_load_failed",
     }
 )
 DIAGNOSTIC_REASONS = frozenset(
@@ -149,11 +164,155 @@ DIAGNOSTIC_PHRASES = frozenset(
         "Job A must run from an in-tree tendcf checkout containing schema/ and policy/",
     }
 )
-# One schema finding as `opaque_schema_finding` renders it: only schema-declared names, indices and `*`.
-_FINDING_RE = re.compile(
-    r"^site-model#[a-z_]{1,32}: /[A-Za-z0-9_*./$-]{0,400}: schema_violation \([A-Za-z0-9_$]{1,40}\) "
-    r"schema=/[A-Za-z0-9_*./$-]{0,400}(?: (?:expected|missing)=[A-Za-z0-9_,*-]{0,200})?\Z"
+# --- structured schema findings ----------------------------------------------------------------------
+# `opaque_schema_finding` renders text; here that text is parsed back into a typed `SchemaFinding` whose
+# every segment must come from a closed vocabulary: JSON-Schema keywords, JSON type names, Site Model
+# section names, array indices, `*`, or a property / definition name DECLARED BY THE IN-TREE SCHEMAS
+# (registered by `register_schema_vocabulary` from the `schema/` files, never from recipe data). Anything
+# else (a host name, a path, a filename) makes the finding invalid and the diagnostic is suppressed.
+SCHEMA_KEYWORDS = frozenset(
+    {
+        "$ref", "$dynamicRef", "additionalItems", "additionalProperties", "allOf", "anyOf", "const", "contains",
+        "dependencies", "dependentRequired", "dependentSchemas", "else", "enum", "exclusiveMaximum",
+        "exclusiveMinimum", "format", "if", "items", "maxContains", "maxItems", "maxLength", "maxProperties",
+        "maximum", "minContains", "minItems", "minLength", "minProperties", "minimum", "multipleOf", "not",
+        "oneOf", "pattern", "patternProperties", "prefixItems", "properties", "propertyNames", "required",
+        "then", "type", "unevaluatedItems", "unevaluatedProperties", "uniqueItems",
+    }
 )
+SCHEMA_TYPE_NAMES = frozenset({"array", "boolean", "integer", "null", "number", "object", "string"})
+SCHEMA_SECTION_NAMES = frozenset({*SCHEMA_FOR, "user_scope"})
+_SCHEMA_NAMES: set[str] = set()  # sanitized names the in-tree schemas declare; grows only from schema files
+_SEG_RE = re.compile(r"\*|[A-Za-z0-9._#$@?-]{1,64}")
+_FINDING_PARSE_RE = re.compile(
+    r"^site-model#(?P<section>[a-z_]{1,32}): /(?P<pointer>[^ ]{0,400}): schema_violation \((?P<keyword>[A-Za-z0-9_$]{1,40})\) "
+    r"schema=/(?P<schema>[^ ]{0,400})(?: (?P<extra>expected|missing)=(?P<names>[^ ]{0,200}))?\Z"
+)
+MAX_FINDING_SEGMENTS = 64
+
+
+def register_schema_vocabulary(schemas: Schemas) -> None:
+    """Add the names the in-tree schemas declare (properties, `$defs`, `required` entries) to the closed vocabulary."""
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key in ("properties", "patternProperties", "$defs", "definitions", "dependentSchemas",
+                           "dependentRequired") and isinstance(value, dict):
+                    _SCHEMA_NAMES.update(_opaque_token(k) for k in value)
+                elif key == "required" and isinstance(value, list):
+                    _SCHEMA_NAMES.update(_opaque_token(k) for k in value if isinstance(k, str))
+                walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    for schema in schemas.schemas.values():
+        walk(schema)
+
+
+def _segment_ok(seg: Any, *, names: frozenset[str]) -> bool:
+    if isinstance(seg, bool):
+        return False
+    if isinstance(seg, int):
+        return 0 <= seg <= 999_999
+    return isinstance(seg, str) and (seg == "*" or seg in names or seg in SCHEMA_KEYWORDS)
+
+
+@dataclass(frozen=True)
+class SchemaFinding:
+    """One schema violation as closed-vocabulary fields only (no free text).
+
+    `pointer` / `schema_pointer` segments are array indices (`int`), `*` or a
+    name from the closed vocabulary; `keyword` is a JSON-Schema keyword;
+    `expected` are JSON type names and `missing` are schema-declared property
+    names. `is_valid()` is what the diagnostic renderer demands; construction
+    never trusts the caller, and `render()` is only reachable through it.
+    """
+
+    section: str
+    keyword: str
+    pointer: tuple[str | int, ...] = ()
+    schema_pointer: tuple[str | int, ...] = ()
+    expected: tuple[str, ...] = ()
+    missing: tuple[str, ...] = ()
+
+    def is_valid(self) -> bool:
+        names = frozenset(_SCHEMA_NAMES)
+        seqs = (self.pointer, self.schema_pointer, self.expected, self.missing)
+        if not all(isinstance(q, tuple) and len(q) <= MAX_FINDING_SEGMENTS for q in seqs):
+            return False
+        return (
+            isinstance(self.section, str) and self.section in SCHEMA_SECTION_NAMES
+            and isinstance(self.keyword, str) and self.keyword in SCHEMA_KEYWORDS
+            and all(_segment_ok(seg, names=names) for seg in self.pointer)
+            and all(_segment_ok(seg, names=names) for seg in self.schema_pointer)
+            and all(isinstance(t, str) and t in SCHEMA_TYPE_NAMES for t in self.expected)
+            and all(isinstance(m, str) and m in names for m in self.missing)
+            and not (self.expected and self.missing)
+        )
+
+    def render(self) -> str | None:
+        if not self.is_valid():
+            return None
+        text = (
+            f"site-model#{self.section}: /{'/'.join(str(p) for p in self.pointer)}: "
+            f"schema_violation ({self.keyword}) schema=/{'/'.join(str(p) for p in self.schema_pointer)}"
+        )
+        if self.expected:
+            text += " expected=" + ",".join(self.expected)
+        elif self.missing:
+            text += " missing=" + ",".join(self.missing)
+        return text
+
+    @classmethod
+    def parse(cls, text: str) -> SchemaFinding | None:
+        """Parse one `opaque_schema_finding` line; `None` unless it decodes AND validates against the vocabulary."""
+        if not isinstance(text, str):
+            return None
+        m = _FINDING_PARSE_RE.match(text)
+        if m is None:
+            return None
+
+        def segs(raw: str) -> tuple[str | int, ...] | None:
+            if raw == "":
+                return ()
+            out: list[str | int] = []
+            for part in raw.split("/"):
+                if part.isascii() and part.isdigit() and len(part) <= 6:
+                    out.append(int(part))
+                elif _SEG_RE.fullmatch(part):
+                    out.append(part)
+                else:
+                    return None
+            return tuple(out)
+
+        pointer, schema_pointer = segs(m.group("pointer")), segs(m.group("schema"))
+        if pointer is None or schema_pointer is None:
+            return None
+        names = tuple(m.group("names").split(",")) if m.group("names") else ()
+        finding = cls(
+            section=m.group("section"),
+            keyword=m.group("keyword"),
+            pointer=pointer,
+            schema_pointer=schema_pointer,
+            expected=names if m.group("extra") == "expected" else (),
+            missing=names if m.group("extra") == "missing" else (),
+        )
+        return finding if finding.is_valid() else None
+
+
+def schema_findings_from_problems(problems: Sequence[str], *, limit: int = 5) -> tuple[SchemaFinding, ...] | None:
+    """Typed findings for the first `limit` `validate_site_model(opaque=True)` lines; `None` if any is not representable."""
+    out: list[SchemaFinding] = []
+    for line in problems[:limit]:
+        finding = SchemaFinding.parse(line)
+        if finding is None:
+            return None
+        out.append(finding)
+    return tuple(out)
+
+
 _MESSAGE_RE = re.compile(
     r"^REFUSED: (?P<code>[a-z][a-z0-9_]{0,63})(?: \((?P<inner>[^()]{1,200})\))?"
     r"(?: (?P<kind>target_index|fleet_index)=(?P<index>[0-9]{1,6}))?\Z"
@@ -182,7 +341,7 @@ class ReleaseJobAError(ValueError):
         index_kind: str | None = None,
         exit_code: int | None = None,
         phrase: str | None = None,
-        findings: tuple[str, ...] | None = None,
+        findings: tuple[SchemaFinding, ...] | None = None,
     ) -> None:
         super().__init__(message)
         self.code: str | None = None
@@ -191,7 +350,7 @@ class ReleaseJobAError(ValueError):
         self.index_kind: str | None = None
         self.exit_code: int | None = None
         self.phrase: str | None = None
-        self.findings: tuple[str, ...] | None = None
+        self.findings: tuple[SchemaFinding, ...] | None = None
         if code is not None or phrase is not None or findings is not None:
             self._adopt(code, reasons, index, index_kind, exit_code, phrase, findings)
         elif isinstance(message, str):
@@ -199,12 +358,15 @@ class ReleaseJobAError(ValueError):
 
     def _adopt(
         self, code: str | None, reasons: tuple[str, ...], index: int | None, index_kind: str | None,
-        exit_code: int | None, phrase: str | None, findings: tuple[str, ...] | None,
+        exit_code: int | None, phrase: str | None, findings: tuple[SchemaFinding, ...] | None,
     ) -> None:
         if phrase is not None and phrase in DIAGNOSTIC_PHRASES:
             self.phrase = phrase
-        if findings is not None and findings and all(isinstance(f, str) and _FINDING_RE.match(f) for f in findings):
-            self.findings = tuple(findings)
+        if (
+            isinstance(findings, tuple) and findings and len(findings) <= 5
+            and all(isinstance(f, SchemaFinding) and f.is_valid() for f in findings)
+        ):
+            self.findings = findings
         if code is not None and code in DIAGNOSTIC_CODES and all(r in DIAGNOSTIC_REASONS for r in reasons):
             self.code = code
             self.reasons = tuple(reasons)
@@ -243,7 +405,10 @@ class ReleaseJobAError(ValueError):
         if self.phrase is not None:
             return f"REFUSED: {self.phrase}"
         if self.findings is not None:
-            text = "REFUSED: Site Model schema validation failed: " + "; ".join(self.findings)
+            rendered = [f.render() for f in self.findings]  # re-validated at render time (vocabulary is process state)
+            if any(r is None for r in rendered):
+                return None
+            text = "REFUSED: Site Model schema validation failed: " + "; ".join(r for r in rendered if r is not None)
             return text if len(text) <= DIAGNOSTIC_MAX_CHARS else None
         if self.code is None:
             return None
@@ -867,20 +1032,100 @@ def _fd_exec_supported() -> bool:
     return sys.platform.startswith("linux") and os.path.isdir("/proc/self/fd")
 
 
+_MFD_EXEC = 0x0010  # `MFD_EXEC` (Linux >= 6.3); older kernels reject the flag with EINVAL
+# Linux ABI values (`<linux/fcntl.h>`), used when this Python's `fcntl` does not export them (some builds omit them).
+_F_ADD_SEALS = getattr(fcntl, "F_ADD_SEALS", 1033)
+_F_GET_SEALS = getattr(fcntl, "F_GET_SEALS", 1034)
+_REQUIRED_SEALS = (
+    getattr(fcntl, "F_SEAL_WRITE", 0x0008)
+    | getattr(fcntl, "F_SEAL_SHRINK", 0x0002)
+    | getattr(fcntl, "F_SEAL_GROW", 0x0004)
+    | getattr(fcntl, "F_SEAL_SEAL", 0x0001)
+)
+
+
+def _memfd_exec_supported() -> bool:
+    """Linux with `/proc/self/fd`, `memfd_create` and file sealing: the means to freeze a user-owned executable."""
+    return (
+        _fd_exec_supported()
+        and hasattr(os, "memfd_create")
+        and hasattr(os, "MFD_ALLOW_SEALING")
+        and fcntl is not None
+    )
+
+
+def _seal_executable_copy(src_fd: int) -> tuple[int, str]:
+    """Copy `src_fd` into a kernel-sealed memfd and return `(memfd, "sha256:<hex of the bytes copied>")`.
+
+    A file the current user owns can be `chmod`ed and rewritten in place by any
+    process of that user, even inside a root-owned directory and even through a
+    held descriptor, so neither the path nor the inode is a stable identity. The
+    memfd is. The digest is taken from the exact bytes written, the memfd is
+    sealed against write, shrink, grow and further sealing, all four seals are
+    read back, and the sealed bytes are re-read and compared with the digest
+    before the memfd is returned: afterwards no process can change what runs.
+    """
+    flags = os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING
+    try:
+        try:
+            mfd = os.memfd_create("tendcf-nix", flags | _MFD_EXEC)
+        except OSError as exc:
+            if exc.errno != errno.EINVAL:
+                raise
+            mfd = os.memfd_create("tendcf-nix", flags)
+    except OSError:
+        raise ReleaseJobAError("REFUSED: nix_executable_invalid (unreadable)") from None
+    try:
+        digest = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = os.read(src_fd, 1 << 20)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_NIX_EXECUTABLE_BYTES:
+                raise ReleaseJobAError("REFUSED: nix_executable_invalid (too_large)")
+            digest.update(chunk)
+            view = memoryview(chunk)
+            while view:
+                view = view[os.write(mfd, view):]
+        required = _REQUIRED_SEALS
+        fcntl.fcntl(mfd, _F_ADD_SEALS, required)
+        if fcntl.fcntl(mfd, _F_GET_SEALS) & required != required:
+            raise ReleaseJobAError("REFUSED: nix_executable_invalid (changed)")
+        actual = "sha256:" + digest.hexdigest()
+        again = hashlib.sha256()
+        offset = 0
+        while True:
+            chunk = os.pread(mfd, 1 << 20, offset)
+            if not chunk:
+                break
+            offset += len(chunk)
+            again.update(chunk)
+        if offset != total or "sha256:" + again.hexdigest() != actual:
+            raise ReleaseJobAError("REFUSED: nix_executable_invalid (changed)")
+        return mfd, actual
+    except BaseException:
+        os.close(mfd)
+        raise
+
+
 @dataclass
 class NixExecutableIdentity:
     """The authenticated Nix executable: digest, resolved path and (Linux) the open descriptor it was hashed from.
 
-    With `fd >= 0` the launch executes THAT inode (`exec_fd`), so replacing the
-    file or any path component after verification cannot change what runs; the
-    owner must `close()` it. Without a descriptor, the launch is by path and
-    `_authenticate_nix_executable` required an immutable (root-owned,
-    non-writable) directory chain instead.
+    With `fd >= 0` the launch executes THAT object (`exec_fd`): a root-owned,
+    non-writable inode, or (`sealed`) a kernel-sealed memfd copy of a user-owned
+    executable whose bytes nobody can change any more. The owner must `close()`
+    it. Without a descriptor, the launch is by path and
+    `_authenticate_nix_executable` required a root-owned, non-writable file in an
+    immutable (root-owned, non-writable) directory chain.
     """
 
     sha256: str
     real_path: str
     fd: int = -1
+    sealed: bool = False  # `fd` is a kernel-sealed memfd copy of a user-owned executable
 
     @property
     def fd_bound(self) -> bool:
@@ -1004,17 +1249,24 @@ def _authenticate_nix_executable(
 
     The path is resolved hop by hop (`_resolve_trusted_executable_path`); the
     final file is opened `O_RDONLY|O_NOFOLLOW|O_NONBLOCK` (a FIFO cannot block
-    the open) and `fstat`-checked: regular, executable, owned by root or the
-    current user, and not writable by anyone (so it cannot be overwritten in
-    place: Nix store files are `0555`). The SHA-256 is computed from that
-    descriptor and the spelled path must still name the same inode.
+    the open) and `fstat`-checked: regular, executable and not writable by
+    anyone. What makes the bytes stable depends on the owner:
 
-    With `keep_fd` on Linux the descriptor stays open in the returned identity
-    and the launch executes it (`/proc/self/fd/<n>`), keeping `argv[0]` at the
-    pinned spelling for multicall `nix`: the executed object IS the verified
-    object. Otherwise (`keep_fd` false, or no `/proc/self/fd`) execution is by
-    path, which is only accepted when every directory above the file is
-    root-owned and non-writable. Shared libraries are not covered by the digest.
+    * **Root-owned** (every real Nix store file): only root can modify it, so it
+      is accepted when every directory above it is root-owned and not
+      group/world-writable (`_check_immutable_chain`). With `keep_fd` on Linux
+      the verified descriptor is the one executed (`/proc/self/fd/<n>`); elsewhere
+      execution is by that immutable path.
+    * **Owned by the current user**: its owner (any process of that user) can
+      still `chmod` and overwrite it in place, whatever directory it is in, so a
+      path or an inode is no identity. On Linux with `keep_fd` the verified bytes
+      are copied into a kernel-sealed memfd (`_seal_executable_copy`), the digest
+      is that of the sealed bytes, and the memfd is what runs. Without memfd
+      sealing (macOS, other kernels) it is REFUSED (`untrusted_owner`).
+    * Any other owner is refused.
+
+    `argv[0]` stays at the pinned spelling for multicall `nix`. Shared libraries
+    are not covered by the digest.
     """
     try:
         spelled = os.fspath(path)
@@ -1025,9 +1277,6 @@ def _authenticate_nix_executable(
     if ".." in Path(spelled).parts:
         raise ReleaseJobAError("REFUSED: nix_executable_invalid (traversal)")
     real = _resolve_trusted_executable_path(spelled)
-    fd_bound = keep_fd and _fd_exec_supported()
-    if not fd_bound:
-        _check_immutable_chain(real)
     try:
         fd = os.open(real, _FILE_FLAGS)
     except OSError:
@@ -1039,29 +1288,45 @@ def _authenticate_nix_executable(
             raise ReleaseJobAError("REFUSED: nix_executable_invalid (not_executable_regular_file)")
         if st.st_mode & 0o222:
             raise ReleaseJobAError("REFUSED: nix_executable_invalid (writable)")
-        if st.st_uid not in _trusted_owner_ids():
-            raise ReleaseJobAError("REFUSED: nix_executable_invalid (untrusted_owner)")
         if st.st_size > MAX_NIX_EXECUTABLE_BYTES:
             raise ReleaseJobAError("REFUSED: nix_executable_invalid (too_large)")
-        digest = hashlib.sha256()
-        total = 0
-        while True:
-            chunk = os.read(fd, 1 << 20)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > MAX_NIX_EXECUTABLE_BYTES:
-                raise ReleaseJobAError("REFUSED: nix_executable_invalid (too_large)")
-            digest.update(chunk)
+        if st.st_uid == 0:
+            _check_immutable_chain(real)
+            fd_bound, sealed = keep_fd and _fd_exec_supported(), False
+        elif st.st_uid in _trusted_owner_ids() and keep_fd and _memfd_exec_supported():
+            fd_bound, sealed = True, True
+        else:
+            raise ReleaseJobAError("REFUSED: nix_executable_invalid (untrusted_owner)")
+        if sealed:
+            exec_fd, actual = _seal_executable_copy(fd)
+        else:
+            exec_fd = fd
+            digest = hashlib.sha256()
+            total = 0
+            while True:
+                chunk = os.read(fd, 1 << 20)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_NIX_EXECUTABLE_BYTES:
+                    raise ReleaseJobAError("REFUSED: nix_executable_invalid (too_large)")
+                digest.update(chunk)
+            actual = "sha256:" + digest.hexdigest()
         try:
-            now_spelled, now_real = os.stat(spelled), os.lstat(real)
-        except OSError:
-            raise ReleaseJobAError("REFUSED: nix_executable_invalid (changed)") from None
-        if not (os.path.samestat(now_spelled, os.fstat(fd)) and os.path.samestat(now_real, os.fstat(fd))):
-            raise ReleaseJobAError("REFUSED: nix_executable_invalid (changed)")
-        actual = "sha256:" + digest.hexdigest()
-        if expected_sha256 is not None and actual != expected_sha256:
-            raise ReleaseJobAError("REFUSED: nix_executable_digest_mismatch")
+            try:
+                now_spelled, now_real = os.stat(spelled), os.lstat(real)
+            except OSError:
+                raise ReleaseJobAError("REFUSED: nix_executable_invalid (changed)") from None
+            if not (os.path.samestat(now_spelled, os.fstat(fd)) and os.path.samestat(now_real, os.fstat(fd))):
+                raise ReleaseJobAError("REFUSED: nix_executable_invalid (changed)")
+            if expected_sha256 is not None and actual != expected_sha256:
+                raise ReleaseJobAError("REFUSED: nix_executable_digest_mismatch")
+        except BaseException:
+            if sealed:
+                os.close(exec_fd)
+            raise
+        if sealed:
+            return NixExecutableIdentity(sha256=actual, real_path=real, fd=exec_fd, sealed=True)
         keep = fd_bound
         return NixExecutableIdentity(sha256=actual, real_path=real, fd=fd if keep else -1)
     except OSError:
@@ -1099,7 +1364,12 @@ def _verify_private_launch_dir(env: Mapping[str, str], refuse: Any) -> None:
         if posixpath.dirname(conf_dir) != home or posixpath.dirname(conf_file) != home:
             raise refuse()
         st_dir = os.lstat(conf_dir)
-        if not stat.S_ISDIR(st_dir.st_mode) or (me is not None and st_dir.st_uid != me) or os.listdir(conf_dir):
+        if (
+            not stat.S_ISDIR(st_dir.st_mode)
+            or (me is not None and st_dir.st_uid != me)
+            or stat.S_IMODE(st_dir.st_mode) != 0o700
+            or os.listdir(conf_dir)
+        ):
             raise refuse()
         st_file = os.lstat(conf_file)
         if (
@@ -1312,6 +1582,7 @@ def compile_fleet_job_a(
     nix_executable_sha256: str | None = None,
     recipe_tree_sha256: str | None = None,
     provenance_out: dict[str, Any] | None = None,
+    output_identity_out: list[tuple[int, int]] | None = None,
 ) -> dict[str, Any]:
     """Run release-mode Job A fleet compilation and emit `targets/*` + canonical `job-a-manifest.json`.
 
@@ -1322,7 +1593,9 @@ def compile_fleet_job_a(
     the Nix executable and the whole pre-evaluation site tree (`E11`); a mismatch
     refuses before evaluation. For `--frontend nix`, the verified provenance
     (`nix_executable_sha256`, `recipe_tree_sha256`, `nix_entry_sha256`,
-    `no_network_policy`) is stored into `provenance_out` when given. It is not
+    `no_network_policy`) is stored into `provenance_out` when given; the
+    `(st_dev, st_ino)` of the pinned output directory is appended to
+    `output_identity_out` when given. It is not
     part of `job-a-manifest.json`, whose key set and byte parity with the YAML
     frontend are fixed by Job B.
     """
@@ -1463,16 +1736,24 @@ def compile_fleet_job_a(
 
         problems = validate_site_model(model, schemas, opaque=True)
         if problems:
-            raise ReleaseJobAError(
-            f"REFUSED: Site Model schema validation failed: {'; '.join(problems[:5])}",
-            findings=tuple(problems[:5]),
-        )
+            register_schema_vocabulary(schemas)
+            typed = schema_findings_from_problems(problems)
+            if typed is None:
+                # a finding that is not representable in the closed vocabulary is never printed
+                raise ReleaseJobAError("REFUSED: site_model_schema_invalid")
+            shown = "; ".join(r for r in (f.render() for f in typed) if r is not None)
+            raise ReleaseJobAError(f"REFUSED: Site Model schema validation failed: {shown}", findings=typed)
 
         fleet = load_fleet_manifest(fleet_manifest_path)
 
         artifacts: dict[str, dict[str, Any]] = {}
         try:
             with PinnedOutputDir(output_dir) as pinned_out:
+                if output_identity_out is not None:
+                    # the identity of the directory actually pinned (and re-verified below), for the sidecar's
+                    # descriptor-level disjointness check; no later pathname lookup is trusted for it
+                    pinned_st = os.fstat(pinned_out.root_fd)
+                    output_identity_out.append((pinned_st.st_dev, pinned_st.st_ino))
                 for target_index, entry in enumerate(fleet):
                     try:
                         trust_bytes = _read_regular_file_pinned(
@@ -1683,13 +1964,51 @@ def _resolve_provenance_destination(provenance_out: str | os.PathLike[str], outp
     return Path(parent_real), name
 
 
+def _assert_dir_fd_outside_output(dir_fd: int, output_identities: Sequence[tuple[int, int]]) -> None:
+    """Refuse if the directory `dir_fd` IS, or lies anywhere beneath, the compiled output directory.
+
+    Walks the real ancestry of the OPEN descriptor (`openat(fd, "..")` up to the
+    root, whose `..` is itself), comparing `(st_dev, st_ino)` with the identity of
+    the output directory that was pinned during compilation. No pathname is
+    resolved, so there is no window between this check and the writes through
+    `dir_fd`, and symlink, bind-mount or rename aliases cannot hide an overlap.
+    """
+    if not output_identities:
+        raise _prov_refusal("output_dir_unreadable")
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+    cur = os.dup(dir_fd)
+    try:
+        for _ in range(4096):
+            st = os.fstat(cur)
+            ident = (st.st_dev, st.st_ino)
+            if ident in output_identities:
+                raise _prov_refusal("inside_output_dir")
+            up = os.open("..", flags, dir_fd=cur)
+            up_st = os.fstat(up)
+            os.close(cur)
+            cur = up
+            if (up_st.st_dev, up_st.st_ino) == ident:
+                return  # reached the root: its parent is itself
+        raise _prov_refusal("output_dir_unreadable")
+    finally:
+        os.close(cur)
+
+
 def _write_provenance_file(
     destination: tuple[Path, str],
     provenance: Mapping[str, Any],
     manifest: Mapping[str, Any],
     output_dir: str | os.PathLike[str],
+    output_identities: Sequence[tuple[int, int]],
 ) -> None:
-    """Write canonical Nix provenance bound to this run's manifest (`E11`), owner-only (`0600`), outside `--output-dir`."""
+    """Write canonical Nix provenance bound to this run's manifest (`E11`), owner-only (`0600`), outside `--output-dir`.
+
+    The pathname check (`_resolve_provenance_destination`) is advisory early
+    feedback; the binding one runs on the descriptor of the parent directory this
+    function actually opens and writes through (`PinnedOutputDir`), against the
+    output directory's identity retained from compilation, so an ancestor swapped
+    between the check and the open is caught on the object that is written.
+    """
     parent, name = destination
     _resolve_provenance_destination(parent / name, output_dir)  # re-check: nothing aliased during the run
     record = {
@@ -1698,7 +2017,18 @@ def _write_provenance_file(
         "job_a_manifest_sha256": "sha256:" + hashlib.sha256(rfc8785.dumps(dict(manifest))).hexdigest(),
         **provenance,
     }
-    atomic_write_rel_nofollow(parent, name, rfc8785.dumps(record), mode=0o600)
+    data = rfc8785.dumps(record)
+    with PinnedOutputDir(parent) as pinned:
+        _assert_dir_fd_outside_output(pinned.root_fd, output_identities)
+        pinned.write_rel(name, data, mode=0o600)
+        pinned.verify_root_unchanged()
+        try:
+            # the directory could be moved into the output tree after the check: undo rather than leave it there
+            _assert_dir_fd_outside_output(pinned.root_fd, output_identities)
+        except ReleaseJobAError:
+            with suppress(OSError):
+                os.unlink(name, dir_fd=pinned.root_fd)
+            raise
 
 
 def cmd_release_compile_fleet(args: argparse.Namespace) -> int:
@@ -1721,6 +2051,7 @@ def _run_compile_fleet(args: argparse.Namespace) -> int:
     destination = (
         _resolve_provenance_destination(provenance_path, args.output_dir) if provenance_path is not None else None
     )
+    output_identities: list[tuple[int, int]] = []
     manifest = compile_fleet_job_a(
         site_dir=Path(args.site),
         fleet_manifest_path=Path(args.fleet),
@@ -1737,10 +2068,11 @@ def _run_compile_fleet(args: argparse.Namespace) -> int:
         nix_executable_sha256=getattr(args, "nix_instantiate_sha256", None),
         recipe_tree_sha256=getattr(args, "recipe_tree_sha256", None),
         provenance_out=provenance,
+        output_identity_out=output_identities,
     )
     if destination is not None:
         try:
-            _write_provenance_file(destination, provenance, manifest, args.output_dir)
+            _write_provenance_file(destination, provenance, manifest, args.output_dir, output_identities)
         except OSError:
             raise _prov_refusal("write_failed") from None
 

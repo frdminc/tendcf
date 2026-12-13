@@ -957,7 +957,8 @@ def eval_nix_file(
 
     with tempfile.TemporaryDirectory(prefix="tendcf-nix-conf.") as td:
         empty_dir = Path(td) / "conf.d"
-        empty_dir.mkdir()
+        empty_dir.mkdir(mode=0o700)
+        os.chmod(empty_dir, 0o700)  # `mkdir(mode=)` is masked by the umask; the directory must be exactly 0700
         empty_conf = Path(td) / "empty.conf"
         empty_conf.write_text("", encoding="utf-8")
 

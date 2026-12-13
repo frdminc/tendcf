@@ -822,6 +822,13 @@ class PinnedOutputDir:
         self._dir_fds = {}
         return self
 
+    @property
+    def root_fd(self) -> int:
+        """The open descriptor of the pinned root directory (valid only inside the `with` block; never close it)."""
+        if self._root_fd is None:
+            raise OSError("PinnedOutputDir is not open")
+        return self._root_fd
+
     def _ensure_parent_fd(self, parent_parts: tuple[str, ...]) -> int:
         if self._root_fd is None:
             raise OSError("PinnedOutputDir is not open")
