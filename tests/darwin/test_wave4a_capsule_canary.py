@@ -404,7 +404,7 @@ class _SimValidator:
             os.symlink(want, p)
         rows = [
             "\t".join([dest, w4a.DOMAIN_ID, w4a.TREE_ID, rel["tree"], relpath, want, w4a.CAPSULE_USER])
-            for (dest, want), relpath in zip(self._desired_links(rel), (w4a.SKILL_RELPATH, w4a.HOOK_RELPATH))
+            for (dest, want), relpath in zip(self._desired_links(rel), (w4a.SKILL_RELPATH, w4a.HOOK_RELPATH), strict=True)
         ]
         (st / "managed-links.tsv").write_text(LEDGER_HEADER + "\n".join(rows) + "\n")
         if self.w.apply_touches_unmanaged:
@@ -929,8 +929,8 @@ class Wave4aPackTests(unittest.TestCase):
 
         try:
             for exc in (RuntimeError("boom"), KeyboardInterrupt(), drv.Interrupted("SIGTERM")):
-                def _compile(**kwargs):
-                    raise exc
+                def _compile(_exc=exc, **kwargs):
+                    raise _exc
 
                 with mock.patch.object(w4a.tempfile, "mkdtemp", side_effect=_track):
                     try:
