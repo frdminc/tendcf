@@ -3087,13 +3087,18 @@ def _inspect_parent_stage_entry(
     return None
 
 
-def _classify_claim_slot_contents(slot_dfd: int, contents: Sequence[str]) -> str:
+def _classify_claim_slot_contents(
+    slot_dfd: int, contents: Sequence[str], *, propagate_io_errors: bool = False
+) -> str:
     """Shared EXACT shape rule for a `claims/claim-*` slot: `empty` | `preclaim` | `claimed` | `incomplete`.
 
     Used by reconciliation (BEFORE any mutation) and by read-only `doctor`. `preclaim` is only `meta.json` and/or
     `.tmp-meta.json-*` and each of those must be a regular, non-symlink file (a directory/symlink/special file with that name
     could not be unlinked by recovery). `claimed` is EXACTLY `{entry, meta.json}` with `meta.json` a regular non-symlink file:
     any extra child would make the slot unremovable after the restore, so it is `incomplete` (refused, preserved).
+
+    With `propagate_io_errors=True` (the read-only apply-user preflight) an inspection `OSError` other than `ENOENT` is
+    `io_error` instead of silently classifying the slot `incomplete`, so a transient fault cannot hide a claimed slot.
     """
     names = sorted(contents)
     if not names:
@@ -3102,7 +3107,9 @@ def _classify_claim_slot_contents(slot_dfd: int, contents: Sequence[str]) -> str
     def _is_regular_file(name: str) -> bool:
         try:
             return stat.S_ISREG(os.lstat(name, dir_fd=slot_dfd).st_mode)
-        except OSError:
+        except OSError as exc:
+            if propagate_io_errors and exc.errno != errno.ENOENT:
+                raise V11Stage4Error(f"preflight cannot inspect claim slot file {name!r}: {exc}", code="io_error") from exc
             return False
 
     if "entry" not in names:
@@ -4009,7 +4016,7 @@ def _preflight_pending_claim_dests(state_dir: Path) -> list[str]:
                     contents = sorted(os.listdir(slot_dfd))
                 except OSError as exc:
                     raise V11Stage4Error(f"preflight cannot list claims/{name}: {exc}", code="io_error") from exc
-                if _classify_claim_slot_contents(slot_dfd, contents) != "claimed":
+                if _classify_claim_slot_contents(slot_dfd, contents, propagate_io_errors=True) != "claimed":
                     continue
                 dest = _load_claim_slot_meta(slot_dfd, name).get("dest_path")
                 if isinstance(dest, str):

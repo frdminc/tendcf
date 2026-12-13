@@ -1167,6 +1167,39 @@ class TestIssue197Round2ParentPreflightAndDerivedPaths(_Base):
         self.assertEqual(env.apply()["status"], "applied")
         self.assert_clean()
 
+    def test_issue197_r4_transient_eio_inspecting_claim_meta_json_fails_closed_without_touching_an_earlier_empty_slot(self) -> None:
+        env = self.env
+        claims = env.state / "claims"
+        claims.mkdir(mode=0o700)
+        empty_slot = claims / "claim-0-empty"  # sorts first: reconciliation would remove it
+        empty_slot.mkdir(mode=0o700)
+        slot = claims / "claim-1-valid"
+        slot.mkdir(mode=0o700)
+        (slot / "entry").write_bytes(FILE_V1)
+        os.chmod(slot / "entry", 0o755)
+        est = os.lstat(slot / "entry")
+        meta = {
+            "schema_version": 2, "dest_path": env.file_path, "expected_kind": "reg", "removal_intent": "tombstone_file",
+            "domain": "dotfiles", "expected_dev": est.st_dev, "expected_ino": est.st_ino, "owner": _S4.CUR_USER,
+            "expected_target": None, "allow_privileged": True,
+        }
+        (slot / "meta.json").write_bytes(json.dumps(meta).encode("utf-8"))
+        os.chmod(slot / "meta.json", 0o600)
+        os.unlink(env.file_path)  # the pending repair
+        planted = env.snap()
+        state = self._one_shot_eio("lstat", lambda *a, **k: bool(a) and a[0] == "meta.json" and k.get("dir_fd") is not None)
+        exc = self.refused(env.apply, "io_error", snap=planted)
+        self.assertEqual(state["fired"], 1)
+        self.assertIn("claim slot file", str(exc))
+        self.assertTrue(empty_slot.is_dir(), "the earlier empty claim slot must NOT have been recovered")
+        self.assertTrue((slot / "entry").exists() and (slot / "meta.json").exists())
+        self.assertFalse(os.path.lexists(env.file_path), "the pending file repair must NOT have happened")
+        # The fault was transient: the next apply-user reconciles the slots and converges.
+        self.assertEqual(env.apply()["status"], "applied")
+        self.assertFalse(empty_slot.exists())
+        self.assertEqual(Path(env.file_path).read_bytes(), FILE_V1)
+        self.assert_clean()
+
     def test_issue197_r3_p2_absent_claims_directory_and_missing_parents_still_proceed(self) -> None:
         env = self.env
         self.assertFalse(os.path.lexists(env.state / "claims"))
