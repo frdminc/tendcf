@@ -9,6 +9,7 @@ Digests, option sets and file modes are computed independently in the tests
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -2069,6 +2070,199 @@ def test_a_rename_during_the_temp_write_aborts_before_the_name_is_published(
         release_job_a._write_provenance_file((side, "prov.json"), {"frontend": "nix"}, {"k": "v"}, out, [_ident(out)])
     assert state["moved"]
     assert list((out / "moved").iterdir()) == [], "neither the name nor the temp file remains"
+
+
+def _write_sidecar_with_acl_probe(tmp_path: Path) -> Path:
+    out = tmp_path / "out"
+    out.mkdir()
+    side = tmp_path / "side"
+    side.mkdir()
+    os.chmod(side, 0o700)  # owner-only mode bits: only the ACL probe can tell the directory is not exclusive
+    release_job_a._write_provenance_file((side, "prov.json"), {"frontend": "nix"}, {"k": "v"}, out, [_ident(out)])
+    return side
+
+
+def _assert_refused_before_any_write(tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    side = tmp_path / "side"
+    with pytest.raises(ReleaseJobAError) as err:
+        _write_sidecar_with_acl_probe(tmp_path)
+    assert str(err.value) == "REFUSED: provenance_out_invalid (write_failed)"
+    assert list(side.iterdir()) == [] and list(out.iterdir()) == []
+
+
+class _FakeDarwinLibc:
+    def __init__(self, *, handle: int, errno_: int = 0, entry_rc: int = 0, entry_errno: int = 0) -> None:
+        self.handle, self.errno_, self.entry_rc, self.entry_errno = handle, errno_, entry_rc, entry_errno
+        self.freed: list[int] = []
+        self.fds: list[tuple[int, int]] = []
+
+    def acl_get_fd_np(self, fd: int, acl_type: int) -> int:
+        import ctypes  # noqa: PLC0415
+
+        self.fds.append((fd, acl_type))
+        ctypes.set_errno(self.errno_)
+        return self.handle
+
+    def acl_get_entry(self, acl: int, which: int, entry: Any) -> int:
+        import ctypes  # noqa: PLC0415
+
+        ctypes.set_errno(self.entry_errno)
+        return self.entry_rc
+
+    def acl_free(self, acl: int) -> int:
+        self.freed.append(acl)
+        return 0
+
+
+def _as_platform(monkeypatch: pytest.MonkeyPatch, platform: str) -> None:
+    import types  # noqa: PLC0415
+
+    from tendcf import input_cache  # noqa: PLC0415
+
+    monkeypatch.setattr(input_cache, "sys", types.SimpleNamespace(platform=platform))
+
+
+def test_a_darwin_named_acl_grant_on_the_sidecar_parent_is_refused_before_any_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tendcf import input_cache  # noqa: PLC0415
+
+    libc = _FakeDarwinLibc(handle=0xACE, entry_rc=0)  # a non-NULL ACL with an entry: another principal has rights
+    _as_platform(monkeypatch, "darwin")
+    monkeypatch.setattr(input_cache, "_get_darwin_acl_libc", lambda: libc)
+    _assert_refused_before_any_write(tmp_path)
+    assert libc.freed == [0xACE], "the ACL handle is freed"
+    assert libc.fds and libc.fds[0][1] == 0x00000100, "ACL_TYPE_EXTENDED on the opened directory descriptor"
+
+
+@pytest.mark.parametrize("fake", [
+    {"handle": 0, "errno_": 2},                          # NULL + ENOENT: no extended ACL
+    {"handle": 0, "errno_": errno.EOPNOTSUPP},           # NULL + EOPNOTSUPP: not supported on this fs
+    {"handle": 0xACE, "entry_rc": -1, "entry_errno": 22},  # an empty ACL (EINVAL: no first entry)
+])
+def test_a_darwin_sidecar_parent_without_acl_entries_is_accepted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake: dict[str, int]
+) -> None:
+    from tendcf import input_cache  # noqa: PLC0415
+
+    libc = _FakeDarwinLibc(**fake)
+    _as_platform(monkeypatch, "darwin")
+    monkeypatch.setattr(input_cache, "_get_darwin_acl_libc", lambda: libc)
+    side = _write_sidecar_with_acl_probe(tmp_path)
+    assert (side / "prov.json").is_file()
+    # probed twice (once under the lock before any write, once just before publication); every handle freed
+    assert libc.freed == ([fake["handle"]] * 2 if fake["handle"] else [])
+
+
+def test_a_darwin_acl_probe_error_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tendcf import input_cache  # noqa: PLC0415
+
+    libc = _FakeDarwinLibc(handle=0, errno_=5)  # NULL + EIO: the probe could not run
+    _as_platform(monkeypatch, "darwin")
+    monkeypatch.setattr(input_cache, "_get_darwin_acl_libc", lambda: libc)
+    _assert_refused_before_any_write(tmp_path)
+
+
+def test_a_darwin_acl_symbol_missing_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tendcf import input_cache  # noqa: PLC0415
+
+    def no_libc() -> Any:
+        raise input_cache.InputCacheError("cannot load macOS ACL inspection routines")
+
+    _as_platform(monkeypatch, "darwin")
+    monkeypatch.setattr(input_cache, "_get_darwin_acl_libc", no_libc)
+    _assert_refused_before_any_write(tmp_path)
+
+
+_MINIMAL_ACL = (2).to_bytes(4, "little") + b"".join(
+    tag.to_bytes(2, "little") + perm.to_bytes(2, "little") + (0xFFFFFFFF).to_bytes(4, "little")
+    for tag, perm in ((0x01, 7), (0x04, 0), (0x20, 0))
+)
+_NAMED_USER_ACL = (2).to_bytes(4, "little") + b"".join(
+    tag.to_bytes(2, "little") + perm.to_bytes(2, "little") + ident.to_bytes(4, "little")
+    for tag, perm, ident in ((0x01, 7, 0xFFFFFFFF), (0x02, 7, 1234), (0x04, 0, 0xFFFFFFFF), (0x10, 7, 0xFFFFFFFF), (0x20, 0, 0xFFFFFFFF))
+)
+
+
+def _fake_xattrs(monkeypatch: pytest.MonkeyPatch, values: dict[str, bytes | int], listed: list[str] | None = None) -> None:
+    """`values` maps an attribute to its bytes, or to an errno raised instead."""
+    from tendcf import input_cache  # noqa: PLC0415
+
+    def getxattr(fd: int, name: str) -> bytes:
+        v = values.get(name, errno.ENODATA)
+        if isinstance(v, int):
+            raise OSError(v, os.strerror(v))
+        return v
+
+    def listxattr(fd: int) -> list[str]:
+        return list(listed or [])
+
+    monkeypatch.setattr(input_cache.os, "getxattr", getxattr, raising=False)
+    monkeypatch.setattr(input_cache.os, "listxattr", listxattr, raising=False)
+    _as_platform(monkeypatch, "linux")
+
+
+@pytest.mark.parametrize("values", [
+    {"system.posix_acl_access": _NAMED_USER_ACL},     # a named user entry: not minimal
+    {"system.posix_acl_default": _MINIMAL_ACL},       # any default ACL is inherited by new entries
+    {"system.nfs4_acl": b"\x00"},
+    {"system.posix_acl_access": errno.EIO},           # the probe itself failed
+    {"system.posix_acl_default": errno.EACCES},
+])
+def test_a_linux_acl_on_the_sidecar_parent_is_refused_or_fails_closed_before_any_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, values: dict[str, bytes | int]
+) -> None:
+    _fake_xattrs(monkeypatch, values)
+    _assert_refused_before_any_write(tmp_path)
+
+
+@pytest.mark.parametrize("values", [
+    {},                                                                    # ENODATA for every ACL attribute
+    {a: errno.EOPNOTSUPP for a in ("system.posix_acl_access", "system.posix_acl_default", "system.nfs4_acl", "system.richacl")},
+    {"system.posix_acl_access": _MINIMAL_ACL},                             # base entries only: equals the mode bits
+])
+def test_a_linux_sidecar_parent_without_extended_acls_is_accepted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, values: dict[str, bytes | int]
+) -> None:
+    _fake_xattrs(monkeypatch, values)
+    side = _write_sidecar_with_acl_probe(tmp_path)
+    assert (side / "prov.json").is_file()
+
+
+@pytest.mark.parametrize("platform", ["freebsd14", "openbsd7", "win32", "sunos5"])
+def test_an_unknown_platform_fails_closed_for_the_sidecar_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str
+) -> None:
+    _as_platform(monkeypatch, platform)
+    _assert_refused_before_any_write(tmp_path)
+
+
+def test_the_acl_probe_runs_on_the_locked_directory_before_the_temp_file_is_created(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fcntl  # noqa: PLC0415
+
+    out = tmp_path / "out"
+    out.mkdir()
+    side = tmp_path / "side"
+    side.mkdir()
+    seen: dict[str, object] = {}
+
+    def probe(fd: int, display: Path) -> None:
+        other = os.open(side, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            seen.setdefault("locked", False)
+        except BlockingIOError:
+            seen.setdefault("locked", True)
+        finally:
+            os.close(other)
+        seen.setdefault("entries_at_first_probe", sorted(p.name for p in side.iterdir()))
+
+    monkeypatch.setattr(release_job_a, "_assert_no_fd_acls", probe)
+    release_job_a._write_provenance_file((side, "prov.json"), {"frontend": "nix"}, {"k": "v"}, out, [_ident(out)])
+    assert seen["locked"] is True and seen["entries_at_first_probe"] == []
 
 
 # --- (6) argparse errors never reach the terminal: both entry points -------------------------------

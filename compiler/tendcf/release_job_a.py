@@ -40,7 +40,7 @@ import rfc8785
 import yaml
 
 from .compile import SUPERVISORS, CompileError, HostSpec, compile_host
-from .input_cache import InputCacheError, assert_isolated_input_cache_path
+from .input_cache import InputCacheError, _assert_no_fd_acls, assert_isolated_input_cache_path
 from .lockfile import LockfileError, load_site_lock, open_trusted_dir_fd
 from .nix_subset import NixSubsetError, validate_closure
 from .plugins import PluginError, in_tree_tendcf_for_file, load_plugin
@@ -2094,10 +2094,13 @@ def _write_provenance_file(
         # Serialize the whole publish + verify + cleanup section on the owner-only directory.
         fcntl.flock(root_fd, fcntl.LOCK_EX)
         try:
+            # inside the critical section and before any write: no ACL may grant another principal rights
+            _require_no_acls(root_fd, parent)
             _assert_dir_fd_outside_output(root_fd, output_identities)
 
             def verify_before_publication() -> None:
                 # run AFTER the temp file is fully written and fsynced, BEFORE the name is published
+                _require_no_acls(root_fd, parent)
                 pinned.verify_root_unchanged()
                 _assert_dir_fd_outside_output(root_fd, output_identities)
 
@@ -2113,6 +2116,19 @@ def _write_provenance_file(
         finally:
             with suppress(OSError):
                 fcntl.flock(root_fd, fcntl.LOCK_UN)
+
+
+def _require_no_acls(dir_fd: int, display_path: Path) -> None:
+    """Refuse a sidecar parent carrying an extended/POSIX/NFSv4 ACL, or whose ACLs cannot be inspected.
+
+    Owner and mode bits do not establish exclusive rights: macOS evaluates extended ACL
+    entries BEFORE the BSD mode bits. Reuses the input cache's descriptor-based probe, which
+    fails closed on an unsupported platform or an unexpected probe error.
+    """
+    try:
+        _assert_no_fd_acls(dir_fd, display_path)
+    except Exception:  # noqa: BLE001 - any refusal or probe failure is the same opaque diagnostic
+        raise _prov_refusal("write_failed") from None
 
 
 def _require_owned_private_directory(dir_fd: int) -> None:
