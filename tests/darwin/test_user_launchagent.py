@@ -3330,6 +3330,28 @@ class DifferentDepthAliases(Base):
             self.assertEqual(self.policy(self.fx.state, other), ["path_identity_unverifiable"])
         self.assertEqual(self.policy(self.fx.state, other), [])  # the caps are what refused, not the layout
 
+    def test_a_flat_directory_of_plain_files_is_charged_against_the_total_entry_budget(self) -> None:
+        flat = self.fx.mk("home/state/flat")
+        for i in range(12):
+            self.fx.write(flat + "/f%02d.json" % i, "{}", 0o600)  # ordinary files only: no child directory is ever added to the set
+        other = self.h + "/elsewhere4/records"
+        self.assertEqual(self.policy(self.fx.state, other), [])
+        with mock.patch.object(ula, "MAX_IDENTITY_SCAN_ENTRIES", 5):
+            self.assertEqual(self.policy(self.fx.state, other), ["path_identity_unverifiable"])
+            before = self.fx.tree_snapshot()
+            rc, _out, err = run(argv_with(self.fx, "install", record=other))
+            self.assertEqual((rc, refusal_code(err)), (1, "path_identity_unverifiable"))
+            self.assertEqual(self.fx.tree_snapshot(), before)
+        # the budget is exact: it passes at the true entry count and fails one below it
+        total = sum(len(dirs) + len(files) for _root, dirs, files in os.walk(self.fx.state))
+        with mock.patch.object(ula, "MAX_IDENTITY_SCAN_ENTRIES", total):
+            self.assertEqual(self.policy(self.fx.state, other), [])
+        with mock.patch.object(ula, "MAX_IDENTITY_SCAN_ENTRIES", total - 1):
+            self.assertEqual(self.policy(self.fx.state, other), ["path_identity_unverifiable"])
+        # entries are streamed: the scan never asks for a materialized name list
+        with mock.patch("os.listdir", side_effect=AssertionError("the subtree scan must stream, not list")):
+            self.assertEqual(ula._descendant_dir_ids(self.fx.state, "path") >= {(os.stat(self.fx.state).st_dev, os.stat(self.fx.state).st_ino)}, True)
+
     def test_record_dir_below_a_different_depth_alias_of_state_is_refused_before_any_write(self) -> None:
         for cmd in ("render", "install"):
             with self.subTest(cmd=cmd):
@@ -3727,6 +3749,139 @@ class StageCleanupStrictness(Base):
         self.assertEqual((rc, rec["event"], rec["finding_codes"]), (1, "integrity_failure", ["stage_cleanup_failed"]))
         self.assertIs(rec["actuated"], True)
         self.assertTrue(os.path.isdir(moved[0]) and os.listdir(moved[0]), "nothing may be deleted under a staging root this run did not create")
+
+    def test_a_recorded_file_lost_between_the_inventories_never_lets_the_rest_be_deleted(self) -> None:
+        shutil.rmtree(self.stages)
+        os.mkdir(self.stages, 0o700)
+        real_scan = ula._scan_stage
+        state = {}
+
+        def scan_then_lose_a_file(stages_fd: int, name: str):
+            inv = real_scan(stages_fd, name)
+            sdir = self.stages + "/" + name
+            victim = sorted(os.listdir(sdir))[0]
+            os.unlink(sdir + "/" + victim)  # after the discard's comparison, before the removal's own listing
+            state["left"] = sorted(os.listdir(sdir))
+            return inv
+
+        with mock.patch.object(ula, "_scan_stage", side_effect=scan_then_lose_a_file):
+            rc, rec = self.run_once()
+        self.assertEqual((rc, rec["event"], rec["finding_codes"]), (1, "integrity_failure", ["stage_cleanup_failed"]))
+        self.assertIs(rec["actuated"], True)
+        self.assertTrue(state["left"], "the stage must hold more than the one lost file")
+        (name,) = os.listdir(self.stages)
+        self.assertEqual(sorted(os.listdir(self.stages + "/" + name)), state["left"], "the surviving staged files were not deleted")
+
+    def test_a_file_replaced_after_the_pre_pass_is_never_unlinked(self) -> None:
+        shutil.rmtree(self.stages)
+        os.mkdir(self.stages, 0o700)
+        real_unlink = os.unlink
+        seen = []
+
+        def unlink_after_swapping_the_others(path: str, *, dir_fd: "int | None" = None) -> None:
+            if dir_fd is not None and str(path).endswith(".py") and not seen:
+                for other in os.listdir(dir_fd):
+                    if other != path:
+                        fd = os.open(other + ".new", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400, dir_fd=dir_fd)
+                        os.write(fd, b"impostor")
+                        os.close(fd)
+                        os.rename(other + ".new", other, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                        seen.append(other)
+            real_unlink(path, dir_fd=dir_fd)
+
+        with mock.patch("os.unlink", unlink_after_swapping_the_others):
+            rc, rec = self.run_once()
+        self.assertEqual((rc, rec["event"], rec["finding_codes"]), (1, "integrity_failure", ["stage_cleanup_failed"]))
+        self.assertIs(rec["actuated"], True)
+        self.assertTrue(seen)
+        (name,) = os.listdir(self.stages)
+        for other in seen:
+            self.assertEqual(open(self.stages + "/" + name + "/" + other, "rb").read(), b"impostor")
+
+    def test_a_stale_stage_with_a_file_replaced_after_the_scan_loses_none_of_its_genuine_files(self) -> None:
+        for fname in ("projector.py", "tendcf_validate.py", "tuf_release.py"):
+            self.fx.write(self.stale + "/" + fname, "pass", 0o400)
+        real_scan, real_listdir = ula._scan_stage, os.listdir
+        swapped = []
+
+        def scan_then_swap_the_last(stages_fd: int, name: str):
+            inv = real_scan(stages_fd, name)
+            if not swapped:
+                target = self.stale + "/tuf_release.py"  # sorts last in the (patched, sorted) listing below
+                self.fx.write(target + ".new", "impostor", 0o400)
+                os.rename(target + ".new", target)
+                swapped.append(target)
+            return inv
+
+        def sorted_listdir(arg: "int | str" = ".") -> list:
+            return sorted(real_listdir(arg))
+
+        with mock.patch.object(ula, "_scan_stage", side_effect=scan_then_swap_the_last), mock.patch("os.listdir", sorted_listdir):
+            self.refused_with("stage_cleanup_failed")
+        self.assertEqual(sorted(os.listdir(self.stale)), ["projector.py", "tendcf_validate.py", "tuf_release.py"], "no genuine file may be deleted")
+        self.assertEqual(open(swapped[0]).read(), "impostor")
+
+    def test_a_staging_directory_that_fails_its_acl_check_is_still_removed_by_identity(self) -> None:
+        shutil.rmtree(self.stages)
+        rfd = os.open(self.fx.record_dir, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, rfd)
+        real_guard = ula._acl_guard
+
+        def guard(fd: int, what: str) -> None:
+            if what == "staging dir":
+                raise ula.LaunchAgentError("acl_unsafe", "REFUSED: acl")
+            real_guard(fd, what)
+
+        with mock.patch.object(ula, "_acl_guard", guard), self.assertRaises(ula.LaunchAgentError):
+            ula._stage_validator(rfd, self._stage_files())
+        self.assertEqual(os.listdir(self.stages), [])
+
+    def _stage_files(self) -> dict:
+        return {"tendcf_validate.py": b"validator", "tuf_release.py": b"release", "projector.py": b"projector"}
+
+    def test_a_staging_failure_cleans_up_what_it_created_and_nothing_else(self) -> None:
+        shutil.rmtree(self.stages)
+        rfd = os.open(self.fx.record_dir, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, rfd)
+        calls = []
+
+        def fail_on_the_second_write(fd: int, data: bytes) -> None:
+            calls.append(1)
+            if len(calls) == 2:
+                raise OSError(28, "no space")
+            os.write(fd, data)
+
+        with mock.patch.object(ula, "_write_all", fail_on_the_second_write), self.assertRaises(OSError):
+            ula._stage_validator(rfd, self._stage_files())
+        self.assertEqual(os.listdir(self.stages), [])  # the partial stage it made is gone
+
+    def test_a_replacement_at_the_stage_name_during_a_staging_failure_is_preserved(self) -> None:
+        for variant in ("empty", "with_staged_names"):
+            with self.subTest(replacement=variant):
+                shutil.rmtree(self.stages, ignore_errors=True)
+                rfd = os.open(self.fx.record_dir, os.O_RDONLY | os.O_DIRECTORY)
+                self.addCleanup(os.close, rfd)
+                calls = []
+                kept = {}
+
+                def swap_then_fail(fd: int, data: bytes, variant: str = variant, calls: list = calls, kept: dict = kept) -> None:
+                    calls.append(1)
+                    if len(calls) == 2:
+                        (name,) = os.listdir(self.stages)
+                        path = self.stages + "/" + name
+                        os.rename(path, self.stages + "/aside-" + variant)  # the original stays alive: a distinct inode
+                        os.mkdir(path, 0o700)  # a private replacement, even one holding allowed staged filenames
+                        if variant == "with_staged_names":
+                            self.fx.write(path + "/tendcf_validate.py", "impostor", 0o400)
+                        kept["path"] = path
+                        raise OSError(28, "no space")
+                    os.write(fd, data)
+
+                with mock.patch.object(ula, "_write_all", swap_then_fail), self.assertRaises(OSError):
+                    ula._stage_validator(rfd, self._stage_files())
+                self.assertTrue(os.path.isdir(kept["path"]), "the replacement directory must be preserved")
+                if variant == "with_staged_names":
+                    self.assertEqual(open(kept["path"] + "/tendcf_validate.py").read(), "impostor")
 
     def test_a_missing_staging_root_is_still_fine_for_the_initial_stale_discovery(self) -> None:
         shutil.rmtree(self.stages)  # nothing to clean: the run itself then creates and removes its own stage

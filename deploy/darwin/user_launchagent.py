@@ -1936,34 +1936,45 @@ def _chains_overlap(a: Sequence[Tuple[Any, ...]], b: Sequence[Tuple[Any, ...]]) 
 
 MAX_PROTECTED_SUBTREE_DIRS = 50000  # existing directories enumerated below one protected root before failing closed
 MAX_PROTECTED_SUBTREE_DEPTH = 32
+MAX_IDENTITY_SCAN_ENTRIES = 500000  # TOTAL directory entries (files, links and directories alike) visited per root before failing closed
 
 
 def _unverifiable(what: str, why: str) -> LaunchAgentError:
     return LaunchAgentError("path_identity_unverifiable", "REFUSED: %s: the subtree cannot be enumerated to prove disjointness (%s)" % (what, why))
 
 
-def _scan_subtree(fd: int, depth: int, ids: Set[Tuple[int, int]], what: str) -> None:
-    """Add the `(st_dev, st_ino)` of every directory below `fd` (symlinks never followed); fail closed past the caps."""
+def _scan_subtree(fd: int, depth: int, ids: Set[Tuple[int, int]], what: str, budget: List[int]) -> None:
+    """Add the `(st_dev, st_ino)` of every directory below `fd` (symlinks never followed); fail closed past the caps.
+
+    Entries are STREAMED (`scandir`, never a materialized name list) and EVERY entry visited, whatever its type, is charged
+    against the shared `budget`, so a huge flat directory costs a bounded amount of memory and metadata work.
+    """
     if depth >= MAX_PROTECTED_SUBTREE_DEPTH:
         raise _unverifiable(what, "nested deeper than %d levels" % MAX_PROTECTED_SUBTREE_DEPTH)
-    for name in os.listdir(fd):
-        try:
-            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
-        except FileNotFoundError:
-            continue  # removed while scanning: nothing left to alias
-        if not stat.S_ISDIR(st.st_mode):
-            continue
-        key = (st.st_dev, st.st_ino)
-        if key in ids:
-            continue
-        ids.add(key)
-        if len(ids) > MAX_PROTECTED_SUBTREE_DIRS:
-            raise _unverifiable(what, "more than %d directories" % MAX_PROTECTED_SUBTREE_DIRS)
-        cfd = os.open(name, _DIR_FLAGS, dir_fd=fd)
-        try:
-            _scan_subtree(cfd, depth + 1, ids, what)
-        finally:
-            os.close(cfd)
+    with os.scandir(fd) as it:
+        for entry in it:
+            budget[0] -= 1
+            if budget[0] < 0:
+                raise _unverifiable(what, "more than %d directory entries" % MAX_IDENTITY_SCAN_ENTRIES)
+            try:
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                st = os.stat(entry.name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue  # removed while scanning: nothing left to alias
+            if not stat.S_ISDIR(st.st_mode):
+                continue
+            key = (st.st_dev, st.st_ino)
+            if key in ids:
+                continue
+            ids.add(key)
+            if len(ids) > MAX_PROTECTED_SUBTREE_DIRS:
+                raise _unverifiable(what, "more than %d directories" % MAX_PROTECTED_SUBTREE_DIRS)
+            cfd = os.open(entry.name, _DIR_FLAGS, dir_fd=fd)
+            try:
+                _scan_subtree(cfd, depth + 1, ids, what, budget)
+            finally:
+                os.close(cfd)
 
 
 def _descendant_dir_ids(path: str, what: str) -> Set[Tuple[int, int]]:
@@ -1981,7 +1992,7 @@ def _descendant_dir_ids(path: str, what: str) -> Set[Tuple[int, int]]:
             fd = nfd
         st = os.fstat(fd)
         ids.add((st.st_dev, st.st_ino))
-        _scan_subtree(fd, 0, ids, what)
+        _scan_subtree(fd, 0, ids, what, [MAX_IDENTITY_SCAN_ENTRIES])
     except OSError as exc:
         raise _unverifiable(what, "errno %s" % exc.errno) from None
     finally:
@@ -2516,15 +2527,21 @@ def _remove_stage(stages_fd: int, name: str, inventory: StageInventory) -> None:
         if (st.st_dev, st.st_ino) != (dev, ino):
             raise LaunchAgentError("stage_cleanup_failed", "REFUSED: a stage directory was replaced before its removal; nothing more was deleted")
         entries = os.listdir(sfd)
-        for entry in entries:  # verify EVERY entry before the first unlink, so a replaced file costs the genuine ones nothing
-            want = files.get(entry)
+        if set(entries) != set(files):  # a recorded file that is gone (or an extra one) means this is not the stage we recorded
+            raise LaunchAgentError("stage_cleanup_failed", "REFUSED: the stage directory does not hold exactly the recorded files; nothing was deleted")
+
+        def verify(entry: str) -> None:
             try:
                 est = os.stat(entry, dir_fd=sfd, follow_symlinks=False)
             except OSError:
                 raise LaunchAgentError("stage_cleanup_failed", "REFUSED: a staged file vanished during removal") from None
-            if want is None or (est.st_dev, est.st_ino) != want or not stat.S_ISREG(est.st_mode):
-                raise LaunchAgentError("stage_cleanup_failed", "REFUSED: a staged file changed during removal; nothing was deleted")
+            if (est.st_dev, est.st_ino) != files[entry] or not stat.S_ISREG(est.st_mode):
+                raise LaunchAgentError("stage_cleanup_failed", "REFUSED: a staged file changed during removal; nothing more was deleted")
+
+        for entry in entries:  # verify EVERY entry before the first unlink, so a replaced file costs the genuine ones nothing ...
+            verify(entry)
         for entry in entries:
+            verify(entry)  # ... and again immediately before each unlink, so the per-file window is not widened by the loop
             try:
                 os.unlink(entry, dir_fd=sfd)
             except OSError:
@@ -2592,8 +2609,8 @@ def _stage_validator(record_fd: int, files: Dict[str, bytes]) -> StageRecord:
                 st = os.fstat(sfd)
                 if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o700:
                     raise LaunchAgentError("stage_unsafe", "REFUSED: staging directory is not private")
+                dir_ident = (st.st_dev, st.st_ino)  # captured from our own descriptor, before anything else can fail
                 _acl_guard(sfd, "staging dir")
-                dir_ident = (st.st_dev, st.st_ino)
                 for fname, data in files.items():
                     fd = os.open(fname, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | _CLOEXEC, 0o400, dir_fd=sfd)
                     try:
@@ -2606,8 +2623,11 @@ def _stage_validator(record_fd: int, files: Dict[str, bytes]) -> StageRecord:
             finally:
                 os.close(sfd)
         except BaseException:
-            with contextlib.suppress(LaunchAgentError, OSError):  # never mask the original failure; the next run cleans a leftover
-                _remove_stage(sroot, name, _scan_stage(sroot, name))
+            # Clean up ONLY what this call created, by the identities it captured; never inventory whatever occupies the name now
+            # (a replacement could then authorize its own deletion). Anything whose origin is unproven is preserved; the next
+            # run's stale discovery deals with a genuine leftover.
+            with contextlib.suppress(LaunchAgentError, OSError):  # never mask the original failure
+                _remove_stage(sroot, name, (dir_ident, dict(created)))
             raise
     finally:
         os.close(sroot)
