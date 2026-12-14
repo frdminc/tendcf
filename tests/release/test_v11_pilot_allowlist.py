@@ -18,6 +18,8 @@ import hashlib
 import importlib.util
 import json
 import os
+import pwd
+import shutil
 import stat
 import sys
 import unittest
@@ -68,7 +70,11 @@ def _pa_doc(**over: Any) -> dict[str, Any]:
         "owner_user": PURE_OWNER,
         "allowed_domains": ["ade-user"],
         "allowed_kinds": ["artifact-tree", "file", "link-writer", "symlink"],
-        "allowed_dest_prefixes": [".claude/skills/paseo*", ".claude/skills/steps", ".config/ade-capsule", ".local/libexec/ade"],
+        # owned `file` / `symlink` destinations (literal), `link-writer` reservations (direct-child globs), and legacy paths
+        # that may only be REMOVED (`state: absent`): three disjoint lists (Round 2: a glob never covers a managed leaf).
+        "allowed_dest_prefixes": [".claude/skills/steps", ".config/ade-capsule", ".local/libexec/ade"],
+        "allowed_writer_patterns": [".claude/skills/paseo*"],
+        "allowed_absent_prefixes": [".claude/skills/legacy-ade"],
     }
     doc.update(over)
     return doc
@@ -118,10 +124,18 @@ class TestPilotAllowlistSchema(unittest.TestCase):
             pa.host_id = "x"  # frozen
 
     def test_exact_keys_only(self) -> None:
-        for key in _pa_doc():
+        for key in VC.PILOT_ALLOWLIST_REQUIRED_KEYS:
             missing = _pa_doc()
             del missing[key]
             self.assertRefused(missing)
+        # the two optional lists may be omitted: they default to empty and are omitted again from the canonical document
+        for key in VC.PILOT_ALLOWLIST_OPTIONAL_KEYS:
+            lean = _pa_doc()
+            del lean[key]
+            self.assertNotIn(key, VC.PilotAllowlist.from_doc(lean).to_dict())
+        bare = _pa_doc()
+        del bare["allowed_writer_patterns"], bare["allowed_absent_prefixes"]
+        self.assertEqual(VC.PilotAllowlist.from_doc(bare).to_dict(), bare)
         self.assertRefused(dict(_pa_doc(), extra=[]))
         self.assertRefused([])
         self.assertRefused(None)
@@ -129,6 +143,9 @@ class TestPilotAllowlistSchema(unittest.TestCase):
     def test_empty_and_malformed_lists_are_refused(self) -> None:
         for key in ("allowed_domains", "allowed_kinds", "allowed_dest_prefixes"):
             self.assertRefused(_pa_doc(**{key: []}))
+            self.assertRefused(_pa_doc(**{key: "x"}))
+            self.assertRefused(_pa_doc(**{key: [1]}))
+        for key in VC.PILOT_ALLOWLIST_OPTIONAL_KEYS:
             self.assertRefused(_pa_doc(**{key: "x"}))
             self.assertRefused(_pa_doc(**{key: [1]}))
         # canonical form: sorted and unique
@@ -156,9 +173,23 @@ class TestPilotAllowlistSchema(unittest.TestCase):
         ]
         for prefix in bad:
             self.assertRefused(_pa_doc(allowed_dest_prefixes=[prefix]))
-        self.assertRefused(_pa_doc(allowed_dest_prefixes=[f"p{i}" for i in range(65)]))
+            self.assertRefused(_pa_doc(allowed_absent_prefixes=[prefix]))
+        # a writer pattern is a direct-child glob: one trailing `*` after a parent directory, nothing else
+        for pattern in ("", ".", "..", "a/../b*", "a//b*", "/abs/x*", "a/", "x*", "*", "a/*/c*", "a/b*c*", "a/b**", "a/b", "e\u0301/x*", 5, None):
+            self.assertRefused(_pa_doc(allowed_writer_patterns=[pattern]))
+        # the entry cap is the TOTAL across the three lists
+        self.assertRefused(_pa_doc(allowed_dest_prefixes=[f"p{i:02d}" for i in range(65)]))
+        self.assertRefused(
+            _pa_doc(
+                allowed_dest_prefixes=[f"p{i:02d}" for i in range(30)],
+                allowed_absent_prefixes=[f"q{i:02d}" for i in range(30)],
+                allowed_writer_patterns=[f"w{i:02d}/x*" for i in range(5)],
+            )
+        )
         # two prefixes equal under the Darwin fold are one prefix
         self.assertRefused(_pa_doc(allowed_dest_prefixes=[".config/Ade", ".config/ade"]))
+        self.assertRefused(_pa_doc(allowed_absent_prefixes=[".claude/skills/Legacy", ".claude/skills/legacy"]))
+        self.assertRefused(_pa_doc(allowed_writer_patterns=[".claude/skills/Paseo*", ".claude/skills/paseo*"]))
 
     def test_every_e9_path_variant_and_ancestor_is_refused(self) -> None:
         floor = sorted(VC.HOME_PRIVILEGED_RELPATHS_FOLDED)
@@ -171,18 +202,34 @@ class TestPilotAllowlistSchema(unittest.TestCase):
                 if p not in capsule:
                     self.assertIsNotNone(VC.pilot_prefix_problem(v + "/child"), v)
                     self.assertIsNotNone(VC.pilot_prefix_problem(v + "*"), v)
+                    self.assertIsNotNone(VC.pilot_prefix_problem(v + "/x*", writer=True), v)
             parent = p.rpartition("/")[0]
             if parent:
                 self.assertIsNotNone(VC.pilot_prefix_problem(parent), f"ancestor {parent} of {p}")
                 self.assertIsNotNone(VC.pilot_prefix_problem(parent.upper()), f"ancestor {parent} of {p}")
-        # a glob that can match a floor path is refused too
+        # a glob (writer pattern) that can match a floor path is refused too; a literal prefix never holds a glob at all
         self.assertIsNotNone(VC.pilot_prefix_problem(".ss*"))
         self.assertIsNotNone(VC.pilot_prefix_problem(".config/g*"))
         self.assertIsNotNone(VC.pilot_prefix_problem(".z*"))
+        for pattern in (".config/g*", ".local/bin/x*", ".claude/sett*", ".ssh/id*"):
+            self.assertIsNotNone(VC.pilot_prefix_problem(pattern, writer=True), pattern)
+        # the same floor applies to the absent-only list and the owned list through the schema
+        for key in ("allowed_dest_prefixes", "allowed_absent_prefixes"):
+            for floor_path in (".ssh/authorized_keys", ".zshrc", ".claude/settings.json", ".claude/skills", ".claude/hooks", ".claude"):
+                with self.assertRaises(ValueError, msg=f"{key} {floor_path}"):
+                    VC.PilotAllowlist.from_doc(_pa_doc(**{key: [floor_path]}))
+        for floor_pattern in (".ssh/id*", ".config/g*"):
+            with self.assertRaises(ValueError, msg=floor_pattern):
+                VC.PilotAllowlist.from_doc(_pa_doc(allowed_writer_patterns=[floor_pattern]))
 
     def test_capsule_surface_leaves_are_allowed_but_never_the_directory_itself(self) -> None:
-        for ok in (".claude/skills/steps", ".claude/hooks/ade-guard", ".Claude/Skills/Steps", ".claude/skills/paseo*"):
+        for ok in (".claude/skills/steps", ".claude/hooks/ade-guard", ".Claude/Skills/Steps"):
             self.assertIsNone(VC.pilot_prefix_problem(ok), ok)
+        self.assertIsNone(VC.pilot_prefix_problem(".claude/skills/paseo*", writer=True))
+        self.assertIsNotNone(VC.pilot_prefix_problem(".claude/skills/paseo*"))  # a glob is never a literal owned prefix
+        # PILOT_CAPSULE_SURFACE_RELPATHS_FOLDED is EXACTLY these two directories: leaves strictly below them may be allowlisted
+        # (while the goal stays E9 `privileged`), the directories themselves, `.claude` and every other floor path may not
+        self.assertEqual(tuple(VC.PILOT_CAPSULE_SURFACE_RELPATHS_FOLDED), (".claude/hooks", ".claude/skills"))
         for bad in (".claude/skills", ".claude/hooks", ".claude", ".claude/settings.json", ".claude/settings.json/x"):
             self.assertIsNotNone(VC.pilot_prefix_problem(bad), bad)
         # the exemption is for the two directories ONLY: leaves of other floor paths stay refused
@@ -244,7 +291,7 @@ class TestPilotGoalEvaluation(unittest.TestCase):
             **{
                 "artifact-tree": {"steps": {"state": "present"}},
                 "file": {f"{H}/.local/libexec/ade/pre-tool-hook": _file(), f"{H}/.config/ade-capsule/old": {"state": "absent"}},
-                "symlink": {f"{H}/.claude/skills/steps": link, f"{H}/.claude/skills/paseo-old": {"state": "absent"}},
+                "symlink": {f"{H}/.claude/skills/steps": link, f"{H}/.claude/skills/legacy-ade/old": {"state": "absent"}},
                 "link-writer": {f"{H}/.claude/skills/paseo*": {"state": "present", "writer": "third-party"}},
             }
         )
@@ -295,16 +342,21 @@ class TestPilotGoalEvaluation(unittest.TestCase):
 
     def test_link_writer_glob_and_root_escape(self) -> None:
         ok = {"state": "present", "writer": "third-party"}
-        for key in (f"{H}/*", f"{H}/.claude/skills/*", f"{H}/.claude/skills/pa*", f"{H}/.claude/skills/s*", f"{H}/.config/*",
+        # a bare `<dir>/*` (no stem) is not a valid link-writer key at all
+        for key in (f"{H}/*", f"{H}/.claude/skills/*", f"{H}/.config/*"):
+            self.assertEqual(_codes(_goal(**{"link-writer": {key: ok}})), ["goal_malformed"], key)
+        for key in (f"{H}/.claude/skills/pa*", f"{H}/.claude/skills/s*",
                     f"{H}/.config/ade-capsule*", f"{H}/.config/ade*"):
             self.assertEqual(_codes(_goal(**{"link-writer": {key: ok}})), ["link_writer_escape"], key)
         self.assertEqual(_codes(_goal(**{"link-writer": {f"{H}/.ssh/id*": ok}})), ["dest_privileged_home_path"])
         self.assertEqual(_codes(_goal(**{"link-writer": {f"{H}/.config/g*": ok}})), ["dest_privileged_home_path"])
         self.assertEqual(_codes(_goal(**{"link-writer": {"/Users/other/x*": ok}})), ["dest_outside_owner_home"])
-        for key in (f"{H}/.claude/skills/paseo*", f"{H}/.claude/skills/paseo-x*", f"{H}/.config/ade-capsule/sub*"):
+        for key in (f"{H}/.claude/skills/paseo*", f"{H}/.claude/skills/paseo-x*"):
             self.assertEqual(_codes(_goal(**{"link-writer": {key: ok}})), [], key)
-        # a non-glob link-writer key is a plain path
-        self.assertEqual(_codes(_goal(**{"link-writer": {f"{H}/Documents/x": ok}})), ["dest_not_allowlisted"])
+        # only a WRITER pattern covers a link-writer: an owned-prefix subtree is not a writer reservation
+        self.assertEqual(_codes(_goal(**{"link-writer": {f"{H}/.config/ade-capsule/sub*": ok}})), ["link_writer_escape"])
+        # a non-glob link-writer key is an exact reservation, covered only by a writer pattern as well
+        self.assertEqual(_codes(_goal(**{"link-writer": {f"{H}/Documents/x": ok}})), ["link_writer_escape"])
 
     def test_host_trust_and_schema_gates(self) -> None:
         goal = _goal(file={f"{H}/.config/ade-capsule/x": _file()})
@@ -370,9 +422,10 @@ class _PilotDeviceCase(unittest.TestCase):
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
         stack.enter_context(_env())
-        stack.enter_context(
-            mock.patch.object(_DV, "_default_pw_dir_resolver", lambda name: os.fspath(self.home) if name == CUR_USER else None)
-        )
+        for seam in ("_default_pw_dir_resolver", "_pilot_default_pw_dir_resolver"):
+            stack.enter_context(
+                mock.patch.object(_DV, seam, lambda name: os.fspath(self.home) if name == CUR_USER else None)
+            )
         # `ordinary` classification needs the REAL /Users/<u> or /home/<u> home; the N2/N6 suites pin it the same way.
         stack.enter_context(mock.patch.object(_DV._AE, "analyze_diff_classes", return_value=("ordinary", {"ordinary"})))
 
@@ -394,7 +447,8 @@ class _PilotDeviceCase(unittest.TestCase):
         return _Device(self.root, anchor=self.anchor_dir / "anchor.json", flags=extra, same_fs=True)
 
     def release(
-        self, dev: Any, name: str, version: int, *, files: dict[str, bytes | None] | None = None, policy: str = "refuse", **kinds: Any
+        self, dev: Any, name: str, version: int, *, files: dict[str, bytes | None] | None = None, policy: str = "refuse",
+        trust: Any | None = None, **kinds: Any,
     ) -> Path:
         blobs: dict[str, bytes] = {}
         entries: dict[str, Any] = {}
@@ -411,6 +465,8 @@ class _PilotDeviceCase(unittest.TestCase):
         goal = _H._build_v11_goal(policy_tar_bytes=dev.pol, files=entries or None, **kinds)
         # the pilot never changes the trust root: carry the SAME device-trust domain as the committed generation
         goal["domains"]["device-trust"] = copy.deepcopy(dev.goal(b"x")["domains"]["device-trust"])
+        if trust is not None:
+            trust(goal["domains"]["device-trust"])  # a SIGNED release that changes the trust root (must be refused)
         rel = self.root / name
         _H._write_v11_release_dir(
             rel, kr=dev.kr, version=version, host_id=HOST_ID, policy_tar_bytes=dev.pol, goal_doc=goal, blobs=blobs
@@ -418,7 +474,41 @@ class _PilotDeviceCase(unittest.TestCase):
         return rel
 
     def world(self, dev: Any) -> dict[str, dict[str, tuple[Any, ...]]]:
-        return {"state": _snapshot(dev.state), "home": _snapshot(self.home), "anchor": _snapshot(self.anchor_dir)}
+        """Byte-exact snapshot of EVERYTHING a refusal could touch: the state dir (incl. `<state>/lock`, `staging/`,
+        `quarantine/`, `rejects/`), the home, the anchor directory and the whole private root, which holds the release
+        directories, `projection_out.parent` and `policy_out.parent`."""
+        return {
+            "state": _snapshot(dev.state),
+            "home": _snapshot(self.home),
+            "anchor": _snapshot(self.anchor_dir),
+            "root": _snapshot(self.root),
+            "lock_present": {"lock": (os.path.lexists(dev.state / "lock"),)},
+        }
+
+    def cold(self, dev: Any) -> None:
+        """A cold `state_dir`: the fresh missing `<state>/lock` a refusing path must never create or `fchmod`."""
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(dev.state / "lock")
+        self.assertFalse(os.path.lexists(dev.state / "lock"))
+
+    def plant_abandoned_staging(self, dev: Any) -> None:
+        """An abandoned unpack slot a mutating path would reclaim: it must survive every refusal untouched."""
+        slot = dev.state / "staging" / "abandoned-slot"
+        slot.mkdir(parents=True, mode=0o700, exist_ok=True)
+        (slot / "leftover.bin").write_bytes(b"abandoned\n")
+        os.chmod(dev.state / "staging", 0o700)
+
+    @contextlib.contextmanager
+    def no_durable_machinery(self) -> Any:
+        """Fail loudly if a pilot refusal reaches the exclusive state lock, the output locks or the staging cleanup."""
+        def boom(name: str) -> Any:
+            def _f(*a: Any, **k: Any) -> Any:
+                raise AssertionError(f"{name} was reached before the pilot refusal")
+            return _f
+        with contextlib.ExitStack() as st:
+            for name in ("_acquire_state_lock", "_acquire_output_locks", "_cleanup_abandoned_staging"):
+                st.enter_context(mock.patch.object(_DV, name, boom(name)))
+            yield
 
     def kw(self, **extra: Any) -> dict[str, Any]:
         return dict({"allow_same_fs_anchor": True, "now": NOW}, **extra)
@@ -573,21 +663,32 @@ class TestPilotRefusals(_PilotDeviceCase):
             with self.subTest(label=label):
                 self.assertPilotRefusal(lambda rel=rel: _DV.preview_release(dev.state, release_source=rel, **self.kw()), dev, before)
                 self.assertPilotRefusal(lambda rel=rel: _DV.propose_release(dev.state, release_source=rel, **self.kw()), dev, before)
-                for dry in (True, False):
-                    self.assertPilotRefusal(
-                        lambda rel=rel, dry=dry: _DV.verify_and_apply_release(
-                            dev.state, release_source=rel, dry_run=dry, projection_out=self.root / "proj.json", **self.kw()
-                        ),
-                        dev,
-                        before,
+                self.assertPilotRefusal(
+                    lambda rel=rel: _DV.verify_and_apply_release(
+                        dev.state, release_source=rel, dry_run=True, projection_out=self.root / "proj.json", **self.kw()
+                    ),
+                    dev,
+                    before,
+                )
+                # push-only `apply` (not a dry run) is refused outright on a pinned device, with zero writes as well
+                with self.assertRaises(_DV.DeviceValidateError) as cm:
+                    _DV.verify_and_apply_release(
+                        dev.state, release_source=rel, dry_run=False, projection_out=self.root / "proj.json", **self.kw()
                     )
+                self.assertEqual(cm.exception.code, "consent_required")
+                self.assertEqual(self.world(dev), before, "push-only apply wrote bytes")
                 self.assertFalse((self.root / "proj.json").exists())
 
     def test_the_locked_recheck_refuses_even_with_the_preflight_bypassed(self) -> None:
         dev = self.device(self.pa())
         rel = self.out_of_scope_releases(dev)["dest_not_allowlisted"]
         before = self.world(dev)
-        with mock.patch.object(_DV, "_pilot_preflight_staged_release", return_value=None):
+        # bypass EVERY pre-lock layer (unverified preflight, read-only verified preflight, locked pre-cleanup gate): the
+        # verification under the exclusive lock must still refuse on its own (the lock file already exists on this device)
+        with contextlib.ExitStack() as bypass:
+            bypass.enter_context(mock.patch.object(_DV, "_pilot_preflight_staged_release", return_value=None))
+            bypass.enter_context(mock.patch.object(_DV, "_pinned_display_preflight_readonly", return_value=None))
+            bypass.enter_context(mock.patch.object(_DV, "_pinned_display_decide_if_pinned", return_value=None))
             self.assertPilotRefusal(lambda: _DV.propose_release(dev.state, release_source=rel, **self.kw()), dev, before)
             self.assertPilotRefusal(
                 lambda: _DV.verify_and_apply_release(dev.state, release_source=rel, dry_run=True, **self.kw()), dev, before
@@ -654,14 +755,15 @@ class TestPilotRefusals(_PilotDeviceCase):
             before,
         )
         self.assertFalse((self.root / "proj.json").exists())
-        # doctor reports it as a typed owner-class finding, read-only
+        # doctor reports it as a typed INTEGRITY-class finding (an owner could still accept a change under per-change consent,
+        # so "needs-owner" would present the wrong resolution), read-only
         rep = dev.doctor()
         self.assertEqual(self.world(dev), before, "doctor wrote bytes")
         kinds = [f.get("kind") for f in rep.get("consent_findings", [])] or [
             f.get("kind") for f in rep.get("findings", [])
         ]
         self.assertIn("pilot_allowlist_violation", kinds, rep)
-        self.assertEqual(rep["halt_status"], "needs-owner", rep)
+        self.assertEqual(rep["halt_status"], "integrity", rep)
         self.assertNotEqual(rep["status"], "ok")
 
     def test_actuation_runs_only_as_the_pinned_non_root_owner(self) -> None:
@@ -689,22 +791,471 @@ class TestPilotRefusals(_PilotDeviceCase):
         dev = self.device(self.pa())
         for over in ({"owner_user": "nobodyelse"},):
             dev.rewrite_config(pilot_allowlist=self.pa(**over).to_dict())
+            rel2 = dev.release2()
             before = self.world(dev)
             with self.subTest(over=over):
                 self.assertPilotRefusal(lambda: dev.apply(), dev, before)
                 self.assertPilotRefusal(
-                    lambda: _DV.verify_and_apply_release(dev.state, release_source=dev.release2(), dry_run=True, **self.kw()),
+                    lambda rel2=rel2: _DV.verify_and_apply_release(dev.state, release_source=rel2, dry_run=True, **self.kw()),
                     dev,
-                    self.world(dev),
+                    before,
                 )
 
-    def test_pin_survives_other_flags_and_pilot_codes_classify_as_owner_halts(self) -> None:
+    def test_pin_survives_other_flags_and_the_pilot_code_classifies_as_an_integrity_halt(self) -> None:
         dev = self.device(self.pa(), disallow_standing_grants=True, require_briefing_sha256=True, require_complete_display=True)
         cfg = _DV._load_device_config(dev.state)
         self.assertTrue(cfg.disallow_standing_grants and cfg.require_briefing_sha256 and cfg.require_complete_display)
         self.assertEqual(cfg.pilot_allowlist, self.pa())
-        self.assertIn("pilot_allowlist_violation", _U1._V11S4._DOCTOR_OWNER_CODES)
+        self.assertIn("pilot_allowlist_violation", _U1._V11S4._DOCTOR_INTEGRITY_CODES)
+        self.assertNotIn("pilot_allowlist_violation", _U1._V11S4._DOCTOR_OWNER_CODES)
+        self.assertEqual(_U1._V11S4.classify_doctor_finding_code("pilot_allowlist_violation"), "integrity")
         self.assertIn("pilot_allowlist_violation", _DV._REJECTION_LOG_EXEMPT_CODES)
+
+
+# ---------------------------------------------------------------------------
+# 5. Round 2: three disjoint lists (owned / writer / removal-only), hardening, bounds
+# ---------------------------------------------------------------------------
+
+
+def _link(**extra: Any) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "state": "present", "bundle": "b", "owner": PURE_OWNER, "group": "staff", "conflict_policy": "refuse",
+        "target": {"tree": "steps", "relpath": "x"},
+    }
+    body.update(extra)
+    return body
+
+
+WRITER_OK = {"state": "present", "writer": "third-party"}
+
+
+class TestPilotThreeLists(unittest.TestCase):
+    def test_a_writer_glob_never_covers_a_managed_file_or_symlink(self) -> None:
+        """A goal that omits the `paseo*` link-writer cannot place a managed leaf at `paseo-foo` or below it."""
+        for rel in (".claude/skills/paseo-foo", ".claude/skills/paseo-foo/a/b", ".claude/skills/paseo", ".claude/skills/paseox/y"):
+            for label, kind, body in (
+                ("file", "file", _file()),
+                ("symlink", "symlink", _link()),
+                ("absent file", "file", {"state": "absent"}),
+                ("absent symlink", "symlink", {"state": "absent"}),
+            ):
+                with self.subTest(rel=rel, label=label):
+                    self.assertEqual(_codes(_goal(**{kind: {f"{H}/{rel}": body}})), ["dest_not_allowlisted"])
+        # the reservation itself (the one thing the writer pattern covers) stays in scope
+        self.assertEqual(_codes(_goal(**{"link-writer": {f"{H}/.claude/skills/paseo*": WRITER_OK}})), [])
+        # ... and it covers ONLY link-writers: the same key space is closed to a managed leaf even next to a reservation
+        mixed = _goal(**{"link-writer": {f"{H}/.claude/skills/paseo*": WRITER_OK}, "file": {f"{H}/.claude/skills/paseo-foo": _file()}})
+        self.assertEqual(_codes(mixed), ["dest_not_allowlisted"])
+
+    def test_removal_only_paths_accept_only_state_absent(self) -> None:
+        legacy = f"{H}/.claude/skills/legacy-ade"
+        for kind in ("file", "symlink"):
+            self.assertEqual(_codes(_goal(**{kind: {legacy: {"state": "absent"}}})), [], kind)
+            self.assertEqual(_codes(_goal(**{kind: {legacy + "/sub": {"state": "absent"}}})), [], kind)
+        self.assertEqual(_codes(_goal(file={legacy: _file()})), ["dest_absent_only"])
+        self.assertEqual(_codes(_goal(file={legacy + "/sub": _file()})), ["dest_absent_only"])
+        self.assertEqual(_codes(_goal(symlink={legacy: _link()})), ["dest_absent_only"])
+        # a link-writer reservation can never ride on a removal-only path
+        for key in (legacy, legacy + "*", f"{H}/.claude/skills/legacy*", legacy + "/x*"):
+            self.assertEqual(_codes(_goal(**{"link-writer": {key: WRITER_OK}})), ["link_writer_escape"], key)
+        # an owned (present-capable) path is still a normal destination
+        self.assertEqual(_codes(_goal(file={f"{H}/.config/ade-capsule/x": _file()})), [])
+
+    def test_overlap_between_the_three_lists_is_refused(self) -> None:
+        refused = {
+            "absent == owned": {"allowed_absent_prefixes": [".config/ade-capsule"]},
+            "absent below owned": {"allowed_absent_prefixes": [".config/ade-capsule/old"]},
+            "owned below absent": {"allowed_dest_prefixes": [".claude/skills/legacy-ade/live", ".config/ade-capsule"]},
+            "absent case variant of owned": {"allowed_absent_prefixes": [".Config/ADE-Capsule"]},
+            "writer covers an owned leaf": {"allowed_dest_prefixes": [".claude/skills/paseo-foo", ".config/ade-capsule"]},
+            "writer covers an absent leaf": {"allowed_absent_prefixes": [".claude/skills/paseo-old"]},
+            "owned directory holds the writer glob": {"allowed_dest_prefixes": [".claude/skills", ".config/ade-capsule"]},
+            "nested writers": {"allowed_writer_patterns": [".claude/skills/paseo*", ".claude/skills/paseo-x*"]},
+            "case-variant writers": {"allowed_writer_patterns": [".claude/skills/PASEO*", ".claude/skills/paseo*"]},
+        }
+        for label, over in refused.items():
+            with self.subTest(label), self.assertRaises(ValueError):
+                _pa(**over)
+        # disjoint lists are fine, and the optional lists round-trip canonically
+        ok = _pa(allowed_writer_patterns=[".claude/skills/paseo*", ".claude/skills/zeta*"])
+        self.assertEqual(VC.PilotAllowlist.from_doc(ok.to_dict()), ok)
+
+    def test_every_construction_path_enforces_the_cross_list_rules(self) -> None:
+        with self.assertRaises(ValueError):
+            VC.PilotAllowlist(
+                host_id=HOST_ID, owner_user=PURE_OWNER, allowed_domains=("ade-user",), allowed_kinds=("file",),
+                allowed_dest_prefixes=(".config/ade",), allowed_absent_prefixes=(".config/ade/old",),
+            )
+        with self.assertRaises(ValueError):
+            VC.PilotAllowlist(
+                host_id=HOST_ID, owner_user=PURE_OWNER, allowed_domains=("ade-user",), allowed_kinds=("file",),
+                allowed_dest_prefixes=(".claude/skills/paseo-a",), allowed_writer_patterns=(".claude/skills/paseo*",),
+            )
+        raw = json.dumps(_pa_doc(allowed_absent_prefixes=[".config/ade-capsule/old"]), sort_keys=True).encode()
+        with self.assertRaises(ValueError):
+            VC.PilotAllowlist.from_json_bytes(raw)
+
+
+class TestPilotGoalHardening(unittest.TestCase):
+    def test_destination_paths_must_be_canonical_nfc_absolute(self) -> None:
+        bad = (
+            f"{H}/.config/ade-capsule/../x", f"{H}/.config/ade-capsule/./x", f"{H}//.config/ade-capsule/x",
+            f"{H}/.config/ade-capsule/x/", "relative/x", "", "/", f"{H}/.config/ade-capsule/é", f"{H}/.config/ade-capsule/x\x00",
+        )
+        for key in bad:
+            for kind, body in (("file", _file()), ("file", {"state": "absent"}), ("symlink", _link())):
+                with self.subTest(key=key, kind=kind):
+                    self.assertIn("goal_malformed", _codes(_goal(**{kind: {key: body}})))
+        # NFC is the accepted form of the same name
+        self.assertEqual(_codes(_goal(file={f"{H}/.config/ade-capsule/é": _file()})), [])
+
+    def test_link_writer_keys_must_be_valid_single_trailing_globs(self) -> None:
+        for key in (
+            f"{H}/.claude/skills/paseo*a*", f"{H}/.claude/skills/*aseo*", f"{H}/.claude/skills/paseo**", f"{H}/.claude/skills/pa*/x",
+            f"{H}/.claude/skills/../paseo*", f"{H}/.claude/skills//paseo*", f"{H}/.claude/skills/paseo*/", f"{H}/.claude/skills/paséo*",
+            "relative/paseo*", "",
+        ):
+            with self.subTest(key=key):
+                self.assertIn("goal_malformed", _codes(_goal(**{"link-writer": {key: WRITER_OK}})))
+
+    def test_entry_state_and_symlink_target_shape_are_enforced(self) -> None:
+        path = f"{H}/.config/ade-capsule/x"
+        for state in (None, "", "Present", "present ", "removed", 1, True, [], {}):
+            with self.subTest(state=state):
+                body = _file()
+                body["state"] = state
+                self.assertIn("goal_malformed", _codes(_goal(file={path: body})))
+        body = _file()
+        del body["state"]
+        self.assertIn("goal_malformed", _codes(_goal(file={path: body})))
+        link_path = f"{H}/.claude/skills/steps"
+        for target in (None, "steps", [], {}, {"tree": "steps"}, {"relpath": "x"}, {"tree": "steps", "relpath": "x", "extra": 1}):
+            with self.subTest(target=target):
+                self.assertIn("goal_malformed", _codes(_goal(symlink={link_path: _link(target=target)})))
+        self.assertEqual(_codes(_goal(symlink={link_path: _link(target={"tree": "steps", "relpath": "x"})})), [])
+        # a `dev_path` target keeps its own, specific refusal (E2)
+        self.assertEqual(
+            _codes(_goal(symlink={link_path: _link(target={"dev_path": f"{H}/src/checkout"})})), ["symlink_dev_path_target"]
+        )
+
+    def test_device_trust_is_compared_canonically_not_by_python_equality(self) -> None:
+        goal = _goal(file={f"{H}/.config/ade-capsule/x": _file()})
+        base = copy.deepcopy(goal)
+        base["domains"]["device-trust"]["marker"] = True
+        goal["domains"]["device-trust"]["marker"] = 1  # `True == 1` in Python, but they are different JSON values
+        self.assertEqual(base["domains"]["device-trust"]["marker"], goal["domains"]["device-trust"]["marker"])
+        self.assertEqual(_codes(goal, baseline_goal_doc=base), ["device_trust_changed"])
+        goal["domains"]["device-trust"]["marker"] = True
+        self.assertEqual(_codes(goal, baseline_goal_doc=base), [])
+        # key order is not a difference; a changed or removed value is
+        reordered = copy.deepcopy(goal)
+        reordered["domains"]["device-trust"] = dict(reversed(list(goal["domains"]["device-trust"].items())))
+        self.assertEqual(_codes(reordered, baseline_goal_doc=goal), [])
+        base2 = copy.deepcopy(goal)
+        base2["domains"].pop("device-trust")
+        self.assertEqual(_codes(goal, baseline_goal_doc=base2), ["device_trust_changed"])
+
+
+class TestPilotBounds(unittest.TestCase):
+    def _many_domains(self, n: int) -> list[str]:
+        return sorted(f"dom{i:02d}" for i in range(n))
+
+    def test_the_domain_cap_holds_on_every_construction_path(self) -> None:
+        ok = self._many_domains(VC.PILOT_MAX_DOMAINS)
+        over = self._many_domains(VC.PILOT_MAX_DOMAINS + 1)
+        self.assertEqual(len(VC.PilotAllowlist.from_doc(_pa_doc(allowed_domains=ok)).allowed_domains), VC.PILOT_MAX_DOMAINS)
+        with self.assertRaises(ValueError):
+            VC.PilotAllowlist.from_doc(_pa_doc(allowed_domains=over))
+        with self.assertRaises(ValueError):
+            VC.PilotAllowlist(
+                host_id=HOST_ID, owner_user=PURE_OWNER, allowed_domains=tuple(over), allowed_kinds=("file",),
+                allowed_dest_prefixes=(".config/ade",),
+            )
+        with self.assertRaises(ValueError):
+            VC.PilotAllowlist.from_json_bytes(json.dumps(_pa_doc(allowed_domains=over)).encode())
+
+    def test_the_canonical_byte_budget_holds_on_every_construction_path(self) -> None:
+        deep = "/".join(["b" * 60] * 5)  # ~305 bytes per prefix, well under the 512-char entry cap
+        big = [f"a{i:02d}/{deep}" for i in range(VC.PILOT_MAX_PREFIXES)]
+        self.assertGreater(sum(len(x) for x in big), VC.PILOT_MAX_ALLOWLIST_BYTES)
+        with self.assertRaises(ValueError):
+            VC.PilotAllowlist.from_doc(_pa_doc(allowed_dest_prefixes=big, allowed_writer_patterns=[], allowed_absent_prefixes=[]))
+        with self.assertRaises(ValueError):
+            VC.PilotAllowlist(
+                host_id=HOST_ID, owner_user=PURE_OWNER, allowed_domains=("ade-user",), allowed_kinds=("file",),
+                allowed_dest_prefixes=tuple(sorted(big)),
+            )
+        with self.assertRaises(ValueError):
+            VC.PilotAllowlist.from_json_bytes(json.dumps(_pa_doc(allowed_dest_prefixes=big)).encode())
+        # the same budget counts the two optional lists: a document that fits only without them is refused with them
+        half = big[:30]
+        self.assertTrue(VC.PilotAllowlist.from_doc(_pa_doc(allowed_dest_prefixes=half, allowed_writer_patterns=[], allowed_absent_prefixes=[])))
+        with self.assertRaises(ValueError):
+            VC.PilotAllowlist.from_doc(
+                _pa_doc(allowed_dest_prefixes=half, allowed_absent_prefixes=[f"z{i:02d}/{deep}" for i in range(30)], allowed_writer_patterns=[])
+            )
+
+
+def _pw(name: str, uid: int, home: str) -> Any:
+    return pwd.struct_passwd((name, "x", uid, 20, "", home, "/bin/sh"))
+
+
+class TestPilotStrictOwnerHomeResolver(unittest.TestCase):
+    """The production resolver is the strict `v11_contract` one: UID floor, exact home, no shared / overlapping homes."""
+
+    OWNER_HOME = "/Users/pilotx" if sys.platform == "darwin" else "/home/pilotx"
+    FLOOR = 501 if sys.platform == "darwin" else 1000
+
+    def resolve(self, entries: list[Any], owner: str = "pilotx") -> str | None:
+        by_name = {e.pw_name: e for e in entries}
+
+        def getpwnam(name: str) -> Any:
+            if name not in by_name:
+                raise KeyError(name)
+            return by_name[name]
+
+        with mock.patch.object(VC.pwd, "getpwnam", getpwnam), mock.patch.object(VC.pwd, "getpwall", lambda: list(entries)):
+            return VC.default_os_pw_dir_resolver(owner)
+
+    def test_a_unique_human_home_resolves(self) -> None:
+        self.assertEqual(self.resolve([_pw("pilotx", self.FLOOR + 1, self.OWNER_HOME)]), self.OWNER_HOME)
+
+    def test_a_shared_home_is_refused(self) -> None:
+        entries = [_pw("pilotx", self.FLOOR + 1, self.OWNER_HOME), _pw("other", self.FLOOR + 2, self.OWNER_HOME)]
+        self.assertIsNone(self.resolve(entries))
+        nested = [_pw("pilotx", self.FLOOR + 1, self.OWNER_HOME), _pw("svc", self.FLOOR + 2, self.OWNER_HOME + "/sub")]
+        self.assertIsNone(self.resolve(nested))
+
+    def test_a_system_uid_below_the_floor_is_refused(self) -> None:
+        self.assertIsNone(self.resolve([_pw("pilotx", self.FLOOR - 1, self.OWNER_HOME)]))
+        self.assertIsNone(self.resolve([_pw("pilotx", 0, self.OWNER_HOME)]))
+
+    def test_the_production_seam_delegates_to_the_strict_resolver_and_a_goal_check_uses_it(self) -> None:
+        seen: list[str] = []
+
+        def strict(owner: str) -> str | None:
+            seen.append(owner)
+            return None  # an unresolvable owner home: the goal is refused, never evaluated against `$HOME` or `pwd.pw_dir`
+
+        pa = VC.PilotAllowlist.from_doc(_pa_doc(owner_user=CUR_USER))
+        cfg = mock.Mock(pilot_allowlist=pa, host_id=HOST_ID, host_key=HOST_KEY)
+        goal = _goal(file={f"{H}/.config/ade-capsule/x": _file()})
+        with mock.patch.object(_DV, "_pilot_default_pw_dir_resolver", strict):
+            with self.assertRaises(_DV.DeviceValidateError) as cm:
+                _DV._require_pilot_allowlist_goal(cfg, goal, what="test")
+        self.assertEqual(cm.exception.code, "pilot_allowlist_violation")
+        self.assertEqual(seen, [CUR_USER])
+        self.assertIn("owner_home_unresolved", str(cm.exception))
+        # an explicitly injected resolver still wins (fixtures), and the real seam calls the contract resolver
+        with mock.patch.object(VC, "default_os_pw_dir_resolver", lambda owner: "/Users/pilotuser" if owner == "pilotuser" else None):
+            self.assertEqual(_DV._pilot_default_pw_dir_resolver("pilotuser"), "/Users/pilotuser")
+            self.assertIsNone(_DV._pilot_default_pw_dir_resolver("nobody-else"))
+
+
+class TestPilotZeroWriteRefusalsEverywhere(_PilotDeviceCase):
+    """Every `pilot_allowlist_violation` refusal path performs ZERO durable writes, BEFORE any lock or cleanup."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.out = self.root / "outputs"
+        self.out.mkdir(mode=0o700)
+        self.proj, self.pol = self.out / "proj.json", self.out / "policy"
+        self.dev: Any = None
+
+    def pinned(self) -> None:
+        self.dev = self.device(self.pa())
+
+    def trust_changed(self, name: str = "r-trust", version: int = 2) -> Path:
+        def mutate(trust: dict[str, Any]) -> None:
+            trust["entries"].setdefault("advisor-key", {})["ed25519:" + "9" * 64] = {"role": "owner", "state": "present"}
+
+        return self.release(self.dev, name, version, files={os.fspath(self.dev.dest): b"line1\nline2\nline3\n"}, policy="overwrite", trust=mutate)
+
+    def out_of_scope(self) -> Path:
+        return self.release(self.dev, "r-out", 3, files={os.fspath(self.home / "elsewhere.txt"): b"x\n"})
+
+    def sources(self) -> dict[str, tuple[Path | bytes, bool]]:
+        """Directory and per-host bundle inputs of both a signed `device_trust_changed` and an out-of-scope release."""
+        out: dict[str, tuple[Path | bytes, bool]] = {}
+        for label, rel in (("trust", self.trust_changed()), ("scope", self.out_of_scope())):
+            out[f"{label}/dir"] = (rel, False)
+            out[f"{label}/bundle"] = (_DV.bundle_host_release(rel, host_id=HOST_ID), True)
+        return out
+
+    def calls(self, src: Path | bytes, is_bundle: bool) -> dict[str, Any]:
+        d = self.dev
+        base = dict(release_source=src, is_bundle=is_bundle, **self.kw())
+        outs = dict(projection_out=self.proj, policy_symlink=self.pol)
+        record = b"{}"
+        return {
+            "preview": lambda: _DV.preview_release(d.state, **base),
+            "propose": lambda: _DV.propose_release(d.state, **base),
+            "verify dry-run": lambda: _DV.verify_and_apply_release(d.state, dry_run=True, **outs, **base),
+            "refresh": lambda: _DV.refresh_metadata_for_device(d.state, **outs, **base),
+            "accept": lambda: _DV.accept_release(d.state, record_bytes=record, **outs, **base),
+            "hold-show": lambda: _DV.render_hold_briefing_for_device(d.state, **base),
+            "hold-confirm": lambda: _DV.confirm_hold_display_for_device(
+                d.state, briefing_sha256="sha256:" + "0" * 64, hold_id="h-1", **base
+            ),
+            "hold-complete": lambda: _DV.complete_hold_for_device(d.state, hold_id="h-1", **outs, **base),
+        }
+
+    def assertRefusedWithZeroWrites(self, call: Any, before: Any, label: str) -> Any:
+        with self.assertRaises(_DV.DeviceValidateError, msg=label) as cm:
+            call()
+        self.assertEqual(cm.exception.code, "pilot_allowlist_violation", f"{label}: {cm.exception}")
+        self.assertEqual(self.world(self.dev), before, f"{label}: a refusal wrote bytes")
+        return cm.exception
+
+    def test_every_release_path_refuses_before_any_lock_cleanup_or_write(self) -> None:
+        self.pinned()
+        self.plant_abandoned_staging(self.dev)
+        sources = self.sources()
+        for cold in (False, True):
+            if cold:
+                self.cold(self.dev)
+            for src_label, (src, is_bundle) in sources.items():
+                calls = self.calls(src, is_bundle)
+                before = self.world(self.dev)
+                for name, call in calls.items():
+                    label = f"{'cold ' if cold else ''}{src_label} {name}"
+                    with self.subTest(label), self.no_durable_machinery():
+                        self.assertRefusedWithZeroWrites(call, before, label)
+                self.assertFalse(self.proj.exists() or self.pol.exists() or os.path.lexists(self.pol))
+                self.assertTrue((self.dev.state / "staging" / "abandoned-slot" / "leftover.bin").exists())
+
+    def test_the_verified_read_only_preflight_alone_refuses_before_any_lock(self) -> None:
+        """Layer check: with the unverified staged-release preflight bypassed, the verified read-only preflight (shared lock,
+        committed baseline) still refuses a scope violation AND a signed `device-trust` change BEFORE any exclusive lock,
+        output lock or staging cleanup (`no_durable_machinery` fails the test if any of them is reached)."""
+        self.pinned()
+        self.plant_abandoned_staging(self.dev)
+        for cold in (False, True):
+            if cold:
+                self.cold(self.dev)
+            for src_label, rel in (("trust", self.trust_changed(f"t-{cold}", 10)), ("scope", self.release(self.dev, f"s-{cold}", 11, files={os.fspath(self.home / "elsewhere.txt"): b"x\n"}))):
+                calls = self.calls(rel, False)
+                before = self.world(self.dev)
+                for name in ("preview", "propose", "refresh", "accept", "hold-show", "hold-confirm", "hold-complete"):
+                    label = f"{'cold ' if cold else ''}{src_label} {name}"
+                    with self.subTest(label), mock.patch.object(_DV, "_pilot_preflight_staged_release", return_value=None), self.no_durable_machinery():
+                        if cold and name in ("preview", "hold-show"):
+                            # these read-only commands never tolerate a missing lock file (they refuse an uninitialised lock
+                            # as `integrity_error`, with zero writes) - their own pre-existing contract, not a pilot decision
+                            with self.assertRaises(_DV.DeviceValidateError) as cm:
+                                calls[name]()
+                            self.assertEqual(cm.exception.code, "integrity_error", label)
+                            self.assertEqual(self.world(self.dev), before, f"{label}: a refusal wrote bytes")
+                            continue
+                        self.assertRefusedWithZeroWrites(calls[name], before, label)
+
+    def test_a_signed_device_trust_change_is_refused_with_the_typed_finding(self) -> None:
+        self.pinned()
+        rel = self.trust_changed()
+        before = self.world(self.dev)
+        err = self.assertRefusedWithZeroWrites(
+            lambda: _DV.propose_release(self.dev.state, release_source=rel, **self.kw()), before, "propose"
+        )
+        codes = {v["code"] for v in err.details["pilot_allowlist_violations"]}
+        self.assertIn("device_trust_changed", codes)
+
+    def test_the_unverified_preflight_is_baseline_aware(self) -> None:
+        self.pinned()
+        rel = self.trust_changed()
+        cfg = _DV._load_device_config(self.dev.state)
+        with self.assertRaises(_DV.DeviceValidateError) as cm:
+            _DV._pilot_preflight_staged_release(cfg, rel, self.dev.state)
+        self.assertIn("device_trust_changed", str(cm.exception))
+        # without a state dir there is no baseline to compare against: it only checks scope (never weakens the verified path)
+        _DV._pilot_preflight_staged_release(cfg, rel)
+
+    def test_push_only_apply_is_refused_outright_on_a_pinned_device(self) -> None:
+        self.pinned()
+        rel = self.dev.release2()
+        before = self.world(self.dev)
+        with self.no_durable_machinery():
+            with self.assertRaises(_DV.DeviceValidateError) as cm:
+                _DV.verify_and_apply_release(self.dev.state, release_source=rel, dry_run=False, **self.kw())
+        self.assertEqual(cm.exception.code, "consent_required")
+        self.assertEqual(self.world(self.dev), before)
+
+    def test_a_pilot_refusal_is_never_written_to_the_rejection_log(self) -> None:
+        self.pinned()
+        self.assertIn("pilot_allowlist_violation", _DV._REJECTION_LOG_EXEMPT_CODES)
+        rel = self.out_of_scope()
+        before = self.world(self.dev)
+        with mock.patch.object(_DV, "_pilot_preflight_staged_release", return_value=None), mock.patch.object(
+            _DV, "_pinned_display_preflight_readonly", return_value=None
+        ), mock.patch.object(_DV, "_pinned_display_decide_if_pinned", return_value=None):
+            self.assertRefusedWithZeroWrites(
+                lambda: _DV.verify_and_apply_release(self.dev.state, release_source=rel, dry_run=True, **self.kw()), before, "dry-run"
+            )
+        # (the byte-exact `world` snapshot above already covers `rejects/`; a rejection record would have changed it)
+
+    def test_apply_user_and_run_refuse_a_pre_pin_generation_before_any_lock_cold_or_warm(self) -> None:
+        dev = self.device(None)
+        rel2 = dev.release2()
+        prop = _DV.propose_release(dev.state, release_source=rel2, **self.kw())
+        _DV.accept_release(dev.state, release_source=rel2, record_bytes=_per_change_record(prop, seq=2, briefing=True), **self.kw())
+        dev.rewrite_config(pilot_allowlist=self.pa(allowed_dest_prefixes=["other.txt"]).to_dict())
+        self.plant_abandoned_staging(dev)
+        run = lambda: _DV.run_converge(  # noqa: E731
+            dev.state, projection_out=self.out / "run-proj.json", command=[sys.executable, "-I", "-S", "-c", "pass"],
+            verified_policy_env_contract=True, allow_same_fs_anchor=True,
+        )
+        for cold in (False, True):
+            if cold:
+                self.cold(dev)
+            before = self.world(dev)
+            for label, call in (("apply-user", dev.apply), ("run", run)):
+                with self.subTest(f"{'cold ' if cold else ''}{label}"), self.no_durable_machinery():
+                    with self.assertRaises(_DV.DeviceValidateError) as cm:
+                        call()
+                    self.assertEqual(cm.exception.code, "pilot_allowlist_violation", str(cm.exception))
+                    self.assertEqual(self.world(dev), before, f"{label}: a refusal wrote bytes")
+        self.assertFalse((self.out / "run-proj.json").exists())
+
+    def test_the_effective_user_is_checked_before_any_lock(self) -> None:
+        self.pinned()
+        self.cold(self.dev)
+        before = self.world(self.dev)
+        run = lambda: _DV.run_converge(  # noqa: E731
+            self.dev.state, projection_out=self.out / "run-proj.json", command=[sys.executable, "-I", "-S", "-c", "pass"],
+            verified_policy_env_contract=True, allow_same_fs_anchor=True,
+        )
+        with mock.patch.object(_DV, "_pilot_effective_user_name", return_value="someoneelse"), self.no_durable_machinery():
+            for label, call in (("apply-user", self.dev.apply), ("run", run)):
+                with self.subTest(label):
+                    self.assertRefusedWithZeroWrites(call, before, label)
+
+    def test_a_reject_of_an_out_of_scope_release_writes_no_quarantine_on_an_allowlist_only_device(self) -> None:
+        """No premature quarantine on a per-change reject: the reject record is only authenticated AFTER verification."""
+        dev = self.device(None)
+        rel = self.release(dev, "r-q", 2, files={os.fspath(self.home / "elsewhere.txt"): b"x\n"})
+        prop = _DV.propose_release(dev.state, release_source=rel, **self.kw())
+        dev.rewrite_config(pilot_allowlist=self.pa().to_dict())  # allowlist ONLY: require_complete_display stays False
+        self.assertFalse(_DV._load_device_config(dev.state).require_complete_display)
+        quarantine = dev.state / "quarantine"
+
+        def clear_quarantine() -> None:
+            if quarantine.exists():
+                for child in quarantine.iterdir():
+                    shutil.rmtree(child) if child.is_dir() and not child.is_symlink() else child.unlink()
+            self.assertEqual(_snapshot(quarantine), {})
+
+        valid = _per_change_record(prop, seq=2, briefing=False, verdict="reject", refused=["dotfiles"])
+        doc = json.loads(valid)
+        sig = doc["signature"]
+        doc["signature"] = sig[:-1] + ("0" if sig[-1] != "0" else "1")  # a well-formed but INVALID signature
+        forged = json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()
+        for label, record in (("valid reject", valid), ("forged reject", forged), ("accept", _per_change_record(prop, seq=3, briefing=True))):
+            clear_quarantine()
+            with self.subTest(label):
+                try:
+                    _DV.accept_release(dev.state, release_source=rel, record_bytes=record, **self.kw())
+                except _DV.DeviceValidateError:
+                    pass
+                self.assertEqual(_snapshot(quarantine), {}, f"{label}: quarantine was written")
 
 
 if __name__ == "__main__":

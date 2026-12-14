@@ -968,23 +968,26 @@ class Wave4aCapsuleCanaryTests(_SandboxMixin, Base):
         self.assertEqual(rc, 1)
         self._assert_fails_at(summary, "w1", "E1/E9 omitted destination")
 
-    def test_missing_fourth_pin_or_allowlist_fails_w1(self):
+    def test_missing_complete_display_pin_or_allowlist_fails_w1(self):
         for knob in ("complete_display_pin_dropped", "pilot_pin_dropped"):
             with self.subTest(knob=knob):
                 rc, summary, *_ = self._run(lambda w, k=knob: setattr(w, k, True))
                 self.assertEqual(rc, 1)
                 self._assert_fails_at(summary, "w1", "live init did not pin N2/E4/N6/E1+E9")
 
-    def test_w1_pins_all_four_flags_and_the_allowlist_file_and_runs_all_three_display_negatives(self):
+    def test_w1_pins_three_flags_plus_the_allowlist_file_and_runs_all_three_display_negatives(self):
         rc, summary, world, pack = self._run()
         self.assertEqual(rc, 0, json.dumps(summary, indent=2))
         steps = self.steps(summary)
-        self.assertIn("N2+E4+N6+E1/E9 (4 pins", steps["w1"]["evidence"])
+        # Real U2a pins all FOUR boolean flags (N1+E4+N2+N6) plus the allowlist; this single-volume VM pins THREE (N2+E4+N6, N1
+        # omitted because it runs with TENDCF_ALLOW_SIMULATED_ANCHOR=1) plus `--pilot-allowlist`.
+        self.assertIn("N2+E4+N6 plus the E1/E9 allowlist (3 boolean pins", steps["w1"]["evidence"])
         inits = [c for c in world.validator_calls if c[1] == "init" and w4a.CAPSULE_STATE_DIR in c]
         self.assertEqual(len(inits), 1)
         live = inits[0]
         for flag in ("--require-briefing-sha256", "--disallow-standing-grants", "--require-complete-display", "--pilot-allowlist"):
             self.assertIn(flag, live)
+        self.assertNotIn("--disallow-simulated-anchor", live)  # N1 is deliberately omitted on the single-volume VM
         allow_path = live[live.index("--pilot-allowlist") + 1]
         self.assertTrue(allow_path.endswith("/wave4a_allowlist.json"), allow_path)
         self.assertEqual(

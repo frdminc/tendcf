@@ -168,23 +168,29 @@ def capsule_pilot_allowlist_doc(
     drop_prefix: str | None = None,
     drop_kind: str | None = None,
 ) -> dict[str, Any]:
-    """Pilot allowlist document pinning the capsule's own destinations (home-relative, device-pinned `DeviceConfig` data)."""
-    prefixes = {
-        cap.HELPER_REL,
-        cap.SKILL_LINK_REL,
-        cap.HOOK_LINK_REL,
-        cap.PASEO_PREFIX_REL,
-        *cap.RELEASED_AT_TRANSITION,
-    }
-    if drop_prefix is not None:
-        prefixes.discard(drop_prefix)
-    return {
+    """Pilot allowlist document pinning the capsule's own destinations (home-relative, device-pinned `DeviceConfig` data).
+
+    Three lists keep three kinds of authority apart: the capsule's OWNED leaves (`allowed_dest_prefixes`: files and
+    symlinks, present or absent), the Paseo `link-writer` reservation (`allowed_writer_patterns`: a direct-child glob that
+    never authorizes a managed file or symlink) and the legacy links the transition only REMOVES (`allowed_absent_prefixes`).
+    `drop_prefix` removes one entry from whichever list holds it (for the negative probes)."""
+    owned = {cap.HELPER_REL, cap.SKILL_LINK_REL, cap.HOOK_LINK_REL}
+    writers = {cap.PASEO_PREFIX_REL}
+    removal_only = {cap.LEGACY_SKILL_LINK_REL, cap.LEGACY_HOOK_LINK_REL}
+    for group in (owned, writers, removal_only):
+        group.discard(drop_prefix)
+    doc: dict[str, Any] = {
         "host_id": CAPSULE_HOST_ID if host_id is None else host_id,
         "owner_user": CAPSULE_USER if owner is None else owner,
         "allowed_domains": [cap.DOMAIN],
         "allowed_kinds": [k for k in CAPSULE_ALLOWLIST_KINDS if k != drop_kind],
-        "allowed_dest_prefixes": sorted(prefixes),
+        "allowed_dest_prefixes": sorted(owned),
     }
+    if removal_only:
+        doc["allowed_absent_prefixes"] = sorted(removal_only)
+    if writers:
+        doc["allowed_writer_patterns"] = sorted(writers)
+    return doc
 
 
 class Wave4aCapsulePackError(_v11.V11CanaryPackError):

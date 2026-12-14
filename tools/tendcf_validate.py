@@ -9037,6 +9037,16 @@ def _pilot_effective_user_name() -> str | None:
         return None
 
 
+def _pilot_default_pw_dir_resolver(owner: str) -> str | None:
+    """Production owner-home resolver for every pilot-allowlist check (E1/E9): the STRICT `v11_contract` resolver.
+
+    Unlike `_default_pw_dir_resolver` (a bare `pwd.getpwnam`), it enforces the UID floor, the exact two-segment home, the
+    Darwin owner/home correspondence and refuses a home that any other passwd entry shares, contains or sits inside. Seam
+    for tests (fixtures patch THIS name); an explicitly injected `pw_dir_resolver` still wins over it.
+    """
+    return _get_v11_contract().default_os_pw_dir_resolver(owner)
+
+
 def _pilot_refusal(violations: Sequence[Any], *, what: str) -> DeviceValidateError:
     """`pilot_allowlist_violation`: bounded typed findings only (codes and goal locations, never content bytes)."""
     codes = sorted({v.code for v in violations})
@@ -9068,7 +9078,7 @@ def _require_pilot_allowlist_goal(
         cfg.pilot_allowlist,
         host_id=cfg.host_id,
         host_key=cfg.host_key,
-        pw_dir_resolver=pw_dir_resolver if pw_dir_resolver is not None else _default_pw_dir_resolver,
+        pw_dir_resolver=pw_dir_resolver if pw_dir_resolver is not None else _pilot_default_pw_dir_resolver,
         baseline_goal_doc=baseline_goal_doc,
     )
     if violations:
@@ -9102,11 +9112,33 @@ def _record_is_per_change_reject(record_bytes: bytes) -> bool:
     return shape["record_kind"] == "per-change" and shape["verdict"] == "reject"
 
 
-def _pilot_preflight_staged_release(cfg: DeviceConfig | None, release_dir: Path) -> None:
+def _pilot_baseline_goal_readonly(abs_state: Path, cfg: DeviceConfig) -> Any | None:
+    """Committed baseline goal of the active generation, read strictly read-only (`None` = no readable baseline).
+
+    Holds a SHARED state lock (none when the lock file does not exist yet) and never creates, `fchmod`s or writes anything.
+    A contended lock, a cold `state_dir` or any defect is "no baseline here": this only feeds a preflight that can REFUSE,
+    and the locked verification re-derives the authoritative baseline under the exclusive lock.
+    """
+    try:
+        with _acquire_state_lock_readonly(abs_state, allow_absent=True) as locked:
+            if not locked:
+                return None
+            if not os.path.lexists(os.fspath(abs_state / "hwm.json")) or _resolve_current_gen_name(abs_state) is None:
+                return None
+            hwm_raw = _read_owned_state_file(abs_state, ("hwm.json",), max_bytes=65536, label="hwm.json")
+            hwm = _TUF.HighWaterMarkState.from_bytes(hwm_raw)
+            current = verify_current_generation(abs_state, config=cfg, hwm=hwm, require_hwm_match=True)
+    except (DeviceValidateError, _TUF.TufReleaseError, OSError):
+        return None
+    return current[2] if current is not None else None
+
+
+def _pilot_preflight_staged_release(cfg: DeviceConfig | None, release_dir: Path, abs_state: Path | None = None) -> None:
     """E1/E9: refuse an out-of-allowlist candidate BEFORE the state lock, staging cleanup, quarantine or any nonce.
 
-    Reads the UNVERIFIED host goal of the release the caller already staged off-state. It can only refuse: a candidate it
-    lets through is verified, and checked again against the locked config, by `_verify_release_under_lock`. Anything it
+    Reads the UNVERIFIED host goal of the release the caller already staged off-state, against the committed baseline goal
+    when `abs_state` is given (read-only; so a `device-trust` change is refused here too). It can only refuse: a candidate
+    it lets through is verified, and checked again against the locked config, by `_verify_release_under_lock`. Anything it
     cannot read or parse is "no decision here" (the verified path reports its own error).
     """
     if cfg is None or cfg.pilot_allowlist is None:
@@ -9118,7 +9150,42 @@ def _pilot_preflight_staged_release(cfg: DeviceConfig | None, release_dir: Path)
         goal = _TUF.parse_canonical_json_bytes(raw, label="goal.json")
     except (_TUF.TufReleaseError, OSError):
         return
-    _require_pilot_allowlist_goal(cfg, goal, what="this release")
+    baseline = _pilot_baseline_goal_readonly(abs_state, cfg) if abs_state is not None else None
+    _require_pilot_allowlist_goal(cfg, goal, what="this release", baseline_goal_doc=baseline)
+
+
+def _pilot_active_generation_preflight_readonly(
+    abs_state: Path,
+    *,
+    what: str,
+    pw_dir_resolver: Any | None = None,
+) -> None:
+    """E1/E9 read-only gate run BEFORE the writable state lock / output locks of `apply-user` and `run` (zero-write refusal).
+
+    Refuses (a) an effective user other than the pinned non-root `owner_user` and (b) an ACTIVE generation that is outside
+    the pinned allowlist, without creating or `fchmod`ing `<state_dir>/lock`, an output lock or anything else: the active
+    generation is read under a SHARED lock (none for a cold `state_dir`). A contended lock, a missing generation or any
+    defect other than a pilot violation is "no decision here": the locked path re-checks everything under the exclusive
+    lock and reports its own error, so this layer can only add a refusal, never weaken one.
+    """
+    cfg0 = _load_device_config_if_present(abs_state)
+    if cfg0 is None or cfg0.pilot_allowlist is None:
+        return
+    _require_pilot_effective_user(cfg0, what=what)
+    goal_doc: Any = None
+    try:
+        with _acquire_state_lock_readonly(abs_state, allow_absent=True) as locked:
+            if not locked or not os.path.lexists(os.fspath(abs_state / "hwm.json")):
+                return
+            hwm_raw = _read_owned_state_file(abs_state, ("hwm.json",), max_bytes=65536, label="hwm.json")
+            hwm = _TUF.HighWaterMarkState.from_bytes(hwm_raw)
+            current = verify_current_generation(abs_state, config=cfg0, hwm=hwm, require_hwm_match=True)
+            if current is None:
+                return
+            goal_doc = current[2]
+    except (DeviceValidateError, _TUF.TufReleaseError, OSError):
+        return
+    _require_pilot_allowlist_goal(cfg0, goal_doc, what=what, pw_dir_resolver=pw_dir_resolver)
 
 
 def _preflight_no_standing_state_readonly(
@@ -10481,7 +10548,7 @@ def _staged_release_dir(
             )
         _assert_not_symlink_dir(release_source, label="release_dir")
         if pilot_check:
-            _pilot_preflight_staged_release(cfg_pre, release_source)
+            _pilot_preflight_staged_release(cfg_pre, release_source, abs_state)
         yield cfg_pre, release_source, None
         return
 
@@ -10533,7 +10600,7 @@ def _staged_release_dir(
         )
         exclude_name = tmp_dir.name if staging_parent is not None else None
         if pilot_check:
-            _pilot_preflight_staged_release(cfg_pre, release_dir)
+            _pilot_preflight_staged_release(cfg_pre, release_dir, abs_state)
         yield cfg_pre, release_dir, exclude_name
 
 
@@ -11445,6 +11512,14 @@ def verify_and_apply_release(
             "(use `propose` + `accept` after `configure-consent`)",
             code="consent_required",
         )
+    if gate_cfg_push is not None and gate_cfg_push.pilot_allowlist is not None and not dry_run:
+        # E1/E9: push-only apply carries no owner consent, so a device that pins a pilot allowlist can never commit through
+        # it (the release must arrive through `propose` + `accept`, which gate it against the allowlist and the baseline).
+        raise DeviceValidateError(
+            "REFUSED: this device pins a pilot allowlist; push-only apply is never permitted "
+            "(use `propose` + `accept` after `configure-consent`)",
+            code="consent_required",
+        )
     abs_proj = _resolve_output_abs_path(projection_out, label="projection_out")
     abs_pol = _resolve_output_abs_path(policy_symlink, label="policy_symlink")
 
@@ -11454,6 +11529,11 @@ def verify_and_apply_release(
         is_bundle=is_bundle,
         read_only=dry_run,
         lock_timeout=lock_timeout,
+        # A pinned pilot device stages off-state (like the four mutating consent entry points) so a refusal decided later
+        # under the exclusive lock leaves no `<state_dir>/staging/` artifact; the pilot preflight inside refuses before any
+        # lock. An unpinned device keeps the long-standing in-state staging (abandoned-staging reclamation before mkdtemp).
+        off_state=gate_cfg_push is not None and gate_cfg_push.pilot_allowlist is not None,
+        protected_paths=_offstate_protected_parents(rollback_anchor_path, projection_out, policy_symlink, rollback_anchor=rollback_anchor),
     ) as (cfg_pre, release_dir, exclude_name):
         with (
             _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout),
@@ -11483,6 +11563,12 @@ def verify_and_apply_release(
                 if not dry_run and cfg_now.require_complete_display:
                     raise DeviceValidateError(
                         "REFUSED: this device pins require_complete_display; push-only apply is never permitted "
+                        "(use `propose` + `accept` after `configure-consent`)",
+                        code="consent_required",
+                    )
+                if not dry_run and cfg_now.pilot_allowlist is not None:
+                    raise DeviceValidateError(
+                        "REFUSED: this device pins a pilot allowlist; push-only apply is never permitted "
                         "(use `propose` + `accept` after `configure-consent`)",
                         code="consent_required",
                     )
@@ -11524,7 +11610,7 @@ def verify_and_apply_release(
                     policy_symlink=abs_pol,
                 )
             except DeviceValidateError as err:
-                if record_rejects and not dry_run and err.code not in ("lock_timeout", "usage_error"):
+                if record_rejects and not dry_run and err.code not in _REJECTION_LOG_EXEMPT_CODES:
                     _record_rejection(abs_state, err=err, now=current_time)
                 raise
             except OSError as exc:
@@ -12041,13 +12127,15 @@ def _pinned_display_decide(
     is_readoption: bool = False,
     record_bytes: bytes | None = None,
     display_confirmed: bool = False,
+    pilot_check: bool = True,
 ) -> None:
     """Verify a staged release with `write_quarantine=False` and apply the display-completeness verdict of `kind`.
 
     Shared by the read-only preflight and by the locked mutating paths (which call it right after taking the exclusive state
     lock, BEFORE abandoned-staging cleanup, output locks, the mutating approval store or quarantine). It only ever raises
-    `display_incomplete`: every other condition, including an approval-record `EnforcementError`, means "no decision here",
-    and the caller's own locked path re-verifies and reports its own mapped error, so this layer can never weaken a gate.
+    `display_incomplete` and (E1/E9, `pilot_check`) `pilot_allowlist_violation`: every other condition, including an
+    approval-record `EnforcementError`, means "no decision here", and the caller's own locked path re-verifies and reports
+    its own mapped error, so this layer can never weaken a gate.
     """
     try:
         vc = _verify_release_under_lock(
@@ -12058,6 +12146,7 @@ def _pinned_display_decide(
             current_time=current_time,
             enforce_push_only_consent=False,
             write_quarantine=False,
+            pilot_check=pilot_check,
         )
         if not vc.cfg.require_complete_display:
             return
@@ -12137,7 +12226,7 @@ def _pinned_display_decide(
     except _AE.EnforcementError:
         return  # a malformed/unverifiable approval record or diff: the locked path maps and logs its own refusal
     except DeviceValidateError as exc:
-        if exc.code == "display_incomplete":
+        if exc.code in ("display_incomplete", "pilot_allowlist_violation"):
             raise
 
 
@@ -12153,8 +12242,9 @@ def _pinned_display_decide_if_pinned(
     is_readoption: bool = False,
     record_bytes: bytes | None = None,
     display_confirmed: bool = False,
+    pilot_check: bool = True,
 ) -> None:
-    """Locked-path gate: on a `require_complete_display` device, decide display completeness before cleanup/output locks.
+    """Locked-path gate: on a `require_complete_display` or pilot-allowlist device, decide before cleanup/output locks.
 
     Runs while the EXCLUSIVE state lock is held, so it reads the pin from `device-config.json` NOW. The `cfg_pre` captured
     before the lock is stale by design: the owner may have turned the pin on while this process waited for the lock, and
@@ -12165,7 +12255,7 @@ def _pinned_display_decide_if_pinned(
         cfg_locked = _load_device_config_if_present(abs_state)
     except DeviceValidateError:
         return
-    if cfg_locked is None or not cfg_locked.require_complete_display:
+    if cfg_locked is None or not ((cfg_locked.require_complete_display and kind != "refresh") or cfg_locked.pilot_allowlist is not None):
         return
     _pinned_display_decide(
         abs_state,
@@ -12177,6 +12267,7 @@ def _pinned_display_decide_if_pinned(
         is_readoption=is_readoption,
         record_bytes=record_bytes,
         display_confirmed=display_confirmed,
+        pilot_check=pilot_check,
     )
 
 
@@ -12201,8 +12292,13 @@ def _pinned_display_preflight_readonly(
     is_readoption: bool = False,
     record_bytes: bytes | None = None,
     display_confirmed: bool = False,
+    pilot_check: bool = True,
 ) -> None:
-    """N6/E10 (#204): refuse a display-incomplete release on a `require_complete_display` device BEFORE any durable write.
+    """N6/E10 (#204) + E1/E9: refuse a display-incomplete or out-of-allowlist release BEFORE any durable write.
+
+    Applies to a `require_complete_display` device and (E1/E9) to a device that pins a `pilot_allowlist`: the verified
+    release is checked against the allowlist AND the committed baseline (so a signed `device_trust_changed` release is
+    refused here, before the exclusive lock, staging cleanup, output locks, approval store or quarantine).
 
     Runs on the release the caller ALREADY staged off-state (`_staged_release_dir(off_state=True)`: one private temporary
     copy outside `state_dir`, shared with the locked gate and the locked verification / commit), ahead of every mutating
@@ -12224,7 +12320,7 @@ def _pinned_display_preflight_readonly(
     any cleanup or output lock.
     """
     cfg0 = _load_device_config_if_present(abs_state)
-    if cfg0 is None or not cfg0.require_complete_display:
+    if cfg0 is None or not ((cfg0.require_complete_display and kind != "refresh") or cfg0.pilot_allowlist is not None):
         return
     deadline = time.monotonic() + max(0.0, float(lock_timeout))
     while True:
@@ -12241,9 +12337,10 @@ def _pinned_display_preflight_readonly(
                         is_readoption=is_readoption,
                         record_bytes=record_bytes,
                         display_confirmed=display_confirmed,
+                        pilot_check=pilot_check,
                     )
                 except DeviceValidateError as exc:
-                    if exc.code == "display_incomplete":
+                    if exc.code in ("display_incomplete", "pilot_allowlist_violation"):
                         raise
                 return
         if time.monotonic() >= deadline:
@@ -13258,6 +13355,7 @@ def accept_release(
             is_readoption=is_readoption,
             record_bytes=record_bytes,
             display_confirmed=display_confirmed,
+            pilot_check=not pilot_reject,
         )
         with (
             _gated_after(
@@ -13274,6 +13372,7 @@ def accept_release(
                     is_readoption=is_readoption,
                     record_bytes=record_bytes,
                     display_confirmed=display_confirmed,
+                    pilot_check=not pilot_reject,
                 ),
             ),
             _acquire_output_locks((abs_proj, abs_pol), nonblocking=False, timeout_seconds=lock_timeout),
@@ -13295,7 +13394,7 @@ def accept_release(
                     enforce_push_only_consent=False,
                     # N6/E10 (#204): on a pinned device the quarantine copy is only persisted after the display-completeness
                     # gates pass (`_materialize_v11_quarantine` below), so a refusal writes nothing under quarantine/.
-                    write_quarantine=not cfg_pre.require_complete_display,
+                    write_quarantine=(not cfg_pre.require_complete_display) and (not pilot_reject),
                     pilot_check=not pilot_reject,
                 )
                 try:
@@ -14435,7 +14534,7 @@ def refresh_metadata_for_device(
 ) -> dict[str, Any]:
     """Verified metadata-only TUF refresh / fleet-only release advance under anchored roll-forward transaction (R5 H3 + M6)."""
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
-    _gate_device_policy(
+    gate_cfg_refresh = _gate_device_policy(
         abs_state,
         rollback_anchor=rollback_anchor,
         rollback_anchor_path=rollback_anchor_path,
@@ -14449,9 +14548,36 @@ def refresh_metadata_for_device(
         is_bundle=is_bundle,
         read_only=False,
         lock_timeout=lock_timeout,
+        # Off-state staging only on a pilot-pinned device (zero-write refusal); an unpinned device keeps in-state staging.
+        off_state=gate_cfg_refresh is not None and gate_cfg_refresh.pilot_allowlist is not None,
+        protected_paths=_offstate_protected_parents(rollback_anchor_path, projection_out, policy_symlink, rollback_anchor=rollback_anchor),
     ) as (cfg_pre, release_dir, exclude_name):
+        # E1/E9: a pinned pilot device refuses an out-of-allowlist or `device-trust`-changing release read-only BEFORE the
+        # exclusive state lock, the abandoned-staging cleanup and the output locks (kind "refresh" decides no display verdict).
+        _pinned_display_preflight_readonly(
+            abs_state,
+            kind="refresh",
+            cfg_pre=cfg_pre,
+            release_dir=release_dir,
+            revoked_versions=revoked_versions,
+            lock_timeout=lock_timeout,
+            now=now,
+            clock_fn=clock_fn,
+        )
         with (
-            _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout),
+            _gated_after(
+                _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout),
+                functools.partial(
+                    _pinned_display_decide_if_pinned,
+                    abs_state,
+                    cfg_pre=cfg_pre,
+                    release_dir=release_dir,
+                    kind="refresh",
+                    revoked_versions=revoked_versions,
+                    now=now,
+                    clock_fn=clock_fn,
+                ),
+            ),
             _acquire_output_locks((abs_proj, abs_pol), nonblocking=False, timeout_seconds=lock_timeout),
         ):
             verify_time = _sample_utc(now, clock_fn)
@@ -18835,6 +18961,9 @@ def apply_v11_user_state(
         allow_same_fs_anchor=allow_same_fs_anchor,
         what="actuation of v11 user state",
     )
+    _pilot_active_generation_preflight_readonly(
+        abs_state, what="actuation of the active generation", pw_dir_resolver=pw_dir_resolver
+    )
     with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
         cfg = _load_device_config(abs_state)
         hwm_path = abs_state / "hwm.json"
@@ -19227,7 +19356,7 @@ def doctor_device_state(
         # (never an exception, never a write): a pre-pin or out-of-scope generation needs the owner to cut an in-scope release.
         try:
             _require_pilot_allowlist_goal(
-                cfg, goal_doc, what="the active generation", pw_dir_resolver=eff_pw_doc
+                cfg, goal_doc, what="the active generation", pw_dir_resolver=pw_dir_resolver
             )
         except DeviceValidateError as exc:
             consent_findings.append(
@@ -23078,6 +23207,7 @@ def _run_converge_impl(
         allow_same_fs_anchor=allow_same_fs_anchor,
         what="running cf-agent",
     )
+    _pilot_active_generation_preflight_readonly(abs_state, what="running cf-agent on the active generation")
     abs_proj = _resolve_output_abs_path(projection_out, label="projection_out")
     assert abs_proj is not None
     abs_pol = _resolve_output_abs_path(policy_symlink, label="policy_symlink")

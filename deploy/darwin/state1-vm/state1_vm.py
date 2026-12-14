@@ -4298,9 +4298,11 @@ def run_wave4a_capsule_steps(
         if rm_scratch.rc != 0:
             raise StepFail(f"failed to remove scratch state (rc {rm_scratch.rc})")
 
-        # Live capsule state dir, with ALL FOUR device pins set at init: N2 `--require-briefing-sha256`, E4
-        # `--disallow-standing-grants`, N6/E10 `--require-complete-display` and E1/E9 `--pilot-allowlist` (the capsule's own
-        # destinations, `wave4a_allowlist.json`). Missing any one of them fails this step.
+        # Live capsule state dir, with THREE boolean device pins plus the allowlist file set at init: N2
+        # `--require-briefing-sha256`, E4 `--disallow-standing-grants`, N6/E10 `--require-complete-display` and E1/E9
+        # `--pilot-allowlist` (the capsule's own destinations, `wave4a_allowlist.json`). Real U2a pins all FOUR boolean flags
+        # (N1 `--disallow-simulated-anchor` too); this single-volume Tart VM omits N1 because it runs the harness with
+        # `TENDCF_ALLOW_SIMULATED_ANCHOR=1`. Missing any pin set here fails this step.
         allow_doc = wp.capsule_pilot_allowlist_doc()
         allow_path = f"{stage}/wave4a_allowlist.json"
         write_guest_user_file(ctx, t, allow_path, wave4a_allowlist_bytes(allow_doc))
@@ -4445,7 +4447,12 @@ def run_wave4a_capsule_steps(
             wave4a_json_ok(
                 scratch_init_with(wave4a_allowlist_bytes(doc), "wave4a_allowlist_neg"), label=f"pilot negative init ({label})"
             )
-            neg_before = wave4a_snapshot(ctx, t, [f"{scratch}/quarantine", f"{scratch}/hwm.json", scratch_anchor])
+            neg_paths = [
+                scratch,
+                scratch_anchor,
+                *(f"{scratch}/{leaf}" for leaf in ("lock", "quarantine", "hwm.json", "rejects", "staging", "blobs", "generations", "gen", "current")),
+            ]
+            neg_before = wave4a_snapshot(ctx, t, neg_paths)
             wave4a_refusal(
                 run_wave4a_validator(
                     ctx,
@@ -4458,13 +4465,20 @@ def run_wave4a_capsule_steps(
             )
             wave4a_assert_same(
                 neg_before,
-                wave4a_snapshot(ctx, t, [f"{scratch}/quarantine", f"{scratch}/hwm.json", scratch_anchor]),
+                wave4a_snapshot(ctx, t, neg_paths),
                 label=f"E1/E9 {label} (zero writes)",
             )
-        for label, prefix in (("E9 .ssh", ".ssh"), ("E9 ancestor .claude", ".claude"), ("E9 case variant", ".SSH/authorized_keys")):
+        for label, key, prefix in (
+            ("E9 .ssh", "allowed_dest_prefixes", ".ssh"),
+            ("E9 ancestor .claude", "allowed_dest_prefixes", ".claude"),
+            ("E9 case variant", "allowed_dest_prefixes", ".SSH/authorized_keys"),
+            ("glob in an owned destination", "allowed_dest_prefixes", ".claude/skills/paseo-x*"),
+            ("E9 writer glob", "allowed_writer_patterns", ".ssh/auth*"),
+            ("E9 absent-only path", "allowed_absent_prefixes", ".zshrc"),
+        ):
             fresh_scratch()
             bad = wp.capsule_pilot_allowlist_doc()
-            bad["allowed_dest_prefixes"] = sorted([*bad["allowed_dest_prefixes"], prefix])
+            bad[key] = sorted([*bad.get(key, []), prefix])
             wave4a_refusal(
                 scratch_init_with(wave4a_allowlist_bytes(bad), "wave4a_allowlist_e9"),
                 label=f"E9 allowlist init ({label})",
@@ -4475,8 +4489,8 @@ def run_wave4a_capsule_steps(
         wave4a_assert_same(gate_before, wave4a_snapshot(ctx, t, tracked), label="E1/E9 negative probes leave the live capsule untouched")
         return (
             f"staged {stage}; signed verify + apply --dry-run (scratch state dir, status dry_run) left the live "
-            f"state dir absent and every capsule path untouched; live init pins N2+E4+N6+E1/E9 (4 pins, "
-            f"wave4a_allowlist.json); rel1 proposed (baseline); "
+            f"state dir absent and every capsule path untouched; live init pins N2+E4+N6 plus the E1/E9 allowlist (3 boolean "
+            f"pins + wave4a_allowlist.json; N1 omitted on the single-volume VM); rel1 proposed (baseline); "
             f"refused: missing_briefing_sha256, briefing_sha256_mismatch, standing_grants_disallowed, "
             f"display_incomplete (propose + correctly hashed accept), pilot_allowlist_violation "
             f"({len(pilot_cases)} cases, zero writes), E9 allowlists refused at init"
