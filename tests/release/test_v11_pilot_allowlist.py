@@ -25,7 +25,7 @@ import stat
 import sys
 import unittest
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
@@ -59,6 +59,9 @@ VC = _DV._get_v11_contract()
 
 FORGED_CODE = "invalid_signature"  # `accept` of a well-formed reject whose Ed25519 signature does not verify
 PURE_OWNER = "pilotuser"
+# the real reclaimer (`_reclaim_abandoned_staging_locked`) only removes `tendcf-apply-*` slots, so a refusal test that plants any
+# other name could not tell "the refusal never reached the reclaimer" from "the reclaimer ignored it"
+ABANDONED_SLOT = "tendcf-apply-abandoned"
 PURE_HOME = "/Users/pilotuser"
 
 
@@ -495,7 +498,7 @@ class _PilotDeviceCase(unittest.TestCase):
 
     def plant_abandoned_staging(self, dev: Any) -> None:
         """An abandoned unpack slot a mutating path would reclaim: it must survive every refusal untouched."""
-        slot = dev.state / "staging" / "abandoned-slot"
+        slot = dev.state / "staging" / ABANDONED_SLOT
         slot.mkdir(parents=True, mode=0o700, exist_ok=True)
         (slot / "leftover.bin").write_bytes(b"abandoned\n")
         os.chmod(dev.state / "staging", 0o700)
@@ -619,10 +622,15 @@ class TestPilotLifecycle(_PilotDeviceCase):
         rel2 = dev.release2()
         prev = _DV.preview_release(dev.state, release_source=rel2, **self.kw())
         self.assertIsNone(prev["nonce"])
+        marker = self.root / "converge-ran.marker"  # inside the private fixture root, never outside it
         rc, rep = _DV.run_converge(
-            dev.state, projection_out=self.root / "proj.json", command=[sys.executable, "-I", "-S", "-c", "pass"], verified_policy_env_contract=True, allow_same_fs_anchor=True
+            dev.state, projection_out=self.root / "proj.json", verified_policy_env_contract=True, allow_same_fs_anchor=True,
+            command=[sys.executable, "-I", "-S", "-c", "import sys; open(sys.argv[1], 'w').write('ran')", os.fspath(marker)],
         )
         self.assertEqual(rc, 0, rep)
+        # `locked_skip` also returns 0: only the marker proves the command really ran
+        self.assertNotEqual(rep.get("status"), "locked_skip", rep)
+        self.assertTrue(marker.exists(), f"the pinned run never executed its command: {rep}")
 
     def test_status_quo_is_unchanged_for_an_unpinned_device(self) -> None:
         dev = self.device(None)
@@ -1039,14 +1047,16 @@ class TestPilotStrictOwnerHomeResolver(unittest.TestCase):
             seen.append(owner)
             return None  # an unresolvable owner home: the goal is refused, never evaluated against `$HOME` or `pwd.pw_dir`
 
-        pa = VC.PilotAllowlist.from_doc(_pa_doc(owner_user=CUR_USER))
+        # a SYNTHETIC non-root owner: the resolver is mocked, so no real account is needed (and `root` is not a valid owner_user,
+        # so the real `CUR_USER` would raise `PilotAllowlistError` when this suite runs as root)
+        pa = VC.PilotAllowlist.from_doc(_pa_doc(owner_user=PURE_OWNER))
         cfg = mock.Mock(pilot_allowlist=pa, host_id=HOST_ID, host_key=HOST_KEY)
         goal = _goal(file={f"{H}/.config/ade-capsule/x": _file()})
         with mock.patch.object(_DV, "_pilot_default_pw_dir_resolver", strict):
             with self.assertRaises(_DV.DeviceValidateError) as cm:
                 _DV._require_pilot_allowlist_goal(cfg, goal, what="test")
         self.assertEqual(cm.exception.code, "pilot_allowlist_violation")
-        self.assertEqual(seen, [CUR_USER])
+        self.assertEqual(seen, [PURE_OWNER])
         self.assertIn("owner_home_unresolved", str(cm.exception))
         # an explicitly injected resolver still wins (fixtures), and the real seam calls the contract resolver
         with mock.patch.object(VC, "default_os_pw_dir_resolver", lambda owner: "/Users/pilotuser" if owner == "pilotuser" else None):
@@ -1124,7 +1134,7 @@ class TestPilotZeroWriteRefusalsEverywhere(_PilotDeviceCase):
                     with self.subTest(label), self.no_durable_machinery():
                         self.assertRefusedWithZeroWrites(call, before, label)
                 self.assertFalse(self.proj.exists() or self.pol.exists() or os.path.lexists(self.pol))
-                self.assertTrue((self.dev.state / "staging" / "abandoned-slot" / "leftover.bin").exists())
+                self.assertTrue((self.dev.state / "staging" / ABANDONED_SLOT / "leftover.bin").exists())
 
     def test_the_verified_read_only_preflight_alone_refuses_before_any_lock(self) -> None:
         """Layer check: with the unverified staged-release preflight bypassed, the verified read-only preflight (shared lock,
@@ -1352,6 +1362,104 @@ class TestPilotZeroWriteRefusalsEverywhere(_PilotDeviceCase):
             rc, rep = self.run_call(dev)
         self.assertEqual((rc, rep["status"]), (0, "locked_skip"), rep)
 
+    # --- Round 5: the managed-links ledger SWEEP is bounded by the pin too --------------------------------------------------
+
+    def plant_ledger(self, dev: Any, dests: Sequence[Path], *, owner: str = CUR_USER) -> bytes:
+        """Ledger rows (and the live symlinks they name) that only the LEDGER knows: the active goal never declares them."""
+        s4 = _DV._get_v11_stage4()
+        rows = []
+        for dest in dests:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            target = os.fspath(dev.state / "generations" / "g-old" / dest.name)
+            if not os.path.lexists(dest):
+                os.symlink(target, dest)
+            rows.append(
+                s4.ManagedLinkRow(
+                    dest_path=os.fspath(dest), domain="dotfiles", tree_id="t-old", tree_sha256="sha256:" + "c" * 64,
+                    relpath=dest.name, expected_target=target, owner=owner,
+                )
+            )
+        ledger = s4.write_managed_links_ledger(dev.state, rows)
+        os.chmod(ledger, 0o600)
+        return ledger.read_bytes()
+
+    def ledger_device(self) -> Any:
+        self.dev = self.device(self.pa(allowed_dest_prefixes=["config.txt", "links"], allowed_absent_prefixes=["legacy"]))
+        os.chmod(self.dev.state / "lock", 0o640)  # an exclusive acquisition would `fchmod` it back to 0600: a visible write
+        self.plant_abandoned_staging(self.dev)
+        return self.dev
+
+    def test_a_ledger_sweep_destination_outside_the_pin_is_refused_and_never_unlinked(self) -> None:
+        """`apply-user` unlinks a ledger destination the active goal no longer declares. An in-scope goal therefore does not
+        bound it: every ledger destination is checked as a REMOVAL (E9 floor, owner home, `allowed_dest_prefixes` /
+        `allowed_absent_prefixes`) before the lock (read-only) AND under it, and `doctor` reports it as `integrity`."""
+        dev = self.ledger_device()
+        outside = self.home / "elsewhere.lnk"
+        floor = self.home / ".ssh" / "authorized_keys"  # the validator-held privileged floor (E9)
+        for label, dests in (("outside the allowlist", [outside]), ("on the E9 floor", [floor]), ("mixed", [self.home / "links" / "ok.lnk", outside])):
+            ledger_bytes = self.plant_ledger(dev, dests)
+            before = self.world(dev)
+            with self.subTest(f"{label}: refused before any lock"), self.no_durable_machinery():
+                with self.assertRaises(_DV.DeviceValidateError) as cm:
+                    dev.apply()
+                self.assertEqual(cm.exception.code, "pilot_allowlist_violation", str(cm.exception))
+                wheres = [v["where"] for v in cm.exception.details["pilot_allowlist_violations"]]
+                self.assertTrue(any(w.startswith("managed-links/") for w in wheres), wheres)
+                self.assertEqual(self.world(dev), before, "a refusal wrote bytes")
+                self.assertTrue(all(os.path.islink(d) for d in dests), "a ledger destination was unlinked")
+                self.assertEqual((dev.state / "managed-links.tsv").read_bytes(), ledger_bytes)
+            with self.subTest(f"{label}: refused again under the exclusive lock (pre-lock layer bypassed)"):
+                os.chmod(dev.state / "lock", 0o600)
+                before_locked = self.world(dev)
+                with mock.patch.object(_DV, "_pilot_active_generation_preflight_readonly", return_value=True):
+                    with self.assertRaises(_DV.DeviceValidateError) as cm:
+                        dev.apply()
+                self.assertEqual(cm.exception.code, "pilot_allowlist_violation", str(cm.exception))
+                self.assertEqual(self.world(dev), before_locked, "the locked refusal wrote bytes")
+                self.assertTrue(all(os.path.islink(d) for d in dests), "a ledger destination was unlinked")
+                os.chmod(dev.state / "lock", 0o640)
+            with self.subTest(f"{label}: doctor reports it, read-only"):
+                before_doc = self.world(dev)
+                rep = dev.doctor()
+                self.assertEqual(self.world(dev), before_doc, "doctor wrote bytes")
+                kinds = [f.get("kind") for f in rep.get("consent_findings", [])] or [f.get("kind") for f in rep.get("findings", [])]
+                self.assertIn("pilot_allowlist_violation", kinds, rep)
+                self.assertEqual(rep["halt_status"], "integrity", rep)
+            for d in dests:
+                d.unlink()
+        # a ledger that cannot be read cannot bound the sweep: refused as `ledger_unreadable`, zero writes
+        (dev.state / "managed-links.tsv").write_bytes(b"not\ta\tvalid\tledger\n")
+        os.chmod(dev.state / "managed-links.tsv", 0o600)
+        before = self.world(dev)
+        with self.no_durable_machinery():
+            with self.assertRaises(_DV.DeviceValidateError) as cm:
+                dev.apply()
+        self.assertEqual(cm.exception.code, "pilot_allowlist_violation", str(cm.exception))
+        self.assertIn("ledger_unreadable", str(cm.exception))
+        self.assertEqual(self.world(dev), before)
+
+    def test_an_in_scope_ledger_sweep_still_runs_and_a_foreign_owner_row_is_refused(self) -> None:
+        dev = self.ledger_device()
+        in_owned = self.home / "links" / "old.lnk"  # allowed_dest_prefixes
+        in_absent = self.home / "legacy" / "old.lnk"  # allowed_absent_prefixes (removal-only)
+        self.plant_ledger(dev, [in_owned, in_absent])
+        os.chmod(dev.state / "lock", 0o600)
+        res = dev.apply()
+        self.assertEqual(res["status"], "applied", res)
+        # a row recorded for ANOTHER owner could unlink under that owner's authority: refused even inside the allowed prefix
+        self.plant_ledger(dev, [in_owned], owner="someoneelse")
+        before = self.world(dev)
+        with self.no_durable_machinery():
+            with self.assertRaises(_DV.DeviceValidateError) as cm:
+                dev.apply()
+        self.assertEqual(cm.exception.code, "pilot_allowlist_violation", str(cm.exception))
+        self.assertIn("owner_mismatch", str(cm.exception))
+        self.assertEqual(self.world(dev), before)
+        # an UNPINNED device does not consult the ledger against any pin
+        dev.rewrite_config(pilot_allowlist=None)
+        self.plant_ledger(dev, [self.home / "elsewhere.lnk"])
+        self.assertEqual(dev.apply()["status"], "applied")
+
     # --- Round 4: the BASELINE probe of a contended lock ------------------------------------------------------------------
 
     def test_a_contended_baseline_never_lets_a_signed_trust_change_reach_the_creating_lock(self) -> None:
@@ -1419,6 +1527,8 @@ class TestPilotZeroWriteRefusalsEverywhere(_PilotDeviceCase):
             prop = _DV.propose_release(dev.state, release_source=in_scope, **self.kw())
         self.assertEqual(swaps, ["swapped"], "the cleanup hook never ran, so the window was not exercised")
         self.assertIsNotNone(prop["nonce"])
+        # the successful path DID reclaim the abandoned slot (so its survival in every refusal test is meaningful)
+        self.assertFalse((dev.state / "staging" / ABANDONED_SLOT).exists(), "the reclaimer did not remove the abandoned slot")
         # the swapped-in release itself is still refused on a fresh read
         before = self.world(dev)
         self.assertRefusedWithZeroWrites(

@@ -1247,7 +1247,10 @@ class Wave4aGuestProgramTests(unittest.TestCase):
 
             base = snap()
             me = os.geteuid()
-            self.assertEqual((base[str(link)]["uid"], base[str(link)]["gid"]), (me, os.getegid()))
+            # a setgid temp dir (BSD/macOS semantics, or a setgid parent) gives new entries the PARENT's group, not the egid:
+            # the expected group is whatever the link really got
+            orig_gid = os.lstat(link).st_gid
+            self.assertEqual((base[str(link)]["uid"], base[str(link)]["gid"]), (me, orig_gid))
             self.assertEqual(base[str(link)]["ftype"], format(stat.S_IFLNK, "o"))
             self.assertEqual((base[str(fifo)]["kind"], base[str(fifo)]["ftype"]), ("other", format(stat.S_IFIFO, "o")))
             self.assertEqual(base[str(fifo)]["mode"], "600")
@@ -1268,15 +1271,16 @@ class Wave4aGuestProgramTests(unittest.TestCase):
             os.mkfifo(fifo, 0o600)
             self.assertEqual(snap(), base)
             # a symlink's OWN ownership: only checkable where the user can hand a link to another group of theirs
-            others = [g for g in os.getgroups() if g != os.getegid()]
-            if others:
+            permitted = {os.getegid(), *os.getgroups()}
+            others = [g for g in permitted if g != orig_gid]
+            if others and orig_gid in permitted:  # restoring the original group must itself be permitted
                 os.lchown(link, -1, others[0])
                 changed = snap()
                 self.assertEqual(changed[str(link)]["gid"], others[0])
                 self.assertNotEqual(changed, base, "a link whose ownership alone changed left the manifest identical")
                 with self.assertRaises(drv.StepFail):
                     drv.wave4a_assert_same(base, changed, label="link ownership")
-                os.lchown(link, -1, os.getegid())
+                os.lchown(link, -1, orig_gid)  # restoring the ORIGINAL group (permitted: it is one of the user's own)
                 self.assertEqual(snap(), base)
 
     def test_flip_is_self_inverse_and_preserves_mode(self):

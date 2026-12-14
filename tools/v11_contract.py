@@ -30,7 +30,7 @@ import pwd
 import re
 import sys
 import unicodedata
-from typing import Any, Callable, Collection
+from typing import Any, Callable, Collection, Sequence
 
 _UCD_VERSION_PARTS = tuple(int(p) for p in unicodedata.unidata_version.split(".")[:2])
 if _UCD_VERSION_PARTS < (14, 0):
@@ -1979,6 +1979,7 @@ def validate_goal_against_pilot_allowlist(
     host_key: str | None = None,
     pw_dir_resolver: Callable[[str], str | None] | None = None,
     baseline_goal_doc: Any | None = None,
+    ledger_dests: Sequence[tuple[str, str]] | None = None,
 ) -> list[PilotViolation]:
     """Evaluate EVERY domain and entry of `goal_doc` against `allowlist`; return bounded typed violations (empty iff in scope).
 
@@ -1986,6 +1987,11 @@ def validate_goal_against_pilot_allowlist(
     refused), a `link-writer` key is covered ONLY by `allowed_writer_patterns` and a managed `file` / `symlink` ONLY by
     `allowed_dest_prefixes` (or, for `state: "absent"`, `allowed_absent_prefixes`). When `baseline_goal_doc` is given,
     `device-trust` must be canonically identical to the baseline's (the pilot never changes trust).
+
+    `ledger_dests` (`(dest_path, owner)` of every managed-links ledger row) bounds the SWEEP: `apply-user` unlinks a ledger
+    destination the active goal no longer declares, without that destination ever appearing in the goal. Each one is therefore
+    evaluated as a REMOVAL (`state: "absent"`) under the same home / E9 floor / `allowed_dest_prefixes` /
+    `allowed_absent_prefixes` rules, and its recorded owner must be empty or the pinned `owner_user`.
     """
     out: list[PilotViolation] = []
 
@@ -2136,4 +2142,9 @@ def validate_goal_against_pilot_allowlist(
                         add("symlink_dev_path_target", ewhere, "a mutable live-checkout dev_path target (E2)")
                     elif not (isinstance(target, dict) and set(target) == {"tree", "relpath"}):
                         add("goal_malformed", ewhere, "symlink target is not a {tree, relpath} object")
+    for row_dest, row_owner in ledger_dests or ():
+        lwhere = f"managed-links/{row_dest}"
+        check_path(row_dest, lwhere, "absent")
+        if row_owner not in ("", allowlist.owner_user):
+            add("owner_mismatch", lwhere, "ledger row owner is not the pinned owner_user")
     return out

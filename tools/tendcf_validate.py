@@ -9066,8 +9066,11 @@ def _require_pilot_allowlist_goal(
     what: str,
     pw_dir_resolver: Any | None = None,
     baseline_goal_doc: Any | None = None,
+    ledger_dests: Sequence[tuple[str, str]] | None = None,
 ) -> None:
     """E1/E9: refuse a goal that is not wholly inside the device-pinned positive pilot allowlist (no-op on an unpinned device).
+
+    `ledger_dests` additionally bounds the managed-links sweep (see `_pilot_read_ledger_dests`).
 
     Pure and read-only: it opens no file and takes no lock, so a refusal performs ZERO durable writes.
     """
@@ -9080,9 +9083,31 @@ def _require_pilot_allowlist_goal(
         host_key=cfg.host_key,
         pw_dir_resolver=pw_dir_resolver if pw_dir_resolver is not None else _pilot_default_pw_dir_resolver,
         baseline_goal_doc=baseline_goal_doc,
+        ledger_dests=ledger_dests,
     )
     if violations:
         raise _pilot_refusal(violations, what=what)
+
+
+def _pilot_read_ledger_dests(abs_state: Path) -> tuple[list[tuple[str, str]] | None, str]:
+    """E1/E9: `(dest_path, owner)` of every managed-links ledger row, read strictly read-only (`None` + reason if unreadable).
+
+    `apply-user` SWEEPS a ledger destination the active goal no longer declares (it unlinks a dropped generation-bound
+    symlink), so a destination that only the ledger names is never seen by a goal check. An unreadable or malformed ledger
+    cannot bound that sweep and is therefore a refusal on a pinned device (`_pilot_ledger_unreadable_refusal`), never "no
+    decision". Reading performs no write, takes no lock and never creates `managed-links.tsv`.
+    """
+    s4 = _get_v11_stage4()
+    try:
+        rows = s4.read_managed_links_ledger(abs_state)
+    except (s4.V11Stage4Error, OSError) as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+    return [(r.dest_path, r.owner) for r in rows], ""
+
+
+def _pilot_ledger_unreadable_refusal(detail: str, *, what: str) -> DeviceValidateError:
+    c = _get_v11_contract()
+    return _pilot_refusal([c.PilotViolation("ledger_unreadable", "managed-links.tsv", detail)], what=what)
 
 
 def _require_pilot_effective_user(cfg: DeviceConfig | None, *, what: str) -> None:
@@ -9160,6 +9185,7 @@ def _pilot_active_generation_preflight_readonly(
     what: str,
     pw_dir_resolver: Any | None = None,
     wait_seconds: float | None = None,
+    check_ledger: bool = False,
 ) -> bool:
     """E1/E9 read-only gate run BEFORE the writable state lock / output locks of `apply-user` and `run` (zero-write refusal).
 
@@ -9174,6 +9200,9 @@ def _pilot_active_generation_preflight_readonly(
     pinned device a contended lock either (`wait_seconds=None`, the non-blocking `run` caller) returns `False` and the caller
     must report its own locked-skip WITHOUT creating any lock, or (`wait_seconds=N`, the blocking `apply-user` caller) is
     re-probed read-only (`O_RDONLY`, never `O_CREAT`/`fchmod`) until the deadline and then raises `lock_timeout`.
+    `check_ledger=True` (the sweeping `apply-user` caller only) also evaluates every managed-links ledger destination as a
+    REMOVAL against the allowlist, under the same shared lock: the sweep unlinks destinations the active goal no longer
+    declares, so an in-scope goal alone does not bound it. An unreadable ledger is refused (`ledger_unreadable`).
     Returns `True` when the caller may proceed to its own locked path.
     """
     cfg0 = _load_device_config_if_present(abs_state)
@@ -9182,6 +9211,8 @@ def _pilot_active_generation_preflight_readonly(
     _require_pilot_effective_user(cfg0, what=what)
     deadline = None if wait_seconds is None else time.monotonic() + max(0.0, wait_seconds)
     goal_doc: Any = None
+    ledger_dests: list[tuple[str, str]] | None = None
+    ledger_err = ""
     while True:
         try:
             with _acquire_state_lock_readonly(abs_state, allow_absent=True) as locked:
@@ -9194,6 +9225,8 @@ def _pilot_active_generation_preflight_readonly(
                     if current is None:
                         return True
                     goal_doc = current[2]
+                    if check_ledger:
+                        ledger_dests, ledger_err = _pilot_read_ledger_dests(abs_state)
         except (DeviceValidateError, _TUF.TufReleaseError, OSError):
             return True
         if locked:
@@ -9207,7 +9240,9 @@ def _pilot_active_generation_preflight_readonly(
                 exit_code=EXIT_LOCK_TIMEOUT,
             )
         time.sleep(min(0.05, max(0.005, deadline - time.monotonic())))
-    _require_pilot_allowlist_goal(cfg0, goal_doc, what=what, pw_dir_resolver=pw_dir_resolver)
+    if check_ledger and ledger_dests is None:
+        raise _pilot_ledger_unreadable_refusal(ledger_err, what=what)
+    _require_pilot_allowlist_goal(cfg0, goal_doc, what=what, pw_dir_resolver=pw_dir_resolver, ledger_dests=ledger_dests)
     return True
 
 
@@ -19008,7 +19043,11 @@ def apply_v11_user_state(
         what="actuation of v11 user state",
     )
     _pilot_active_generation_preflight_readonly(
-        abs_state, what="actuation of the active generation", pw_dir_resolver=pw_dir_resolver, wait_seconds=lock_timeout
+        abs_state,
+        what="actuation of the active generation",
+        pw_dir_resolver=pw_dir_resolver,
+        wait_seconds=lock_timeout,
+        check_ledger=True,
     )
     with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
         cfg = _load_device_config(abs_state)
@@ -19026,7 +19065,20 @@ def apply_v11_user_state(
         gen_name, meta, goal_doc, _goal_bytes, _proj_bytes = current
         # E1/E9: re-verify the ACTIVE generation against the pinned allowlist before anything is opened or actuated (a
         # generation accepted before the pin, or an out-of-scope one, never actuates), and actuate only as the pinned owner.
-        _require_pilot_allowlist_goal(cfg, goal_doc, what="actuation of the active generation", pw_dir_resolver=pw_dir_resolver)
+        # The sweep unlinks ledger destinations the goal no longer declares, so the ledger is bounded by the allowlist too
+        # (read under the exclusive lock, before anything is opened or actuated).
+        ledger_dests_apply: list[tuple[str, str]] | None = None
+        if cfg.pilot_allowlist is not None:
+            ledger_dests_apply, ledger_err_apply = _pilot_read_ledger_dests(abs_state)
+            if ledger_dests_apply is None:
+                raise _pilot_ledger_unreadable_refusal(ledger_err_apply, what="actuation of the active generation")
+        _require_pilot_allowlist_goal(
+            cfg,
+            goal_doc,
+            what="actuation of the active generation",
+            pw_dir_resolver=pw_dir_resolver,
+            ledger_dests=ledger_dests_apply,
+        )
         _require_pilot_effective_user(cfg, what="actuation of v11 user state")
         if int(goal_doc.get("schema_version", 0)) < 11:
             raise DeviceValidateError(
@@ -19403,8 +19455,14 @@ def doctor_device_state(
         # the on-device generation disagree, so an owner decision alone is not the resolution; only a re-scoped pin or a
         # fresh in-scope signed release plus owner acceptance clears it.
         try:
+            ledger_dests_doc: list[tuple[str, str]] | None = None
+            if cfg.pilot_allowlist is not None:
+                # the same sweep bound `apply-user` enforces: a ledger destination outside the pin is an `integrity` finding
+                ledger_dests_doc, ledger_err_doc = _pilot_read_ledger_dests(abs_state)
+                if ledger_dests_doc is None:
+                    raise _pilot_ledger_unreadable_refusal(ledger_err_doc, what="the active generation")
             _require_pilot_allowlist_goal(
-                cfg, goal_doc, what="the active generation", pw_dir_resolver=pw_dir_resolver
+                cfg, goal_doc, what="the active generation", pw_dir_resolver=pw_dir_resolver, ledger_dests=ledger_dests_doc
             )
         except DeviceValidateError as exc:
             consent_findings.append(
