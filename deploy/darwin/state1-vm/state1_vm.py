@@ -3711,9 +3711,11 @@ for p in sys.argv[1:]:
 print(json.dumps(out, sort_keys=True))
 """
 # Recursive, no-follow manifest of a DISPOSABLE tree (the scratch state dir and its scratch anchor) for the zero-write
-# proofs: every descendant's path, type, mode, size, owner/group, and SHA-256 (regular file) or link target. Never pointed at
-# live capsule paths (those use the shallow `WAVE4A_SNAPSHOT_PY`). The entry set itself is part of the evidence, so an
-# added, removed or retyped descendant changes the manifest just like a rewritten nested file.
+# proofs: EVERY descendant (regular file, directory, symlink or special file) records its path, file type (`S_IFMT`), mode,
+# numeric uid/gid and owner/group names, plus size and SHA-256 (regular file), the link target (symlink, never followed) or
+# the device number (special file). Never pointed at live capsule paths (those use the shallow `WAVE4A_SNAPSHOT_PY`). The
+# entry set itself is part of the evidence, so an added, removed or retyped descendant changes the manifest just like a
+# rewritten nested file or a link whose ownership alone changed.
 WAVE4A_TREE_SNAPSHOT_PY = """\
 import grp, hashlib, json, os, pwd, stat, sys
 out = {}
@@ -3723,24 +3725,27 @@ def note(p):
     except FileNotFoundError:
         out[p] = None
         return
-    mode = format(stat.S_IMODE(st.st_mode), "o")
     who = {"owner": str(st.st_uid), "group": str(st.st_gid)}
     try:
         who = {"owner": pwd.getpwuid(st.st_uid).pw_name, "group": grp.getgrgid(st.st_gid).gr_name}
     except KeyError:
         pass
+    meta = dict(
+        ftype=format(stat.S_IFMT(st.st_mode), "o"), mode=format(stat.S_IMODE(st.st_mode), "o"),
+        uid=st.st_uid, gid=st.st_gid, **who,
+    )
     if stat.S_ISLNK(st.st_mode):
-        out[p] = {"kind": "link", "target": os.readlink(p)}
+        out[p] = dict(kind="link", target=os.readlink(p), **meta)
     elif stat.S_ISREG(st.st_mode):
         with open(p, "rb") as fh:
             digest = hashlib.sha256(fh.read()).hexdigest()
-        out[p] = dict(kind="file", mode=mode, size=st.st_size, sha256=digest, **who)
+        out[p] = dict(kind="file", size=st.st_size, sha256=digest, **meta)
     elif stat.S_ISDIR(st.st_mode):
-        out[p] = dict(kind="dir", mode=mode, **who)
+        out[p] = dict(kind="dir", **meta)
         for name in sorted(os.listdir(p)):
             note(os.path.join(p, name))
     else:
-        out[p] = {"kind": "other"}
+        out[p] = dict(kind="other", rdev=st.st_rdev, **meta)
 for root in sys.argv[1:]:
     note(root)
 print(json.dumps(out, sort_keys=True))

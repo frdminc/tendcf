@@ -1084,9 +1084,9 @@ class TestPilotZeroWriteRefusalsEverywhere(_PilotDeviceCase):
             out[f"{label}/bundle"] = (_DV.bundle_host_release(rel, host_id=HOST_ID), True)
         return out
 
-    def calls(self, src: Path | bytes, is_bundle: bool) -> dict[str, Any]:
+    def calls(self, src: Path | bytes, is_bundle: bool, **extra: Any) -> dict[str, Any]:
         d = self.dev
-        base = dict(release_source=src, is_bundle=is_bundle, **self.kw())
+        base = dict(release_source=src, is_bundle=is_bundle, **self.kw(**extra))
         outs = dict(projection_out=self.proj, policy_symlink=self.pol)
         record = b"{}"
         return {
@@ -1351,6 +1351,50 @@ class TestPilotZeroWriteRefusalsEverywhere(_PilotDeviceCase):
         with self.held_state_lock(dev):
             rc, rep = self.run_call(dev)
         self.assertEqual((rc, rep["status"]), (0, "locked_skip"), rep)
+
+    # --- Round 4: the BASELINE probe of a contended lock ------------------------------------------------------------------
+
+    def test_a_contended_baseline_never_lets_a_signed_trust_change_reach_the_creating_lock(self) -> None:
+        """`device_trust_changed` is only decidable against the committed baseline. While `<state>/lock` is held the unverified
+        staged preflight sees no baseline, so the verified read-only preflight must decide it (bounded shared re-probe,
+        never `O_CREAT`/`fchmod`) BEFORE the creating exclusive acquisition: sustained contention is a typed `lock_timeout`, a
+        holder that releases between the probe and the acquisition is a typed `pilot_allowlist_violation`, and in both cases
+        a pre-existing 0640 lock keeps its inode, mode and size and nothing else is written."""
+        self.pinned()
+        lock_path = self.dev.state / "lock"
+        os.chmod(lock_path, 0o640)  # an exclusive acquisition would `fchmod` it back to 0600: a visible write
+        self.plant_abandoned_staging(self.dev)
+        rel = self.trust_changed()
+        sources = {"dir": (rel, False), "bundle": (_DV.bundle_host_release(rel, host_id=HOST_ID), True)}
+        names = ("verify dry-run", "propose", "accept", "refresh", "hold-confirm", "hold-complete")
+        before = self.world(self.dev)
+        lock0 = os.lstat(lock_path)
+
+        def assertLockUntouched(label: str) -> None:
+            now = os.lstat(lock_path)
+            self.assertEqual(
+                (now.st_ino, stat.S_IMODE(now.st_mode), now.st_size), (lock0.st_ino, 0o640, lock0.st_size), f"{label}: lock changed"
+            )
+            self.assertEqual(self.world(self.dev), before, f"{label}: a refusal wrote bytes")
+            self.assertFalse(self.proj.exists() or os.path.lexists(self.pol), f"{label}: an output appeared")
+
+        for src_label, (src, is_bundle) in sources.items():
+            calls = self.calls(src, is_bundle, lock_timeout=0.3)
+            for name in names:
+                label = f"{src_label} {name}"
+                with self.subTest(f"{label} (sustained contention)"):
+                    with self.held_state_lock(self.dev), self.no_durable_machinery():
+                        with self.assertRaises(_DV.DeviceValidateError) as cm:
+                            calls[name]()
+                    self.assertEqual(cm.exception.code, "lock_timeout", f"{label}: {cm.exception}")
+                    assertLockUntouched(label)
+                with self.subTest(f"{label} (holder releases after the first probe)"):
+                    with self.held_state_lock(self.dev) as fd, self.holder_releases_after_first_probe(fd), self.no_durable_machinery():
+                        with self.assertRaises(_DV.DeviceValidateError) as cm:
+                            calls[name]()
+                    self.assertEqual(cm.exception.code, "pilot_allowlist_violation", f"{label}: {cm.exception}")
+                    self.assertIn("device_trust_changed", str(cm.exception))
+                    assertLockUntouched(label)
 
     def test_a_directory_release_is_decided_and_verified_on_one_immutable_candidate(self) -> None:
         """A directory input is a mutable, unserialized input: it is snapshotted ONCE (off-state) on a pinned device, so a

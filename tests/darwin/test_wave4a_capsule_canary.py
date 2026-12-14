@@ -27,6 +27,7 @@ import grp
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -1195,7 +1196,17 @@ class Wave4aGuestProgramTests(unittest.TestCase):
             self.assertEqual(base[str(nested)]["kind"], "file")
             self.assertEqual((base[str(nested)]["size"], base[str(nested)]["sha256"]), (3, _sha(b"one")))
             self.assertEqual(base[str(scratch / "staging" / "slot")]["kind"], "dir")
-            self.assertEqual(base[str(scratch / "escape")], {"kind": "link", "target": str(outside)})
+            link0 = base[str(scratch / "escape")]
+            self.assertEqual((link0["kind"], link0["target"]), ("link", str(outside)))
+            # every entry (links and special files included) carries its file type, mode and NUMERIC uid/gid
+            lst = os.lstat(scratch / "escape")
+            self.assertEqual(
+                (link0["ftype"], link0["mode"], link0["uid"], link0["gid"]),
+                (format(stat.S_IFMT(lst.st_mode), "o"), format(stat.S_IMODE(lst.st_mode), "o"), lst.st_uid, lst.st_gid),
+            )
+            for meta_key in ("ftype", "mode", "uid", "gid", "owner", "group"):
+                for path, entry in base.items():
+                    self.assertIn(meta_key, entry, f"{path}: manifest entry lacks {meta_key}")
             self.assertFalse([k for k in base if k.startswith(f"{scratch}/escape/")], "a link was followed out of the tree")
             self.assertEqual(snap(), base, "the manifest is deterministic for an unchanged tree")
 
@@ -1207,6 +1218,7 @@ class Wave4aGuestProgramTests(unittest.TestCase):
                 ("new nested directory", lambda: (scratch / "rejects").mkdir(), lambda: (scratch / "rejects").rmdir()),
                 ("retargeted link", lambda: (os.unlink(scratch / "escape"), os.symlink(scratch, scratch / "escape")), lambda: (os.unlink(scratch / "escape"), os.symlink(outside, scratch / "escape"))),
                 ("changed anchor", lambda: anchor.write_bytes(b'{"a":1}'), lambda: anchor.write_bytes(b"{}")),
+                ("new special file (fifo)", lambda: os.mkfifo(scratch / "pipe"), lambda: (scratch / "pipe").unlink()),
             ):
                 nested.chmod(0o644)  # a known baseline for the mode case (the snapshot above captured the default 0o644)
                 before = snap()
@@ -1217,6 +1229,55 @@ class Wave4aGuestProgramTests(unittest.TestCase):
                     drv.wave4a_assert_same(before, after, label=label)
                 undo()
                 self.assertEqual(snap(), before, f"{label}: undo should restore the manifest")
+
+    def test_tree_snapshot_records_symlink_and_special_file_metadata(self):
+        """A symlink's or special file's own ownership, mode and type are evidence too (not just a regular file's)."""
+        with tempfile.TemporaryDirectory() as td:
+            scratch = Path(td) / "scratch"
+            scratch.mkdir()
+            link = scratch / "link"
+            os.symlink("target", link)
+            fifo = scratch / "pipe"
+            os.mkfifo(fifo, 0o600)
+
+            def snap():
+                r = self._py(drv.WAVE4A_TREE_SNAPSHOT_PY, str(scratch))
+                self.assertEqual(r.returncode, 0, r.stderr)
+                return json.loads(r.stdout)
+
+            base = snap()
+            me = os.geteuid()
+            self.assertEqual((base[str(link)]["uid"], base[str(link)]["gid"]), (me, os.getegid()))
+            self.assertEqual(base[str(link)]["ftype"], format(stat.S_IFLNK, "o"))
+            self.assertEqual((base[str(fifo)]["kind"], base[str(fifo)]["ftype"]), ("other", format(stat.S_IFIFO, "o")))
+            self.assertEqual(base[str(fifo)]["mode"], "600")
+            # a special file's mode change alters the manifest and fails the zero-write comparison
+            os.chmod(fifo, 0o640)
+            moved = snap()
+            self.assertNotEqual(moved, base)
+            with self.assertRaises(drv.StepFail):
+                drv.wave4a_assert_same(base, moved, label="fifo mode")
+            os.chmod(fifo, 0o600)
+            self.assertEqual(snap(), base)
+            # a retyped entry (fifo -> regular file with the same name and mode) alters it too
+            fifo.unlink()
+            fifo.write_bytes(b"")
+            os.chmod(fifo, 0o600)
+            self.assertNotEqual(snap(), base)
+            fifo.unlink()
+            os.mkfifo(fifo, 0o600)
+            self.assertEqual(snap(), base)
+            # a symlink's OWN ownership: only checkable where the user can hand a link to another group of theirs
+            others = [g for g in os.getgroups() if g != os.getegid()]
+            if others:
+                os.lchown(link, -1, others[0])
+                changed = snap()
+                self.assertEqual(changed[str(link)]["gid"], others[0])
+                self.assertNotEqual(changed, base, "a link whose ownership alone changed left the manifest identical")
+                with self.assertRaises(drv.StepFail):
+                    drv.wave4a_assert_same(base, changed, label="link ownership")
+                os.lchown(link, -1, os.getegid())
+                self.assertEqual(snap(), base)
 
     def test_flip_is_self_inverse_and_preserves_mode(self):
         with tempfile.TemporaryDirectory() as td:

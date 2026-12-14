@@ -11567,6 +11567,20 @@ def verify_and_apply_release(
         off_state=gate_cfg_push is not None and gate_cfg_push.pilot_allowlist is not None,
         protected_paths=_offstate_protected_parents(rollback_anchor_path, projection_out, policy_symlink, rollback_anchor=rollback_anchor),
     ) as (cfg_pre, release_dir, exclude_name):
+        # E1/E9: the unverified staged preflight above treats a CONTENDED baseline as "no baseline", so a signed release whose
+        # only violation is a `device-trust` change can pass it. On a pinned pilot device the verified, baseline-aware decision
+        # is therefore taken read-only (shared lock, bounded retry to `lock_timeout`, never `O_CREAT`/`fchmod`) BEFORE the
+        # creating `_acquire_state_lock` below, which would `fchmod` an existing `<state_dir>/lock` even though the command
+        # then refuses. Kind "refresh" decides no display verdict; an unpinned device returns at once (no behaviour change).
+        _pinned_display_preflight_readonly(
+            abs_state,
+            kind="refresh",
+            cfg_pre=cfg_pre,
+            release_dir=release_dir,
+            revoked_versions=revoked_versions,
+            lock_timeout=lock_timeout,
+            now=now,
+        )
         with (
             _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout),
             _acquire_output_locks(
