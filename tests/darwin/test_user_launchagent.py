@@ -49,9 +49,19 @@ STUB_TEMPLATE = textwrap.dedent(
             fh.write("x")
     if cmd == "preview" and cfg.get("create_lock"):
         lp = os.path.join(sys.argv[sys.argv.index("--state-dir") + 1], "lock")
-        lfd = os.open(lp, os.O_CREAT | os.O_WRONLY, 0o600)
+        lfd = os.open(lp, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
         os.fchmod(lfd, cfg.get("lock_mode", 0o600))
+        if cfg.get("lock_bytes"):
+            os.write(lfd, cfg["lock_bytes"].encode())
         os.close(lfd)
+    if cmd == "preview" and cfg.get("delete_lock"):
+        os.unlink(os.path.join(sys.argv[sys.argv.index("--state-dir") + 1], "lock"))
+    if cmd == "preview" and cfg.get("replace_lock"):
+        lp = os.path.join(sys.argv[sys.argv.index("--state-dir") + 1], "lock")
+        os.close(os.open(lp + ".new", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        os.replace(lp + ".new", lp)  # a different inode (the old one is still linked while the new one is created)
+    if cmd == "preview" and cfg.get("chmod_state") is not None:
+        os.chmod(sys.argv[sys.argv.index("--state-dir") + 1], cfg["chmod_state"])
     if cmd == "preview" and cfg.get("mutate_path"):
         if cfg.get("mutate_mkdir"):
             os.mkdir(cfg["mutate_path"])
@@ -64,6 +74,9 @@ STUB_TEMPLATE = textwrap.dedent(
     if cfg.get("sleep"):
         import time
         time.sleep(cfg["sleep"])
+    raw = cfg.get(cmd.replace("-", "_") + "_raw")
+    if raw is not None:
+        print(raw)
     out = cfg.get(cmd.replace("-", "_") + "_stdout")
     if out is not None:
         print(json.dumps(out))
@@ -109,8 +122,9 @@ def _sha(data: bytes) -> str:
 class Fixture:
     """A synthetic account home, state dir, stub validator bundle and a fake interpreter, all under one private root."""
 
-    def __init__(self, tc: unittest.TestCase) -> None:
-        self.base = os.path.realpath(tempfile.mkdtemp(prefix="ula-test-"))
+    def __init__(self, tc: unittest.TestCase, parent: "str | None" = None) -> None:
+        self._tc = tc
+        self.base = os.path.realpath(tempfile.mkdtemp(prefix="ula-test-", dir=parent))
         tc.addCleanup(shutil.rmtree, self.base, True)
         os.chmod(self.base, 0o700)
         self.home = self.mk("home")
@@ -119,7 +133,7 @@ class Fixture:
         self.bindir = self.mk("bin")
         self.pending = self.mk("home/pending-release")
         self.log = self.base + "/stub.log"
-        self.record_dir = self.home + "/.local/state/tendcf/launchagent"
+        self.record_dir = self.home + "/.local/state/tendcf-launchagent/records"
         self.validator = self.vdir + "/tendcf_validate.py"
         self.stub_text = self.make_stub()
         self.write(self.validator, self.stub_text, 0o600)
@@ -190,6 +204,20 @@ class Fixture:
             "--python", self.python,
             *extra,
         ]  # fmt: skip
+
+    def independent_volume(self, *dirs: str) -> "mock._patch":
+        """Make these directories report another `st_dev` to the wrapper (the real comparison still runs)."""
+        keys = {(os.stat(d).st_dev, os.stat(d).st_ino) for d in dirs}
+        real = ula._device_id
+
+        def fake(st: os.stat_result) -> int:
+            return real(st) + 4096 if (st.st_dev, st.st_ino) in keys else real(st)
+
+        patcher = mock.patch.object(ula, "_device_id", side_effect=fake)
+        patcher.start()
+        self.patches.append(patcher)
+        self._tc.addCleanup(patcher.stop)
+        return patcher
 
     def stub_calls(self) -> list:
         if not os.path.exists(self.log):
@@ -268,7 +296,7 @@ class U2aInstallAndInspect(Base):
         doc = plistlib.loads(raw)
         self.assertEqual(
             sorted(doc),
-            ["EnvironmentVariables", "Label", "LimitLoadToSessionType", "ProgramArguments", "RunAtLoad", "StandardErrorPath", "StandardOutPath", "StartInterval"],
+            ["EnvironmentVariables", "Label", "LimitLoadToSessionType", "ProgramArguments", "RunAtLoad", "StandardErrorPath", "StandardOutPath", "StartInterval", "Umask"],
         )
         pins = self.fx.pins()
         self.assertEqual(doc["Label"], "org.tendcf.user-converge")
@@ -699,7 +727,7 @@ class U2bRunOnce(Base):
         self.fx.config(apply_user_stdout=None, apply_user_stderr={"status": "refused", "code": "no_active_generation", "error": "x" * 5000}, apply_user_rc=1)
         self.assertEqual(self.run_once(scheduled=True), 1)
         rec = self.last()
-        self.assertEqual((rec["exit_code"], rec["status"], rec["refusal_code"], rec["actuated"]), (1, "refused", "no_active_generation", False))
+        self.assertEqual((rec["exit_code"], rec["status"], rec["refusal_code"], rec["actuated"]), (1, "refused", "no_active_generation", None))  # stdout unparsed: effects unknown
         self.assertLessEqual(len(json.dumps(rec)), ula.MAX_RECORD_LINE_BYTES)
         self.assertNotIn("xxxx", json.dumps(rec))
 
@@ -845,7 +873,8 @@ class RealValidatorShape(unittest.TestCase):
         self.assertEqual((preview_rec["event"], preview_rec["exit_code"]), ("preview_refused", 1))
         for rec in (apply_rec, preview_rec):
             self.assertNotIn(rec.get("refusal_code"), (None, "isolation_required", "usage_error"))
-            self.assertFalse(rec["nonce_issued"])
+        self.assertIs(apply_rec["nonce_issued"], False)  # apply-user never issues a nonce
+        self.assertIsNone(preview_rec["nonce_issued"])  # a refused preview proves nothing: unknown, never "False"
 
 
 
@@ -921,6 +950,7 @@ class DeviceConfigParity(unittest.TestCase):
             ("created_bad_format", g(created_at="2026-01-01 00:00:00")),
             ("created_bad_month", g(created_at="2026-13-01T00:00:00Z")),
             ("created_feb30", g(created_at="2026-02-30T00:00:00Z")),
+            ("created_year_zero", g(created_at="0000-01-01T00:00:00Z")),
             ("schema_version_2", g(schema_version=2)),
             ("root_list", b"[]"),
             ("empty", b""),
@@ -1081,12 +1111,12 @@ class LoaderManifest(Base):
                 # _load_sibling_tool("x", "comment_only.py")
                 DOC = '_load_sibling_tool("x", "string_only.py")'
                 def _load_sibling_tool(mod, filename):
-                    p = Path(__file__).with_name(filename)
+                    p = Path(__file__).resolve().with_name(filename)
                     return importlib.util.spec_from_file_location(mod, p)
                 a = _load_sibling_tool("_a", "tuf_release.py")
-                b = x._load_sibling("_b", "projector.py")
+                b = _load_sibling("_b", "projector.py")
                 def own():
-                    p = Path(__file__).with_name("v11_contract.py")
+                    p = Path(__file__).resolve().with_name("v11_contract.py")
                     return importlib.util.spec_from_file_location("c", p)
                 """
             ),
@@ -1163,10 +1193,11 @@ class StagedExecution(Base):
         os.mkdir(pycache)
         self.assertEqual(self.run_once(), 0)
         call = self.fx.stub_calls()[0]
-        self.assertTrue(call["script"].startswith(self.fx.record_dir + "/stage-"), call["script"])
+        self.assertTrue(call["script"].startswith(self.fx.record_dir + "/.stages/stage-"), call["script"])
         self.assertTrue(call["script"].endswith("/tendcf_validate.py"))
         self.assertEqual((call["isolated"], call["nobytecode"]), (1, 1))
         self.assertEqual((call["script_mode"], call["dir_mode"]), (0o400, 0o700))
+        self.assertEqual(os.listdir(self.fx.record_dir + "/.stages"), [])
         self.assertEqual([n for n in os.listdir(self.fx.record_dir) if n.startswith("stage-")], [])
         self.assertEqual(os.listdir(pycache), [])
         self.assertFalse(os.path.exists(self.fx.record_dir + "/__pycache__"))
@@ -1186,7 +1217,8 @@ class StagedExecution(Base):
         self.assertEqual(self.fx.stub_calls()[0]["argv"][0], "apply-user")
 
     def test_stale_stage_dirs_are_removed_and_concurrent_run_skips(self) -> None:
-        stale = self.fx.record_dir + "/stage-" + "ab" * 8
+        os.mkdir(self.fx.record_dir + "/.stages", 0o700)
+        stale = self.fx.record_dir + "/.stages/stage-" + "ab" * 8
         os.mkdir(stale, 0o700)
         self.fx.write(stale + "/tendcf_validate.py", "x", 0o400)
         self.assertEqual(self.run_once(), 0)
@@ -1317,6 +1349,7 @@ class InspectHardening(Base):
         os.rename(moved, rd)
         victim = self.fx.base + "/victim.log"
         self.fx.write(victim, "keep", 0o600)
+        os.unlink(rd + "/launchd.out.log")
         os.symlink(victim, rd + "/launchd.out.log")
         self.assertIn("record_dir_unsafe", self.codes())
         os.unlink(rd + "/launchd.out.log")
@@ -1337,6 +1370,7 @@ class InspectHardening(Base):
 
     def test_rollback_anchor_is_validated_and_reported(self) -> None:
         anchor_dir = self.fx.mk("anchors")
+        self.fx.independent_volume(anchor_dir)
         anchor = anchor_dir + "/anchor.json"
         self.assertEqual(self.install("--replace", "--rollback-anchor", anchor)[0], 0)
         report = self.inspect()
@@ -1671,7 +1705,7 @@ class AtomicPublication(Base):
     def test_install_and_uninstall_are_serialized(self) -> None:
         self.assertEqual(self.install()[0], 0)
         with mock.patch.object(ula, "LOCK_TIMEOUT_SECONDS", 0.2):
-            with ula._account_lock(self.fx.home, create=True):
+            with ula._account_lock(self.fx.home):
                 rc, _out, err = self.install("--replace")
                 self.assertEqual((rc, refusal_code(err)), (1, "lock_timeout"))
                 rc, _out, err = run(["uninstall"])
@@ -1850,12 +1884,36 @@ class FailClosedPreview(Base):
     def test_flock_file_creation_is_tolerated_but_other_lock_changes_are_not(self) -> None:
         rec = self.go(preview_stdout=self.good, create_lock=True)
         self.assertEqual((rec["_rc"], rec["event"], rec["state_unchanged_verified"]), (0, "preview_halt_needs_owner", True))
+        # An unchanged pre-existing lock (any content) is fine; the SAME lock then growing bytes in preview is not.
+        self.fx.write(self.fx.state + "/lock", "payload", 0o600)
+        rec = self.go(preview_stdout=self.good)
+        self.assertEqual((rec["_rc"], rec["state_unchanged_verified"]), (0, True))
+        rec = self.go(preview_stdout=self.good, create_lock=True, lock_bytes="more")
+        self.violation(rec)
+        self.assertIs(rec["state_unchanged_verified"], False)
         os.unlink(self.fx.state + "/lock")
         rec = self.go(preview_stdout=self.good, create_lock=True, lock_mode=0o644)
         self.violation(rec)
         os.unlink(self.fx.state + "/lock")
-        self.fx.write(self.fx.state + "/lock", "payload", 0o600)
-        self.violation(self.go(preview_stdout=self.good, create_lock=False, mutate_state=True))
+        rec = self.go(preview_stdout=self.good, create_lock=True, lock_bytes="x")  # created non-empty
+        self.violation(rec)
+
+    def test_lock_deletion_and_inode_replacement_are_violations(self) -> None:
+        self.fx.write(self.fx.state + "/lock", "", 0o600)
+        self.violation(self.go(preview_stdout=self.good, delete_lock=True))
+        self.assertFalse(os.path.exists(self.fx.state + "/lock"))
+        self.fx.write(self.fx.state + "/lock", "", 0o600)
+        rec = self.go(preview_stdout=self.good, replace_lock=True)
+        self.violation(rec)
+        self.assertIs(rec["state_unchanged_verified"], False)
+
+    def test_state_root_mode_change_is_a_violation(self) -> None:
+        try:
+            rec = self.go(preview_stdout=self.good, chmod_state=0o755)
+        finally:
+            os.chmod(self.fx.state, 0o700)
+        self.violation(rec)
+        self.assertIs(rec["state_unchanged_verified"], False)
 
     def test_configured_generations_root_is_snapshotted(self) -> None:
         gens = self.fx.mk("gens")
@@ -2023,6 +2081,897 @@ class SnapshotTests(unittest.TestCase):
         os.chmod(self.root + "/f", 0o600)
         open(self.root + "/f", "w").write("bb")
         self.assertNotEqual(ula.snapshot_state([("s", self.root)]), before)
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# Round 3: umask and launchd logs, disjoint directories, staging namespace, snapshots, anchor, fsync, loader, JSON.
+# --------------------------------------------------------------------------------------------------------------------
+
+
+def argv_with(fx: Fixture, cmd: str, *, state: "str | None" = None, record: "str | None" = None, extra: tuple = ()) -> list:
+    argv = fx.job_argv(cmd, *extra)
+    if state is not None:
+        argv[argv.index("--state-dir") + 1] = state
+    if record is not None:
+        argv += ["--record-dir", record]
+    return argv
+
+
+class UmaskAndLaunchdLogs(Base):
+    def setUp(self) -> None:
+        super().setUp()
+        self.assertEqual(self.install()[0], 0)
+        self.out_log = self.fx.record_dir + "/" + ula.LOG_OUT
+        self.err_log = self.fx.record_dir + "/" + ula.LOG_ERR
+
+    def codes(self) -> set:
+        return {f["code"] for f in self.inspect()["findings"]}
+
+    def test_plist_carries_umask_077_and_it_is_canonical(self) -> None:
+        raw = open(self.fx.plist_path(), "rb").read()
+        doc = plistlib.loads(raw)
+        self.assertEqual(ula.PLIST_UMASK, 0o077)
+        self.assertEqual(doc["Umask"], 63)
+        self.assertIs(type(doc["Umask"]), int)
+        for label, value in (("zero", 0), ("group_write_open", 0o022), ("bool", True), ("string", "63"), ("float", 63.0)):
+            with self.subTest(umask=label):
+                bad = dict(doc)
+                bad["Umask"] = value
+                self.fx.write_bytes(self.fx.plist_path(), plistlib.dumps(bad), 0o600)
+                self.assertIn("plist_not_canonical", self.codes())
+        bad = dict(doc)
+        del bad["Umask"]
+        self.fx.write_bytes(self.fx.plist_path(), plistlib.dumps(bad), 0o600)
+        self.assertIn("plist_not_canonical", self.codes())
+        self.fx.write_bytes(self.fx.plist_path(), raw, 0o600)
+        self.assertTrue(self.inspect()["u2a_ready"])
+
+    def test_params_from_plist_itself_refuses_a_wrong_umask(self) -> None:
+        doc = plistlib.loads(open(self.fx.plist_path(), "rb").read())
+        self.assertEqual(ula.params_from_plist(doc).label, ula.DEFAULT_LABEL)
+        for value in (0, 0o022, 0o077 + 1, True, False, "63", 63.0, None):
+            with self.subTest(umask=value):
+                bad = dict(doc)
+                bad["Umask"] = value
+                with self.assertRaises(ula.LaunchAgentError) as cm:
+                    ula.params_from_plist(bad)
+                self.assertEqual(cm.exception.code, "plist_not_canonical")
+        del doc["Umask"]
+        with self.assertRaises(ula.LaunchAgentError) as cm:
+            ula.params_from_plist(doc)
+        self.assertEqual(cm.exception.code, "plist_not_canonical")
+
+    def test_install_precreates_both_logs_private(self) -> None:
+        for path in (self.out_log, self.err_log):
+            st = os.stat(path)
+            self.assertEqual((stat.S_IMODE(st.st_mode), st.st_size, st.st_nlink, stat.S_ISREG(st.st_mode)), (0o600, 0, 1, True))
+
+    def test_precreation_is_independent_of_the_process_umask_and_never_rewrites_existing_files(self) -> None:
+        fd = os.open(self.fx.record_dir, ula._DIR_FLAGS)
+        self.addCleanup(os.close, fd)
+        os.unlink(self.out_log)
+        os.unlink(self.err_log)
+        old = os.umask(0o277)
+        try:
+            ula._precreate_logs(fd)
+        finally:
+            os.umask(old)
+        for path in (self.out_log, self.err_log):
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        os.chmod(self.out_log, 0o644)
+        with open(self.out_log, "w") as fh:
+            fh.write("kept")
+        ula._precreate_logs(fd)
+        self.assertEqual((stat.S_IMODE(os.stat(self.out_log).st_mode), open(self.out_log).read()), (0o644, "kept"))
+
+    def test_first_launch_log_creation_under_umask_077_passes_and_a_permissive_one_does_not(self) -> None:
+        for path in (self.out_log, self.err_log):
+            os.unlink(path)
+        for umask, ready in ((0o077, True), (0o022, False)):
+            with self.subTest(umask=oct(umask)):
+                old = os.umask(umask)
+                try:
+                    for path in (self.out_log, self.err_log):
+                        os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o666))  # what launchd does
+                finally:
+                    os.umask(old)
+                self.assertIs(self.inspect()["u2a_ready"], ready)
+                for path in (self.out_log, self.err_log):
+                    os.unlink(path)
+
+    def make_bad(self, path: str, case: str) -> None:
+        for leftover in (path, path + ".link"):
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(leftover)
+        if case == "fifo":
+            os.mkfifo(path, 0o600)
+        elif case == "symlink":
+            os.symlink(self.fx.base + "/victim", path)
+        elif case == "hardlink":
+            self.fx.write(path, "", 0o600)
+            os.link(path, path + ".link")
+        else:
+            self.fx.write(path, "", int(case.split("_")[1], 8))
+
+    def test_unsafe_evidence_and_log_files_are_refused_by_inspect_and_the_runner_check(self) -> None:
+        cases = ["mode_0400", "mode_0700", "mode_04600", "mode_0644", "mode_0660", "fifo", "symlink", "hardlink"]
+        for name in ula.RECORD_DIR_FILES:
+            path = self.fx.record_dir + "/" + name
+            for case in cases:
+                with self.subTest(file=name, case=case):
+                    self.make_bad(path, case)
+                    with self.assertRaises(ula.LaunchAgentError) as cm:
+                        ula._check_record_dir(self.fx.record_dir)
+                    self.assertEqual(cm.exception.code, "launchd_log_unsafe")
+                    self.assertIn("record_dir_unsafe", self.codes())
+            self.make_bad(path, "mode_0600")
+            ula._check_record_dir(self.fx.record_dir)
+            self.assertTrue(self.inspect()["u2a_ready"])
+
+    def test_an_allow_ace_on_a_log_or_the_evidence_file_is_refused(self) -> None:
+        for name in ula.RECORD_DIR_FILES:
+            with self.subTest(file=name):
+                target_ino = os.stat(self.fx.record_dir + "/" + name).st_ino
+
+                def evil(fd: int, target_ino=target_ino):
+                    return [ula._DARWIN_ACL_EXTENDED_ALLOW] if os.fstat(fd).st_ino == target_ino else None
+
+                with mock.patch.object(sys, "platform", "darwin"), mock.patch.object(ula, "_darwin_fd_acl_tags", side_effect=evil):
+                    with self.assertRaises(ula.LaunchAgentError) as cm:
+                        ula._check_record_dir(self.fx.record_dir)
+                    self.assertEqual(cm.exception.code, "acl_unsafe")
+                    self.assertIn("record_dir_unsafe", self.codes())
+
+    def run_once(self) -> tuple:
+        self.fx.commit_generation()
+        with mock.patch.dict(os.environ, {"XPC_SERVICE_NAME": "0"}):
+            return run(self.fx.job_argv("run-once"))
+
+    def test_runner_records_an_integrity_failure_for_a_bad_log_and_calls_nothing(self) -> None:
+        os.chmod(self.err_log, 0o644)
+        rc, _out, _err = self.run_once()
+        rec = self.fx.records()[-1]
+        self.assertEqual((rc, rec["event"], rec["halt_status"]), (1, "integrity_failure", "integrity"))
+        self.assertIn("record_dir_unsafe", rec["finding_codes"])
+        self.assertEqual(self.fx.stub_calls(), [])
+
+    def test_runner_refuses_a_bad_evidence_file_before_any_child_runs(self) -> None:
+        path = self.fx.record_dir + "/" + ula.RECORD_FILE
+        before = open(path, "rb").read()
+        os.chmod(path, 0o644)
+        rc, _out, err = self.run_once()
+        self.assertEqual(rc, 1)
+        self.assertTrue(json.loads(err.strip().splitlines()[-1])["status"] == "refused")
+        self.assertEqual(self.fx.stub_calls(), [])
+        self.assertEqual(open(path, "rb").read(), before)
+
+
+class DisjointDirectories(Base):
+    def setUp(self) -> None:
+        super().setUp()
+        self.account = ula.account_state_dir(self.fx.home)
+
+    def test_default_dirs_are_a_sibling_of_the_validators_state_dir(self) -> None:
+        self.assertEqual(self.account, self.fx.home + "/.local/state/tendcf-launchagent")
+        self.assertEqual(self.fx.record_dir, self.account + "/records")
+        self.assertFalse(ula._paths_overlap(self.account, self.fx.home + "/.local/state/tendcf"))
+        self.assertFalse(ula._paths_overlap(self.fx.record_dir, self.fx.home + "/.local/state/tendcf"))
+
+    def policy(self, state: str, record: str) -> list:
+        p = ula.JobParams("org.tendcf.user-converge", "/p", "/w", state, record, "/v", "a" * 64, "b" * 64)
+        return [f["code"] for f in ula.check_path_policy(p, self.fx.home)]
+
+    def test_overlap_matrix(self) -> None:
+        h = self.fx.home
+        cases = [
+            (h + "/s", h + "/s", ["path_overlap"]),
+            (h + "/s", h + "/s/r", ["path_overlap"]),
+            (h + "/a/b", h + "/a", ["path_overlap"]),
+            (h + "/s", h + "/s2", []),  # a string prefix is not a path prefix
+            (h + "/s", self.account + "/records", []),
+            (h + "/.local/state/tendcf", self.account + "/records", []),
+            (self.account, h + "/rec", ["path_overlap"]),
+            (self.account + "/x", h + "/rec", ["path_overlap"]),
+            (h + "/.local/state", h + "/rec", ["path_overlap"]),
+            ("/elsewhere/state", h + "/rec", ["path_outside_home"]),
+            (h + "/s", "/elsewhere/rec", ["path_outside_home"]),
+        ]
+        for state, record, expected in cases:
+            with self.subTest(state=state, record=record):
+                self.assertEqual(self.policy(state, record), expected)
+
+    def test_render_install_and_run_once_refuse_every_overlap_before_any_write(self) -> None:
+        h = self.fx.home
+        nested = self.fx.mk("home/a/b")
+        cases = [
+            ("record_is_state", {"record": self.fx.state}),
+            ("record_in_state", {"record": self.fx.state + "/records"}),
+            ("state_in_record", {"state": nested, "record": h + "/a"}),
+            ("state_is_account_dir", {"state": self.account}),
+            ("state_in_account_dir", {"state": self.account + "/s"}),
+            ("state_contains_account_dir", {"state": h + "/.local/state"}),
+        ]
+        for name, kw in cases:
+            for cmd in ("render", "install", "run-once"):
+                with self.subTest(case=name, cmd=cmd):
+                    before = self.fx.tree_snapshot()
+                    with mock.patch.dict(os.environ, {"XPC_SERVICE_NAME": "0"}):
+                        rc, _out, err = run(argv_with(self.fx, cmd, **kw))
+                    self.assertEqual((rc, refusal_code(err)), (1, "path_overlap"))
+                    self.assertEqual(self.fx.tree_snapshot(), before)
+        self.assertEqual(self.fx.stub_calls(), [])
+
+    def test_run_once_checks_the_home_before_it_creates_or_locks_anything(self) -> None:
+        outside = self.fx.base + "/outside-record"
+        before = self.fx.tree_snapshot()
+        rc, _out, err = run(argv_with(self.fx, "run-once", record=outside))
+        self.assertEqual((rc, refusal_code(err)), (1, "path_outside_home"))
+        self.assertFalse(os.path.exists(outside))
+        self.assertEqual(self.fx.tree_snapshot(), before)
+        self.assertFalse(os.path.exists(self.fx.state + "/" + ula.RUN_LOCK))
+
+    def test_inspect_flags_an_installed_job_whose_record_dir_is_the_state_dir(self) -> None:
+        la = self.fx.home + "/Library/LaunchAgents"
+        os.makedirs(la, mode=0o700)
+        pins = self.fx.pins()
+        p = ula.JobParams(ula.DEFAULT_LABEL, self.fx.python, os.path.realpath(ula.__file__), self.fx.state, self.fx.state, self.fx.validator, pins["validator"], pins["bundle"])
+        self.fx.write_bytes(self.fx.plist_path(), ula.render_plist(p), 0o600)
+        rc, out, _err = run(["inspect"])
+        report = json.loads(out)
+        self.assertEqual(rc, 1)
+        self.assertIn("path_overlap", {f["code"] for f in report["findings"]})
+        self.assertFalse(report["u2a_ready"])
+
+    def test_a_canonical_validator_state_dir_is_never_touched(self) -> None:
+        canon = self.fx.mk("home/.local/state/tendcf")
+        os.chmod(canon, 0o755)
+        self.fx.write(canon + "/device-config.json", "{}", 0o644)
+        before = {k: v for k, v in self.fx.tree_snapshot().items() if k == canon or k.startswith(canon + "/")}
+        self.assertEqual(self.install()[0], 0)
+        self.inspect()
+        self.assertEqual(run(["uninstall"])[0], 0)
+        after = {k: v for k, v in self.fx.tree_snapshot().items() if k == canon or k.startswith(canon + "/")}
+        self.assertEqual(after, before)
+        self.assertEqual(stat.S_IMODE(os.stat(canon).st_mode), 0o755)
+        self.assertEqual(os.listdir(canon), ["device-config.json"])
+
+
+class StageNamespace(Base):
+    def setUp(self) -> None:
+        super().setUp()
+        self.assertEqual(self.install()[0], 0)
+        self.fx.commit_generation()
+        self.stages = self.fx.record_dir + "/" + ula.STAGES_DIR
+        self.stale = self.stages + "/stage-0123456789abcdef"
+
+    def run_once(self) -> tuple:
+        with mock.patch.dict(os.environ, {"XPC_SERVICE_NAME": "0"}):
+            rc = run(self.fx.job_argv("run-once"))[0]
+        return rc, self.fx.records()[-1]
+
+    def mk_stale(self) -> None:
+        os.makedirs(self.stale, mode=0o700, exist_ok=True)
+        os.chmod(self.stages, 0o700)
+        os.chmod(self.stale, 0o700)
+        self.fx.write(self.stale + "/tendcf_validate.py", "pass", 0o400)
+
+    def test_unrelated_stage_named_entries_in_the_record_dir_are_preserved(self) -> None:
+        keep_dir = self.fx.record_dir + "/stage-deadbeefdeadbeef"
+        os.mkdir(keep_dir, 0o700)
+        self.fx.write(keep_dir + "/note.txt", "mine", 0o600)
+        self.fx.write(self.fx.record_dir + "/stage-feedfeedfeedfeed", "mine", 0o600)
+        rc, rec = self.run_once()
+        self.assertEqual((rc, rec["event"]), (0, "apply_user"))
+        self.assertEqual(open(keep_dir + "/note.txt").read(), "mine")
+        self.assertEqual(open(self.fx.record_dir + "/stage-feedfeedfeedfeed").read(), "mine")
+
+    def test_a_stale_stage_in_the_namespace_is_removed_and_the_namespace_is_left_empty(self) -> None:
+        os.mkdir(self.stages, 0o700)
+        self.mk_stale()
+        rc, rec = self.run_once()
+        self.assertEqual((rc, rec["event"]), (0, "apply_user"))
+        self.assertEqual(os.listdir(self.stages), [])
+        self.assertEqual(stat.S_IMODE(os.stat(self.stages).st_mode), 0o700)
+
+    def test_a_stage_directory_that_is_not_private_is_unexpected(self) -> None:
+        os.mkdir(self.stages, 0o700)
+        self.mk_stale()
+        os.chmod(self.stale, 0o755)
+        rc, rec = self.run_once()
+        self.assertEqual((rc, rec["event"], rec["finding_codes"]), (1, "integrity_failure", ["stage_unexpected_entry"]))
+        self.assertTrue(os.path.exists(self.stale + "/tendcf_validate.py"))
+        self.assertEqual(self.fx.stub_calls(), [])
+
+    def test_unrelated_entries_of_the_namespace_are_preserved(self) -> None:
+        os.mkdir(self.stages, 0o700)
+        self.mk_stale()
+        self.fx.write(self.stages + "/keep.txt", "mine", 0o600)
+        os.mkdir(self.stages + "/not-a-stage", 0o700)
+        rc, _rec = self.run_once()
+        self.assertEqual(rc, 0)
+        self.assertEqual(sorted(os.listdir(self.stages)), ["keep.txt", "not-a-stage"])
+
+    def test_a_stage_with_unexpected_content_aborts_before_anything_is_deleted(self) -> None:
+        victim = self.fx.base + "/victim.txt"
+        self.fx.write(victim, "keep", 0o600)
+        mutations = {
+            "subdir": lambda: os.mkdir(self.stale + "/sub", 0o700),
+            "symlink": lambda: os.symlink(victim, self.stale + "/link.py"),
+            "odd_name": lambda: self.fx.write(self.stale + "/Odd-Name.txt", "x", 0o600),
+            "hardlink": lambda: os.link(victim, self.stale + "/hard.py"),
+        }
+        for name, mutate in mutations.items():
+            with self.subTest(case=name):
+                shutil.rmtree(self.stages, ignore_errors=True)
+                os.mkdir(self.stages, 0o700)
+                self.mk_stale()
+                mutate()
+                other = self.stages + "/stage-fedcba9876543210"
+                os.mkdir(other, 0o700)
+                self.fx.write(other + "/tendcf_validate.py", "pass", 0o400)
+                self.fx.config(apply_user_stdout={"status": "applied", "generation": "g"})
+                rc, rec = self.run_once()
+                self.assertEqual((rc, rec["event"], rec["halt_status"]), (1, "integrity_failure", "integrity"))
+                self.assertEqual(rec["finding_codes"], ["stage_unexpected_entry"])
+                self.assertTrue(os.path.exists(other + "/tendcf_validate.py"), "no stage may be removed when any stage is unexpected")
+                self.assertTrue(os.path.lexists(self.stale + "/tendcf_validate.py"))
+                self.assertEqual(open(victim).read(), "keep")
+                self.assertEqual(self.fx.stub_calls(), [])
+
+    def test_an_unsafe_namespace_directory_is_refused(self) -> None:
+        os.mkdir(self.stages, 0o755)
+        os.chmod(self.stages, 0o755)
+        rc, rec = self.run_once()
+        self.assertEqual((rc, rec["event"], rec["finding_codes"]), (1, "integrity_failure", ["stage_unsafe"]))
+        self.assertEqual(self.fx.stub_calls(), [])
+
+    def test_cleanup_does_not_run_when_the_path_checks_fail(self) -> None:
+        os.mkdir(self.stages, 0o700)
+        self.mk_stale()
+        os.chmod(self.fx.record_dir + "/" + ula.LOG_OUT, 0o644)
+        rc, rec = self.run_once()
+        self.assertEqual((rc, rec["event"]), (1, "integrity_failure"))
+        self.assertIn("record_dir_unsafe", rec["finding_codes"])
+        self.assertTrue(os.path.exists(self.stale + "/tendcf_validate.py"))
+
+
+class SnapshotCompatibility(unittest.TestCase):
+    def setUp(self) -> None:
+        outer = os.path.realpath(tempfile.mkdtemp(prefix="ula-snapc-"))
+        self.addCleanup(shutil.rmtree, outer, True)
+        os.chmod(outer, 0o700)
+        self.root = outer + "/state"
+        os.mkdir(self.root, 0o700)
+        open(self.root + "/keep", "w").close()
+
+    def snap(self) -> dict:
+        snap = ula.snapshot_state([(ula.STATE_ROOT_LABEL, self.root)])
+        self.assertIsNotNone(snap)
+        return snap
+
+    def make_lock(self, text: str = "", mode: int = 0o600) -> None:
+        with open(self.root + "/lock", "w") as fh:
+            fh.write(text)
+        os.chmod(self.root + "/lock", mode)
+
+    def test_unchanged_trees_are_compatible_with_or_without_a_lock(self) -> None:
+        before = self.snap()
+        self.assertEqual(before[ula.STATE_ROOT_LABEL + ":lock"], ula.LOCK_ABSENT)
+        self.assertIs(ula.snapshots_compatible_for_preview(before, self.snap()), True)
+        self.make_lock("held")
+        before = self.snap()
+        self.assertIs(ula.snapshots_compatible_for_preview(before, self.snap()), True)
+
+    def test_only_absent_to_valid_empty_lock_is_allowed(self) -> None:
+        before = self.snap()
+        self.make_lock()
+        self.assertIs(ula.snapshots_compatible_for_preview(before, self.snap()), True)
+        for text, mode in (("x", 0o600), ("", 0o644), ("", 0o700), ("", 0o400), ("", 0o4600)):
+            with self.subTest(text=text, mode=oct(mode)):
+                os.unlink(self.root + "/lock")
+                self.make_lock(text, mode)
+                self.assertIs(ula.snapshots_compatible_for_preview(before, self.snap()), False)
+
+    def test_a_lock_that_was_present_may_not_disappear_be_replaced_or_change(self) -> None:
+        self.make_lock()
+        before = self.snap()
+        os.unlink(self.root + "/lock")
+        self.assertIs(ula.snapshots_compatible_for_preview(before, self.snap()), False)
+        self.make_lock()
+        # a replacement created while the original is still linked has a different inode (never a recycled one)
+        open(self.root + "/lock.new", "w").close()
+        os.chmod(self.root + "/lock.new", 0o600)
+        self.make_lock()
+        before = self.snap()
+        os.replace(self.root + "/lock.new", self.root + "/lock")
+        after = self.snap()
+        after.pop(ula.STATE_ROOT_LABEL + ":lock.new", None)
+        before.pop(ula.STATE_ROOT_LABEL + ":lock.new", None)
+        self.assertIs(ula.snapshots_compatible_for_preview(before, after), False)
+        os.unlink(self.root + "/lock")
+        self.make_lock()
+        before = self.snap()
+        with open(self.root + "/lock", "a") as fh:
+            fh.write("more")
+        self.assertIs(ula.snapshots_compatible_for_preview(before, self.snap()), False)
+        os.truncate(self.root + "/lock", 0)
+        self.assertIs(ula.snapshots_compatible_for_preview(before, self.snap()), True)
+        os.chmod(self.root + "/lock", 0o644)
+        self.assertIs(ula.snapshots_compatible_for_preview(before, self.snap()), False)
+
+    def test_root_metadata_and_key_set_changes_are_changes_and_inconclusive_inputs_stay_inconclusive(self) -> None:
+        before = self.snap()
+        os.chmod(self.root, 0o755)
+        try:
+            self.assertIs(ula.snapshots_compatible_for_preview(before, self.snap()), False)
+        finally:
+            os.chmod(self.root, 0o700)
+        open(self.root + "/new", "w").close()
+        self.assertIs(ula.snapshots_compatible_for_preview(before, self.snap()), False)
+        os.unlink(self.root + "/new")
+        os.unlink(self.root + "/keep")
+        self.assertIs(ula.snapshots_compatible_for_preview(before, self.snap()), False)
+        self.assertIsNone(ula.snapshots_compatible_for_preview(None, before))
+        self.assertIsNone(ula.snapshots_compatible_for_preview(before, None))
+        self.assertIsNone(ula.snapshots_compatible_for_preview(None, None))
+
+    def test_the_allowed_transition_applies_only_to_the_state_roots_lock(self) -> None:
+        before = {"other:lock": ula.LOCK_ABSENT}
+        valid_empty = ("lock", 1, 2, stat.S_IFREG | 0o600, os.geteuid(), 0, 1, 0)
+        self.assertIs(ula.snapshots_compatible_for_preview(before, {"other:lock": valid_empty}), False)
+        before = {ula.STATE_ROOT_LABEL + ":lock": ula.LOCK_ABSENT}
+        self.assertIs(ula.snapshots_compatible_for_preview(before, {ula.STATE_ROOT_LABEL + ":lock": valid_empty}), True)
+        for mutated in (
+            valid_empty[:4] + (os.geteuid() + 1,) + valid_empty[5:],
+            valid_empty[:6] + (2, 0),
+            valid_empty[:3] + (stat.S_IFLNK | 0o600,) + valid_empty[4:],
+        ):
+            self.assertIs(ula.snapshots_compatible_for_preview(before, {ula.STATE_ROOT_LABEL + ":lock": mutated}), False)
+
+
+class RollbackAnchorRules(Base):
+    def setUp(self) -> None:
+        super().setUp()
+        self.anchor_dir = self.fx.mk("anchors")
+        self.anchor = self.anchor_dir + "/anchor.json"
+
+    def code(self, cli, pinned) -> str:
+        with self.assertRaises(ula.LaunchAgentError) as cm:
+            ula._check_rollback_anchor(cli, pinned, self.fx.state)
+        return cm.exception.code
+
+    def test_same_filesystem_as_the_state_dir_is_refused(self) -> None:
+        self.assertEqual(self.code(self.anchor, None), "rollback_anchor_same_domain")
+        rc, _out, err = self.install("--rollback-anchor", self.anchor)
+        self.assertEqual((rc, refusal_code(err)), (1, "rollback_anchor_same_domain"))
+        self.assertFalse(os.path.exists(self.fx.plist_path()))
+
+    def test_independent_volume_passes_and_the_parent_must_be_private(self) -> None:
+        self.fx.independent_volume(self.anchor_dir)
+        ula._check_rollback_anchor(self.anchor, None, self.fx.state)
+        for mode in (0o755, 0o710, 0o500, 0o2700):
+            with self.subTest(mode=oct(mode)):
+                os.chmod(self.anchor_dir, mode)
+                self.assertEqual(self.code(self.anchor, None), "rollback_anchor_unsafe")
+        os.chmod(self.anchor_dir, 0o700)
+        ula._check_rollback_anchor(self.anchor, None, self.fx.state)
+
+    def test_cli_and_pinned_paths_must_agree(self) -> None:
+        self.fx.independent_volume(self.anchor_dir)
+        other = self.anchor_dir + "/other.json"
+        self.assertEqual(self.code(self.anchor, other), "rollback_anchor_conflict")
+        ula._check_rollback_anchor(self.anchor, self.anchor, self.fx.state)
+        self.fx.write_device_config(rollback_anchor_path=other)
+        rc, _out, err = self.install("--rollback-anchor", self.anchor)
+        self.assertEqual(rc, 1)
+        self.assertIn("rollback_anchor_conflict", err)
+        self.assertFalse(os.path.exists(self.fx.plist_path()))
+        self.fx.write_device_config(rollback_anchor_path=self.anchor)
+        self.assertEqual(self.install("--rollback-anchor", self.anchor)[0], 0)
+
+    def test_a_pin_without_the_cli_flag_is_still_the_effective_anchor(self) -> None:
+        self.fx.write_device_config(rollback_anchor_path=self.anchor)
+        rc, _out, err = self.install()
+        self.assertEqual((rc, refusal_code(err)), (1, "rollback_anchor_same_domain"))
+        patcher = self.fx.independent_volume(self.anchor_dir)
+        self.assertEqual(self.install()[0], 0)
+        self.assertTrue(self.inspect()["u2a_ready"])
+        patcher.stop()
+        self.assertIn("rollback_anchor_same_domain", {f["code"] for f in self.inspect()["findings"]})
+
+    def test_the_runner_refuses_a_same_domain_anchor_before_any_child(self) -> None:
+        patcher = self.fx.independent_volume(self.anchor_dir)
+        self.assertEqual(self.install("--rollback-anchor", self.anchor)[0], 0)
+        patcher.stop()
+        self.fx.commit_generation()
+        with mock.patch.dict(os.environ, {"XPC_SERVICE_NAME": "0"}):
+            rc = run(self.fx.job_argv("run-once", "--rollback-anchor", self.anchor))[0]
+        rec = self.fx.records()[-1]
+        self.assertEqual((rc, rec["event"]), (1, "integrity_failure"))
+        self.assertIn("rollback_anchor_same_domain", rec["finding_codes"])
+        self.assertEqual(self.fx.stub_calls(), [])
+
+    def test_an_anchor_inside_the_state_dir_or_in_the_root_is_refused(self) -> None:
+        self.assertEqual(self.code(self.fx.state + "/anchor.json", None), "rollback_anchor_unsafe")
+        self.assertEqual(self.code("/anchor.json", None), "rollback_anchor_unsafe")
+
+
+class PublicationFsyncFailure(Base):
+    def faulty(self, *, always: bool):
+        real = ula._fsync
+        la = self.fx.home + "/Library/LaunchAgents"
+        state = {"failed": False}
+
+        def fsync(fd: int) -> None:
+            if os.fstat(fd).st_ino == os.stat(la).st_ino and (always or not state["failed"]):
+                state["failed"] = True
+                raise OSError(5, "synthetic EIO")
+            real(fd)
+
+        return mock.patch.object(ula, "_fsync", side_effect=fsync)
+
+    def test_first_install_leaves_no_plist_and_no_installed_record(self) -> None:
+        with self.faulty(always=False):
+            rc, _out, err = self.install()
+        self.assertEqual((rc, refusal_code(err)), (1, "os_error"))
+        self.assertFalse(os.path.exists(self.fx.plist_path()))
+        self.assertEqual(os.listdir(os.path.dirname(self.fx.plist_path())), [])
+        self.assertEqual([r for r in self.fx.records() if r["event"] == "installed"], [])
+
+    def test_replace_restores_the_prior_bytes(self) -> None:
+        self.assertEqual(self.install()[0], 0)
+        prior = open(self.fx.plist_path(), "rb").read()
+        records = len(self.fx.records())
+        with self.faulty(always=False):
+            rc, _out, err = self.install("--replace", "--interval", "300")
+        self.assertEqual((rc, refusal_code(err)), (1, "os_error"))
+        self.assertEqual(open(self.fx.plist_path(), "rb").read(), prior)
+        self.assertEqual(len(self.fx.records()), records)
+        self.assertTrue(self.inspect()["u2a_ready"])
+
+    def test_a_persistent_failure_reports_rollback_failed(self) -> None:
+        with self.faulty(always=True):
+            rc, _out, err = self.install()
+        self.assertEqual((rc, refusal_code(err)), (1, "rollback_failed"))
+        self.assertEqual([r for r in self.fx.records() if r["event"] == "installed"], [])
+
+
+class UninstallSerialization(Base):
+    def test_uninstall_waits_on_the_account_lock_even_with_nothing_installed(self) -> None:
+        with mock.patch.object(ula, "LOCK_TIMEOUT_SECONDS", 0.2):
+            with ula._account_lock(self.fx.home):
+                rc, out, err = run(["uninstall"])
+        self.assertEqual((rc, out, refusal_code(err)), (1, "", "lock_timeout"))
+
+    def test_uninstall_of_a_never_installed_job_creates_the_private_account_dir_and_reports_absent(self) -> None:
+        account = ula.account_state_dir(self.fx.home)
+        self.assertFalse(os.path.exists(account))
+        rc, out, _err = run(["uninstall"])
+        self.assertEqual((rc, json.loads(out)["status"]), (0, "absent"))
+        self.assertEqual(stat.S_IMODE(os.stat(account).st_mode), 0o700)
+        self.assertFalse(os.path.exists(self.fx.home + "/.local/state/tendcf"))
+
+
+class LoaderScanStrictness(unittest.TestCase):
+    GOOD = textwrap.dedent(
+        """
+        def _load_sibling_tool(module_name, filename):
+            tool_path = Path(__file__).resolve().with_name(filename)
+            return importlib.util.spec_from_file_location(module_name, tool_path)
+        a = _load_sibling_tool("_a", "tuf_release.py")
+        """
+    )
+
+    def refused(self, src: str) -> None:
+        with self.assertRaises(ula.LaunchAgentError) as cm:
+            ula.scan_loader_edges(textwrap.dedent(src).encode(), "m.py")
+        self.assertEqual(cm.exception.code, "validator_siblings_unresolved")
+
+    def test_the_canonical_helper_form_is_accepted(self) -> None:
+        self.assertEqual(ula.scan_loader_edges(self.GOOD.encode(), "m.py"), frozenset({"tuf_release.py"}))
+
+    def test_aliased_and_from_imports_of_the_loader_modules_are_refused(self) -> None:
+        for head in (
+            "import importlib.util as iu\n",
+            "import importlib as il\n",
+            "from importlib.util import spec_from_file_location as sfl\n",
+            "from importlib.util import spec_from_file_location\n",
+            "from importlib import util\n",
+            "from importlib import import_module\n",
+        ):
+            with self.subTest(head=head):
+                self.refused(head + self.GOOD)
+
+    def test_importing_a_loader_name_from_any_module_is_refused(self) -> None:
+        for head in ("from foo import spec_from_file_location\n", "from foo import _load_sibling_tool\n", "from foo import exec\n", "from . import spec_from_file_location\n"):
+            with self.subTest(head=head):
+                self.refused(head + self.GOOD)
+
+    def test_aliased_or_attribute_called_helpers_are_refused(self) -> None:
+        self.refused(self.GOOD + 'loader = _load_sibling_tool\nloader("_b", "projector.py")\n')
+        self.refused(self.GOOD + 'obj._load_sibling_tool("_b", "projector.py")\n')
+        self.refused(self.GOOD + "fns = [_load_sibling_tool]\n")
+        self.refused(self.GOOD + "f = mod._load_sibling_tool\n")
+        self.refused(self.GOOD + "f = importlib.util.spec_from_file_location\n")
+
+    def test_spec_calls_whose_path_is_not_the_bound_literal_edge_are_refused(self) -> None:
+        bodies = [
+            # an unrelated with_name literal in the function, but the spec gets some other name
+            'p = Path(__file__).resolve().with_name("v11_contract.py")\n    q = other()\n    return importlib.util.spec_from_file_location("c", q)',
+            'p = Path(__file__).resolve().with_name("v11_contract.py")\n    return importlib.util.spec_from_file_location("c", other())',
+            'return importlib.util.spec_from_file_location("c", Path(__file__).resolve().with_name("v11_contract.py"))',
+            'p = Path(__file__).resolve().with_name("v11_contract.py")\n    return importlib.util.spec_from_file_location("c", location=p)',
+            'p = Path(__file__).resolve().with_name("v11_contract.py")\n    return importlib.util.spec_from_file_location(name="c", location=p)',
+            'p = Path(__file__).resolve().with_name("v11_contract.py")\n    return importlib.util.spec_from_file_location("c", p, loader=x)',
+            'p = Path(__file__).resolve().with_name("v11_contract.py")\n    return getattr(importlib.util, "spec_from_file_location")("c", p)',
+            'p = Path(__file__).resolve().with_name("v11_contract.py")\n    p = Path("/elsewhere/evil.py")\n    return importlib.util.spec_from_file_location("c", p)',
+            'p = Path(__file__).resolve().with_name("v11_contract.py")\n    p += "x"\n    return importlib.util.spec_from_file_location("c", p)',
+            'p = Path(__file__).resolve().with_name("v11_contract.py")\n    def inner():\n        return importlib.util.spec_from_file_location("c", p)\n    return inner()',
+            'p = Path(__file__).resolve().with_name("v11_contract.py")\n    return (lambda: importlib.util.spec_from_file_location("c", p))()',
+            'x = "spec_from_file_location"',
+            'p = Path("/elsewhere/x.py").with_name("v11_contract.py")\n    return importlib.util.spec_from_file_location("c", p)',
+            'p = Path(__file__).with_name("v11_contract.py")\n    return importlib.util.spec_from_file_location("c", p)',
+            'p = Path(__file__).resolve().with_name("v11_contract.py")\n    return other.util.spec_from_file_location("c", p)',
+            'p = Path(__file__).resolve().with_name("v11_contract.py")\n    return spec_from_file_location("c", p)',
+        ]
+        for body in bodies:
+            with self.subTest(body=body):
+                self.refused("def own():\n    " + body + "\n")
+
+    def test_a_module_level_spec_call_and_a_helper_that_leaks_its_parameter_are_refused(self) -> None:
+        self.refused('p = Path(__file__).resolve().with_name("v11_contract.py")\nimportlib.util.spec_from_file_location("c", p)\n')
+        self.refused(
+            """
+            def _load_sibling_tool(module_name, filename):
+                tool_path = Path(__file__).resolve().with_name(module_name)
+                return importlib.util.spec_from_file_location(module_name, tool_path)
+            a = _load_sibling_tool("_a", "tuf_release.py")
+            """
+        )
+
+
+class ChildJsonStrictness(Base):
+    def setUp(self) -> None:
+        super().setUp()
+        self.assertEqual(self.install("--pending-release-dir", self.fx.pending)[0], 0)
+        self.fx.commit_generation()
+
+    def go(self, extra: tuple = (), **cfg: object) -> tuple:
+        self.fx.config(**cfg)
+        with mock.patch.dict(os.environ, {"XPC_SERVICE_NAME": "0"}):
+            rc = run(self.fx.job_argv("run-once", *extra))[0]
+        return rc, self.fx.records()[-1]
+
+    def test_duplicate_keys_in_step_a_output_never_pass(self) -> None:
+        for raw in (
+            '{"status":"refused","status":"applied","generation":"g"}',
+            '{"status":"applied","generation":"g1","generation":"g2"}',
+            '{"status":"applied","generation":"g","status":"applied"}',
+        ):
+            with self.subTest(raw=raw):
+                rc, rec = self.go(apply_user_raw=raw)
+                self.assertEqual((rc, rec["event"], rec["halt_status"]), (1, "apply_user_contract_violation", "integrity"))
+                self.assertIsNone(rec["actuated"])
+                self.assertIsNone(rec["generation_id"])
+
+    def test_duplicate_keys_in_step_b_output_never_pass(self) -> None:
+        good = {"status": "previewed", "persisted": False, "preview_only": True, "nonce": None, "briefing_sha256": None}
+        self.assertEqual(self.go(("--pending-release-dir", self.fx.pending), apply_user_stdout={"status": "applied", "generation": "g"}, preview_stdout=good)[0], 0)
+        for raw in (
+            '{"status":"previewed","status":"previewed","persisted":false,"preview_only":true,"nonce":null}',
+            '{"status":"previewed","persisted":true,"persisted":false,"preview_only":true,"nonce":null}',
+            '{"status":"previewed","persisted":false,"preview_only":true,"nonce":"abc","nonce":null}',
+            '{"status":"already_applied","status":"previewed","persisted":false,"preview_only":true,"nonce":null}',
+        ):
+            with self.subTest(raw=raw):
+                rc, rec = self.go(("--pending-release-dir", self.fx.pending), apply_user_stdout={"status": "applied", "generation": "g"}, preview_raw=raw)
+                self.assertEqual((rc, rec["event"], rec["halt_status"]), (1, "preview_contract_violation", "integrity"))
+                self.assertIsNone(rec["briefing_sha256"])
+
+    def test_step_a_actuated_is_unknown_unless_the_output_was_parsed(self) -> None:
+        rc, rec = self.go(apply_user_raw="not json")
+        self.assertEqual((rc, rec["actuated"]), (1, None))
+        with mock.patch.object(ula, "MAX_CHILD_OUTPUT_BYTES", 1000):
+            rc, rec = self.go(apply_user_stdout={"status": "applied", "generation": "g"}, flood_bytes=50000)
+        self.assertEqual((rc, rec["actuated"], rec["output_overflow"]), (1, None, True))
+        rc, rec = self.go(("--child-timeout", "1"), apply_user_stdout={"status": "applied", "generation": "g"}, sleep=60)
+        self.assertEqual((rc, rec["actuated"], rec["timed_out"]), (1, None, True))
+
+    def test_step_a_actuated_is_false_for_parsed_non_actuating_outputs(self) -> None:
+        rc, rec = self.go(apply_user_stdout={"status": "refused", "code": "x"}, apply_user_rc=1)
+        self.assertEqual((rc, rec["actuated"], rec["status"]), (1, False, "refused"))
+        rc, rec = self.go(apply_user_stdout={"status": "weird", "generation": "g"})
+        self.assertEqual((rc, rec["event"], rec["actuated"]), (1, "apply_user_contract_violation", False))
+        rc, rec = self.go(apply_user_stdout={"status": "applied", "generation": "g"})
+        self.assertEqual((rc, rec["actuated"]), (0, True))
+
+    def test_step_b_exit_zero_with_unparseable_output_is_a_violation_not_a_plain_refusal(self) -> None:
+        rc, rec = self.go(("--pending-release-dir", self.fx.pending), apply_user_stdout={"status": "applied", "generation": "g"}, preview_raw="not json")
+        self.assertEqual((rc, rec["event"], rec["halt_status"]), (1, "preview_contract_violation", "integrity"))
+
+
+class PolishAndPrimitives(Base):
+    def test_malformed_expected_state_id_is_a_mismatch(self) -> None:
+        self.assertEqual(self.install()[0], 0)
+        real_id = "%d:%d" % (os.stat(self.fx.state).st_dev, os.stat(self.fx.state).st_ino)
+        self.assertNotIn("expected_state_id_mismatch", {f["code"] for f in self.inspect("--expected-state-id", real_id)["findings"]})
+        for bad in ("None:None", "abc", "", "1:1", real_id + " ", "+" + real_id, real_id + ":0"):
+            with self.subTest(value=bad):
+                self.assertIn("expected_state_id_mismatch", {f["code"] for f in self.inspect("--expected-state-id", bad)["findings"]})
+
+    def test_expected_state_id_with_a_missing_state_dir_is_a_mismatch_not_a_crash(self) -> None:
+        self.assertEqual(self.install()[0], 0)
+        shutil.rmtree(self.fx.state)
+        report = self.inspect("--expected-state-id", "1:1")
+        self.assertIn("expected_state_id_mismatch", {f["code"] for f in report["findings"]})
+        self.assertFalse(report["u2a_ready"])
+
+    def test_the_lock_files_must_be_exactly_0600(self) -> None:
+        fd = os.open(self.fx.base, ula._DIR_FLAGS)
+        self.addCleanup(os.close, fd)
+        for mode in (0o700, 0o4600, 0o400, 0o644, 0o660):
+            with self.subTest(mode=oct(mode)):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(self.fx.base + "/t.lock")
+                os.close(os.open(self.fx.base + "/t.lock", os.O_CREAT | os.O_WRONLY, 0o600))
+                os.chmod(self.fx.base + "/t.lock", mode)
+                with self.assertRaises(ula.LaunchAgentError) as cm:
+                    ula._flock_file(fd, "t.lock", wait_seconds=None)
+                # a read-only lock cannot even be opened for locking: refused either way
+                self.assertIn(cm.exception.code, ("lock_unsafe", "lock_unwritable") if mode == 0o400 else ("lock_unsafe",))
+        os.chmod(self.fx.base + "/t.lock", 0o600)
+        lfd = ula._flock_file(fd, "t.lock", wait_seconds=None)
+        self.assertIsNotNone(lfd)
+        os.close(lfd)
+
+    def stat_for(self, *, uid: int, gid: int, mode: int) -> os.stat_result:
+        return os.stat_result((stat.S_IFREG | mode, 1, 1, 1, uid, gid, 0, 0, 0, 0))
+
+    def test_user_can_execute_uses_posix_single_class_precedence(self) -> None:
+        me, egid = os.geteuid(), os.getegid()
+        stranger = me + 1
+        foreign_gid = max([egid] + list(os.getgroups())) + 1000
+        can = ula._user_can_execute
+        self.assertTrue(can(self.stat_for(uid=me, gid=foreign_gid, mode=0o100)))
+        self.assertFalse(can(self.stat_for(uid=me, gid=egid, mode=0o011)))  # owner class wins: owner has no x
+        self.assertFalse(can(self.stat_for(uid=stranger, gid=egid, mode=0o701)))  # group class wins: group lacks x
+        self.assertTrue(can(self.stat_for(uid=stranger, gid=egid, mode=0o010)))
+        self.assertTrue(can(self.stat_for(uid=stranger, gid=foreign_gid, mode=0o701)))  # other class
+        self.assertFalse(can(self.stat_for(uid=stranger, gid=foreign_gid, mode=0o710)))
+        with mock.patch.object(os, "getgroups", return_value=[foreign_gid]):
+            self.assertTrue(can(self.stat_for(uid=stranger, gid=foreign_gid, mode=0o010)))  # supplementary group
+            self.assertFalse(can(self.stat_for(uid=stranger, gid=foreign_gid, mode=0o701)))
+        with mock.patch.object(os, "getgroups", side_effect=OSError(1, "x")):
+            self.assertFalse(can(self.stat_for(uid=stranger, gid=foreign_gid, mode=0o701)))
+        with mock.patch.object(os, "getegid", side_effect=OSError(1, "x")):
+            self.assertFalse(can(self.stat_for(uid=stranger, gid=foreign_gid, mode=0o701)))
+
+    def test_calendar_invalid_and_year_zero_timestamps_are_refused_by_the_device_config_parser(self) -> None:
+        good = canonical(DEVICE_CONFIG)
+        ula.parse_device_config(good)
+        text = good.decode()
+        self.assertIn('"created_at":"', text)
+        for bad_ts in ("0000-01-01T00:00:00Z", "2026-02-30T00:00:00Z", "2026-13-01T00:00:00Z"):
+            with self.subTest(ts=bad_ts):
+                doc = dict(DEVICE_CONFIG)
+                doc["created_at"] = bad_ts
+                with self.assertRaises(ula.LaunchAgentError):
+                    ula.parse_device_config(canonical(doc))
+
+    def test_child_wait_after_a_kill_is_bounded(self) -> None:
+        waits = []
+
+        class FakeProc:
+            pid = 2**22 + 12345
+
+            def __init__(self) -> None:
+                r1, w1 = os.pipe()
+                r2, w2 = os.pipe()
+                os.close(w1)
+                os.close(w2)
+                self.stdout, self.stderr = os.fdopen(r1, "rb"), os.fdopen(r2, "rb")
+
+            def wait(self, timeout=None):
+                waits.append(timeout)
+                raise ula.subprocess.TimeoutExpired("x", timeout or 0)
+
+        with mock.patch.object(ula.subprocess, "Popen", return_value=FakeProc()), mock.patch.object(ula.os, "killpg") as kp:
+            res = ula._run_child(["x"], {}, 5.0)
+        self.assertIsNone(res["exit_code"])
+        self.assertIs(res["timed_out"], True)
+        self.assertTrue(waits)
+        self.assertTrue(all(w is not None for w in waits), waits)
+        kp.assert_called()
+
+
+class FakeLibcAclProbe(unittest.TestCase):
+    def fake_libc(self, *, entries: list, last_ok: "int | None"):
+        import ctypes
+
+        ENTRY_A = 0x2000
+        state = {"i": 0}
+
+        def get_fd(fd, kind):
+            return 0x1000
+
+        def get_entry(acl, entry_id, ref):
+            if entry_id == ula._DARWIN_ACL_LAST_ENTRY:
+                if last_ok is None:
+                    ctypes.set_errno(22)
+                    return -1
+                ref._obj.value = last_ok
+                return 0
+            if entry_id == ula._DARWIN_ACL_FIRST_ENTRY:
+                state["i"] = 0
+            if state["i"] < len(entries):
+                ref._obj.value = ENTRY_A + state["i"]
+                state["i"] += 1
+                return 0
+            ctypes.set_errno(22)
+            return -1
+
+        def get_tag(entry, ref):
+            ref._obj.value = entries[entry - ENTRY_A]
+            return 0
+
+        lib = type("Lib", (), {})()
+        lib.acl_get_fd_np, lib.acl_get_entry, lib.acl_get_tag_type, lib.acl_free = get_fd, get_entry, get_tag, lambda acl: 0
+        return lib
+
+    def probe(self, **kw):
+        import ctypes
+
+        with mock.patch.object(ctypes, "CDLL", return_value=self.fake_libc(**kw)):
+            return ula._darwin_fd_acl_tags(0)
+
+    def test_an_empty_acl_is_empty_even_if_the_last_entry_probe_bogusly_succeeds(self) -> None:
+        self.assertEqual(self.probe(entries=[], last_ok=0x2000 - 1), [])
+        self.assertEqual(self.probe(entries=[], last_ok=None), [])
+
+    def test_a_non_empty_acl_is_enumerated_and_proven_complete(self) -> None:
+        self.assertEqual(self.probe(entries=[ula._DARWIN_ACL_EXTENDED_DENY], last_ok=0x2000), [ula._DARWIN_ACL_EXTENDED_DENY])
+        self.assertEqual(self.probe(entries=[ula._DARWIN_ACL_EXTENDED_DENY, ula._DARWIN_ACL_EXTENDED_ALLOW], last_ok=0x2001), [ula._DARWIN_ACL_EXTENDED_DENY, ula._DARWIN_ACL_EXTENDED_ALLOW])
+        for bad_last in (None, 0x2000):  # no last entry, or a last entry that is not the one enumerated
+            with self.subTest(last=bad_last):
+                with self.assertRaises(ula.LaunchAgentError) as cm:
+                    self.probe(entries=[ula._DARWIN_ACL_EXTENDED_DENY, ula._DARWIN_ACL_EXTENDED_DENY], last_ok=bad_last)
+                self.assertEqual(cm.exception.code, "acl_probe_failed")
+
+
+class PlistProgramArgumentsRunVerbatim(unittest.TestCase):
+    def test_the_rendered_job_runs_under_a_real_isolated_interpreter(self) -> None:
+        import pwd
+        import subprocess
+
+        real_home = os.path.realpath(pwd.getpwuid(os.geteuid()).pw_dir)
+        if not os.access(real_home, os.W_OK):
+            self.skipTest("the account home is not writable")
+        try:
+            parent = tempfile.mkdtemp(dir=real_home, prefix=".tendcf-ula-test-")
+        except OSError as exc:
+            self.skipTest("cannot create a scratch dir under the account home: %s" % exc)
+        self.addCleanup(shutil.rmtree, parent, True)
+        os.chmod(parent, 0o700)
+        fx = Fixture(self, parent=parent)
+        python_sha = hashlib.sha256(open(fx.python, "rb").read()).hexdigest()
+        rc, _out, err = run(fx.job_argv("install", "--expected-python-sha256", python_sha))
+        if rc != 0:
+            self.skipTest("the real account home does not satisfy the install path rules here: %s" % err.strip()[-200:])
+        doc = plistlib.loads(open(fx.plist_path(), "rb").read())
+        args = doc["ProgramArguments"]
+        self.assertEqual(args[:5], [fx.python, "-I", "-S", os.path.realpath(ula.__file__), "run-once"])
+        self.assertIn("--expected-python-sha256", args)
+        env = {"PATH": "/usr/bin:/bin"}
+        proc = subprocess.run(args, capture_output=True, text=True, env=env, cwd="/", timeout=120)
+        self.assertEqual((proc.returncode, proc.stderr), (0, ""), proc.stdout)
+        self.assertEqual(fx.records()[-1]["event"], "no_committed_generation")
+        fx.commit_generation()
+        proc = subprocess.run(args, capture_output=True, text=True, env=env, cwd="/", timeout=120)
+        self.assertEqual((proc.returncode, proc.stderr), (0, ""), proc.stdout)
+        rec = fx.records()[-1]
+        self.assertEqual((rec["event"], rec["status"], rec["actuated"]), ("apply_user", "applied", True))
+        self.assertEqual(os.listdir(fx.record_dir + "/" + ula.STAGES_DIR), [])
+
 
 if __name__ == "__main__":
     unittest.main()

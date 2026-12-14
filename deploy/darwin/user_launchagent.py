@@ -34,10 +34,28 @@ over every module reachable through the loader graph (`--expected-bundle-sha256`
 `ast` (never a regex) and compared EXACTLY against the reviewed `REVIEWED_SIBLING_MANIFEST` below: a non-literal
 loader call, an unknown loader form, or any added or removed edge refuses until the manifest is reviewed and updated.
 At `run-once` the entry script and every sibling are read once through pinned descriptors, hashed, and written to a
-private `0700` staging directory; the validator runs from that source-only copy with `python -I -S -B`, so neither a
+private `0700` staging directory `<record dir>/.stages/stage-<hex>` (this tool's own namespace: only stage directories
+below `.stages` are ever cleaned, and only after every one of them verifies as ours and holds only plain `*.py` files;
+anything else in the record dir or in `.stages` is never touched); the validator runs from that source-only copy with `python -I -S -B`, so neither a
 stale `__pycache__/*.pyc` nor a swap between hash and exec can change the executed bytes. The interpreter itself is
 pinned by resolved regular-file path (and optionally by digest) and must equal `sys.executable` and the plist's
 `ProgramArguments[0]`; the macOS `/usr/bin/python3` shim is refused.
+
+Directories and evidence files
+------------------------------
+This tool writes only below its own account directory `<home>/.local/state/tendcf-launchagent` (install lock, default
+record dir `records/`, staging) and the plist; it never writes into the validator's `--state-dir` (canonically
+`~/.local/state/tendcf`). The record dir, the account directory and the state dir must be pairwise disjoint (either
+direction of containment is `path_overlap`) and below the account home; `run-once` checks this before it creates a
+record dir or takes any lock. The plist sets `Umask` 077 (`plist_not_canonical` otherwise), `install` pre-creates
+`launchd.out.log` / `launchd.err.log` as `0600`, and `inspect`/`run-once` require every existing evidence and log file to
+be a regular, user-owned, single-link, exactly-`0600` file with no non-deny ACL.
+
+Rollback anchor: the EFFECTIVE anchor (`--rollback-anchor` and the `rollback_anchor_path` pin of `device-config.json`,
+which must agree) is checked read-only with the validator's own rules: strictly outside the state dir, a user-owned
+`0700` parent that is on a different `st_dev` than the state dir, and an existing anchor a private regular file. The
+other pin sources the validator knows (`TENDCF_ROLLBACK_ANCHOR`, `/etc/tendcf/rollback-anchor.path`) are NOT consulted,
+and the check is not a substitute for the validator's own refusal at run time.
 
 Residual risks stated plainly (see also the report): a same-UID process that can rewrite the pinned files can also
 rewrite this wrapper and the plist, so the digests detect swaps and accidents but are not a defence against a
@@ -52,6 +70,7 @@ import argparse
 import ast
 import contextlib
 import dataclasses
+import datetime
 import errno
 import fcntl
 import hashlib
@@ -91,6 +110,12 @@ MAX_SNAPSHOT_DEPTH = 64
 DEFAULT_CHILD_TIMEOUT = 900.0
 LOCK_TIMEOUT_SECONDS = 30.0
 RECORD_FILE = "invocations.jsonl"
+LOG_OUT = "launchd.out.log"
+LOG_ERR = "launchd.err.log"
+RECORD_DIR_FILES = (LOG_OUT, LOG_ERR, RECORD_FILE)
+STAGES_DIR = ".stages"
+PLIST_UMASK = 0o077
+ACCOUNT_DIR_REL = "/.local/state/tendcf-launchagent"
 RECORD_LOCK = ".record.lock"
 RUN_LOCK = ".run.lock"
 ACCOUNT_LOCK = "launchagent-install.lock"
@@ -167,6 +192,7 @@ STATE_ID_RE = re.compile(r"^[0-9]{1,20}:[0-9]{1,20}$")
 SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 STATUS_RE = re.compile(r"^[a-z0-9_]{1,48}$")
 STAGE_RE = re.compile(r"^stage-[0-9a-f]{16}$")
+STAGE_FILE_RE = re.compile(r"^[a-z0-9_]+\.py$")
 ARCHIVE_RE = re.compile(r"^invocations\.jsonl\.[0-9]{8}T[0-9]{6}Z\.[0-9a-f]{8}$")
 FORBIDDEN_ENV_MARKER = b"TENDCF_ALLOW_SIMULATED_ANCHOR"
 PREVIEW_OWNER_STATUS = "previewed"
@@ -287,14 +313,16 @@ def _darwin_fd_acl_tags(fd: int) -> Optional[List[int]]:
             if rc == -1 and err == errno.EINVAL:
                 break
             raise _closed("acl_get_entry failed (rc %d, errno %d)" % (rc, err))
+        if not tags:
+            # An allocated ACL with no entries: the first `ACL_FIRST_ENTRY` call above already ended with the
+            # documented "no more entries" error. `ACL_LAST_ENTRY` is deliberately NOT probed here: on an empty ACL
+            # Darwin computes `count - 1 == -1`, whose range check need not reject it, so the probe could report a
+            # bogus success and cause a false refusal. An empty ACL grants nobody anything.
+            return tags
         last_entry = ctypes.c_void_p()
         ctypes.set_errno(0)
         last_rc = get_entry(acl, _DARWIN_ACL_LAST_ENTRY, ctypes.byref(last_entry))
-        last_err = ctypes.get_errno()
-        if not tags:
-            if not (last_rc == -1 and last_err == errno.EINVAL):
-                raise _closed("empty ACL enumeration could not be confirmed")
-        elif not (last_rc == 0 and last_entry.value == last_seen):
+        if not (last_rc == 0 and last_entry.value == last_seen):
             raise _closed("ACL enumeration ended before the last entry")
         return tags
     finally:
@@ -420,12 +448,16 @@ def _write_all(fd: int, data: bytes) -> None:
 
 
 def _user_can_execute(st: os.stat_result) -> bool:
+    """POSIX single-class precedence: owner, else (effective or supplementary) group, else other. Fails closed."""
     if st.st_uid == os.geteuid():
         return bool(st.st_mode & 0o100)
-    if st.st_mode & 0o001:
-        return True
-    in_group = st.st_gid == os.getegid() or st.st_gid in os.getgroups()
-    return bool(st.st_mode & 0o010 and in_group)
+    try:
+        in_group = st.st_gid == os.getegid() or st.st_gid in os.getgroups()
+    except OSError:
+        return False
+    if in_group:
+        return bool(st.st_mode & 0o010)
+    return bool(st.st_mode & 0o001)
 
 
 def _check_regular_fd(
@@ -517,8 +549,8 @@ def _flock_file(dir_fd: int, name: str, *, wait_seconds: Optional[float]) -> Opt
         raise LaunchAgentError("lock_unwritable", "REFUSED: cannot open lock file (errno %d)" % exc.errno) from None
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077 or st.st_nlink != 1:
-            raise LaunchAgentError("lock_unsafe", "REFUSED: lock file is not a private regular file")
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o600 or st.st_nlink != 1:
+            raise LaunchAgentError("lock_unsafe", "REFUSED: lock file is not a private (0600) regular file")
         _acl_guard(fd, "lock file")
         deadline = time.monotonic() + (wait_seconds or 0.0)
         while True:
@@ -541,23 +573,22 @@ def _flock_file(dir_fd: int, name: str, *, wait_seconds: Optional[float]) -> Opt
 
 
 def account_state_dir(home: str) -> str:
-    return home + "/.local/state/tendcf"
+    """This tool's own per-account directory (install lock, default record dir): a sibling of, never inside, the
+    validator's `~/.local/state/tendcf` state directory, which this tool must not write to."""
+    return home + ACCOUNT_DIR_REL
 
 
 @contextlib.contextmanager
-def _account_lock(home: str, *, create: bool) -> Iterator[bool]:
-    """Serialize install/uninstall per account. Yields whether a lock is held (False only when `create` is off and the dir is absent)."""
-    try:
-        dfd = ensure_private_dir(account_state_dir(home), create_below=home if create else None, what="account state dir")
-    except LaunchAgentError as exc:
-        if not create and exc.code == "path_missing":
-            yield False
-            return
-        raise
+def _account_lock(home: str) -> Iterator[None]:
+    """Serialize install and uninstall per account on `launchagent-install.lock` (the private dir is created if absent).
+
+    Uninstall takes it too, so an uninstall can never interleave with a first install that is still publishing.
+    """
+    dfd = ensure_private_dir(account_state_dir(home), create_below=home, what="account state dir")
     try:
         lfd = _flock_file(dfd, ACCOUNT_LOCK, wait_seconds=LOCK_TIMEOUT_SECONDS)
         try:
-            yield True
+            yield
         finally:
             if lfd is not None:
                 os.close(lfd)
@@ -662,6 +693,8 @@ def render_plist(p: JobParams) -> bytes:
         "EnvironmentVariables": {"PATH": PLIST_ENV_PATH},
         "StandardOutPath": out_path,
         "StandardErrorPath": err_path,
+        # launchd applies the job umask before it opens the Standard*Path files, so first-launch logs are created 0600.
+        "Umask": PLIST_UMASK,
     }
     return plistlib.dumps(doc, fmt=plistlib.FMT_XML, sort_keys=True)
 
@@ -707,6 +740,9 @@ def params_from_plist(doc: Any) -> JobParams:
         raise LaunchAgentError("plist_not_canonical", "REFUSED: ProgramArguments lack a required pin")
     if fields["python"] != pa[0]:
         raise LaunchAgentError("plist_not_canonical", "REFUSED: --python differs from ProgramArguments[0]")
+    umask = doc.get("Umask")
+    if isinstance(umask, bool) or not isinstance(umask, int) or umask != PLIST_UMASK:
+        raise LaunchAgentError("plist_not_canonical", "REFUSED: plist Umask must be the integer %d (octal 077)" % PLIST_UMASK)
     interval = doc.get("StartInterval")
     session = doc.get("LimitLoadToSessionType")
     params = JobParams(
@@ -726,65 +762,202 @@ def params_from_plist(doc: Any) -> JobParams:
 _SCAN_CACHE: Dict[str, frozenset] = {}
 
 
+LOADER_MODULES = frozenset({"importlib", "importlib.util", "importlib.machinery", "importlib.abc", "runpy", "imp", "pkgutil", "zipimport"})
+SPEC_CALL = "spec_from_file_location"
+_RESERVED_LOADER_NAMES = FORBIDDEN_LOADER_CALLS | {SPEC_CALL} | LOADER_HELPERS
+
+
+class _Scope:
+    """One function (or lambda) body: parameter names, single-assignment path bindings and pending loader calls."""
+
+    def __init__(self, node: ast.AST, params: List[str]) -> None:
+        self.node = node
+        self.name = getattr(node, "name", None)
+        self.params = params
+        self.binds: Dict[str, Tuple[str, str]] = {}
+        self.stores: Dict[str, int] = {}
+        self.specs: List[ast.Call] = []
+
+
+def _is_file_path_base(node: ast.AST) -> bool:
+    """`Path(__file__).resolve()` exactly (the only base the reviewed sibling loaders use)."""
+    if not (isinstance(node, ast.Call) and not node.args and not node.keywords and isinstance(node.func, ast.Attribute) and node.func.attr == "resolve"):
+        return False
+    inner = node.func.value
+    return (
+        isinstance(inner, ast.Call)
+        and not inner.keywords
+        and isinstance(inner.func, ast.Name)
+        and inner.func.id == "Path"
+        and len(inner.args) == 1
+        and isinstance(inner.args[0], ast.Name)
+        and inner.args[0].id == "__file__"
+    )
+
+
 class _LoaderScan(ast.NodeVisitor):
-    """Find literal sibling-module names reachable through the loader forms the validator tree uses; refuse the rest."""
+    """Find the sibling modules a validator-tree module loads by file path; refuse every form that cannot be bound exactly.
+
+    The only accepted loader is `importlib.util.spec_from_file_location(<name>, <p>)` (two positional arguments, imported
+    as `import importlib.util` with no alias) where `<p>` is a local variable assigned exactly once, in the same
+    function, from `Path(__file__).resolve().with_name(<literal>.py)` (that literal is the edge), or, inside a reviewed
+    `_load_sibling*` helper, from `with_name(<its second parameter>)` (the edges are then its literal call sites).
+    Aliased imports, aliased helpers, other loader modules and any other shape of path argument refuse.
+    """
 
     def __init__(self, filename: str) -> None:
         self.filename = filename
         self.direct: Set[str] = set()
-        self._func_stack: List[ast.AST] = []
-        self._spec_funcs: List[Optional[ast.AST]] = []
-        self._with_name_funcs: Set[int] = set()
+        self._scopes: List[_Scope] = []
+        self._call_funcs: Set[int] = set()
 
     def _bad(self, node: ast.AST, why: str) -> LaunchAgentError:
         return LaunchAgentError("validator_siblings_unresolved", "REFUSED: %s line %s: %s" % (self.filename, getattr(node, "lineno", "?"), why))
 
-    def _visit_func(self, node: ast.AST) -> None:
-        self._func_stack.append(node)
-        self.generic_visit(node)
-        self._func_stack.pop()
+    # --- scopes -------------------------------------------------------------------------------------------------------
+    @staticmethod
+    def _param_names(args: ast.arguments) -> List[str]:
+        names = [a.arg for a in list(getattr(args, "posonlyargs", [])) + list(args.args) + list(args.kwonlyargs)]
+        names += [a.arg for a in (args.vararg, args.kwarg) if a is not None]
+        return names
 
-    visit_FunctionDef = _visit_func
-    visit_AsyncFunctionDef = _visit_func
+    def _enter(self, node: ast.AST, args: ast.arguments) -> None:
+        params = self._param_names(args)
+        scope = _Scope(node, params)
+        for name in params:
+            scope.stores[name] = scope.stores.get(name, 0) + 1
+        self._scopes.append(scope)
+        self.generic_visit(node)
+        self._scopes.pop()
+        self._resolve(scope)
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._enter(node, node.args)
+
+    visit_AsyncFunctionDef = visit_FunctionDef  # type: ignore[assignment]
+
+    def visit_Lambda(self, node: ast.Lambda) -> None:
+        self._enter(node, node.args)
+
+    def _helper_param(self, scope: _Scope) -> Optional[str]:
+        if scope.name in LOADER_HELPERS and len(scope.params) >= 2:
+            return scope.params[1]
+        return None
+
+    def _resolve(self, scope: _Scope) -> None:
+        for call in scope.specs:
+            arg = call.args[1]
+            kind = scope.binds.get(arg.id) if isinstance(arg, ast.Name) else None
+            if kind is None or scope.stores.get(arg.id, 0) != 1 or arg.id in scope.params:
+                raise self._bad(call, "spec_from_file_location path is not a single local with_name binding")
+            if kind[0] == "param" and self._helper_param(scope) is None:
+                raise self._bad(call, "spec_from_file_location binds a parameter outside a reviewed loader helper")
+
+    # --- imports and names --------------------------------------------------------------------------------------------
+    def visit_Import(self, node: ast.Import) -> None:
+        for alias in node.names:
+            top = alias.name.split(".")[0]
+            if alias.name in LOADER_MODULES or top in ("runpy", "imp", "importlib", "pkgutil", "zipimport"):
+                if alias.name != "importlib.util" or alias.asname is not None:
+                    raise self._bad(node, "only a plain `import importlib.util` is a reviewed loader import")
+        self.generic_visit(node)
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        mod = node.module or ""
+        if node.level == 0 and (mod in LOADER_MODULES or mod.split(".")[0] in ("runpy", "imp", "importlib", "pkgutil", "zipimport")):
+            raise self._bad(node, "`from %s import ...` is not a reviewed loader import" % mod)
+        for alias in node.names:
+            if alias.name in _RESERVED_LOADER_NAMES or alias.name in LOADER_MODULES:
+                raise self._bad(node, "importing the loader name %s is not reviewed" % alias.name)
+        self.generic_visit(node)
+
+    def visit_Constant(self, node: ast.Constant) -> None:
+        if isinstance(node.value, str) and node.value in _RESERVED_LOADER_NAMES:
+            raise self._bad(node, "string form of a loader name (dynamic lookup) is not reviewed")
+
+    def visit_Name(self, node: ast.Name) -> None:
+        if isinstance(node.ctx, ast.Store) and self._scopes:
+            scope = self._scopes[-1]
+            scope.stores[node.id] = scope.stores.get(node.id, 0) + 1
+        if isinstance(node.ctx, ast.Load) and node.id in _RESERVED_LOADER_NAMES and id(node) not in self._call_funcs:
+            raise self._bad(node, "loader name %s used other than as a direct call (alias or indirection)" % node.id)
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        if node.attr in _RESERVED_LOADER_NAMES and id(node) not in self._call_funcs:
+            raise self._bad(node, "loader name %s used other than as a direct call (alias or indirection)" % node.attr)
+        self.generic_visit(node)
+
+    # --- bindings -----------------------------------------------------------------------------------------------------
+    def visit_Assign(self, node: ast.Assign) -> None:
+        value = node.value
+        if (
+            len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and isinstance(value, ast.Call)
+            and isinstance(value.func, ast.Attribute)
+            and value.func.attr == "with_name"
+            and _is_file_path_base(value.func.value)
+            and len(value.args) == 1
+            and not value.keywords
+            and self._scopes
+        ):
+            scope = self._scopes[-1]
+            arg = value.args[0]
+            lit = self._literal(arg)
+            if lit is not None:
+                scope.binds[node.targets[0].id] = ("lit", lit)
+            elif isinstance(arg, ast.Name) and arg.id == self._helper_param(scope):
+                scope.binds[node.targets[0].id] = ("param", arg.id)
+        self.generic_visit(node)
 
     @staticmethod
-    def _literal_py(node: ast.AST) -> Optional[str]:
+    def _literal(node: ast.AST) -> Optional[str]:
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             return node.value
         return None
 
-    def _in_helper(self) -> bool:
-        return bool(self._func_stack) and getattr(self._func_stack[-1], "name", None) in LOADER_HELPERS
-
+    # --- calls --------------------------------------------------------------------------------------------------------
     def visit_Call(self, node: ast.Call) -> None:
         func = node.func
+        self._call_funcs.add(id(func))
         name = func.id if isinstance(func, ast.Name) else (func.attr if isinstance(func, ast.Attribute) else None)
+        scope = self._scopes[-1] if self._scopes else None
         if name in LOADER_HELPERS:
-            lit = self._literal_py(node.args[1]) if len(node.args) == 2 and not node.keywords else None
+            if not isinstance(func, ast.Name):
+                raise self._bad(node, "loader helper called through an attribute")
+            lit = self._literal(node.args[1]) if len(node.args) == 2 and not node.keywords else None
             if lit is None or not SIBLING_NAME_RE.match(lit):
                 raise self._bad(node, "non-literal sibling loader call")
             self.direct.add(lit)
         elif name == "with_name":
-            lit = self._literal_py(node.args[0]) if len(node.args) == 1 and not node.keywords else None
+            lit = self._literal(node.args[0]) if len(node.args) == 1 and not node.keywords else None
             if lit is not None:
                 if SIBLING_NAME_RE.match(lit):
                     self.direct.add(lit)
-                    if self._func_stack:
-                        self._with_name_funcs.add(id(self._func_stack[-1]))
-            elif not self._in_helper():
-                raise self._bad(node, "non-literal with_name outside a reviewed loader helper")
-        elif name == "spec_from_file_location":
-            self._spec_funcs.append(self._func_stack[-1] if self._func_stack else None)
+            else:
+                arg = node.args[0] if len(node.args) == 1 and not node.keywords else None
+                helper_param = self._helper_param(scope) if scope is not None else None
+                if not (isinstance(arg, ast.Name) and helper_param is not None and arg.id == helper_param):
+                    raise self._bad(node, "non-literal with_name outside a reviewed loader helper")
+        elif name == SPEC_CALL:
+            if not (
+                isinstance(func, ast.Attribute)
+                and isinstance(func.value, ast.Attribute)
+                and func.value.attr == "util"
+                and isinstance(func.value.value, ast.Name)
+                and func.value.value.id == "importlib"
+            ):
+                raise self._bad(node, "spec_from_file_location must be called as importlib.util.spec_from_file_location")
+            if scope is None:
+                raise self._bad(node, "module-level spec_from_file_location")
+            if len(node.args) != 2 or node.keywords:
+                raise self._bad(node, "spec_from_file_location must take exactly two positional arguments")
+            scope.specs.append(node)
         elif name in FORBIDDEN_LOADER_CALLS:
             raise self._bad(node, "unreviewed dynamic loader form %s" % name)
         self.generic_visit(node)
 
     def finish(self) -> Set[str]:
-        for fn in self._spec_funcs:
-            if fn is None:
-                raise self._bad(ast.Module(body=[], type_ignores=[]), "module-level spec_from_file_location")
-            if getattr(fn, "name", None) not in LOADER_HELPERS and id(fn) not in self._with_name_funcs:
-                raise self._bad(fn, "spec_from_file_location in a function that names no literal sibling")
         return self.direct
 
 
@@ -1030,7 +1203,7 @@ def parse_device_config(raw: bytes) -> Dict[str, Any]:
     if not isinstance(created, str) or not UTC_TS_RE.match(created):
         raise _bad_config("has an invalid created_at")
     try:
-        time.strptime(created, "%Y-%m-%dT%H:%M:%SZ")
+        datetime.datetime.strptime(created, "%Y-%m-%dT%H:%M:%SZ")  # same call as the validator: year 0000 is refused
     except ValueError:
         raise _bad_config("has an invalid created_at calendar date") from None
     return doc
@@ -1112,6 +1285,8 @@ def check_state(state_dir: str) -> Tuple[Dict[str, Any], List[Dict[str, str]]]:
             findings.append({"code": "supervisor_mismatch", "detail": "device-config.json expected_supervisor must be %s" % REQUIRED_SUPERVISOR})
         gens = cfg.get("generations_root")
         facts["generations_root"] = gens.rstrip("/") if isinstance(gens, str) else None
+        pinned_anchor = cfg.get("rollback_anchor_path")
+        facts["rollback_anchor_path"] = pinned_anchor if isinstance(pinned_anchor, str) else None
         try:
             markers = _committed_markers_fd(fd)
         except LaunchAgentError as exc:
@@ -1308,6 +1483,8 @@ def write_plist_atomic(dir_fd: int, filename: str, data: bytes, mode: int, *, re
     if prior is not None and not replace:
         raise LaunchAgentError("plist_exists", "REFUSED: plist already exists; pass --replace to overwrite it")
     tmp, st = _write_tmp(dir_fd, filename, data, mode)
+    # Everything needed to undo the publication exists BEFORE it happens, so any later failure can be rolled back.
+    pub = Publication(st.st_dev, st.st_ino, prior[0] if prior else None, prior[1] if prior else None)
     try:
         if prior is None:
             try:
@@ -1326,8 +1503,19 @@ def write_plist_atomic(dir_fd: int, filename: str, data: bytes, mode: int, *, re
         if tmp:
             with contextlib.suppress(OSError):
                 os.unlink(tmp, dir_fd=dir_fd)
-    os.fsync(dir_fd)
-    return Publication(st.st_dev, st.st_ino, prior[0] if prior else None, prior[1] if prior else None)
+    try:
+        _fsync(dir_fd)
+    except BaseException as exc:
+        # Published but not provably durable: never leave a job eligible for the next login that has no install record.
+        try:
+            restore_publication(dir_fd, filename, pub)
+        except (LaunchAgentError, OSError) as rb:
+            raise LaunchAgentError(
+                "rollback_failed",
+                "REFUSED: directory sync failed (%s) and the rollback could not be verified (%s)" % (type(exc).__name__, getattr(rb, "code", type(rb).__name__)),
+            ) from None
+        raise
+    return pub
 
 
 def restore_publication(dir_fd: int, filename: str, pub: Publication) -> None:
@@ -1349,7 +1537,7 @@ def restore_publication(dir_fd: int, filename: str, pub: Publication) -> None:
             with contextlib.suppress(OSError):
                 os.unlink(tmp, dir_fd=dir_fd)
             raise
-    os.fsync(dir_fd)
+    _fsync(dir_fd)
     now = _read_prior_plist(dir_fd, filename)
     if (pub.prior is None and now is not None) or (pub.prior is not None and (now is None or now[0] != pub.prior)):
         raise LaunchAgentError("rollback_unverified", "REFUSED: could not verify the plist was restored")
@@ -1406,14 +1594,48 @@ def _check_release_dir(path: str) -> None:
         raise LaunchAgentError("path_unsafe", "REFUSED: pending release dir must be owned by the user and not group/world writable")
 
 
-def _check_rollback_anchor(path: str, state_dir: str) -> None:
+def _device_id(st: os.stat_result) -> int:
+    """Filesystem identity used for the rollback-domain independence check (a seam for hermetic tests)."""
+    return st.st_dev
+
+
+def _normalize_anchor_path(path: str) -> str:
+    """The validator's `_normalize_anchor_cmp_path`: real parent directory plus the final name."""
+    parent, name = os.path.split(path)
+    return os.path.join(os.path.realpath(parent or "/"), name)
+
+
+def _check_rollback_anchor(cli_path: Optional[str], pinned_path: Optional[str], state_dir: str) -> None:
+    """Read-only check of the EFFECTIVE rollback anchor against the validator's own non-mutating rules.
+
+    `cli_path` is `--rollback-anchor`, `pinned_path` the `rollback_anchor_path` pin of `device-config.json`; when both are
+    set they must name the same file. The anchor must be strictly outside the state dir, its parent a private (`0700`,
+    user-owned) directory that is on a different filesystem (`st_dev`) than the state dir, and an existing anchor a
+    private regular file. Nothing is created or changed. (Environment and `/etc` locators are not consulted.)
+    """
+    candidates = [c for c in (cli_path, pinned_path) if c is not None]
+    if not candidates:
+        return
+    if len(candidates) == 2 and _normalize_anchor_path(candidates[0]) != _normalize_anchor_path(candidates[1]):
+        raise LaunchAgentError("rollback_anchor_conflict", "REFUSED: --rollback-anchor differs from the rollback_anchor_path pinned in device-config.json")
+    path = candidates[0]
+    _split_abs(path, "rollback anchor")
     if path == state_dir or path.startswith(state_dir + "/"):
         raise LaunchAgentError("rollback_anchor_unsafe", "REFUSED: the rollback anchor must be strictly outside the state dir")
     parent = os.path.dirname(path) or "/"
+    if parent == "/":
+        raise LaunchAgentError("rollback_anchor_unsafe", "REFUSED: the rollback anchor must live in a dedicated private subdirectory")
     pfd, pst = _open_chain(parent, leaf_flags=_DIR_FLAGS, what="rollback anchor parent")
     try:
-        if pst.st_uid != os.geteuid() or pst.st_mode & 0o022:
-            raise LaunchAgentError("rollback_anchor_unsafe", "REFUSED: the rollback anchor's directory must be owned by the user and not group/world writable")
+        if pst.st_uid != os.geteuid() or stat.S_IMODE(pst.st_mode) != 0o700:
+            raise LaunchAgentError("rollback_anchor_unsafe", "REFUSED: the rollback anchor's directory must be owned by the user with mode 0700")
+        try:
+            sfd, sst = _open_chain(state_dir, leaf_flags=_DIR_FLAGS, what="state dir")
+        except LaunchAgentError:
+            raise LaunchAgentError("rollback_anchor_unsafe", "REFUSED: cannot establish the state dir's filesystem for the rollback-domain check") from None
+        os.close(sfd)
+        if _device_id(pst) == _device_id(sst):
+            raise LaunchAgentError("rollback_anchor_same_domain", "REFUSED: the rollback anchor shares a filesystem (st_dev) with the state dir; an independent volume is required")
         try:
             fd = os.open(os.path.basename(path), _FILE_FLAGS, dir_fd=pfd)
         except FileNotFoundError:
@@ -1429,28 +1651,59 @@ def _check_rollback_anchor(path: str, state_dir: str) -> None:
 
 
 def _check_record_dir(record_dir: str) -> None:
-    """Read-only: the runner needs a private user-owned dir with safe launchd log destinations."""
+    """Read-only: the runner needs a private user-owned dir whose evidence and launchd log files pass the runner's own checks.
+
+    Each existing file is opened without blocking and without following links and judged on the DESCRIPTOR with the exact
+    predicate `RecordWriter` applies (regular, ours, mode exactly `0600`, one link, no non-deny ACL), so `inspect` cannot
+    report ready for a job whose first run would refuse its own evidence.
+    """
     fd, st = _open_chain(record_dir, leaf_flags=_DIR_FLAGS, what="record dir")
     try:
         if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o700:
             raise LaunchAgentError("dir_not_private", "REFUSED: record dir must be owned by the user with mode 0700")
-        for name in ("launchd.out.log", "launchd.err.log", RECORD_FILE):
+        for name in RECORD_DIR_FILES:
             try:
-                lst = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                ffd = os.open(name, _FILE_FLAGS, dir_fd=fd)
             except FileNotFoundError:
                 continue
-            if not stat.S_ISREG(lst.st_mode) or lst.st_uid != os.geteuid() or lst.st_mode & 0o077 or lst.st_nlink != 1:
-                raise LaunchAgentError("launchd_log_unsafe", "REFUSED: %s is not a private regular file" % name)
+            except OSError:
+                raise LaunchAgentError("launchd_log_unsafe", "REFUSED: %s is a link, a special file or cannot be opened" % name) from None
+            try:
+                lst = os.fstat(ffd)
+                if not stat.S_ISREG(lst.st_mode) or lst.st_uid != os.geteuid() or stat.S_IMODE(lst.st_mode) != 0o600 or lst.st_nlink != 1:
+                    raise LaunchAgentError("launchd_log_unsafe", "REFUSED: %s is not a private (0600) regular file" % name)
+                _acl_guard(ffd, name)
+            finally:
+                os.close(ffd)
     finally:
         os.close(fd)
 
 
-def check_job_paths(p: JobParams, home: str, *, record_must_exist: bool) -> List[Dict[str, str]]:
+def _paths_overlap(a: str, b: str) -> bool:
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+
+
+def check_path_policy(p: JobParams, home: str) -> List[Dict[str, str]]:
+    """Pure string checks (no I/O): home containment, and the state dir is disjoint from every dir this tool writes."""
     findings: List[Dict[str, str]] = []
     for must in (p.state_dir, p.record_dir):
         if not must.startswith(home + "/"):
             findings.append({"code": "path_outside_home", "detail": "state or record dir is outside the account home"})
             break
+    if _paths_overlap(p.record_dir, p.state_dir):
+        findings.append({"code": "path_overlap", "detail": "the record dir and the state dir must be disjoint (this tool never writes into the state dir)"})
+    if _paths_overlap(account_state_dir(home), p.state_dir):
+        findings.append({"code": "path_overlap", "detail": "the state dir overlaps this tool's own account directory"})
+    return findings
+
+
+def _raise_first(findings: Sequence[Dict[str, str]]) -> None:
+    if findings:
+        raise LaunchAgentError(findings[0]["code"], "REFUSED: %s" % findings[0]["detail"])
+
+
+def check_job_paths(p: JobParams, home: str, *, record_must_exist: bool, state_facts: Optional[Dict[str, Any]] = None) -> List[Dict[str, str]]:
+    findings = check_path_policy(p, home)
     try:
         _check_record_dir(p.record_dir)
     except LaunchAgentError as exc:
@@ -1461,11 +1714,12 @@ def check_job_paths(p: JobParams, home: str, *, record_must_exist: bool) -> List
             _check_release_dir(p.pending_release_dir)
         except LaunchAgentError as exc:
             findings.append({"code": "pending_release_unsafe", "detail": _detail(exc)})
-    if p.rollback_anchor is not None:
+    pinned = (state_facts or {}).get("rollback_anchor_path")
+    if p.rollback_anchor is not None or pinned is not None:
         try:
-            _check_rollback_anchor(p.rollback_anchor, p.state_dir)
+            _check_rollback_anchor(p.rollback_anchor, pinned, p.state_dir)
         except LaunchAgentError as exc:
-            findings.append({"code": "rollback_anchor_unsafe", "detail": _detail(exc)})
+            findings.append({"code": exc.code if exc.code.startswith("rollback_anchor_") else "rollback_anchor_unsafe", "detail": _detail(exc)})
     return findings
 
 
@@ -1576,8 +1830,10 @@ def inspect_job(
         state_facts, state_findings = check_state(params.state_dir)
         findings.extend(state_findings)
         report["state_dir"] = {k: state_facts.get(k) for k in ("path", "dev", "ino")}
-        if expected_state_id is not None and expected_state_id != "%s:%s" % (state_facts.get("dev"), state_facts.get("ino")):
-            findings.append({"code": "expected_state_id_mismatch", "detail": "operator-supplied state dir identity differs from the installed state dir"})
+        if expected_state_id is not None:
+            dev, ino = state_facts.get("dev"), state_facts.get("ino")
+            if dev is None or ino is None or not STATE_ID_RE.match(expected_state_id) or expected_state_id != "%d:%d" % (dev, ino):
+                findings.append({"code": "expected_state_id_mismatch", "detail": "operator-supplied state dir identity is malformed or differs from the installed state dir"})
         report["pins"] = state_facts["pins"]
         report["max_schema_version"] = state_facts.get("max_schema_version")
         report["expected_supervisor"] = state_facts.get("expected_supervisor")
@@ -1585,7 +1841,7 @@ def inspect_job(
         report["committed_markers"] = state_facts.get("committed_markers", [])
         if state_facts.get("committed_generation_present") is not False:
             findings.append({"code": "committed_generation_present", "detail": "a generation is committed (or unreadable); U2a requires none before the first actuation"})
-        findings.extend(check_job_paths(params, home, record_must_exist=True))
+        findings.extend(check_job_paths(params, home, record_must_exist=True, state_facts=state_facts))
     else:
         report["committed_generation_present"] = None
         report["pins"] = {n: False for n in PIN_NAMES}
@@ -1619,7 +1875,8 @@ def child_env(home: str) -> Dict[str, str]:
 
 def _parse_json_object(data: bytes) -> Optional[Dict[str, Any]]:
     try:
-        doc = json.loads(data.decode("utf-8"), parse_constant=_reject_constant)
+        # Duplicate keys are ambiguous evidence (last-key-wins would let a conflicting field decide): refuse them.
+        doc = json.loads(data.decode("utf-8"), object_pairs_hook=_no_dup_pairs, parse_constant=_reject_constant)
     except (ValueError, UnicodeDecodeError, RecursionError):
         return None
     return doc if isinstance(doc, dict) else None
@@ -1671,7 +1928,10 @@ def _run_child(argv: List[str], env: Dict[str, str], timeout: float) -> Dict[str
         except subprocess.TimeoutExpired:
             timed_out = True
             kill()
-            rc = proc.wait()
+            try:
+                rc = proc.wait(timeout=10.0)
+            except subprocess.TimeoutExpired:
+                rc = None  # unkillable child: report an unknown exit status rather than block the runner
     finally:
         kill()  # reap any grandchildren still in the process group
         sel.close()
@@ -1699,6 +1959,23 @@ def _snapshot_entry(dfd: int, name: str, st: os.stat_result) -> Tuple[Any, ...]:
     return ("o", st.st_mode, st.st_ino)
 
 
+STATE_ROOT_LABEL = "state"
+LOCK_ABSENT = ("lock", "absent")
+
+
+def _lock_identity(st: os.stat_result) -> Tuple[Any, ...]:
+    """Everything that distinguishes one `lock` file from another (no timestamps: the flock file may be touched)."""
+    return ("lock", st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_gid, st.st_nlink, st.st_size)
+
+
+def _valid_empty_lock(entry: Tuple[Any, ...]) -> bool:
+    """A lock identity that is a regular, empty, `0600`, single-link file owned by this user (a validly created flock file)."""
+    if len(entry) != 8 or entry[0] != "lock" or entry[1] == "absent":
+        return False
+    _tag, _dev, _ino, mode, uid, _gid, nlink, size = entry
+    return stat.S_ISREG(mode) and stat.S_IMODE(mode) == 0o600 and uid == os.geteuid() and nlink == 1 and size == 0
+
+
 def _snapshot_dir(dfd: int, prefix: str, snap: Dict[str, Tuple[Any, ...]], counter: List[int], depth: int, *, is_state_root: bool) -> bool:
     if depth > MAX_SNAPSHOT_DEPTH:
         return False
@@ -1710,13 +1987,12 @@ def _snapshot_dir(dfd: int, prefix: str, snap: Dict[str, Tuple[Any, ...]], count
                 return False
             name = entry.name
             st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+            if is_state_root and name == "lock" and stat.S_ISREG(st.st_mode):
+                lock_seen = True
+                snap[prefix + name] = _lock_identity(st)
+                continue
             if is_state_root and name == "lock":
                 lock_seen = True
-                # The validator's `preview` legitimately creates/chmods its flock file: compare presence-insensitively,
-                # but any wrong type, owner, mode or content is still a recorded (different) value.
-                ok = stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid() and stat.S_IMODE(st.st_mode) == 0o600 and st.st_size == 0
-                snap[prefix + name] = ("lock", "ok") if ok else _snapshot_entry(dfd, name, st)
-                continue
             snap[prefix + name] = _snapshot_entry(dfd, name, st)
             if stat.S_ISDIR(st.st_mode):
                 cfd = os.open(name, _DIR_FLAGS, dir_fd=dfd)
@@ -1726,28 +2002,30 @@ def _snapshot_dir(dfd: int, prefix: str, snap: Dict[str, Tuple[Any, ...]], count
                 finally:
                     os.close(cfd)
     if is_state_root and not lock_seen:
-        snap[prefix + "lock"] = ("lock", "ok")
+        snap[prefix + "lock"] = LOCK_ABSENT
     return True
 
 
 def snapshot_state(roots: Sequence[Tuple[str, str]]) -> Optional[Dict[str, Tuple[Any, ...]]]:
     """Streaming, no-follow, descriptor-based metadata snapshot of the given `(label, path)` roots; `None` if inconclusive.
 
-    The first root must be the state dir (its `lock` file is compared presence-insensitively). Other roots may be absent.
-    Entries are counted as they stream, so an oversized tree is cut off without materializing it.
+    The first root must be the state dir (its `lock` file keeps its full identity, see `snapshots_compatible_for_preview`).
+    Every opened root contributes its own `(st_dev, st_ino, st_mode, st_uid, st_gid)` so a change to the root itself shows.
+    Other roots may be absent. Entries are counted as they stream, so an oversized tree is cut off without materializing it.
     """
     snap: Dict[str, Tuple[Any, ...]] = {}
     counter = [0]
     try:
         for index, (label, path) in enumerate(roots):
             try:
-                fd, _st = _open_chain(path, leaf_flags=_DIR_FLAGS, what="snapshot root")
+                fd, rst = _open_chain(path, leaf_flags=_DIR_FLAGS, what="snapshot root")
             except LaunchAgentError as exc:
                 if exc.code == "path_missing" and index > 0:
                     snap[label + ":"] = ("absent",)
                     continue
                 return None
             try:
+                snap[label + ":@root"] = ("root", rst.st_dev, rst.st_ino, rst.st_mode, rst.st_uid, rst.st_gid)
                 if not _snapshot_dir(fd, label + ":", snap, counter, 0, is_state_root=index == 0):
                     return None
             finally:
@@ -1755,6 +2033,27 @@ def snapshot_state(roots: Sequence[Tuple[str, str]]) -> Optional[Dict[str, Tuple
     except OSError:
         return None
     return snap
+
+
+def snapshots_compatible_for_preview(before: Optional[Dict[str, Tuple[Any, ...]]], after: Optional[Dict[str, Tuple[Any, ...]]]) -> Optional[bool]:
+    """Directional comparison for the non-persisting `preview`: `None` if either snapshot is inconclusive.
+
+    Everything must be identical, with exactly one allowed transition: the validator's flock file `<state>/lock` may go
+    from absent to a valid empty `0600` file owned by this user (first creation). A deleted lock, a replaced lock inode, a
+    non-empty or re-moded lock, or a lock that was present before and differs after is a change.
+    """
+    if before is None or after is None:
+        return None
+    if set(before) != set(after):
+        return False
+    for key, was in before.items():
+        now = after[key]
+        if was == now:
+            continue
+        if key == STATE_ROOT_LABEL + ":lock" and was == LOCK_ABSENT and _valid_empty_lock(now):
+            continue
+        return False
+    return True
 
 
 def boot_epoch() -> Optional[int]:
@@ -1781,9 +2080,34 @@ def trigger_kind(label: str) -> Tuple[str, Dict[str, bool]]:
 # --------------------------------------------------------------------------------------------------------------------
 
 
-def _remove_stage(record_fd: int, name: str) -> None:
+def _open_stages_root(record_fd: int, *, create: bool) -> Optional[int]:
+    """Open `<record dir>/.stages` (this tool's own `0700` staging namespace); `None` if absent and not creating."""
+    if create:
+        try:
+            os.mkdir(STAGES_DIR, 0o700, dir_fd=record_fd)
+        except FileExistsError:
+            pass
     try:
-        sfd = os.open(name, _DIR_FLAGS, dir_fd=record_fd)
+        fd = os.open(STAGES_DIR, _DIR_FLAGS, dir_fd=record_fd)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise LaunchAgentError("stage_unsafe", "REFUSED: the staging namespace is a link or not a directory") from None
+    try:
+        st = os.fstat(fd)
+        if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o700:
+            raise LaunchAgentError("stage_unsafe", "REFUSED: the staging namespace is not a private directory")
+        _acl_guard(fd, "staging namespace")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _remove_stage(stages_fd: int, name: str) -> None:
+    """Remove one stage directory this tool created; only expected regular `*.py` files are unlinked."""
+    try:
+        sfd = os.open(name, _DIR_FLAGS, dir_fd=stages_fd)
     except OSError:
         return
     try:
@@ -1793,39 +2117,87 @@ def _remove_stage(record_fd: int, name: str) -> None:
     finally:
         os.close(sfd)
     with contextlib.suppress(OSError):
-        os.rmdir(name, dir_fd=record_fd)
+        os.rmdir(name, dir_fd=stages_fd)
+
+
+def _scan_stage(stages_fd: int, name: str) -> bool:
+    """Is `name` a stage directory this tool made (private, ours, only regular `*.py` single-link files)? Refuses otherwise."""
+    try:
+        sfd = os.open(name, _DIR_FLAGS, dir_fd=stages_fd)
+    except OSError:
+        raise LaunchAgentError("stage_unexpected_entry", "REFUSED: a stage entry is not a plain directory; nothing was deleted") from None
+    try:
+        st = os.fstat(sfd)
+        if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o700:
+            raise LaunchAgentError("stage_unexpected_entry", "REFUSED: a stage directory is not private and ours; nothing was deleted")
+        for entry in os.listdir(sfd):
+            est = os.stat(entry, dir_fd=sfd, follow_symlinks=False)
+            if not STAGE_FILE_RE.match(entry) or not stat.S_ISREG(est.st_mode) or est.st_uid != os.geteuid() or est.st_nlink != 1:
+                raise LaunchAgentError("stage_unexpected_entry", "REFUSED: a stage directory holds an unexpected entry; nothing was deleted")
+        return True
+    finally:
+        os.close(sfd)
 
 
 def _clean_stale_stages(record_fd: int) -> None:
-    for name in os.listdir(record_fd):
-        if STAGE_RE.match(name):
-            _remove_stage(record_fd, name)
+    """Remove leftover `stage-<hex>` dirs, but only inside the owned `.stages` namespace and only after EVERY one is verified.
+
+    Entries of `.stages` that do not look like stages are left alone; a stage with unexpected content aborts before any
+    unlink. Unrelated files or directories anywhere else in the record dir are never inspected or removed.
+    """
+    sroot = _open_stages_root(record_fd, create=False)
+    if sroot is None:
+        return
+    try:
+        stale = [n for n in os.listdir(sroot) if STAGE_RE.match(n)]
+        for name in stale:
+            _scan_stage(sroot, name)
+        for name in stale:
+            _remove_stage(sroot, name)
+    finally:
+        os.close(sroot)
 
 
 def _stage_validator(record_fd: int, files: Dict[str, bytes]) -> str:
-    """Write the exact verified bytes into a fresh private directory below the record dir; return its name."""
-    name = "stage-" + os.urandom(8).hex()
-    os.mkdir(name, 0o700, dir_fd=record_fd)
+    """Write the exact verified bytes into a fresh private directory below `<record dir>/.stages`; return its relative path."""
+    sroot = _open_stages_root(record_fd, create=True)
+    if sroot is None:
+        raise LaunchAgentError("stage_unsafe", "REFUSED: cannot open the staging namespace")
     try:
-        sfd = os.open(name, _DIR_FLAGS, dir_fd=record_fd)
+        name = "stage-" + os.urandom(8).hex()
+        os.mkdir(name, 0o700, dir_fd=sroot)
         try:
-            st = os.fstat(sfd)
-            if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o700:
-                raise LaunchAgentError("stage_unsafe", "REFUSED: staging directory is not private")
-            _acl_guard(sfd, "staging dir")
-            for fname, data in files.items():
-                fd = os.open(fname, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | _CLOEXEC, 0o400, dir_fd=sfd)
-                try:
-                    _acl_guard(fd, "staged file")
-                    _write_all(fd, data)
-                finally:
-                    os.close(fd)
-        finally:
-            os.close(sfd)
-    except BaseException:
-        _remove_stage(record_fd, name)
-        raise
-    return name
+            sfd = os.open(name, _DIR_FLAGS, dir_fd=sroot)
+            try:
+                st = os.fstat(sfd)
+                if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o700:
+                    raise LaunchAgentError("stage_unsafe", "REFUSED: staging directory is not private")
+                _acl_guard(sfd, "staging dir")
+                for fname, data in files.items():
+                    fd = os.open(fname, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | _CLOEXEC, 0o400, dir_fd=sfd)
+                    try:
+                        _acl_guard(fd, "staged file")
+                        _write_all(fd, data)
+                    finally:
+                        os.close(fd)
+            finally:
+                os.close(sfd)
+        except BaseException:
+            _remove_stage(sroot, name)
+            raise
+    finally:
+        os.close(sroot)
+    return STAGES_DIR + "/" + name
+
+
+def _discard_stage(record_fd: int, rel: str) -> None:
+    sroot = _open_stages_root(record_fd, create=False)
+    if sroot is None:
+        return
+    try:
+        _remove_stage(sroot, rel.split("/", 1)[1])
+    finally:
+        os.close(sroot)
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -1839,7 +2211,7 @@ def _resolved_running_python() -> str:
 
 def _params_from_args(args: argparse.Namespace, *, home: str, wrapper: Optional[str] = None) -> JobParams:
     wrapper_path = wrapper if wrapper is not None else getattr(args, "wrapper_path", None) or os.path.realpath(os.path.abspath(__file__))
-    record_dir = args.record_dir or home + "/.local/state/tendcf/launchagent"
+    record_dir = args.record_dir or account_state_dir(home) + "/records"
     running = _resolved_running_python()
     requested = getattr(args, "python", None) or running
     if requested != running and os.path.realpath(requested) != running:
@@ -1888,16 +2260,14 @@ def _preflight_launchagents(la_dir: str, home: str, filename: str, *, override: 
 
 def _install_checks(p: JobParams, *, home: str, allow_committed: bool) -> Dict[str, Any]:
     validate_params(p)
-    for must in (p.state_dir, p.record_dir):
-        if not must.startswith(home + "/"):
-            raise LaunchAgentError("path_outside_home", "REFUSED: state and record dirs must be inside the account home")
+    _raise_first(check_path_policy(p, home))
     facts, findings = check_artifacts(p)
     facts.pop("_files", None)
     state_facts, state_findings = check_state(p.state_dir)
     findings += state_findings
     if state_facts.get("committed_generation_present") is not False:
         findings.append({"code": "committed_generation_present", "detail": "a generation is committed (or unreadable); install refused without --allow-committed"})
-    findings += check_job_paths(p, home, record_must_exist=False)
+    findings += check_job_paths(p, home, record_must_exist=False, state_facts=state_facts)
     bad = _blocking(findings, allow_committed=allow_committed)
     if bad:
         raise LaunchAgentError(bad[0]["code"], "REFUSED: %s (%d blocking finding(s): %s)" % (bad[0]["detail"], len(bad), ",".join(sorted({f["code"] for f in bad}))))
@@ -1966,7 +2336,7 @@ def cmd_install(args: argparse.Namespace) -> int:
     _install_checks(p, home=home, allow_committed=args.allow_committed)
     _preflight_launchagents(la_dir, home, filename, override=args.launchagents_dir is not None, replace=args.replace, plist_mode=args.plist_mode)
     data = render_plist(p)
-    with _account_lock(home, create=True):
+    with _account_lock(home):
         facts = _install_checks(p, home=home, allow_committed=args.allow_committed)  # again, now serialized
         _preflight_launchagents(la_dir, home, filename, override=args.launchagents_dir is not None, replace=args.replace, plist_mode=args.plist_mode)
         writer = RecordWriter(p.record_dir, home)
@@ -1976,8 +2346,29 @@ def cmd_install(args: argparse.Namespace) -> int:
             writer.close()
 
 
+def _precreate_logs(record_fd: int) -> None:
+    """Create the two launchd log files `0600` if absent, so launchd never creates them with another mode at first launch.
+
+    (The plist also carries `Umask` 077; this is the belt to that brace.) An existing file is left as it is: its mode is
+    judged by the same checks `inspect` and `run-once` apply, never silently changed.
+    """
+    for name in (LOG_OUT, LOG_ERR):
+        try:
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | _CLOEXEC | getattr(os, "O_NONBLOCK", 0), 0o600, dir_fd=record_fd)
+        except FileExistsError:
+            continue
+        except OSError as exc:
+            raise LaunchAgentError("launchd_log_unsafe", "REFUSED: cannot create %s (errno %d)" % (name, exc.errno)) from None
+        try:
+            os.fchmod(fd, 0o600)  # independent of the process umask
+            _acl_guard(fd, name)
+        finally:
+            os.close(fd)
+
+
 def _install_locked(args: argparse.Namespace, p: JobParams, home: str, la_dir: str, filename: str, data: bytes, facts: Dict[str, Any], writer: RecordWriter) -> int:
     out_path, err_path = log_paths(p.record_dir)
+    _precreate_logs(writer.dir_fd)
     dir_fd = _open_launchagents_dir(la_dir, home, create=args.launchagents_dir is None)
     try:
         pub = write_plist_atomic(dir_fd, filename, data, args.plist_mode, replace=args.replace)
@@ -2051,7 +2442,7 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
     filename = args.label + ".plist"
     if args.bootout and sys.platform != "darwin":
         raise LaunchAgentError("not_darwin", "REFUSED: --bootout is only available on darwin", 2)
-    with _account_lock(home, create=False):
+    with _account_lock(home):
         if args.bootout:
             sess = _installed_session_type(la_dir, filename, home) or args.session_type
             if sess is None:
@@ -2104,6 +2495,7 @@ def cmd_run_once(args: argparse.Namespace) -> int:
     home = _account_home()
     p = _params_from_args(args, home=home)
     validate_params(p)
+    _raise_first(check_path_policy(p, home))  # before ANY write: no record dir, record or lock outside the home
     writer = RecordWriter(p.record_dir, home)
     trigger, trig_facts = trigger_kind(p.label)
     base = _base_record(p, trigger, trig_facts)
@@ -2112,7 +2504,6 @@ def cmd_run_once(args: argparse.Namespace) -> int:
         if runlock is None:
             writer.write({**base, "ts": _utc_now(), "event": "skipped_concurrent_run", "halt_status": None, "status": None, "exit_code": None})
             return 0
-        _clean_stale_stages(writer.dir_fd)
         return _run_locked(args, p, home, writer, base)
     finally:
         if runlock is not None:
@@ -2127,7 +2518,7 @@ def _run_locked(args: argparse.Namespace, p: JobParams, home: str, writer: Recor
     findings += state_findings
     if _resolved_running_python() != p.python:
         findings.append({"code": "python_executable_mismatch", "detail": "sys.executable differs from the pinned interpreter path"})
-    findings += check_job_paths(p, home, record_must_exist=True)
+    findings += check_job_paths(p, home, record_must_exist=True, state_facts=state_facts)
     if findings or files is None:
         writer.write({**base, "ts": _utc_now(), "event": "integrity_failure", "halt_status": "integrity", "status": "refused", "exit_code": None, "finding_codes": sorted({f["code"] for f in findings})[:16]})
         return 1
@@ -2135,6 +2526,12 @@ def _run_locked(args: argparse.Namespace, p: JobParams, home: str, writer: Recor
     base["pins_verified"] = True
     base["state_dir_dev"] = state_facts.get("dev")
     base["state_dir_ino"] = state_facts.get("ino")
+    try:
+        _clean_stale_stages(writer.dir_fd)  # only after every path and artifact check passed
+    except (LaunchAgentError, OSError) as exc:
+        code = exc.code if isinstance(exc, LaunchAgentError) else "stage_cleanup_failed"
+        writer.write({**base, "ts": _utc_now(), "event": "integrity_failure", "halt_status": "integrity", "status": "refused", "exit_code": None, "finding_codes": [code]})
+        return 1
     stage = _stage_validator(writer.dir_fd, files)
     try:
         staged = "%s/%s/%s" % (p.record_dir, stage, os.path.basename(p.validator_path))
@@ -2145,7 +2542,7 @@ def _run_locked(args: argparse.Namespace, p: JobParams, home: str, writer: Recor
             rc_total = rc_total or rc_b
         return rc_total
     finally:
-        _remove_stage(writer.dir_fd, stage)
+        _discard_stage(writer.dir_fd, stage)
 
 
 def _step_a(p: JobParams, state_facts: Dict[str, Any], interp: List[str], staged: str, env: Dict[str, str], writer: RecordWriter, base: Dict[str, Any], timeout: float) -> int:
@@ -2161,12 +2558,15 @@ def _step_a(p: JobParams, state_facts: Dict[str, Any], interp: List[str], staged
     status = _typed_token(doc.get("status"), STATUS_RE) if doc else None
     gen = _typed_token(doc.get("generation"), SAFE_TOKEN_RE) if doc else None
     rc = res["exit_code"]
+    # The child ran. Its effects are only knowable from parsed, unambiguous output: an unparseable, ambiguous (duplicate
+    # keys), overflowed or timed-out run is INCONCLUSIVE (`None`), never a claim of "no actuation".
+    actuated: Optional[bool] = None if (doc is None or res["overflow"] or res["timed_out"]) else status in ("applied", "incomplete")
     rec: Dict[str, Any] = {
         **base,
         "ts": _utc_now(),
         "mode": "apply-user",
         "committed_generation_present": True,
-        "actuated": status in ("applied", "incomplete"),
+        "actuated": actuated,
         "exit_code": rc,
         "timed_out": res["timed_out"],
         "output_overflow": res["overflow"],
@@ -2191,7 +2591,7 @@ def _step_b(p: JobParams, state_facts: Dict[str, Any], interp: List[str], staged
     except LaunchAgentError as exc:
         writer.write({**base, "ts": _utc_now(), "event": "pending_release_unsafe", "mode": "preview", "halt_status": "integrity", "status": "refused", "exit_code": None, "refusal_code": exc.code})
         return 1
-    roots = [("state", p.state_dir)]
+    roots = [(STATE_ROOT_LABEL, p.state_dir)]
     if state_facts.get("generations_root"):
         roots.append(("generations", state_facts["generations_root"]))
     before = snapshot_state(roots)
@@ -2203,7 +2603,7 @@ def _step_b(p: JobParams, state_facts: Dict[str, Any], interp: List[str], staged
     rc = res["exit_code"]
     doc = res["stdout"]
     err = res["stderr"]
-    unchanged: Optional[bool] = None if before is None or after is None else before == after
+    unchanged = snapshots_compatible_for_preview(before, after)
     nonce_issued: Optional[bool] = None
     if doc is not None and "nonce" in doc:
         nonce_issued = doc["nonce"] is not None
@@ -2224,6 +2624,11 @@ def _step_b(p: JobParams, state_facts: Dict[str, Any], interp: List[str], staged
     }
     if unchanged is not True:
         # An inconclusive or failed comparison is an integrity event whatever the child said or how it exited.
+        rec.update({"event": "preview_contract_violation", "halt_status": "integrity"})
+        writer.write(rec)
+        return 1
+    if rc == 0 and (doc is None or res["timed_out"] or res["overflow"]):
+        # Exit 0 without one unambiguous JSON object (unparseable, duplicate keys, overflow): the contract is broken.
         rec.update({"event": "preview_contract_violation", "halt_status": "integrity"})
         writer.write(rec)
         return 1
@@ -2262,7 +2667,7 @@ def _positive_finite_float(text: str) -> float:
 def _add_job_args(sp: argparse.ArgumentParser, *, run: bool = False) -> None:
     sp.add_argument("--label", default=DEFAULT_LABEL)
     sp.add_argument("--state-dir", required=True)
-    sp.add_argument("--record-dir", default=None, help="default: <home>/.local/state/tendcf/launchagent (mode 0700)")
+    sp.add_argument("--record-dir", default=None, help="default: <home>/.local/state/tendcf-launchagent/records (mode 0700); must be disjoint from --state-dir")
     sp.add_argument("--validator-path", required=True, help="resolved path of tendcf_validate.py (siblings are pinned too)")
     sp.add_argument("--expected-validator-sha256", required=True)
     sp.add_argument("--expected-bundle-sha256", required=True, help="digest over the validator's sibling modules (see `digest`)")
