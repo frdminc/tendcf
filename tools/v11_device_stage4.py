@@ -3334,7 +3334,8 @@ def _load_claim_slot_meta(slot_dfd: int, slot_name: str) -> dict[str, Any]:
     try:
         meta_raw = _read_regular_file_at_dfd(slot_dfd, "meta.json", max_bytes=8192, label=f"claims/{slot_name}/meta.json")
         meta = json.loads(meta_raw.decode("utf-8"))
-    except (OSError, ValueError, V11Stage4Error) as exc:
+    except (OSError, ValueError, RecursionError, V11Stage4Error) as exc:
+        # `RecursionError`: deeply nested JSON inside the 8192-byte cap must fail closed, not leak `internal_error`.
         raise V11Stage4Error(
             f"interrupted claim {slot_name!r} has missing or corrupt meta.json: {exc}",
             code="pending_claim_recovery_required",
@@ -4248,6 +4249,7 @@ class PendingClaim:
     domain: str
     expected_kind: str
     removal_intent: str
+    entry_kind: str = ""  # actual no-follow kind of the slot's `entry` leaf: "file" | "symlink"
 
 
 def inspect_pending_claims_readonly(state_dir: Path) -> tuple[list[PendingClaim], list[str]]:
@@ -4303,13 +4305,25 @@ def inspect_pending_claims_readonly(state_dir: Path) -> tuple[list[PendingClaim]
                     unreadable.append(f"claim slot {name!r} has incomplete or unexpected contents")
                     continue
                 meta = _load_claim_slot_meta(slot_dfd, name)
-            except (V11Stage4Error, OSError) as exc:
+                # The ACTUAL `entry` leaf (no-follow), never only `meta["expected_kind"]`: recovery renames whatever sits
+                # there back into the home, so a pin must bound the real object (a symlink under `expected_kind: reg`).
+                entry_st = os.lstat("entry", dir_fd=slot_dfd)
+            except (V11Stage4Error, OSError, RecursionError) as exc:
                 unreadable.append(f"claim slot {name!r} is unreadable: {exc}")
                 continue
             finally:
                 if slot_dfd is not None:
                     os.close(slot_dfd)
-            owner = meta.get("owner", "")
+            if stat.S_ISREG(entry_st.st_mode):
+                entry_kind = "file"
+            elif stat.S_ISLNK(entry_st.st_mode):
+                entry_kind = "symlink"
+            else:
+                unreadable.append(f"claim slot {name!r} entry is neither a regular file nor a symlink")
+                continue
+            # Stage 4 serializes `"owner": null` for 6-column legacy ledger rows and ownerless tombstones: null == "".
+            raw_owner = meta.get("owner")
+            owner = "" if raw_owner is None else raw_owner
             if not isinstance(owner, str):
                 unreadable.append(f"claim slot {name!r} has a non-string owner")
                 continue
@@ -4321,6 +4335,7 @@ def inspect_pending_claims_readonly(state_dir: Path) -> tuple[list[PendingClaim]
                     domain=meta["domain"],
                     expected_kind=meta["expected_kind"],
                     removal_intent=meta["removal_intent"],
+                    entry_kind=entry_kind,
                 )
             )
     finally:

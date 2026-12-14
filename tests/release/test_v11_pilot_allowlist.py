@@ -104,8 +104,10 @@ def _snapshot(root: Path) -> dict[str, tuple[Any, ...]]:
                 out[rel] = ("link", os.readlink(p))
             elif stat.S_ISDIR(st.st_mode):
                 out[rel] = ("dir", stat.S_IMODE(st.st_mode))
-            else:
+            elif stat.S_ISREG(st.st_mode):
                 out[rel] = ("file", stat.S_IMODE(st.st_mode), st.st_size, hashlib.sha256(p.read_bytes()).hexdigest())
+            else:
+                out[rel] = ("special", stat.S_IFMT(st.st_mode), stat.S_IMODE(st.st_mode))  # a FIFO must never be opened
     return out
 
 
@@ -262,6 +264,11 @@ class TestPilotAllowlistSchema(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 
+def _claim(dest: str, owner: str, domain: str, kind: Any, entry: str | None = None) -> tuple[Any, ...]:
+    """A pending-claim bound row `(dest, owner, domain, expected_kind, entry_kind)`; the entry kind defaults to the matching one."""
+    return (dest, owner, domain, kind, entry if entry is not None else ("file" if kind == "reg" else "symlink"))
+
+
 def _file(owner: str = PURE_OWNER, **extra: Any) -> dict[str, Any]:
     body: dict[str, Any] = {
         "state": "present", "bundle": "b", "owner": owner, "group": "staff", "mode": "0644", "conflict_policy": "refuse",
@@ -360,28 +367,50 @@ class TestPilotGoalEvaluation(unittest.TestCase):
         both = _pa(allowed_kinds=["file", "symlink"])
         ok = f"{H}/.config/ade-capsule/x"
         for kind in ("reg", "symlink", "managed_gen_symlink"):
-            self.assertEqual(_codes(_goal(), both, claim_dests=[(ok, PURE_OWNER, "ade-user", kind)]), [], kind)
-        self.assertEqual(_codes(_goal(), both, claim_dests=[(ok, "", "ade-user", "reg")]), [])
+            self.assertEqual(_codes(_goal(), both, claim_dests=[_claim(ok, PURE_OWNER, "ade-user", kind)]), [], kind)
+        self.assertEqual(_codes(_goal(), both, claim_dests=[_claim(ok, "", "ade-user", "reg")]), [])
         out = f"{H}/Documents/x"
         floor = f"{H}/.ssh/authorized_keys"
         removal_only = f"{H}/.claude/skills/legacy-ade/x"
-        self.assertEqual(_codes(_goal(), both, claim_dests=[(out, PURE_OWNER, "ade-user", "reg")]), ["dest_not_allowlisted"])
-        self.assertEqual(_codes(_goal(), both, claim_dests=[(floor, PURE_OWNER, "ade-user", "reg")]), ["dest_privileged_home_path"])
-        self.assertEqual(_codes(_goal(), both, claim_dests=[(removal_only, PURE_OWNER, "ade-user", "reg")]), ["dest_absent_only"])
-        self.assertEqual(_codes(_goal(), both, claim_dests=[(ok, "someoneelse", "ade-user", "reg")]), ["owner_mismatch"])
-        self.assertEqual(_codes(_goal(), both, claim_dests=[(ok, PURE_OWNER, "other", "reg")]), ["domain_not_allowed"])
-        self.assertEqual(_codes(_goal(), both, claim_dests=[(ok, PURE_OWNER, "", "reg")]), ["domain_not_allowed"])
+        self.assertEqual(_codes(_goal(), both, claim_dests=[_claim(out, PURE_OWNER, "ade-user", "reg")]), ["dest_not_allowlisted"])
+        self.assertEqual(_codes(_goal(), both, claim_dests=[_claim(floor, PURE_OWNER, "ade-user", "reg")]), ["dest_privileged_home_path"])
+        self.assertEqual(_codes(_goal(), both, claim_dests=[_claim(removal_only, PURE_OWNER, "ade-user", "reg")]), ["dest_absent_only"])
+        self.assertEqual(_codes(_goal(), both, claim_dests=[_claim(ok, "someoneelse", "ade-user", "reg")]), ["owner_mismatch"])
+        self.assertEqual(_codes(_goal(), both, claim_dests=[_claim(ok, PURE_OWNER, "other", "reg")]), ["domain_not_allowed"])
+        self.assertEqual(_codes(_goal(), both, claim_dests=[_claim(ok, PURE_OWNER, "", "reg")]), ["domain_not_allowed"])
         # the claim's kind must be allowed, and a missing or unknown kind fails closed
-        self.assertEqual(_codes(_goal(), _pa(allowed_kinds=["file"]), claim_dests=[(ok, PURE_OWNER, "ade-user", "symlink")]), ["kind_not_allowed"])
-        self.assertEqual(_codes(_goal(), _pa(allowed_kinds=["symlink"]), claim_dests=[(ok, PURE_OWNER, "ade-user", "reg")]), ["kind_not_allowed"])
+        self.assertEqual(_codes(_goal(), _pa(allowed_kinds=["file"]), claim_dests=[_claim(ok, PURE_OWNER, "ade-user", "symlink")]), ["kind_not_allowed"])
+        self.assertEqual(_codes(_goal(), _pa(allowed_kinds=["symlink"]), claim_dests=[_claim(ok, PURE_OWNER, "ade-user", "reg")]), ["kind_not_allowed"])
         for bad in ("", None, "dir"):
-            self.assertEqual(_codes(_goal(), both, claim_dests=[(ok, PURE_OWNER, "ade-user", bad)]), ["kind_not_allowed"], bad)
+            self.assertEqual(_codes(_goal(), both, claim_dests=[_claim(ok, PURE_OWNER, "ade-user", bad)]), ["kind_not_allowed"], bad)
+
+    def test_a_claims_actual_entry_kind_is_bounded_independently_of_its_recorded_kind(self) -> None:
+        """Round 7 (Astra High #1): recovery renames whatever `entry` IS back into the home, so the ACTUAL kind must be allowed
+        too; a `reg` slot whose entry is a symlink (or the reverse) is refused whichever kind the pin allows."""
+        ok = f"{H}/.config/ade-capsule/x"
+        both = _pa(allowed_kinds=["file", "symlink"])
+        file_only = _pa(allowed_kinds=["file"])
+        link_only = _pa(allowed_kinds=["symlink"])
+        row = lambda kind, entry: (ok, PURE_OWNER, "ade-user", kind, entry)  # noqa: E731
+        # recorded `reg`, actual symlink: a file-only pin must refuse (the recorded kind alone would have passed)
+        self.assertEqual(_codes(_goal(), file_only, claim_dests=[row("reg", "symlink")]), ["kind_not_allowed"])
+        # recorded `symlink`, actual regular file: a symlink-only pin must refuse
+        self.assertEqual(_codes(_goal(), link_only, claim_dests=[row("symlink", "file")]), ["kind_not_allowed"])
+        self.assertEqual(_codes(_goal(), link_only, claim_dests=[row("managed_gen_symlink", "file")]), ["kind_not_allowed"])
+        # matching kinds are fine; a pin allowing both accepts a mismatched pair (nothing outside the pin is restored)
+        self.assertEqual(_codes(_goal(), file_only, claim_dests=[row("reg", "file")]), [])
+        self.assertEqual(_codes(_goal(), link_only, claim_dests=[row("symlink", "symlink")]), [])
+        self.assertEqual(_codes(_goal(), both, claim_dests=[row("reg", "symlink")]), [])
+        # a missing, unknown or 4-tuple (no entry kind) row fails closed
+        for bad in ("", None, "dir", "fifo"):
+            self.assertEqual(_codes(_goal(), both, claim_dests=[row("reg", bad)]), ["kind_not_allowed"], bad)
+        self.assertEqual(_codes(_goal(), both, claim_dests=[(ok, PURE_OWNER, "ade-user", "reg")]), ["kind_not_allowed"])
 
     def test_bounds_only_evaluation_needs_no_goal_but_never_accepts_a_missing_one_alone(self) -> None:
         both = _pa(allowed_kinds=["file", "symlink"])
         self.assertEqual(_codes(None, both, ledger_dests=[]), [])
         self.assertEqual(_codes(None, both, claim_dests=[]), [])
-        self.assertEqual(_codes(None, both, claim_dests=[(f"{H}/Documents/x", PURE_OWNER, "ade-user", "reg")]), ["dest_not_allowlisted"])
+        self.assertEqual(_codes(None, both, claim_dests=[_claim(f"{H}/Documents/x", PURE_OWNER, "ade-user", "reg")]), ["dest_not_allowlisted"])
         self.assertEqual(_codes(None, both), ["goal_malformed"])
 
     def test_owner_and_symlink_target_rules(self) -> None:
@@ -1561,21 +1590,31 @@ class TestPilotZeroWriteRefusalsEverywhere(_PilotDeviceCase):
 
     def plant_claim(
         self, dev: Any, dest: Path, *, slot: str = "claim-0001", kind: str = "managed_gen_symlink",
-        intent: str = "sweep_managed_symlink", domain: str = "dotfiles", owner: str = CUR_USER,
+        intent: str = "sweep_managed_symlink", domain: str = "dotfiles", owner: str | None = CUR_USER,
+        entry_as: str | None = None,
     ) -> Path:
-        """An interrupted `claims/<slot>/{entry,meta.json}` (the `claimed` shape) naming `dest` as its restore destination."""
+        """An interrupted `claims/<slot>/{entry,meta.json}` (the `claimed` shape) naming `dest` as its restore destination.
+
+        `entry_as` ("file" | "symlink" | "dir" | "fifo") makes the ACTUAL `entry` leaf differ from the recorded `expected_kind`
+        (the identity-conflict shape); `owner=None` serializes the JSON `null` Stage 4 writes for ownerless rows."""
         claims = dev.state / "claims"
         claims.mkdir(mode=0o700, exist_ok=True)
         os.chmod(claims, 0o700)
         slot_dir = claims / slot
         slot_dir.mkdir(mode=0o700)
         os.chmod(slot_dir, 0o700)
-        target: str | None = None
-        if kind == "reg":
+        target: str | None = None if kind == "reg" else self.gen_bound_target(dev, dest.name)
+        actual = entry_as or ("file" if kind == "reg" else "symlink")
+        if actual == "file":
             (slot_dir / "entry").write_bytes(b"claimed\n")
+        elif actual == "symlink":
+            os.symlink(target or self.gen_bound_target(dev, dest.name), slot_dir / "entry")
+        elif actual == "dir":
+            os.mkdir(slot_dir / "entry", 0o700)
+        elif actual == "fifo":
+            os.mkfifo(slot_dir / "entry", 0o600)
         else:
-            target = self.gen_bound_target(dev, dest.name)
-            os.symlink(target, slot_dir / "entry")
+            raise AssertionError(actual)
         st = os.lstat(slot_dir / "entry")
         meta = {
             "schema_version": 2, "dest_path": os.fspath(dest), "expected_kind": kind, "removal_intent": intent, "domain": domain,
@@ -1664,6 +1703,133 @@ class TestPilotZeroWriteRefusalsEverywhere(_PilotDeviceCase):
             self.assert_claim_refused(dev, slot_dir, dest, {"claim_unreadable"}, label)
             shutil.rmtree(dev.state / "claims")
 
+    def test_the_actual_claim_entry_kind_is_bounded_not_just_the_recorded_one(self) -> None:
+        """Round 7 (Astra High #1): recovery renames whatever `entry` IS back into the home. A slot recorded `reg` whose entry
+        is a symlink (or the reverse) must be refused on the ACTUAL kind BEFORE recovery, and a directory / FIFO entry is
+        `claim_unreadable`; the slot stays intact and the destination stays absent."""
+        dev = self.claim_device()
+        dest = self.home / "links" / "x.lnk"
+        cases = (
+            ("recorded reg, actual symlink, file-only pin", {"kind": "reg", "entry_as": "symlink"}, ["file"], {"kind_not_allowed"}),
+            ("directory entry", {"kind": "reg", "entry_as": "dir"}, ["file", "symlink"], {"claim_unreadable"}),
+            ("FIFO entry", {"kind": "managed_gen_symlink", "entry_as": "fifo"}, ["file", "symlink"], {"claim_unreadable"}),
+        )
+        for label, plant_kw, kinds, codes in cases:
+            # (the reverse, a `symlink` slot with a regular-file entry under a symlink-only pin, is covered by the pure contract
+            # test: this device's own goal needs `file`, so a symlink-only pin is not constructible here)
+            dev.rewrite_config(
+                pilot_allowlist=self.pa(allowed_kinds=kinds, allowed_dest_prefixes=["config.txt", "links"], allowed_absent_prefixes=["legacy"]).to_dict()
+            )
+            os.chmod(dev.state / "lock", 0o640)
+            slot_dir = self.plant_claim(dev, dest, **plant_kw)
+            self.assert_claim_refused(dev, slot_dir, dest, codes, label)
+            if "kind_not_allowed" in codes:
+                with self.assertRaises(_DV.DeviceValidateError) as cm:
+                    dev.apply()
+                self.assertTrue(
+                    any(v["where"].startswith("claims/") and v["code"] == "kind_not_allowed" for v in cm.exception.details["pilot_allowlist_violations"]),
+                    "the refusal must come from the CLAIM bound, not only from the goal",
+                )
+            shutil.rmtree(dev.state / "claims")
+        # the same shapes are accepted by a pin that allows both kinds only where the object really is one of them
+        dev.rewrite_config(pilot_allowlist=self.pa(allowed_kinds=["file", "symlink"], allowed_dest_prefixes=["config.txt", "links"]).to_dict())
+        s4 = _DV._get_v11_stage4()
+        self.plant_claim(dev, dest, kind="reg", entry_as="symlink")
+        claims, unreadable = s4.inspect_pending_claims_readonly(dev.state)
+        self.assertEqual((unreadable, [(c.expected_kind, c.entry_kind) for c in claims]), ([], [("reg", "symlink")]))
+
+    def test_a_null_claim_owner_is_a_legacy_ownerless_row_not_an_unreadable_claim(self) -> None:
+        """Round 7 (Neon Medium #1): Stage 4 serializes `"owner": null` for 6-column legacy ledger rows and ownerless
+        tombstones. null == "" (accepted when in scope, refused when outside the pin); int / bool / list / dict stay unreadable."""
+        dev = self.claim_device()
+        s4 = _DV._get_v11_stage4()
+        dest = self.home / "links" / "x.lnk"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        slot_dir = self.plant_claim(dev, dest, owner=None)
+        self.assertIsNone(json.loads((slot_dir / "meta.json").read_text())["owner"])
+        claims, unreadable = s4.inspect_pending_claims_readonly(dev.state)
+        self.assertEqual((unreadable, [c.owner for c in claims]), ([], [""]))
+        os.chmod(dev.state / "lock", 0o600)
+        res = dev.apply()  # in scope: restored, exactly as an owned claim is
+        self.assertEqual((res["status"], res["recovered_claims"]), ("applied", [f"restored:{dest}"]), res)
+        self.assertTrue(os.path.islink(dest))
+        os.unlink(dest)
+        os.chmod(dev.state / "lock", 0o640)
+        outside = self.home / "elsewhere.lnk"
+        slot_dir = self.plant_claim(dev, outside, owner=None)
+        self.assert_claim_refused(dev, slot_dir, outside, {"dest_not_allowlisted"}, "out-of-scope null-owner claim")
+        shutil.rmtree(dev.state / "claims")
+        for bad in (7, True, ["x"], {"a": 1}):
+            slot_dir = self.plant_claim(dev, dest, owner=bad)  # type: ignore[arg-type]
+            claims, unreadable = s4.inspect_pending_claims_readonly(dev.state)
+            self.assertEqual(claims, [], bad)
+            self.assertTrue(unreadable, bad)
+            shutil.rmtree(dev.state / "claims")
+
+    def test_deeply_nested_claim_metadata_is_claim_unreadable_not_an_internal_error(self) -> None:
+        """Round 7 (Astra Low #3): `json.loads` can raise `RecursionError` on deep nesting well inside the 8192-byte cap; it
+        must normalize to the typed claim error, never leak `internal_error`. Whether CPython's C scanner overflows at this
+        depth varies by version (3.13 parses 4000 levels fine), so the real file is planted AND `json.loads` is made to
+        overflow deterministically on it."""
+        dev = self.claim_device()
+        s4 = _DV._get_v11_stage4()
+        dest = self.home / "links" / "x.lnk"
+        slot_dir = self.plant_claim(dev, dest)
+        deep = "[" * 4000 + "]" * 4000
+        self.assertLess(len(deep), 8192)
+        (slot_dir / "meta.json").write_text(deep)
+        real_loads = json.loads
+
+        def overflowing_loads(text: Any, *a: Any, **kw: Any) -> Any:
+            if isinstance(text, str) and text.startswith("[" * 100):
+                raise RecursionError("maximum recursion depth exceeded while decoding a JSON array")
+            return real_loads(text, *a, **kw)
+
+        with mock.patch.object(json, "loads", overflowing_loads):
+            slot_fd = os.open(slot_dir, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                with self.assertRaises(s4.V11Stage4Error) as cm:
+                    s4._load_claim_slot_meta(slot_fd, slot_dir.name)
+            finally:
+                os.close(slot_fd)
+            self.assertEqual(cm.exception.code, "pending_claim_recovery_required")
+            claims, unreadable = s4.inspect_pending_claims_readonly(dev.state)
+            self.assertEqual(claims, [])
+            self.assertEqual(len(unreadable), 1, unreadable)
+            self.assert_claim_refused(dev, slot_dir, dest, {"claim_unreadable"}, "deeply nested meta.json")
+
+    def test_doctor_evaluates_the_ledger_and_the_claims_independently(self) -> None:
+        """Round 7 (Astra Medium #2 / Neon Low #2): ONE doctor invocation reports an unreadable inventory AND a readable
+        out-of-scope entry of the other inventory (neither hides the other), as `integrity`."""
+        dev = self.claim_device()
+        outside = self.home / "elsewhere.lnk"
+        for label, plant_bad, plant_out, bad_code, where in (
+            ("corrupt ledger + out-of-scope pending claim", self.plant_corrupt_ledger,
+             lambda: self.plant_claim(dev, outside), "ledger_unreadable", "claims/"),
+            ("unreadable claim + out-of-scope ledger row", self.plant_corrupt_claim,
+             lambda: self.plant_ledger(dev, [outside]), "claim_unreadable", "managed-links/"),
+        ):
+            with self.subTest(label):
+                plant_out()
+                plant_bad(dev)
+                before = self.world(dev)
+                rep = dev.doctor()
+                self.assertEqual(self.world(dev), before, "doctor wrote bytes")
+                self.assertEqual((rep["status"], rep["halt_status"]), ("findings", "integrity"), rep)
+                pilot = [f for f in rep["findings"] if f.get("kind") == "pilot_allowlist_violation"]
+                self.assertEqual(len(pilot), 1, rep)
+                pairs = {(v["code"], v["where"]) for v in pilot[0]["pilot_allowlist_violations"]}
+                self.assertTrue(any(c == bad_code for c, _ in pairs), pairs)
+                self.assertTrue(
+                    any(c == "dest_not_allowlisted" and w.startswith(where) for c, w in pairs),
+                    f"the readable out-of-scope {where!r} entry was hidden by the unreadable inventory: {pairs}",
+                )
+                shutil.rmtree(dev.state / "claims", ignore_errors=True)
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(dev.state / "managed-links.tsv")
+                if os.path.lexists(outside):
+                    os.unlink(outside)
+
     def test_an_in_scope_interrupted_claim_is_still_restored(self) -> None:
         """The gate only refuses what the pin does not cover: an in-scope claim recovers exactly as before."""
         dev = self.claim_device()
@@ -1692,10 +1858,10 @@ class TestPilotZeroWriteRefusalsEverywhere(_PilotDeviceCase):
         claims, unreadable = s4.inspect_pending_claims_readonly(dev.state)
         self.assertEqual(unreadable, [])
         self.assertEqual(
-            [(c.slot, c.dest_path, c.owner, c.domain, c.expected_kind, c.removal_intent) for c in claims],
+            [(c.slot, c.dest_path, c.owner, c.domain, c.expected_kind, c.removal_intent, c.entry_kind) for c in claims],
             [
-                ("claim-0001", os.fspath(dest), CUR_USER, "dotfiles", "managed_gen_symlink", "sweep_managed_symlink"),
-                ("claim-0002", os.fspath(dest), CUR_USER, "dotfiles", "reg", "tombstone_file"),
+                ("claim-0001", os.fspath(dest), CUR_USER, "dotfiles", "managed_gen_symlink", "sweep_managed_symlink", "symlink"),
+                ("claim-0002", os.fspath(dest), CUR_USER, "dotfiles", "reg", "tombstone_file", "file"),
             ],
         )
         self.assertEqual(self.world(dev), before, "the inspector wrote bytes")

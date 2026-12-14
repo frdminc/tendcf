@@ -9067,7 +9067,7 @@ def _require_pilot_allowlist_goal(
     pw_dir_resolver: Any | None = None,
     baseline_goal_doc: Any | None = None,
     ledger_dests: Sequence[tuple[str, str, str]] | None = None,
-    claim_dests: Sequence[tuple[str, str, str, str]] | None = None,
+    claim_dests: Sequence[tuple[str, str, str, str, str]] | None = None,
 ) -> None:
     """E1/E9: refuse a goal that is not wholly inside the device-pinned positive pilot allowlist (no-op on an unpinned device).
 
@@ -9108,8 +9108,10 @@ def _pilot_read_ledger_dests(abs_state: Path) -> tuple[list[tuple[str, str, str]
     return [(r.dest_path, r.owner, r.domain) for r in rows], ""
 
 
-def _pilot_read_claim_dests(abs_state: Path) -> tuple[list[tuple[str, str, str, str]] | None, str]:
-    """E1/E9: `(dest_path, owner, domain, expected_kind)` of every interrupted claim, read strictly read-only.
+def _pilot_read_claim_dests(abs_state: Path) -> tuple[list[tuple[str, str, str, str, str]] | None, str]:
+    """E1/E9: `(dest_path, owner, domain, expected_kind, entry_kind)` of every interrupted claim, read strictly read-only.
+
+    `entry_kind` is the ACTUAL no-follow kind of the slot's `entry` leaf (`file` / `symlink`; any other type is unreadable).
 
     Stage 4 reconciles interrupted `claims/claim-*` slots BEFORE the sweep and may RESTORE a claimed leaf at its recorded
     `dest_path`, a destination that neither the active goal nor the ledger need name. A claim that cannot be read or
@@ -9118,11 +9120,11 @@ def _pilot_read_claim_dests(abs_state: Path) -> tuple[list[tuple[str, str, str, 
     s4 = _get_v11_stage4()
     try:
         claims, unreadable = s4.inspect_pending_claims_readonly(abs_state)
-    except (s4.V11Stage4Error, OSError) as exc:
+    except (s4.V11Stage4Error, OSError, RecursionError) as exc:
         return None, f"{type(exc).__name__}: {exc}"
     if unreadable:
         return None, "; ".join(unreadable)[:512]
-    return [(c.dest_path, c.owner, c.domain, c.expected_kind) for c in claims], ""
+    return [(c.dest_path, c.owner, c.domain, c.expected_kind, c.entry_kind) for c in claims], ""
 
 
 def _pilot_unreadable_refusal(ledger_err: str | None, claim_err: str | None, *, what: str) -> DeviceValidateError | None:
@@ -9138,7 +9140,7 @@ def _pilot_unreadable_refusal(ledger_err: str | None, claim_err: str | None, *, 
 
 def _pilot_read_apply_bounds(
     abs_state: Path, *, what: str
-) -> tuple[list[tuple[str, str, str]], list[tuple[str, str, str, str]]]:
+) -> tuple[list[tuple[str, str, str]], list[tuple[str, str, str, str, str]]]:
     """Read the sweep (ledger) and recovery (claims) bounds read-only; raise the typed refusal if either is unreadable."""
     ledger_dests, ledger_err = _pilot_read_ledger_dests(abs_state)
     claim_dests, claim_err = _pilot_read_claim_dests(abs_state)
@@ -9243,7 +9245,9 @@ def _pilot_active_generation_preflight_readonly(
     re-probed read-only (`O_RDONLY`, never `O_CREAT`/`fchmod`) until the deadline and then raises `lock_timeout`.
     `check_ledger=True` (the sweeping `apply-user` caller only) also evaluates every managed-links ledger destination as a
     REMOVAL against the allowlist, under the same shared lock: the sweep unlinks destinations the active goal no longer
-    declares, so an in-scope goal alone does not bound it. An unreadable ledger is refused (`ledger_unreadable`).
+    declares, so an in-scope goal alone does not bound it. It likewise evaluates every interrupted `claims/claim-*` slot
+    (recovery restores the claimed leaf, judged by its recorded AND actual kind). An unreadable `managed-links.tsv` is
+    refused (`ledger_unreadable`) and an unreadable claim slot too (`claim_unreadable`); both are reported together.
     Returns `True` when the caller may proceed to its own locked path.
     """
     cfg0 = _load_device_config_if_present(abs_state)
@@ -9253,7 +9257,7 @@ def _pilot_active_generation_preflight_readonly(
     deadline = None if wait_seconds is None else time.monotonic() + max(0.0, wait_seconds)
     goal_doc: Any = None
     ledger_dests: list[tuple[str, str, str]] | None = None
-    claim_dests: list[tuple[str, str, str, str]] | None = None
+    claim_dests: list[tuple[str, str, str, str, str]] | None = None
     ledger_err = ""
     claim_err = ""
     while True:
@@ -19123,7 +19127,7 @@ def apply_v11_user_state(
         # The sweep unlinks ledger destinations the goal no longer declares, so the ledger is bounded by the allowlist too
         # (read under the exclusive lock, before anything is opened or actuated).
         ledger_dests_apply: list[tuple[str, str, str]] | None = None
-        claim_dests_apply: list[tuple[str, str, str, str]] | None = None
+        claim_dests_apply: list[tuple[str, str, str, str, str]] | None = None
         if cfg.pilot_allowlist is not None:
             ledger_dests_apply, claim_dests_apply = _pilot_read_apply_bounds(
                 abs_state, what="actuation of the active generation"
@@ -19515,14 +19519,19 @@ def doctor_device_state(
         # typed finding that keeps each nested code (`ledger_unreadable`, `claim_unreadable`, `dest_not_allowlisted`, ...).
         pilot_errs: list[DeviceValidateError] = []
         ledger_dests_doc: list[tuple[str, str, str]] | None = None
-        claim_dests_doc: list[tuple[str, str, str, str]] | None = None
+        claim_dests_doc: list[tuple[str, str, str, str, str]] | None = None
         if cfg.pilot_allowlist is not None:
-            # the same sweep and claim-recovery bounds `apply-user` enforces: a ledger destination or an interrupted claim
-            # outside the pin (or one that cannot be read) is an `integrity` finding
-            try:
-                ledger_dests_doc, claim_dests_doc = _pilot_read_apply_bounds(abs_state, what="the active generation")
-            except DeviceValidateError as exc:
-                pilot_errs.append(exc)
+            # the same sweep and claim-recovery bounds `apply-user` enforces, but each inventory is read and evaluated
+            # INDEPENDENTLY: an unreadable ledger must not hide a readable out-of-scope claim, nor the reverse
+            ledger_dests_doc, ledger_err_doc = _pilot_read_ledger_dests(abs_state)
+            claim_dests_doc, claim_err_doc = _pilot_read_claim_dests(abs_state)
+            unreadable_doc = _pilot_unreadable_refusal(
+                None if ledger_dests_doc is not None else ledger_err_doc,
+                None if claim_dests_doc is not None else claim_err_doc,
+                what="the active generation",
+            )
+            if unreadable_doc is not None:
+                pilot_errs.append(unreadable_doc)
         try:
             _require_pilot_allowlist_goal(
                 cfg,

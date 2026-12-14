@@ -1980,7 +1980,7 @@ def validate_goal_against_pilot_allowlist(
     pw_dir_resolver: Callable[[str], str | None] | None = None,
     baseline_goal_doc: Any | None = None,
     ledger_dests: Sequence[tuple[str, str, str]] | None = None,
-    claim_dests: Sequence[tuple[str, str, str, str]] | None = None,
+    claim_dests: Sequence[tuple[str, str, str, str, str]] | None = None,
 ) -> list[PilotViolation]:
     """Evaluate EVERY domain and entry of `goal_doc` against `allowlist`; return bounded typed violations (empty iff in scope).
 
@@ -1996,11 +1996,14 @@ def validate_goal_against_pilot_allowlist(
     `allowed_domains` and `symlink` must be in `allowed_kinds` (`domain_not_allowed` / `kind_not_allowed`, fail closed on a
     missing domain).
 
-    `claim_dests` (`(dest_path, owner, domain, expected_kind)` of every interrupted claim slot) bounds claim RECOVERY:
+    `claim_dests` (`(dest_path, owner, domain, expected_kind, entry_kind)` of every interrupted claim slot) bounds claim RECOVERY:
     reconciliation can RESTORE the claimed leaf at `dest_path`, which is a PRESENT write at a destination neither the active
     goal nor the ledger need name. Each is evaluated as a present write (`allowed_absent_prefixes` never authorizes it:
     `dest_absent_only`) with the same owner / domain checks, and its kind (`reg` -> `file`; `symlink` and
-    `managed_gen_symlink` -> `symlink`; anything else fails closed) must be in `allowed_kinds`.
+    `managed_gen_symlink` -> `symlink`; anything else fails closed) must be in `allowed_kinds`. So must the ACTUAL no-follow
+    kind of the slot's `entry` leaf (`entry_kind`: `file` or `symlink`, as the read-only inspector observed it): recovery
+    renames whatever sits there back into the home, so a slot recorded `reg` whose `entry` is a symlink (or the reverse) is
+    refused as `kind_not_allowed` on either kind, and a missing/unknown `entry_kind` fails closed.
     """
     out: list[PilotViolation] = []
 
@@ -2170,7 +2173,9 @@ def validate_goal_against_pilot_allowlist(
         if not isinstance(row_domain, str) or row_domain not in allowed_domains:
             add("domain_not_allowed", lwhere, "ledger row domain is not in allowed_domains")
     claim_kind_map = {"reg": "file", "symlink": "symlink", "managed_gen_symlink": "symlink"}
-    for claim_dest, claim_owner, claim_domain, claim_kind in claim_dests or ():
+    for claim_row in claim_dests or ():
+        claim_dest, claim_owner, claim_domain, claim_kind = claim_row[:4]
+        claim_entry_kind = claim_row[4] if len(claim_row) > 4 else None
         cwhere = f"claims/{claim_dest}"
         check_path(claim_dest, cwhere, "present")
         if claim_owner not in ("", allowlist.owner_user):
@@ -2180,4 +2185,7 @@ def validate_goal_against_pilot_allowlist(
         mapped_kind = claim_kind_map.get(claim_kind) if isinstance(claim_kind, str) else None
         if mapped_kind is None or mapped_kind not in allowed_kinds:
             add("kind_not_allowed", cwhere, "claim kind is missing or not in allowed_kinds")
+        elif claim_entry_kind not in ("file", "symlink") or claim_entry_kind not in allowed_kinds:
+            # the recorded kind passed: the object recovery would actually restore (the slot's `entry` leaf) must pass too
+            add("kind_not_allowed", cwhere, "the claim's actual entry kind is missing or not in allowed_kinds")
     return out
