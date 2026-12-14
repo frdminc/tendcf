@@ -1504,8 +1504,24 @@ class RecordWriter:
             try:
                 os.unlink(RECORD_FILE, dir_fd=self.dir_fd)
             except OSError as exc:
-                # The archive is a second link to the live inode (verified above); drop it, or the next write would refuse the
-                # live file for having two links and rotation could never be retried.
+                # The archive is a second link to the live inode: drop it, or the next write would refuse the live file for having
+                # two links and rotation could never be retried. But ONLY while BOTH names are still confirmed to be that inode: if
+                # the live name is gone, replaced or cannot be checked (a same-account process may have raced us; the record lock
+                # binds cooperating writers only), the archive may be the sole remaining link to the history, so it is preserved
+                # and repair is reported. (The check and the unlink are two steps: that residual window is not closable here.)
+                want = (ident.st_dev, ident.st_ino)
+                try:
+                    confirmed = all(
+                        (st.st_dev, st.st_ino) == want
+                        for st in (os.stat(RECORD_FILE, dir_fd=self.dir_fd, follow_symlinks=False), os.stat(archive, dir_fd=self.dir_fd, follow_symlinks=False))
+                    )
+                except OSError:
+                    confirmed = False
+                if not confirmed:
+                    raise LaunchAgentError(
+                        "record_repair_needed",
+                        "REFUSED: record rotation failed (errno %d) and the live record name no longer verifiably holds the archived inode; the archive %s was preserved and the record file needs repair" % (exc.errno, archive),
+                    ) from None
                 try:
                     os.unlink(archive, dir_fd=self.dir_fd)
                 except OSError:
@@ -1618,11 +1634,15 @@ def write_plist_atomic(dir_fd: int, filename: str, data: bytes, mode: int, *, re
                 if exc.errno not in (errno.EPERM, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP), errno.ENOSYS, errno.EMLINK):
                     raise
                 # No atomic no-clobber primitive here, and `os.replace` would overwrite a plist that appeared after the read
-                # above (the account lock only excludes callers that take it). Refuse first publication; `--replace` still works.
-                raise LaunchAgentError(
-                    "plist_publish_unsupported",
-                    "REFUSED: this filesystem offers no atomic no-clobber publication (hard links are unsupported, errno %d); nothing was installed" % exc.errno,
-                ) from None
+                # above (the account lock only excludes callers that take it). Without `--replace` that is refused; an explicit
+                # `--replace` has asked for overwriting, so it still publishes (rollback removes only our own inode).
+                if not replace:
+                    raise LaunchAgentError(
+                        "plist_publish_unsupported",
+                        "REFUSED: this filesystem offers no atomic no-clobber publication (hard links are unsupported, errno %d); pass --replace to publish anyway; nothing was installed" % exc.errno,
+                    ) from None
+                os.replace(tmp, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                tmp = ""
         else:
             os.replace(tmp, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
             tmp = ""

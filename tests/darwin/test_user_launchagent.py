@@ -4288,6 +4288,72 @@ class RotationUnlinkRecovery(Base):
         archived = open(self.fx.record_dir + "/" + self.archives()[0]).read()
         self.assertEqual(json.loads(archived)["i"], 0)
 
+    def _fail_after(self, after):
+        """`unlink(live)` fails with EIO after `after()` has changed what the live name refers to (a racing same-account process)."""
+        real = os.unlink
+
+        def fake(path, *a, **kw):
+            if path == ula.RECORD_FILE:
+                after(real, path, *a, **kw)
+                raise OSError(errno.EIO, "unlink failed")
+            return real(path, *a, **kw)
+
+        return mock.patch("os.unlink", side_effect=fake)
+
+    def assert_archive_preserved(self, cm) -> None:
+        self.assertEqual(cm.exception.code, "record_repair_needed")
+        archives = self.archives()
+        self.assertEqual(len(archives), 1)  # the sole remaining copy of the history was not unlinked
+        self.assertEqual(json.loads(open(self.fx.record_dir + "/" + archives[0]).read())["i"], 0)
+
+    def test_a_live_name_that_is_already_gone_preserves_the_archive(self) -> None:
+        with mock.patch.object(ula, "RECORD_ROTATE_BYTES", 10), self._fail_after(lambda real, path, *a, **kw: real(path, *a, **kw)):
+            with self.assertRaises(ula.LaunchAgentError) as cm:
+                self.w.write({"i": 1})
+        self.assertFalse(os.path.exists(self.path))
+        self.assert_archive_preserved(cm)
+
+    def test_a_live_name_that_now_holds_another_inode_preserves_the_archive(self) -> None:
+        def swap(real, path, *a, **kw):
+            real(path, *a, **kw)
+            self.fx.write(self.path, "impostor\n", 0o600)
+
+        with mock.patch.object(ula, "RECORD_ROTATE_BYTES", 10), self._fail_after(swap):
+            with self.assertRaises(ula.LaunchAgentError) as cm:
+                self.w.write({"i": 1})
+        self.assertEqual(open(self.path).read(), "impostor\n")
+        self.assert_archive_preserved(cm)
+
+    def test_an_archive_name_that_now_holds_another_file_is_never_unlinked(self) -> None:
+        def swap_archive(real, path, *a, **kw):
+            name = self.archives()[0]
+            self.fx.write(self.fx.record_dir + "/impostor", "impostor\n", 0o600)
+            os.replace(self.fx.record_dir + "/impostor", self.fx.record_dir + "/" + name)
+
+        with mock.patch.object(ula, "RECORD_ROTATE_BYTES", 10), self._fail_after(swap_archive):
+            with self.assertRaises(ula.LaunchAgentError) as cm:
+                self.w.write({"i": 1})
+        self.assertEqual(cm.exception.code, "record_repair_needed")
+        self.assertEqual(open(self.fx.record_dir + "/" + self.archives()[0]).read(), "impostor\n")
+        self.assertEqual(json.loads(open(self.path).read())["i"], 0)  # the live record is untouched
+
+    def test_a_live_name_whose_identity_cannot_be_checked_preserves_the_archive(self) -> None:
+        real_stat = os.stat
+        state = {"armed": False}
+
+        def fake_stat(path, *a, **kw):
+            if state["armed"] and path == ula.RECORD_FILE:
+                raise OSError(errno.EIO, "stat failed")
+            return real_stat(path, *a, **kw)
+
+        def arm(real, path, *a, **kw):
+            state["armed"] = True
+
+        with mock.patch.object(ula, "RECORD_ROTATE_BYTES", 10), self._fail_after(arm), mock.patch("os.stat", side_effect=fake_stat):
+            with self.assertRaises(ula.LaunchAgentError) as cm:
+                self.w.write({"i": 1})
+        self.assert_archive_preserved(cm)
+
     def test_an_archive_link_that_cannot_be_dropped_reports_repair_needed(self) -> None:
         real = os.unlink
 
@@ -4385,6 +4451,20 @@ class NoClobberFirstPublication(Base):
         self.assertEqual(cm.exception.code, "plist_publish_unsupported")
         self.assertEqual(open(target).read(), "competitor")
         self.assertEqual([n for n in os.listdir(self.fx.base + "/agents") if n.endswith(".tmp")], [])
+
+    def test_an_absent_destination_without_hard_links_follows_the_replace_flag(self) -> None:
+        fd = self.dir_fd()
+        target = self.fx.base + "/agents/job.plist"
+        with mock.patch("os.link", side_effect=OSError(errno.ENOTSUP, "hard links unsupported")):
+            with self.assertRaises(ula.LaunchAgentError) as cm:
+                ula.write_plist_atomic(fd, "job.plist", b"new", 0o600, replace=False)
+            self.assertEqual(cm.exception.code, "plist_publish_unsupported")
+            self.assertFalse(os.path.exists(target))
+            pub = ula.write_plist_atomic(fd, "job.plist", b"new", 0o600, replace=True)  # explicit replacement still installs
+        self.assertEqual(open(target).read(), "new")
+        self.assertEqual([n for n in os.listdir(self.fx.base + "/agents") if n.endswith(".tmp")], [])
+        ula.restore_publication(fd, "job.plist", pub)  # and its rollback removes exactly our own inode
+        self.assertFalse(os.path.exists(target))
 
     def test_the_explicit_replacement_path_does_not_need_hard_links(self) -> None:
         fd = self.dir_fd()
