@@ -1663,6 +1663,8 @@ class TestPilotZeroWriteRefusalsEverywhere(_PilotDeviceCase):
             self.assertEqual(rep["halt_status"], "integrity", rep)
             pilot = [f for f in rep["findings"] if f.get("kind") == "pilot_allowlist_violation"]
             self.assertTrue(pilot, rep)
+            doctor_codes = {v["code"] for f in pilot for v in f.get("pilot_allowlist_violations", [])}
+            self.assertTrue(codes <= doctor_codes, f"doctor lost or mislabelled the nested reason: expected {codes} within {doctor_codes}")
 
     def test_an_interrupted_claim_outside_the_pin_is_never_restored(self) -> None:
         """Stage 4 reconciles interrupted claims BEFORE the sweep and may RESTORE a claimed leaf at its recorded destination,
