@@ -1426,7 +1426,8 @@ class InspectHardening(Base):
             return real(arg)
 
         os.mkdir(self.fx.state + "/gen", 0o700)
-        with mock.patch("os.listdir", side_effect=boom):
+        # (the disjointness subtree scan lists directories too and fails closed on its own; isolate the marker listing here)
+        with mock.patch("os.listdir", side_effect=boom), mock.patch.object(ula, "_descendant_dir_ids", return_value=set()):
             report = self.inspect()
             self.assertIn("state_dir_unsafe", {f["code"] for f in report["findings"]})
             self.assertIs(report["committed_generation_present"], True)
@@ -3230,7 +3231,16 @@ class DifferentDepthAliases(Base):
         self.h = self.fx.home
         self.sub = self.fx.mk("home/sub")
         self.alias = self.sub + "/bind"  # does not exist on disk: the opener resolves it to the state dir
-        self.patch = mock.patch.object(ula, "_open_dir_component", side_effect=depth_alias_opener({(self.sub, "bind"): self.fx.state}))
+        self.child = self.fx.mk("home/state/sub")  # an existing CHILD of the state dir, and a grandchild
+        self.grandchild = self.fx.mk("home/state/sub/deeper")
+        self.outside = self.fx.mk("elsewhere")
+        links = {
+            (self.sub, "bind"): self.fx.state,
+            (self.sub, "bindchild"): self.child,
+            (self.sub, "binddeep"): self.grandchild,
+            (self.sub, "bindout"): self.outside,
+        }
+        self.patch = mock.patch.object(ula, "_open_dir_component", side_effect=depth_alias_opener(links))
         self.patch.start()
         self.addCleanup(self.patch.stop)
 
@@ -3272,6 +3282,53 @@ class DifferentDepthAliases(Base):
         self.assertEqual(self.policy(self.fx.state + "/x", self.alias + "/x/y"), ["path_overlap"])
         self.assertEqual(self.policy(self.fx.state + "/x", self.alias + "/y"), [])  # disjoint siblings under the aliased parent
         self.assertEqual(self.policy(h + "/elsewhere", self.alias + "/records"), [])
+
+    def test_an_alias_of_an_existing_child_of_state_is_an_overlap_in_either_direction(self) -> None:
+        # The alias walk never visits the state inode itself: only the descendant-identity test can see this.
+        for alias in (self.sub + "/bindchild", self.sub + "/binddeep"):
+            with self.subTest(alias=alias):
+                self.assertEqual(self.policy(self.fx.state, alias + "/records"), ["path_overlap"])
+                self.assertEqual(self.policy(self.fx.state, alias), ["path_overlap"])
+                self.assertEqual(self.policy(alias + "/st", self.fx.state), ["path_overlap"])  # swapped roles
+                self.assertEqual(self.policy(self.fx.state, self.fx.record_dir, la=alias), ["path_overlap"])  # a LaunchAgents dir inside state
+        self.assertEqual(self.policy(self.fx.state, self.sub + "/bindout/records"), [])  # an alias of a directory OUTSIDE state is fine
+        self.assertEqual(self.policy(self.fx.state, self.sub + "/bindout"), [])
+
+    def test_a_record_dir_below_an_alias_of_a_child_of_state_is_refused_before_any_write(self) -> None:
+        record = self.sub + "/bindchild/records"
+        for cmd in ("render", "install"):
+            with self.subTest(cmd=cmd):
+                before = self.fx.tree_snapshot()
+                rc, _out, err = run(argv_with(self.fx, cmd, record=record))
+                self.assertEqual((rc, refusal_code(err)), (1, "path_overlap"))
+                self.assertEqual(self.fx.tree_snapshot(), before)
+        before = self.fx.tree_snapshot()
+        with mock.patch.dict(os.environ, {"XPC_SERVICE_NAME": "0"}):
+            rc, _out, err = run(argv_with(self.fx, "run-once", record=record))
+        self.assertEqual((rc, refusal_code(err)), (1, "path_overlap"))
+        self.assertEqual(self.fx.tree_snapshot(), before)
+        self.assertEqual(self.fx.stub_calls(), [])
+        rc, _out, err = run(argv_with(self.fx, "install", extra=("--launchagents-dir", self.sub + "/binddeep")))
+        self.assertEqual((rc, refusal_code(err)), (1, "path_overlap"))
+        self.assertFalse(os.path.exists(self.fx.plist_path()))
+
+    def test_an_unreadable_or_over_cap_protected_subtree_fails_closed(self) -> None:
+        other = self.h + "/elsewhere3/records"
+        if os.geteuid() != 0:
+            locked = self.fx.mk("home/state/locked")
+            os.chmod(locked, 0)
+            self.addCleanup(os.chmod, locked, 0o700)
+            self.assertEqual(self.policy(self.fx.state, other), ["path_identity_unverifiable"])
+            before = self.fx.tree_snapshot()
+            rc, _out, err = run(argv_with(self.fx, "install", record=other))
+            self.assertEqual((rc, refusal_code(err)), (1, "path_identity_unverifiable"))
+            self.assertEqual(self.fx.tree_snapshot(), before)
+            os.chmod(locked, 0o700)
+        with mock.patch.object(ula, "MAX_PROTECTED_SUBTREE_DIRS", 1):
+            self.assertEqual(self.policy(self.fx.state, other), ["path_identity_unverifiable"])
+        with mock.patch.object(ula, "MAX_PROTECTED_SUBTREE_DEPTH", 1):
+            self.assertEqual(self.policy(self.fx.state, other), ["path_identity_unverifiable"])
+        self.assertEqual(self.policy(self.fx.state, other), [])  # the caps are what refused, not the layout
 
     def test_record_dir_below_a_different_depth_alias_of_state_is_refused_before_any_write(self) -> None:
         for cmd in ("render", "install"):
@@ -3594,6 +3651,83 @@ class StageCleanupStrictness(Base):
         self.assertIs(rec["actuated"], False)
         self.assertEqual(self.fx.stub_calls(), [])
 
+    def _after_child(self, mutate: object) -> tuple:
+        if os.path.isdir(self.stale):
+            os.rmdir(self.stale)
+        real_run = ula._run_child
+
+        def child_then_mutate(*a: object, **k: object) -> object:
+            res = real_run(*a, **k)
+            (name,) = os.listdir(self.stages)
+            mutate(name)  # type: ignore[operator]
+            return res
+
+        with mock.patch.object(ula, "_run_child", side_effect=child_then_mutate):
+            return self.run_once()
+
+    def test_a_different_directory_at_the_stage_name_is_never_deleted(self) -> None:
+        for variant in ("empty", "with_staged_name_file", "with_foreign_file"):
+            with self.subTest(replacement=variant):
+                shutil.rmtree(self.stages)
+                os.mkdir(self.stages, 0o700)
+                swapped = {}
+
+                def mutate(name: str, variant: str = variant, swapped: dict = swapped) -> None:
+                    path = self.stages + "/" + name
+                    os.rename(path, self.stages + "/aside-" + variant)  # keep the original alive: a new inode, never a reused one
+                    os.mkdir(path, 0o700)
+                    if variant == "with_staged_name_file":
+                        self.fx.write(path + "/tendcf_validate.py", "impostor", 0o400)
+                    elif variant == "with_foreign_file":
+                        self.fx.write(path + "/notes.py", "mine", 0o600)
+                    swapped["path"] = path
+
+                rc, rec = self._after_child(mutate)
+                self.assertEqual((rc, rec["event"], rec["finding_codes"]), (1, "integrity_failure", ["stage_cleanup_failed"]))
+                self.assertIs(rec["actuated"], True)
+                self.assertTrue(os.path.isdir(swapped["path"]), "the replacement directory must not be removed")
+                if variant == "with_staged_name_file":
+                    self.assertEqual(open(swapped["path"] + "/tendcf_validate.py").read(), "impostor")
+                if variant == "with_foreign_file":
+                    self.assertEqual(open(swapped["path"] + "/notes.py").read(), "mine")
+                self.assertTrue(os.listdir(self.stages + "/aside-" + variant), "the original stage was not touched either")
+
+    def test_a_staged_file_replaced_by_another_file_is_never_deleted(self) -> None:
+        shutil.rmtree(self.stages)
+        os.mkdir(self.stages, 0o700)
+        replaced = []
+
+        def mutate(name: str) -> None:
+            target = self.stages + "/" + name + "/tendcf_validate.py"
+            self.fx.write(target + ".new", "impostor", 0o400)  # created while the original still exists: a distinct inode
+            os.rename(target + ".new", target)
+            replaced.append(target)
+            replaced.append(sorted(os.listdir(os.path.dirname(target))))
+
+        rc, rec = self._after_child(mutate)
+        self.assertEqual((rc, rec["event"], rec["finding_codes"]), (1, "integrity_failure", ["stage_cleanup_failed"]))
+        self.assertIs(rec["actuated"], True)
+        self.assertEqual(open(replaced[0]).read(), "impostor")
+        self.assertGreater(len(replaced[1]), 1)
+        self.assertEqual(sorted(os.listdir(os.path.dirname(replaced[0]))), replaced[1], "not even the genuine staged files may be unlinked")
+
+    def test_the_stage_moved_into_a_replacement_staging_root_is_never_deleted(self) -> None:
+        shutil.rmtree(self.stages)
+        os.mkdir(self.stages, 0o700)
+        moved = []
+
+        def mutate(name: str) -> None:
+            aside = self.fx.record_dir + "/.aside"
+            os.rename(self.stages, aside)
+            os.mkdir(self.stages, 0o700)  # a different `.stages` directory ...
+            os.rename(aside + "/" + name, self.stages + "/" + name)  # ... that now holds the very same stage directory
+            moved.append(self.stages + "/" + name)
+
+        rc, rec = self._after_child(mutate)
+        self.assertEqual((rc, rec["event"], rec["finding_codes"]), (1, "integrity_failure", ["stage_cleanup_failed"]))
+        self.assertIs(rec["actuated"], True)
+        self.assertTrue(os.path.isdir(moved[0]) and os.listdir(moved[0]), "nothing may be deleted under a staging root this run did not create")
+
     def test_a_missing_staging_root_is_still_fine_for_the_initial_stale_discovery(self) -> None:
         shutil.rmtree(self.stages)  # nothing to clean: the run itself then creates and removes its own stage
         rc, rec = self.run_once()
@@ -3620,6 +3754,39 @@ class RollbackAnchorSystemLocator(Base):
     def test_an_absent_locator_is_no_source(self) -> None:
         ula._check_rollback_anchor(None, None, self.fx.state, KEY_A)
         self.assertEqual(self.install()[0], 0)
+
+    def test_only_a_genuinely_missing_locator_or_directory_is_absence(self) -> None:
+        with mock.patch.object(ula, "SYSTEM_ANCHOR_LOCATOR", self.fx.base + "/no-such-dir/rollback-anchor.path"):
+            ula._check_rollback_anchor(None, None, self.fx.state, KEY_A)  # ENOENT for the directory: no locator
+        ula._check_rollback_anchor(None, None, self.fx.state, KEY_A)  # ENOENT for the file in an existing directory
+
+    def test_a_locator_lookup_failure_is_never_treated_as_absence(self) -> None:
+        self.locate(self.anchor)
+        if os.geteuid() != 0:
+            for label, victim in (("final_directory", self.fx.locator_dir), ("ancestor", None)):
+                with self.subTest(case=label):
+                    target = victim
+                    if victim is None:
+                        outer = self.fx.mk("outer")
+                        inner = self.fx.mk("outer/inner")
+                        self.fx.write_bytes(inner + "/rollback-anchor.path", self.anchor.encode(), 0o600)
+                        target = outer
+                    os.chmod(target, 0)  # permission denied while looking the locator up
+                    self.addCleanup(os.chmod, target, 0o700)
+                    locator = self.fx.locator if victim is not None else self.fx.base + "/outer/inner/rollback-anchor.path"
+                    with mock.patch.object(ula, "SYSTEM_ANCHOR_LOCATOR", locator):
+                        self.assertEqual(self.code(), "rollback_anchor_locator_invalid")
+                        rc, _out, err = self.install()
+                        self.assertEqual((rc, refusal_code(err)), (1, "rollback_anchor_locator_invalid"))
+                    self.assertFalse(os.path.exists(self.fx.plist_path()))
+                    os.chmod(target, 0o700)
+        plain = self.fx.base + "/plain-file"
+        self.fx.write_bytes(plain, b"x", 0o600)
+        with mock.patch.object(ula, "SYSTEM_ANCHOR_LOCATOR", plain + "/rollback-anchor.path"):  # ENOTDIR: a file where a directory belongs
+            self.assertEqual(self.code(), "rollback_anchor_locator_invalid")
+        os.symlink(self.fx.base + "/nowhere", self.fx.base + "/dangling")  # ELOOP / unfollowable final directory
+        with mock.patch.object(ula, "SYSTEM_ANCHOR_LOCATOR", self.fx.base + "/dangling/rollback-anchor.path"):
+            self.assertEqual(self.code(), "rollback_anchor_locator_invalid")
 
     def test_the_locator_is_the_effective_anchor_even_without_the_cli_flag_or_a_pin(self) -> None:
         self.locate(self.anchor)

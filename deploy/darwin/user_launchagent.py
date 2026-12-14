@@ -100,7 +100,7 @@ import subprocess
 import sys
 import time
 import unicodedata
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 DEFAULT_LABEL = "org.tendcf.user-converge"
 LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{1,126}[a-z0-9]\Z")
@@ -1709,12 +1709,10 @@ def _locator_invalid(why: str) -> LaunchAgentError:
 def _read_anchor_locator(locator: str, host_key: Optional[str]) -> Optional[str]:
     """Read-only mirror of the validator's `_read_anchor_locator_file` for the system locator; `None` if absent or no entry for this host.
 
-    Absent (`lexists` false) is no source. Present, it must be a regular, single-open file owned by root or this user, not
+    Absent (a genuine ENOENT for the file or for its directory; any other lookup failure is NOT absence) is no source. Present, it must be a regular, single-open file owned by root or this user, not
     group/world writable, at most 4096 bytes of strict UTF-8, holding either one absolute path or (when it starts with `{`)
     a JSON object mapping `host_key` to an absolute path. Anything else, or an unreadable locator, fails closed.
     """
-    if not os.path.lexists(locator):
-        return None
     parent, name = os.path.split(locator)
     # Resolve only the ancestors ABOVE the locator's own directory (so a platform alias such as `/etc` -> `/private/etc` is
     # fine), then open that final directory without following a link: a symlinked `/etc/tendcf` is refused, as the validator does.
@@ -1722,7 +1720,9 @@ def _read_anchor_locator(locator: str, host_key: Optional[str]) -> Optional[str]
     real_parent = os.path.join(os.path.realpath(grand or "/"), pname) if pname else "/"
     try:
         pfd, _pst = _open_chain(real_parent, leaf_flags=_DIR_FLAGS, what="anchor locator dir")
-    except LaunchAgentError:
+    except LaunchAgentError as exc:
+        if exc.code == "path_missing":
+            return None  # ENOENT only: no such directory, so no locator. EACCES, ENOTDIR, ELOOP and the rest fail closed.
         raise _locator_invalid("directory cannot be opened safely") from None
     try:
         try:
@@ -1934,6 +1934,61 @@ def _chains_overlap(a: Sequence[Tuple[Any, ...]], b: Sequence[Tuple[Any, ...]]) 
     return False
 
 
+MAX_PROTECTED_SUBTREE_DIRS = 50000  # existing directories enumerated below one protected root before failing closed
+MAX_PROTECTED_SUBTREE_DEPTH = 32
+
+
+def _unverifiable(what: str, why: str) -> LaunchAgentError:
+    return LaunchAgentError("path_identity_unverifiable", "REFUSED: %s: the subtree cannot be enumerated to prove disjointness (%s)" % (what, why))
+
+
+def _scan_subtree(fd: int, depth: int, ids: Set[Tuple[int, int]], what: str) -> None:
+    """Add the `(st_dev, st_ino)` of every directory below `fd` (symlinks never followed); fail closed past the caps."""
+    if depth >= MAX_PROTECTED_SUBTREE_DEPTH:
+        raise _unverifiable(what, "nested deeper than %d levels" % MAX_PROTECTED_SUBTREE_DEPTH)
+    for name in os.listdir(fd):
+        try:
+            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            continue  # removed while scanning: nothing left to alias
+        if not stat.S_ISDIR(st.st_mode):
+            continue
+        key = (st.st_dev, st.st_ino)
+        if key in ids:
+            continue
+        ids.add(key)
+        if len(ids) > MAX_PROTECTED_SUBTREE_DIRS:
+            raise _unverifiable(what, "more than %d directories" % MAX_PROTECTED_SUBTREE_DIRS)
+        cfd = os.open(name, _DIR_FLAGS, dir_fd=fd)
+        try:
+            _scan_subtree(cfd, depth + 1, ids, what)
+        finally:
+            os.close(cfd)
+
+
+def _descendant_dir_ids(path: str, what: str) -> Set[Tuple[int, int]]:
+    """The identities of an EXISTING directory and of every directory below it (read-only, no policy, capped, fail closed).
+
+    This is what catches an alias of an existing CHILD of a protected root (a bind mount or firmlink whose chain never
+    visits the root itself): the other path's ancestor identities are tested against this set.
+    """
+    ids: Set[Tuple[int, int]] = set()
+    fd = os.open("/", _DIR_FLAGS)
+    try:
+        for comp in _split_abs(path, what):
+            nfd = _open_dir_component(fd, comp)
+            os.close(fd)
+            fd = nfd
+        st = os.fstat(fd)
+        ids.add((st.st_dev, st.st_ino))
+        _scan_subtree(fd, 0, ids, what)
+    except OSError as exc:
+        raise _unverifiable(what, "errno %s" % exc.errno) from None
+    finally:
+        os.close(fd)
+    return ids
+
+
 def check_path_policy(p: JobParams, home: str, la_dir: Optional[str] = None) -> List[Dict[str, str]]:
     """Home containment, and the dirs this tool writes are pairwise disjoint (nested either way) by NAME and by IDENTITY.
 
@@ -1961,6 +2016,16 @@ def check_path_policy(p: JobParams, home: str, la_dir: Optional[str] = None) -> 
     for la in la_dirs:
         pairs += [("LaunchAgents", la, "state", p.state_dir), ("LaunchAgents", la, "record", p.record_dir), ("LaunchAgents", la, "account", account)]
     chains: Dict[str, Optional[List[Tuple[Any, ...]]]] = {}
+    subtrees: Dict[str, Optional[Set[Tuple[int, int]]]] = {}
+
+    def subtree_of(path: str) -> Optional[Set[Tuple[int, int]]]:
+        if path not in subtrees:
+            try:
+                subtrees[path] = _descendant_dir_ids(path, "path")
+            except LaunchAgentError as exc:
+                subtrees[path] = None
+                findings.append({"code": exc.code, "detail": _detail(exc)})  # unreadable or over-cap subtree: fail closed
+        return subtrees[path]
 
     def chain_of(path: str) -> Optional[List[Tuple[Any, ...]]]:
         if path not in chains:
@@ -1977,8 +2042,20 @@ def check_path_policy(p: JobParams, home: str, la_dir: Optional[str] = None) -> 
             findings.append({"code": "path_overlap", "detail": detail})
             continue
         ca, cb = chain_of(path_a), chain_of(path_b)
-        if ca is not None and cb is not None and _chains_overlap(ca, cb):
+        if ca is None or cb is None:
+            continue
+        if _chains_overlap(ca, cb):
             findings.append({"code": "path_overlap", "detail": detail + " [same filesystem object]"})
+            continue
+        # An alias of an existing CHILD of one root reaches the child without ever visiting the root: compare each path's
+        # ancestor identities with the other root's descendant directories (a missing root has no descendants).
+        for root_chain, root_path, other_chain in ((ca, path_a, cb), (cb, path_b, ca)):
+            if any(c[0] == "name" for c in root_chain):
+                continue
+            below = subtree_of(root_path)
+            if below is not None and any((c[1], c[2]) in below for c in other_chain if c[0] == "id"):
+                findings.append({"code": "path_overlap", "detail": detail + " [aliases a directory below it]"})
+                break
     return findings
 
 
@@ -2438,14 +2515,16 @@ def _remove_stage(stages_fd: int, name: str, inventory: StageInventory) -> None:
         st = os.fstat(sfd)
         if (st.st_dev, st.st_ino) != (dev, ino):
             raise LaunchAgentError("stage_cleanup_failed", "REFUSED: a stage directory was replaced before its removal; nothing more was deleted")
-        for entry in os.listdir(sfd):
+        entries = os.listdir(sfd)
+        for entry in entries:  # verify EVERY entry before the first unlink, so a replaced file costs the genuine ones nothing
             want = files.get(entry)
             try:
                 est = os.stat(entry, dir_fd=sfd, follow_symlinks=False)
             except OSError:
                 raise LaunchAgentError("stage_cleanup_failed", "REFUSED: a staged file vanished during removal") from None
             if want is None or (est.st_dev, est.st_ino) != want or not stat.S_ISREG(est.st_mode):
-                raise LaunchAgentError("stage_cleanup_failed", "REFUSED: a staged file changed during removal; nothing more was deleted")
+                raise LaunchAgentError("stage_cleanup_failed", "REFUSED: a staged file changed during removal; nothing was deleted")
+        for entry in entries:
             try:
                 os.unlink(entry, dir_fd=sfd)
             except OSError:
@@ -2486,12 +2565,25 @@ def _clean_stale_stages(record_fd: int) -> None:
         os.close(sroot)
 
 
-def _stage_validator(record_fd: int, files: Dict[str, bytes]) -> str:
-    """Write the exact verified bytes into a fresh private directory below `<record dir>/.stages`; return its relative path."""
+class StageRecord(NamedTuple):
+    """What this invocation created, frozen at creation time: the discard verifies it BEFORE deleting anything."""
+
+    rel: str  # `.stages/stage-<16 hex>`, the path component of the staged validator
+    name: str
+    root_ident: Tuple[int, int]  # `(st_dev, st_ino)` of `.stages`
+    dir_ident: Tuple[int, int]  # ... of the new stage directory
+    files: Dict[str, Tuple[int, int]]  # ... of every staged file written into it
+
+
+def _stage_validator(record_fd: int, files: Dict[str, bytes]) -> StageRecord:
+    """Write the exact verified bytes into a fresh private directory below `<record dir>/.stages`; return its frozen identities."""
     sroot = _open_stages_root(record_fd, create=True)
     if sroot is None:
         raise LaunchAgentError("stage_unsafe", "REFUSED: cannot open the staging namespace")
+    created: Dict[str, Tuple[int, int]] = {}
+    dir_ident = (0, 0)
     try:
+        rst = os.fstat(sroot)
         name = "stage-" + os.urandom(8).hex()
         os.mkdir(name, 0o700, dir_fd=sroot)
         try:
@@ -2501,9 +2593,12 @@ def _stage_validator(record_fd: int, files: Dict[str, bytes]) -> str:
                 if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o700:
                     raise LaunchAgentError("stage_unsafe", "REFUSED: staging directory is not private")
                 _acl_guard(sfd, "staging dir")
+                dir_ident = (st.st_dev, st.st_ino)
                 for fname, data in files.items():
                     fd = os.open(fname, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | _CLOEXEC, 0o400, dir_fd=sfd)
                     try:
+                        fst = os.fstat(fd)
+                        created[fname] = (fst.st_dev, fst.st_ino)
                         _acl_guard(fd, "staged file")
                         _write_all(fd, data)
                     finally:
@@ -2516,22 +2611,37 @@ def _stage_validator(record_fd: int, files: Dict[str, bytes]) -> str:
             raise
     finally:
         os.close(sroot)
-    return STAGES_DIR + "/" + name
+    return StageRecord(STAGES_DIR + "/" + name, name, (rst.st_dev, rst.st_ino), dir_ident, created)
 
 
-def _discard_stage(record_fd: int, rel: str) -> None:
-    """Remove the stage THIS invocation created. A missing, moved or replaced `.stages` root or stage directory is a failure
-    (never a silent success): only the initial stale-stage discovery may treat a missing `.stages` as "nothing to clean"."""
+def _discard_stage(record_fd: int, stage: StageRecord) -> None:
+    """Remove the stage THIS invocation created, and only that object.
+
+    A missing, moved or replaced `.stages` root, stage directory or staged file is a failure (never a silent success, and a
+    different directory or file that now sits at the same name is never deleted): the namespace, the directory and every
+    staged file must still have the identities recorded when they were created, checked BEFORE anything is unlinked. Only
+    the initial stale-stage discovery may treat a missing `.stages` as "nothing to clean".
+    """
     sroot = _open_stages_root(record_fd, create=False)
     if sroot is None:
         raise LaunchAgentError("stage_cleanup_failed", "REFUSED: the staging root vanished before this run's stage was removed")
     try:
-        name = rel.split("/", 1)[1]
+        rst = os.fstat(sroot)
+        if (rst.st_dev, rst.st_ino) != stage.root_ident:
+            raise LaunchAgentError("stage_cleanup_failed", "REFUSED: the staging root is not the one this run created; nothing was deleted")
         try:
-            os.stat(name, dir_fd=sroot, follow_symlinks=False)
+            os.stat(stage.name, dir_fd=sroot, follow_symlinks=False)
         except FileNotFoundError:
             raise LaunchAgentError("stage_cleanup_failed", "REFUSED: this run's stage directory vanished before its removal") from None
-        _remove_stage(sroot, name, _scan_stage(sroot, name))
+        try:
+            inventory = _scan_stage(sroot, stage.name)
+        except LaunchAgentError as exc:
+            if exc.code == "stage_unexpected_entry":
+                raise LaunchAgentError("stage_cleanup_failed", "REFUSED: what sits at this run's stage name is not that stage; nothing was deleted") from None
+            raise
+        if inventory[0] != stage.dir_ident or inventory[1] != stage.files:
+            raise LaunchAgentError("stage_cleanup_failed", "REFUSED: this run's stage directory or its files were replaced; nothing was deleted")
+        _remove_stage(sroot, stage.name, (stage.dir_ident, stage.files))
     finally:
         os.close(sroot)
 
@@ -2870,7 +2980,7 @@ def _run_locked(args: argparse.Namespace, p: JobParams, home: str, writer: Recor
         return 1
     stage = _stage_validator(writer.dir_fd, files)
     try:
-        staged = "%s/%s/%s" % (p.record_dir, stage, os.path.basename(p.validator_path))
+        staged = "%s/%s/%s" % (p.record_dir, stage.rel, os.path.basename(p.validator_path))
         interp = [p.python, "-I", "-S", "-B"]
         rc_total, actuated = _step_a(p, state_facts, interp, staged, env, writer, base, args.child_timeout)
         if p.pending_release_dir is not None:
