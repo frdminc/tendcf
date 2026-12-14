@@ -9159,33 +9159,56 @@ def _pilot_active_generation_preflight_readonly(
     *,
     what: str,
     pw_dir_resolver: Any | None = None,
-) -> None:
+    wait_seconds: float | None = None,
+) -> bool:
     """E1/E9 read-only gate run BEFORE the writable state lock / output locks of `apply-user` and `run` (zero-write refusal).
 
     Refuses (a) an effective user other than the pinned non-root `owner_user` and (b) an ACTIVE generation that is outside
     the pinned allowlist, without creating or `fchmod`ing `<state_dir>/lock`, an output lock or anything else: the active
-    generation is read under a SHARED lock (none for a cold `state_dir`). A contended lock, a missing generation or any
-    defect other than a pilot violation is "no decision here": the locked path re-checks everything under the exclusive
-    lock and reports its own error, so this layer can only add a refusal, never weaken one.
+    generation is read under a SHARED lock (none for a cold `state_dir`). A missing generation or any defect other than a
+    pilot violation is "no decision here": the locked path re-checks everything under the exclusive lock and reports its own
+    error, so this layer can only add a refusal, never weaken one.
+
+    Lock CONTENTION is not "no decision": falling through to the creating/`fchmod`ing exclusive acquisition would write
+    before a refusal that is already knowable (the holder may release between the probe and the acquisition). So on a
+    pinned device a contended lock either (`wait_seconds=None`, the non-blocking `run` caller) returns `False` and the caller
+    must report its own locked-skip WITHOUT creating any lock, or (`wait_seconds=N`, the blocking `apply-user` caller) is
+    re-probed read-only (`O_RDONLY`, never `O_CREAT`/`fchmod`) until the deadline and then raises `lock_timeout`.
+    Returns `True` when the caller may proceed to its own locked path.
     """
     cfg0 = _load_device_config_if_present(abs_state)
     if cfg0 is None or cfg0.pilot_allowlist is None:
-        return
+        return True
     _require_pilot_effective_user(cfg0, what=what)
+    deadline = None if wait_seconds is None else time.monotonic() + max(0.0, wait_seconds)
     goal_doc: Any = None
-    try:
-        with _acquire_state_lock_readonly(abs_state, allow_absent=True) as locked:
-            if not locked or not os.path.lexists(os.fspath(abs_state / "hwm.json")):
-                return
-            hwm_raw = _read_owned_state_file(abs_state, ("hwm.json",), max_bytes=65536, label="hwm.json")
-            hwm = _TUF.HighWaterMarkState.from_bytes(hwm_raw)
-            current = verify_current_generation(abs_state, config=cfg0, hwm=hwm, require_hwm_match=True)
-            if current is None:
-                return
-            goal_doc = current[2]
-    except (DeviceValidateError, _TUF.TufReleaseError, OSError):
-        return
+    while True:
+        try:
+            with _acquire_state_lock_readonly(abs_state, allow_absent=True) as locked:
+                if locked:
+                    if not os.path.lexists(os.fspath(abs_state / "hwm.json")):
+                        return True
+                    hwm_raw = _read_owned_state_file(abs_state, ("hwm.json",), max_bytes=65536, label="hwm.json")
+                    hwm = _TUF.HighWaterMarkState.from_bytes(hwm_raw)
+                    current = verify_current_generation(abs_state, config=cfg0, hwm=hwm, require_hwm_match=True)
+                    if current is None:
+                        return True
+                    goal_doc = current[2]
+        except (DeviceValidateError, _TUF.TufReleaseError, OSError):
+            return True
+        if locked:
+            break
+        if deadline is None:
+            return False
+        if time.monotonic() >= deadline:
+            raise DeviceValidateError(
+                f"REFUSED: timed out after {wait_seconds:.1f}s waiting for state lock",
+                code="lock_timeout",
+                exit_code=EXIT_LOCK_TIMEOUT,
+            )
+        time.sleep(min(0.05, max(0.005, deadline - time.monotonic())))
     _require_pilot_allowlist_goal(cfg0, goal_doc, what=what, pw_dir_resolver=pw_dir_resolver)
+    return True
 
 
 def _preflight_no_standing_state_readonly(
@@ -10547,10 +10570,19 @@ def _staged_release_dir(
                 exit_code=EXIT_USAGE,
             )
         _assert_not_symlink_dir(release_source, label="release_dir")
-        if pilot_check:
-            _pilot_preflight_staged_release(cfg_pre, release_source, abs_state)
-        yield cfg_pre, release_source, None
-        return
+        if cfg_pre.pilot_allowlist is not None and (off_state or preview_only):
+            # E1/E9: a pinned pilot device decides on ONE immutable candidate. The caller's directory is a mutable input that
+            # nothing serializes (the state lock does not cover it), so a second read after the decision (cleanup, then the
+            # final verification) could see a different signed release and refuse AFTER durable effects. Snapshot it ONCE,
+            # bounded and no-follow, as the per-host bundle the device actually reads, and run the preflight, the locked gate
+            # and the locked verification on that private off-state copy exactly as for a bundle input.
+            release_source = bundle_host_release(release_source, host_id=cfg_pre.host_id)
+            is_bundle = True
+        else:
+            if pilot_check:
+                _pilot_preflight_staged_release(cfg_pre, release_source, abs_state)
+            yield cfg_pre, release_source, None
+            return
 
     staging_parent: str | None = None
     ephemeral = preview_only or off_state
@@ -18962,7 +18994,7 @@ def apply_v11_user_state(
         what="actuation of v11 user state",
     )
     _pilot_active_generation_preflight_readonly(
-        abs_state, what="actuation of the active generation", pw_dir_resolver=pw_dir_resolver
+        abs_state, what="actuation of the active generation", pw_dir_resolver=pw_dir_resolver, wait_seconds=lock_timeout
     )
     with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
         cfg = _load_device_config(abs_state)
@@ -19353,7 +19385,9 @@ def doctor_device_state(
                 }
             )
         # E1/E9: a pinned pilot allowlist is re-evaluated against the active generation, read-only, as a typed finding
-        # (never an exception, never a write): a pre-pin or out-of-scope generation needs the owner to cut an in-scope release.
+        # (never an exception, never a write). It classifies as an `integrity` halt (`_DOCTOR_INTEGRITY_CODES`): the pin and
+        # the on-device generation disagree, so an owner decision alone is not the resolution; only a re-scoped pin or a
+        # fresh in-scope signed release plus owner acceptance clears it.
         try:
             _require_pilot_allowlist_goal(
                 cfg, goal_doc, what="the active generation", pw_dir_resolver=pw_dir_resolver
@@ -23207,7 +23241,10 @@ def _run_converge_impl(
         allow_same_fs_anchor=allow_same_fs_anchor,
         what="running cf-agent",
     )
-    _pilot_active_generation_preflight_readonly(abs_state, what="running cf-agent on the active generation")
+    if not _pilot_active_generation_preflight_readonly(abs_state, what="running cf-agent on the active generation"):
+        # a pinned device whose state lock is held cannot be decided read-only: skip exactly as the non-blocking acquisition
+        # below would, WITHOUT creating or `fchmod`ing the state lock or any output lock first
+        return EXIT_OK, {"status": "locked_skip", "reason": "state lock held by another run or apply"}
     abs_proj = _resolve_output_abs_path(projection_out, label="projection_out")
     assert abs_proj is not None
     abs_pol = _resolve_output_abs_path(policy_symlink, label="policy_symlink")

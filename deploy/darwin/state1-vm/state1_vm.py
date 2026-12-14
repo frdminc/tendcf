@@ -3710,6 +3710,41 @@ for p in sys.argv[1:]:
         out[p] = {"kind": "other"}
 print(json.dumps(out, sort_keys=True))
 """
+# Recursive, no-follow manifest of a DISPOSABLE tree (the scratch state dir and its scratch anchor) for the zero-write
+# proofs: every descendant's path, type, mode, size, owner/group, and SHA-256 (regular file) or link target. Never pointed at
+# live capsule paths (those use the shallow `WAVE4A_SNAPSHOT_PY`). The entry set itself is part of the evidence, so an
+# added, removed or retyped descendant changes the manifest just like a rewritten nested file.
+WAVE4A_TREE_SNAPSHOT_PY = """\
+import grp, hashlib, json, os, pwd, stat, sys
+out = {}
+def note(p):
+    try:
+        st = os.lstat(p)
+    except FileNotFoundError:
+        out[p] = None
+        return
+    mode = format(stat.S_IMODE(st.st_mode), "o")
+    who = {"owner": str(st.st_uid), "group": str(st.st_gid)}
+    try:
+        who = {"owner": pwd.getpwuid(st.st_uid).pw_name, "group": grp.getgrgid(st.st_gid).gr_name}
+    except KeyError:
+        pass
+    if stat.S_ISLNK(st.st_mode):
+        out[p] = {"kind": "link", "target": os.readlink(p)}
+    elif stat.S_ISREG(st.st_mode):
+        with open(p, "rb") as fh:
+            digest = hashlib.sha256(fh.read()).hexdigest()
+        out[p] = dict(kind="file", mode=mode, size=st.st_size, sha256=digest, **who)
+    elif stat.S_ISDIR(st.st_mode):
+        out[p] = dict(kind="dir", mode=mode, **who)
+        for name in sorted(os.listdir(p)):
+            note(os.path.join(p, name))
+    else:
+        out[p] = {"kind": "other"}
+for root in sys.argv[1:]:
+    note(root)
+print(json.dumps(out, sort_keys=True))
+"""
 # `accept` that exits 73 at the validator's own "before HWM commit" point, after the prepared generation is
 # fully populated (74 if no populated `.prepared-*` slot exists): an uncommitted pre-activation interruption.
 WAVE4A_INTERRUPTER_PY = """\
@@ -3826,6 +3861,17 @@ def wave4a_snapshot(
     return doc
 
 
+def wave4a_tree_snapshot(ctx: Ctx, t: vmssh.Target, roots: list[str]) -> dict[str, dict[str, object] | None]:
+    """One round trip: a recursive no-follow manifest of every descendant of each (disposable) root; the roots must be keys."""
+    r = rssh(ctx, t, [GUEST_PYTHON, "-I", "-S", "-c", WAVE4A_TREE_SNAPSHOT_PY, *roots])
+    if r.rc != 0:
+        raise StepFail(f"guest tree snapshot failed (rc {r.rc}): {clip(r.stderr or r.stdout, 300)}")
+    doc = _parse_v11_json(r.stdout, label="wave4a guest tree snapshot")
+    if not set(roots) <= set(doc):
+        raise StepFail(f"guest tree snapshot lacks its roots: {sorted(doc)[:5]!r}")
+    return doc
+
+
 def wave4a_json_ok(r: Result, *, label: str) -> dict:
     if r.rc != 0:
         raise StepFail(f"{label} failed (rc {r.rc}): {clip(r.stderr or r.stdout, 400)}")
@@ -3916,7 +3962,8 @@ def wave4a_assert_same(
     *,
     label: str,
 ) -> None:
-    diffs = [f"{k}: {before[k]!r} -> {after[k]!r}" for k in sorted(before) if before[k] != after[k]]
+    # the union of keys: a path that APPEARED (a recursive manifest gains keys) is a mutation too, not just a changed one
+    diffs = [f"{k}: {before.get(k)!r} -> {after.get(k)!r}" for k in sorted(set(before) | set(after)) if before.get(k) != after.get(k)]
     if diffs:
         raise StepFail(f"{label} mutated live state: {clip('; '.join(diffs), 300)}")
 
@@ -4447,12 +4494,10 @@ def run_wave4a_capsule_steps(
             wave4a_json_ok(
                 scratch_init_with(wave4a_allowlist_bytes(doc), "wave4a_allowlist_neg"), label=f"pilot negative init ({label})"
             )
-            neg_paths = [
-                scratch,
-                scratch_anchor,
-                *(f"{scratch}/{leaf}" for leaf in ("lock", "quarantine", "hwm.json", "rejects", "staging", "blobs", "generations", "gen", "current")),
-            ]
-            neg_before = wave4a_snapshot(ctx, t, neg_paths)
+            # the WHOLE disposable scratch tree and anchor, recursively and without following links: a rewritten nested file
+            # (staging/quarantine/rejects), an added approval file or a new lock anywhere under them changes the manifest
+            neg_paths = [scratch, scratch_anchor]
+            neg_before = wave4a_tree_snapshot(ctx, t, neg_paths)
             wave4a_refusal(
                 run_wave4a_validator(
                     ctx,
@@ -4465,7 +4510,7 @@ def run_wave4a_capsule_steps(
             )
             wave4a_assert_same(
                 neg_before,
-                wave4a_snapshot(ctx, t, neg_paths),
+                wave4a_tree_snapshot(ctx, t, neg_paths),
                 label=f"E1/E9 {label} (zero writes)",
             )
         for label, key, prefix in (

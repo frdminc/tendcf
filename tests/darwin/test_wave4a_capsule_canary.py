@@ -1168,6 +1168,56 @@ class Wave4aGuestProgramTests(unittest.TestCase):
             self.assertIsNone(doc[str(Path(td) / "none")])
             self.assertEqual(doc[td]["kind"], "dir")
 
+    def test_tree_snapshot_is_recursive_no_follow_and_sees_nested_and_added_files(self):
+        """The scratch zero-write proof must catch a rewritten nested file under `staging`/`quarantine` and an UNLISTED file
+        anywhere under the scratch root (a shallow dir-mode check cannot), and must never follow links out of the tree."""
+        with tempfile.TemporaryDirectory() as td:
+            outside = Path(td) / "outside"
+            outside.mkdir()
+            (outside / "secret.txt").write_bytes(b"not part of the scratch tree")
+            scratch = Path(td) / "scratch"
+            (scratch / "staging" / "slot").mkdir(parents=True)
+            (scratch / "quarantine" / "q1").mkdir(parents=True)
+            nested = scratch / "staging" / "slot" / "unpack.bin"
+            nested.write_bytes(b"one")
+            quarantined = scratch / "quarantine" / "q1" / "goal.json"
+            quarantined.write_bytes(b"{}")
+            os.symlink(outside, scratch / "escape")
+            anchor = Path(td) / "anchor.json"
+            anchor.write_bytes(b"{}")
+
+            def snap():
+                r = self._py(drv.WAVE4A_TREE_SNAPSHOT_PY, str(scratch), str(anchor))
+                self.assertEqual(r.returncode, 0, r.stderr)
+                return json.loads(r.stdout)
+
+            base = snap()
+            self.assertEqual(base[str(nested)]["kind"], "file")
+            self.assertEqual((base[str(nested)]["size"], base[str(nested)]["sha256"]), (3, _sha(b"one")))
+            self.assertEqual(base[str(scratch / "staging" / "slot")]["kind"], "dir")
+            self.assertEqual(base[str(scratch / "escape")], {"kind": "link", "target": str(outside)})
+            self.assertFalse([k for k in base if k.startswith(f"{scratch}/escape/")], "a link was followed out of the tree")
+            self.assertEqual(snap(), base, "the manifest is deterministic for an unchanged tree")
+
+            for label, mutate, undo in (
+                ("rewritten nested staging file", lambda: nested.write_bytes(b"two"), lambda: nested.write_bytes(b"one")),
+                ("rewritten nested quarantine file", lambda: quarantined.write_bytes(b'{"x":1}'), lambda: quarantined.write_bytes(b"{}")),
+                ("mode change", lambda: os.chmod(nested, 0o600), lambda: os.chmod(nested, 0o644)),
+                ("unlisted file under the scratch root", lambda: (scratch / "approval-1.json").write_bytes(b"x"), lambda: (scratch / "approval-1.json").unlink()),
+                ("new nested directory", lambda: (scratch / "rejects").mkdir(), lambda: (scratch / "rejects").rmdir()),
+                ("retargeted link", lambda: (os.unlink(scratch / "escape"), os.symlink(scratch, scratch / "escape")), lambda: (os.unlink(scratch / "escape"), os.symlink(outside, scratch / "escape"))),
+                ("changed anchor", lambda: anchor.write_bytes(b'{"a":1}'), lambda: anchor.write_bytes(b"{}")),
+            ):
+                nested.chmod(0o644)  # a known baseline for the mode case (the snapshot above captured the default 0o644)
+                before = snap()
+                mutate()
+                after = snap()
+                self.assertNotEqual(before, after, f"{label}: the manifest did not change")
+                with self.assertRaises(drv.StepFail, msg=label):
+                    drv.wave4a_assert_same(before, after, label=label)
+                undo()
+                self.assertEqual(snap(), before, f"{label}: undo should restore the manifest")
+
     def test_flip_is_self_inverse_and_preserves_mode(self):
         with tempfile.TemporaryDirectory() as td:
             f = Path(td) / "blob"

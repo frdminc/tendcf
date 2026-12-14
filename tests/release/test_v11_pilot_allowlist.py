@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import dataclasses
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -56,6 +57,7 @@ CUR_USER = _U1.CUR_USER
 CUR_GROUP = _U1.CUR_GROUP
 VC = _DV._get_v11_contract()
 
+FORGED_CODE = "invalid_signature"  # `accept` of a well-formed reject whose Ed25519 signature does not verify
 PURE_OWNER = "pilotuser"
 PURE_HOME = "/Users/pilotuser"
 
@@ -1248,14 +1250,147 @@ class TestPilotZeroWriteRefusalsEverywhere(_PilotDeviceCase):
         sig = doc["signature"]
         doc["signature"] = sig[:-1] + ("0" if sig[-1] != "0" else "1")  # a well-formed but INVALID signature
         forged = json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()
-        for label, record in (("valid reject", valid), ("forged reject", forged), ("accept", _per_change_record(prop, seq=3, briefing=True))):
+        # each record's exact decision (a bare `except: pass` would let an early unrelated refusal or an accidental success hide
+        # a premature quarantine write): a valid reject is a clean `rejected` decision, a forged one is refused as a bad
+        # approval signature (never admitted), an accept of the out-of-scope release is the typed pilot refusal.
+        cases = (
+            ("valid reject", valid, None, "rejected"),
+            ("forged reject", forged, FORGED_CODE, None),
+            ("accept", _per_change_record(prop, seq=3, briefing=True), "pilot_allowlist_violation", None),
+        )
+        for label, record, code, decision in cases:
             clear_quarantine()
             with self.subTest(label):
-                try:
-                    _DV.accept_release(dev.state, release_source=rel, record_bytes=record, **self.kw())
-                except _DV.DeviceValidateError:
-                    pass
+                if code is None:
+                    res = _DV.accept_release(dev.state, release_source=rel, record_bytes=record, **self.kw())
+                    self.assertEqual(res.get("decision"), decision, res)
+                else:
+                    with self.assertRaises(_DV.DeviceValidateError) as cm:
+                        _DV.accept_release(dev.state, release_source=rel, record_bytes=record, **self.kw())
+                    self.assertEqual(cm.exception.code, code, str(cm.exception))
                 self.assertEqual(_snapshot(quarantine), {}, f"{label}: quarantine was written")
+
+    # --- Round 3: lock contention and the mutable directory input -------------------------------------------------------
+
+    def prepin_device(self) -> Any:
+        """A device whose ACTIVE generation (accepted before the pin) is outside the allowlist it then pins."""
+        dev = self.device(None)
+        rel2 = dev.release2()
+        prop = _DV.propose_release(dev.state, release_source=rel2, **self.kw())
+        _DV.accept_release(dev.state, release_source=rel2, record_bytes=_per_change_record(prop, seq=2, briefing=True), **self.kw())
+        dev.rewrite_config(pilot_allowlist=self.pa(allowed_dest_prefixes=["other.txt"]).to_dict())
+        self.plant_abandoned_staging(dev)
+        os.chmod(dev.state / "lock", 0o640)  # an exclusive acquisition would `fchmod` it back to 0600: a visible write
+        return dev
+
+    @contextlib.contextmanager
+    def held_state_lock(self, dev: Any) -> Any:
+        fd = os.open(dev.state / "lock", os.O_RDWR | os.O_CLOEXEC)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield fd
+        finally:
+            os.close(fd)
+
+    @contextlib.contextmanager
+    def holder_releases_after_first_probe(self, fd: int) -> Any:
+        """The state-lock holder lets go exactly between the read-only probe and any exclusive acquisition."""
+        real = _DV._acquire_state_lock_readonly
+        seen: list[int] = []
+
+        @contextlib.contextmanager
+        def flaky(state_dir: Path, *, allow_absent: bool = False) -> Any:
+            if allow_absent and not seen:
+                seen.append(1)
+                yield False  # this probe still saw the holder ...
+                fcntl.flock(fd, fcntl.LOCK_UN)  # ... which has released by the time the caller moves on
+                return
+            with real(state_dir, allow_absent=allow_absent) as value:
+                yield value
+
+        with mock.patch.object(_DV, "_acquire_state_lock_readonly", flaky):
+            yield
+
+    def run_call(self, dev: Any) -> Any:
+        return _DV.run_converge(
+            dev.state, projection_out=self.out / "run-proj.json", command=[sys.executable, "-I", "-S", "-c", "pass"],
+            verified_policy_env_contract=True, allow_same_fs_anchor=True,
+        )
+
+    def test_a_contended_state_lock_never_falls_through_to_a_creating_acquisition(self) -> None:
+        """Sustained contention AND a holder that releases between the probe and the acquisition: a pinned device with an
+        out-of-scope ACTIVE generation never reaches the creating/`fchmod`ing exclusive lock or an output lock, and the
+        state lock keeps its bytes and mode."""
+        dev = self.prepin_device()
+        before = self.world(dev)
+        lock_st = os.lstat(dev.state / "lock")
+        apply_kw = dict(now=NOW, lock_timeout=0.3, **dev._anc_kw())
+        # (a) sustained contention
+        with self.held_state_lock(dev), self.no_durable_machinery():
+            rc, rep = self.run_call(dev)
+            self.assertEqual((rc, rep["status"]), (0, "locked_skip"), rep)
+            with self.assertRaises(_DV.DeviceValidateError) as cm:
+                _DV.apply_v11_user_state(dev.state, **apply_kw)
+            self.assertEqual(cm.exception.code, "lock_timeout", str(cm.exception))
+        self.assertEqual(self.world(dev), before)
+        # (b) the holder releases between the first read-only probe and the exclusive acquisition
+        with self.held_state_lock(dev) as fd, self.holder_releases_after_first_probe(fd), self.no_durable_machinery():
+            rc, rep = self.run_call(dev)  # non-blocking caller: reports its locked-skip on the contended probe
+            self.assertEqual((rc, rep["status"]), (0, "locked_skip"), rep)
+        self.assertEqual(self.world(dev), before)
+        with self.held_state_lock(dev) as fd, self.holder_releases_after_first_probe(fd), self.no_durable_machinery():
+            with self.assertRaises(_DV.DeviceValidateError) as cm:  # blocking caller: re-probes read-only, then decides
+                _DV.apply_v11_user_state(dev.state, **apply_kw)
+            self.assertEqual(cm.exception.code, "pilot_allowlist_violation", str(cm.exception))
+        self.assertEqual(self.world(dev), before)
+        after = os.lstat(dev.state / "lock")
+        self.assertEqual((after.st_ino, stat.S_IMODE(after.st_mode), after.st_size), (lock_st.st_ino, 0o640, lock_st.st_size))
+        self.assertEqual(list(self.out.iterdir()), [], "an output lock (or anything else) was created next to the outputs")
+        # an UNPINNED device keeps the long-standing contention behaviour (the non-blocking acquisition reports locked_skip)
+        dev.rewrite_config(pilot_allowlist=None)
+        with self.held_state_lock(dev):
+            rc, rep = self.run_call(dev)
+        self.assertEqual((rc, rep["status"]), (0, "locked_skip"), rep)
+
+    def test_a_directory_release_is_decided_and_verified_on_one_immutable_candidate(self) -> None:
+        """A directory input is a mutable, unserialized input: it is snapshotted ONCE (off-state) on a pinned device, so a
+        different signed release published into it after the decision cannot make the final verification refuse AFTER the
+        abandoned-staging cleanup."""
+        self.pinned()
+        dev = self.dev
+        in_scope = self.release(dev, "r-in", 2, files={os.fspath(dev.dest): b"line1\nline2\nline3\n"}, policy="overwrite")
+        out_scope = self.release(dev, "r-swap", 3, files={os.fspath(self.home / "elsewhere.txt"): b"x\n"})
+        self.plant_abandoned_staging(dev)
+        real_cleanup = _DV._cleanup_abandoned_staging
+        swaps: list[str] = []
+
+        def swap_then_cleanup(*a: Any, **k: Any) -> Any:
+            if not swaps:  # the publication lands after the locked gate, before the final verification
+                swaps.append("swapped")
+                shutil.rmtree(in_scope)
+                shutil.copytree(out_scope, in_scope)
+            return real_cleanup(*a, **k)
+
+        with mock.patch.object(_DV, "_cleanup_abandoned_staging", swap_then_cleanup):
+            prop = _DV.propose_release(dev.state, release_source=in_scope, **self.kw())
+        self.assertEqual(swaps, ["swapped"], "the cleanup hook never ran, so the window was not exercised")
+        self.assertIsNotNone(prop["nonce"])
+        # the swapped-in release itself is still refused on a fresh read
+        before = self.world(dev)
+        self.assertRefusedWithZeroWrites(
+            lambda: _DV.propose_release(dev.state, release_source=in_scope, **self.kw()), before, "published release"
+        )
+
+    def test_a_cold_state_dir_refusal_of_a_directory_release_creates_no_lock(self) -> None:
+        self.pinned()
+        rel = self.out_of_scope()
+        self.cold(self.dev)
+        before = self.world(self.dev)
+        with self.no_durable_machinery():
+            self.assertRefusedWithZeroWrites(
+                lambda: _DV.propose_release(self.dev.state, release_source=rel, **self.kw()), before, "cold propose (dir)"
+            )
+        self.assertFalse(os.path.lexists(self.dev.state / "lock"))
 
 
 if __name__ == "__main__":
