@@ -1979,7 +1979,8 @@ def validate_goal_against_pilot_allowlist(
     host_key: str | None = None,
     pw_dir_resolver: Callable[[str], str | None] | None = None,
     baseline_goal_doc: Any | None = None,
-    ledger_dests: Sequence[tuple[str, str]] | None = None,
+    ledger_dests: Sequence[tuple[str, str, str]] | None = None,
+    claim_dests: Sequence[tuple[str, str, str, str]] | None = None,
 ) -> list[PilotViolation]:
     """Evaluate EVERY domain and entry of `goal_doc` against `allowlist`; return bounded typed violations (empty iff in scope).
 
@@ -1988,10 +1989,18 @@ def validate_goal_against_pilot_allowlist(
     `allowed_dest_prefixes` (or, for `state: "absent"`, `allowed_absent_prefixes`). When `baseline_goal_doc` is given,
     `device-trust` must be canonically identical to the baseline's (the pilot never changes trust).
 
-    `ledger_dests` (`(dest_path, owner)` of every managed-links ledger row) bounds the SWEEP: `apply-user` unlinks a ledger
-    destination the active goal no longer declares, without that destination ever appearing in the goal. Each one is therefore
-    evaluated as a REMOVAL (`state: "absent"`) under the same home / E9 floor / `allowed_dest_prefixes` /
-    `allowed_absent_prefixes` rules, and its recorded owner must be empty or the pinned `owner_user`.
+    `ledger_dests` (`(dest_path, owner, domain)` of every managed-links ledger row) bounds the SWEEP: `apply-user` unlinks a
+    ledger destination the active goal no longer declares, without that destination ever appearing in the goal. Each one is
+    therefore evaluated as a REMOVAL (`state: "absent"`) of a SYMLINK under the same home / E9 floor / `allowed_dest_prefixes` /
+    `allowed_absent_prefixes` rules; its recorded owner must be empty or the pinned `owner_user`, its `domain` must be in
+    `allowed_domains` and `symlink` must be in `allowed_kinds` (`domain_not_allowed` / `kind_not_allowed`, fail closed on a
+    missing domain).
+
+    `claim_dests` (`(dest_path, owner, domain, expected_kind)` of every interrupted claim slot) bounds claim RECOVERY:
+    reconciliation can RESTORE the claimed leaf at `dest_path`, which is a PRESENT write at a destination neither the active
+    goal nor the ledger need name. Each is evaluated as a present write (`allowed_absent_prefixes` never authorizes it:
+    `dest_absent_only`) with the same owner / domain checks, and its kind (`reg` -> `file`; `symlink` and
+    `managed_gen_symlink` -> `symlink`; anything else fails closed) must be in `allowed_kinds`.
     """
     out: list[PilotViolation] = []
 
@@ -2003,18 +2012,25 @@ def validate_goal_against_pilot_allowlist(
         return [PilotViolation("allowlist_invalid", "allowlist", "not a PilotAllowlist")]
     if allowlist.host_id != host_id:
         add("host_id_mismatch", "host_id", "the pinned allowlist names a different host")
-    if not isinstance(goal_doc, dict):
-        add("goal_malformed", "goal", "goal is not an object")
-        return out
-    sv = goal_doc.get("schema_version")
-    if not _is_exact_int(sv) or sv != 11:
-        add("goal_not_v11", "schema_version", "the pilot only accepts schema_version 11 goals")
-    if host_key is not None and goal_doc.get("host") != host_key:
-        add("goal_host_mismatch", "host", "goal host differs from the device host key")
-    domains = goal_doc.get("domains")
-    if not isinstance(domains, dict):
-        add("goal_malformed", "domains", "domains is not an object")
-        return out
+    # `goal_doc=None` WITH a ledger and/or claim bound evaluates ONLY those bounds (a state with no readable active generation
+    # still has a sweep ledger and interrupted claims that the allowlist must bound); without a bound it is a malformed goal.
+    bounds_only = goal_doc is None and (ledger_dests is not None or claim_dests is not None)
+    domains: Any
+    if bounds_only:
+        domains = {}
+    else:
+        if not isinstance(goal_doc, dict):
+            add("goal_malformed", "goal", "goal is not an object")
+            return out
+        sv = goal_doc.get("schema_version")
+        if not _is_exact_int(sv) or sv != 11:
+            add("goal_not_v11", "schema_version", "the pilot only accepts schema_version 11 goals")
+        if host_key is not None and goal_doc.get("host") != host_key:
+            add("goal_host_mismatch", "host", "goal host differs from the device host key")
+        domains = goal_doc.get("domains")
+        if not isinstance(domains, dict):
+            add("goal_malformed", "domains", "domains is not an object")
+            return out
 
     resolver = pw_dir_resolver if pw_dir_resolver is not None else default_os_pw_dir_resolver
     home = _pilot_home_norm(resolver(allowlist.owner_user))
@@ -2026,7 +2042,9 @@ def validate_goal_against_pilot_allowlist(
     allowed_domains = frozenset(allowlist.allowed_domains)
     allowed_kinds = frozenset(allowlist.allowed_kinds)
 
-    if "device-trust" not in domains:
+    if bounds_only:
+        pass
+    elif "device-trust" not in domains:
         add("trust_domain_missing", "device-trust", "the goal carries no device-trust domain")
     elif baseline_goal_doc is not None:
         base_domains = baseline_goal_doc.get("domains") if isinstance(baseline_goal_doc, dict) else None
@@ -2142,9 +2160,24 @@ def validate_goal_against_pilot_allowlist(
                         add("symlink_dev_path_target", ewhere, "a mutable live-checkout dev_path target (E2)")
                     elif not (isinstance(target, dict) and set(target) == {"tree", "relpath"}):
                         add("goal_malformed", ewhere, "symlink target is not a {tree, relpath} object")
-    for row_dest, row_owner in ledger_dests or ():
+    for row_dest, row_owner, row_domain in ledger_dests or ():
         lwhere = f"managed-links/{row_dest}"
         check_path(row_dest, lwhere, "absent")
         if row_owner not in ("", allowlist.owner_user):
             add("owner_mismatch", lwhere, "ledger row owner is not the pinned owner_user")
+        if "symlink" not in allowed_kinds:
+            add("kind_not_allowed", lwhere, "a ledger sweep unlinks a symlink, which is not in allowed_kinds")
+        if not isinstance(row_domain, str) or row_domain not in allowed_domains:
+            add("domain_not_allowed", lwhere, "ledger row domain is not in allowed_domains")
+    claim_kind_map = {"reg": "file", "symlink": "symlink", "managed_gen_symlink": "symlink"}
+    for claim_dest, claim_owner, claim_domain, claim_kind in claim_dests or ():
+        cwhere = f"claims/{claim_dest}"
+        check_path(claim_dest, cwhere, "present")
+        if claim_owner not in ("", allowlist.owner_user):
+            add("owner_mismatch", cwhere, "claim owner is not the pinned owner_user")
+        if not isinstance(claim_domain, str) or claim_domain not in allowed_domains:
+            add("domain_not_allowed", cwhere, "claim domain is not in allowed_domains")
+        mapped_kind = claim_kind_map.get(claim_kind) if isinstance(claim_kind, str) else None
+        if mapped_kind is None or mapped_kind not in allowed_kinds:
+            add("kind_not_allowed", cwhere, "claim kind is missing or not in allowed_kinds")
     return out

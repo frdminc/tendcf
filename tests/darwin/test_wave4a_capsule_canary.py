@@ -125,9 +125,9 @@ def _make_fake_pack(tmpdir: Path) -> w4a.Wave4aCapsulePack:
 
 
 class _Refused(Exception):
-    def __init__(self, code: str, halt: str | None = None, rc: int = 1):
+    def __init__(self, code: str, halt: str | None = None, rc: int = 1, details: dict | None = None):
         super().__init__(code)
-        self.code, self.halt, self.rc = code, halt, rc
+        self.code, self.halt, self.rc, self.details = code, halt, rc, details
 
 
 class _SimValidator:
@@ -210,6 +210,27 @@ class _SimValidator:
             rows.append(cols)
         return rows
 
+    def _pinned(self, st: Path) -> bool:
+        """The production gates run on a PINNED device only (W1 installs the allowlist on the live capsule state)."""
+        cfg = json.loads((st / "device-config.json").read_text())
+        return bool(cfg.get("pilot_allowlist")) and not self.w.pilot_not_enforced
+
+    @staticmethod
+    def _ledger_unreadable_violation() -> dict:
+        return {"code": "ledger_unreadable", "where": "managed-links.tsv", "detail": "V11Stage4Error: ledger_corrupt"}
+
+    def _ledger_for_apply(self, st: Path) -> None:
+        """Production order: a pinned device refuses an unreadable ledger as a typed `pilot_allowlist_violation` (nested
+        `ledger_unreadable`) BEFORE Stage 4 can raise `ledger_corrupt`; an unpinned device keeps `ledger_corrupt`."""
+        try:
+            self._ledger_rows(st)
+        except _Refused:
+            if not self._pinned(st):
+                raise
+            raise _Refused(
+                "pilot_allowlist_violation", "integrity", details={"pilot_allowlist_violations": [self._ledger_unreadable_violation()]}
+            ) from None
+
     def _integrity(self, st: Path) -> None:
         blobs = st / "blobs"
         if blobs.is_dir():
@@ -225,6 +246,8 @@ class _SimValidator:
             err = {"status": "refused", "code": e.code}
             if e.halt:
                 err["halt_status"] = e.halt
+            if e.details:
+                err["details"] = e.details
             return drv.Result(e.rc, "", json.dumps(err))
         if isinstance(out, drv.Result):
             return out
@@ -458,7 +481,7 @@ class _SimValidator:
         st = self._state(args)
         if self._load(st).get("pending"):
             raise _Refused("pending_actuation_unreconciled", "integrity")
-        self._ledger_rows(st)
+        self._ledger_for_apply(st)
         self._integrity(st)
         version = self._hwm(st)
         name = f"rel{version}"
@@ -517,7 +540,20 @@ class _SimValidator:
         now = self._opt(args, "--now")
         if now is not None and env.get("TENDCF_ALLOW_TEST_CLOCK") != "1" and not self.w.now_ignores_optin:
             raise _Refused("usage_error", rc=2)
-        self._ledger_rows(st)
+        try:
+            self._ledger_rows(st)
+        except _Refused:
+            if not self._pinned(st):
+                raise
+            # a pinned doctor keeps the typed pilot finding AND an explicit stage-error / skipped-checks marker (never one alone)
+            kept = [
+                {"kind": "pilot_allowlist_violation", "code": "pilot_allowlist_violation",
+                 "pilot_allowlist_violations": [self._ledger_unreadable_violation()]},
+                {"kind": "doctor_stage_error", "code": "integrity_error", "detail": "dependent checks were SKIPPED"},
+            ]
+            return drv.Result(
+                1, json.dumps({"status": "findings", "finding_count": len(kept), "findings": kept, "halt_status": "integrity"})
+            )
         self._integrity(st)
         findings: list[dict] = []
         halt: str | None = None

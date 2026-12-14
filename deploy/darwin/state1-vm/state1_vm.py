@@ -3898,6 +3898,19 @@ def wave4a_refusal(r: Result, *, label: str, code: str) -> dict:
     return err
 
 
+def wave4a_nested_pilot_codes(doc: object) -> set[str]:
+    """Every nested typed pilot code (`ledger_unreadable`, ...) in a refusal `details` mapping or a doctor findings list."""
+    out: set[str] = set()
+    if isinstance(doc, dict):
+        for v in doc.get("pilot_allowlist_violations") or []:
+            if isinstance(v, dict) and isinstance(v.get("code"), str):
+                out.add(v["code"])
+    elif isinstance(doc, list):
+        for f in doc:
+            out |= wave4a_nested_pilot_codes(f)
+    return out
+
+
 @dataclass
 class Wave4aDoctor:
     rc: int
@@ -4731,7 +4744,10 @@ def run_wave4a_capsule_steps(
             wave4a_assert_same(base, wave4a_snapshot(ctx, t, tracked), label=f"{label}: restore")
             doctor_clean(f"{label}: doctor after restore")
 
-        # 1. managed-links.tsv corruption: doctor refuses (integrity), nothing is rewritten.
+        # 1. managed-links.tsv corruption: W1 pinned the E1/E9 allowlist on this live state, so an unreadable ledger (which can no
+        # longer bound the sweep) is a typed `pilot_allowlist_violation` with the nested `ledger_unreadable`, in BOTH `doctor`
+        # (integrity; the pilot finding and the stage-4 error / skipped-checks marker are kept together) and `apply-user`
+        # (zero writes). The unpinned `ledger_corrupt` path is covered by the host-side suites, not by this pinned canary.
         rows = good_ledger.splitlines()
         cols = rows[1].split("\t")
         bad_ledger = "\n".join([rows[0], "\t".join(cols[:5]), *rows[2:]]) + "\n"
@@ -4739,13 +4755,24 @@ def run_wave4a_capsule_steps(
         planted = wave4a_snapshot(ctx, t, tracked)
         d1 = wave4a_doctor(ctx, t, stage, state)
         wave4a_assert_same(planted, wave4a_snapshot(ctx, t, tracked), label="doctor on corrupt ledger")
-        if d1.rc != 1 or d1.status != "refused" or d1.codes != ["ledger_corrupt"] or d1.halt != "integrity":
-            raise StepFail(f"ledger corruption: doctor must refuse ledger_corrupt/integrity, got {d1.rc} {d1.codes} {d1.halt!r}")
-        refused_apply_user("apply-user on corrupt ledger", "ledger_corrupt")
+        if (
+            d1.rc != 1
+            or d1.status != "findings"
+            or d1.codes != ["integrity_error", "pilot_allowlist_violation"]
+            or d1.halt != "integrity"
+            or "ledger_unreadable" not in wave4a_nested_pilot_codes(d1.doc.get("findings"))
+        ):
+            raise StepFail(
+                "ledger corruption: doctor must report pilot_allowlist_violation (nested ledger_unreadable) + the stage "
+                f"error as integrity, got {d1.rc} {d1.status!r} {d1.codes} {d1.halt!r}: {clip(json.dumps(d1.doc), 300)}"
+            )
+        err1 = refused_apply_user("apply-user on corrupt ledger", "pilot_allowlist_violation")
+        if "ledger_unreadable" not in wave4a_nested_pilot_codes(err1.get("details")):
+            raise StepFail(f"apply-user on corrupt ledger lacks the nested ledger_unreadable: {clip(json.dumps(err1), 300)}")
         wave4a_assert_same(planted, wave4a_snapshot(ctx, t, tracked), label="doctor/apply-user on corrupt ledger")
         write_guest_user_file(ctx, t, ledger_path, good_ledger.encode("utf-8"))
         restored("fixture 1")
-        ops.append("1 ledger_corrupt -> halt integrity")
+        ops.append("1 ledger corruption -> pilot_allowlist_violation (ledger_unreadable) -> halt integrity")
 
         # 2. redirected managed symlink (refused, never clobbered), then a dangling one inside generations (repaired).
         for cmd in (
