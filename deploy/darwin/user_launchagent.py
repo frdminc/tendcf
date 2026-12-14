@@ -51,8 +51,10 @@ record dir `records/`, staging) and the plist; it never writes into the validato
 dir (the plist destination, default `<home>/Library/LaunchAgents` or `--launchagents-dir`), and the LaunchAgents dir from
 the record dir and the account directory (either direction of containment is `path_overlap`); the state and record dirs
 must be below the account home. Disjointness is judged by name AND by filesystem identity (`st_dev`, `st_ino` of every
-existing ancestor, with not-yet-existing suffixes compared NFC-normalized and case-folded), so a case variant on a
-case-insensitive volume or any other alias is refused. `render`, `install` and `run-once` check this before they create a
+existing ancestor, with not-yet-existing suffixes compared NFC-normalized and case-folded; an existing directory counts as
+the same object however deep each spelling reaches it, so a firmlink or bind alias at a different depth is caught), so a
+case variant on a case-insensitive volume or any other alias is refused. Every verb checks BOTH the default LaunchAgents
+dir and the effective `--launchagents-dir`, so `install` and `run-once` never disagree. `render`, `install` and `run-once` check this before they create a
 directory, take a lock or publish anything. The plist sets `Umask` 077 (`plist_not_canonical` otherwise), `install` pre-creates
 `launchd.out.log` / `launchd.err.log` as `0600`, and `inspect`/`run-once` require every existing evidence and log file to
 be a regular, user-owned, single-link, exactly-`0600` file with no non-deny ACL.
@@ -60,8 +62,10 @@ be a regular, user-owned, single-link, exactly-`0600` file with no non-deny ACL.
 Rollback anchor: the EFFECTIVE anchor (`--rollback-anchor`, the `rollback_anchor_path` pin of `device-config.json` and the
 system locator `/etc/tendcf/rollback-anchor.path`, which the validator always reads when it exists; every present source
 must agree) is checked read-only with the validator's own rules: strictly outside the state dir, a user-owned `0700`
-parent that is on a different `st_dev` than the state dir, and an existing anchor a private (owner-only) regular file. An
-unreadable, invalid or conflicting locator fails closed. The environment sources (`TENDCF_ROLLBACK_ANCHOR`,
+parent that is on a different `st_dev` than the state dir, and an existing anchor a regular file of mode exactly `0600`. The
+locator's own directory is opened without following a link (ancestors above it are resolved, so `/etc` -> `/private/etc`
+is fine) and a JSON locator rejects duplicate keys and non-finite constants. An unreadable, invalid or conflicting locator
+fails closed. The environment sources (`TENDCF_ROLLBACK_ANCHOR`,
 `TENDCF_ANCHOR_LOCATOR_FILE`) are NOT consulted because the validator runs with a scrubbed environment, and the check is
 not a substitute for the validator's own refusal at run time.
 
@@ -99,7 +103,7 @@ import unicodedata
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 DEFAULT_LABEL = "org.tendcf.user-converge"
-LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{1,126}[a-z0-9]$")
+LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{1,126}[a-z0-9]\Z")
 SESSION_TYPES = ("Aqua", "Background")
 DEFAULT_SESSION_TYPE = "Aqua"
 DEFAULT_INTERVAL = 900
@@ -486,6 +490,7 @@ def _check_regular_fd(
     private: bool = False,
     single_link: bool = True,
     user_only: bool = False,
+    exact_mode: Optional[int] = None,
 ) -> None:
     if not stat.S_ISREG(st.st_mode):
         raise LaunchAgentError("file_not_regular", "REFUSED: %s is not a regular file" % what)
@@ -495,6 +500,8 @@ def _check_regular_fd(
         raise LaunchAgentError("file_unsafe", "REFUSED: %s is group/world writable" % what)
     if private and st.st_mode & 0o077:
         raise LaunchAgentError("file_unsafe", "REFUSED: %s must be owner-only" % what)
+    if exact_mode is not None and stat.S_IMODE(st.st_mode) != exact_mode:
+        raise LaunchAgentError("file_unsafe", "REFUSED: %s must have mode exactly %04o" % (what, exact_mode))
     if single_link and st.st_nlink != 1:
         raise LaunchAgentError("file_unsafe", "REFUSED: %s has more than one hard link" % what)
     if executable and not _user_can_execute(st):
@@ -838,13 +845,31 @@ class _LoaderScan(ast.NodeVisitor):
         names += [a.arg for a in (args.vararg, args.kwarg) if a is not None]
         return names
 
-    def _enter(self, node: ast.AST, args: ast.arguments) -> None:
+    @staticmethod
+    def _enclosing_exprs(node: ast.AST, args: ast.arguments) -> List[ast.AST]:
+        """The expressions Python evaluates in the ENCLOSING scope when a function or lambda is defined: decorators,
+        parameter defaults and annotations, and the return annotation (a walrus there rebinds an enclosing name)."""
+        exprs: List[ast.AST] = list(getattr(node, "decorator_list", []))
+        exprs += list(args.defaults) + [d for d in args.kw_defaults if d is not None]
+        all_args = list(getattr(args, "posonlyargs", [])) + list(args.args) + list(args.kwonlyargs)
+        all_args += [a for a in (args.vararg, args.kwarg) if a is not None]
+        exprs += [a.annotation for a in all_args if getattr(a, "annotation", None) is not None]
+        returns = getattr(node, "returns", None)
+        if returns is not None:
+            exprs.append(returns)
+        exprs += list(getattr(node, "type_params", []))
+        return exprs
+
+    def _enter(self, node: ast.AST, args: ast.arguments, body: Sequence[ast.AST]) -> None:
+        for expr in self._enclosing_exprs(node, args):
+            self.visit(expr)  # evaluated (and its bindings counted) in the enclosing scope, before the new scope exists
         params = self._param_names(args)
         scope = _Scope(node, params)
         for name in params:
             scope.stores[name] = scope.stores.get(name, 0) + 1
         self._scopes.append(scope)
-        self.generic_visit(node)
+        for child in body:
+            self.visit(child)
         self._scopes.pop()
         self._resolve(scope)
 
@@ -856,7 +881,7 @@ class _LoaderScan(ast.NodeVisitor):
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self._store(node.name)
-        self._enter(node, node.args)
+        self._enter(node, node.args, node.body)
 
     visit_AsyncFunctionDef = visit_FunctionDef  # type: ignore[assignment]
 
@@ -873,7 +898,13 @@ class _LoaderScan(ast.NodeVisitor):
         for name in node.names:
             self._store(name)
 
-    visit_Nonlocal = visit_Global  # type: ignore[assignment]
+    def visit_Nonlocal(self, node: ast.Nonlocal) -> None:
+        # A `nonlocal` rebinds a name of SOME enclosing function (however many levels up): count it against every open
+        # scope (an over-approximation only ever refuses more) so a nested rebinding of a helper parameter or of a path
+        # local cannot hide from the single-binding checks.
+        for name in node.names:
+            for scope in self._scopes:
+                scope.stores[name] = scope.stores.get(name, 0) + 1
 
     def visit_MatchAs(self, node: Any) -> None:  # `match` captures (Python >= 3.10 only; never called on older parsers)
         if getattr(node, "name", None):
@@ -888,7 +919,7 @@ class _LoaderScan(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Lambda(self, node: ast.Lambda) -> None:
-        self._enter(node, node.args)
+        self._enter(node, node.args, [node.body])
 
     def _helper_param(self, scope: _Scope) -> Optional[str]:
         if scope.name in LOADER_HELPERS and len(scope.params) >= 2:
@@ -1685,8 +1716,12 @@ def _read_anchor_locator(locator: str, host_key: Optional[str]) -> Optional[str]
     if not os.path.lexists(locator):
         return None
     parent, name = os.path.split(locator)
+    # Resolve only the ancestors ABOVE the locator's own directory (so a platform alias such as `/etc` -> `/private/etc` is
+    # fine), then open that final directory without following a link: a symlinked `/etc/tendcf` is refused, as the validator does.
+    grand, pname = os.path.split(parent or "/")
+    real_parent = os.path.join(os.path.realpath(grand or "/"), pname) if pname else "/"
     try:
-        pfd, _pst = _open_chain(os.path.realpath(parent or "/"), leaf_flags=_DIR_FLAGS, what="anchor locator dir")
+        pfd, _pst = _open_chain(real_parent, leaf_flags=_DIR_FLAGS, what="anchor locator dir")
     except LaunchAgentError:
         raise _locator_invalid("directory cannot be opened safely") from None
     try:
@@ -1720,9 +1755,9 @@ def _read_anchor_locator(locator: str, host_key: Optional[str]) -> Optional[str]
         raise _locator_invalid("is empty")
     if text.startswith("{"):
         try:
-            mapping = json.loads(text)
+            mapping = json.loads(text, object_pairs_hook=_no_dup_pairs, parse_constant=_reject_constant)
         except (ValueError, RecursionError):
-            raise _locator_invalid("is not valid JSON") from None
+            raise _locator_invalid("is not valid JSON, or has a duplicate key or a non-finite constant") from None
         if not isinstance(mapping, dict):
             raise _locator_invalid("JSON is not an object")
         if host_key is None:
@@ -1745,8 +1780,8 @@ def _check_rollback_anchor(cli_path: Optional[str], pinned_path: Optional[str], 
     `device-config.json` (`pinned_path`) and the system locator `SYSTEM_ANCHOR_LOCATOR` (always consulted when present, even
     if the other two are absent; `host_key` selects the entry of a host-keyed JSON locator). All present sources must name
     the same file. The anchor must be strictly outside the state dir, its parent a private (`0700`, user-owned) directory
-    that is on a different filesystem (`st_dev`) than the state dir, and an existing anchor a private (owner-only) regular
-    file. Nothing is created or changed. (The `TENDCF_ROLLBACK_ANCHOR` / `TENDCF_ANCHOR_LOCATOR_FILE` environment sources
+    that is on a different filesystem (`st_dev`) than the state dir, and an existing anchor a regular file of mode exactly
+    `0600`. Nothing is created or changed. (The `TENDCF_ROLLBACK_ANCHOR` / `TENDCF_ANCHOR_LOCATOR_FILE` environment sources
     are not consulted: the wrapper runs the validator with a scrubbed environment.)
     """
     locator = SYSTEM_ANCHOR_LOCATOR
@@ -1783,7 +1818,7 @@ def _check_rollback_anchor(cli_path: Optional[str], pinned_path: Optional[str], 
         except OSError:
             raise LaunchAgentError("rollback_anchor_unsafe", "REFUSED: the rollback anchor is a symlink or cannot be opened") from None
         try:
-            _check_regular_fd(fd, os.fstat(fd), what="rollback anchor", user_only=True, private=True)
+            _check_regular_fd(fd, os.fstat(fd), what="rollback anchor", user_only=True, private=True, exact_mode=0o600)
         finally:
             os.close(fd)
     finally:
@@ -1871,10 +1906,32 @@ def _identity_chain(path: str, what: str) -> List[Tuple[Any, ...]]:
     return chain
 
 
+def _split_chain(chain: Sequence[Tuple[Any, ...]]) -> Tuple[List[Tuple[Any, ...]], List[Tuple[Any, ...]]]:
+    """An identity chain as (existing-directory identities, missing-name suffix); the first part is never empty (`/`)."""
+    n = 0
+    while n < len(chain) and chain[n][0] == "id":
+        n += 1
+    return list(chain[:n]), list(chain[n:])
+
+
 def _chains_overlap(a: Sequence[Tuple[Any, ...]], b: Sequence[Tuple[Any, ...]]) -> bool:
-    """Equal or nested: one chain is a prefix of the other."""
-    n = min(len(a), len(b))
-    return list(a[:n]) == list(b[:n])
+    """Equal or nested by filesystem identity, whatever depth each spelling reaches the directory at.
+
+    An existing directory is the same object however it was reached (a firmlink such as `/Users` versus
+    `/System/Volumes/Data/Users`, or a bind mount, appears at different depths), so a chain whose directories all exist
+    overlaps another chain if its deepest directory appears ANYWHERE on the other chain's existing prefix. Chains that end
+    in missing names compare their missing suffixes only when they hang below the very same existing directory.
+    """
+    a_ids, a_tail = _split_chain(a)
+    b_ids, b_tail = _split_chain(b)
+    if not a_tail and a_ids[-1] in b_ids:
+        return True
+    if not b_tail and b_ids[-1] in a_ids:
+        return True
+    if a_ids[-1] == b_ids[-1]:
+        m = min(len(a_tail), len(b_tail))
+        return a_tail[:m] == b_tail[:m]
+    return False
 
 
 def check_path_policy(p: JobParams, home: str, la_dir: Optional[str] = None) -> List[Dict[str, str]]:
@@ -1883,8 +1940,8 @@ def check_path_policy(p: JobParams, home: str, la_dir: Optional[str] = None) -> 
     The name test is a string comparison; the identity test walks each path (read-only, nothing created) so that a case
     variant on a case-insensitive volume, or any other alias of an existing directory, cannot slip past it. The record dir
     may live inside the account directory (the default layout), but the state dir may not overlap the record dir, the
-    account directory or the LaunchAgents dir (`la_dir`, when given), and the LaunchAgents dir may not overlap the record
-    dir either. Runs before any mkdir, lock or publication.
+    account directory or the LaunchAgents dir, and the LaunchAgents dir may not overlap the record dir either. Both the
+    default LaunchAgents dir and the effective one (`la_dir`, when it differs) are checked, by every verb. Runs before any mkdir, lock or publication.
     """
     findings: List[Dict[str, str]] = []
     for must in (p.state_dir, p.record_dir):
@@ -1896,8 +1953,13 @@ def check_path_policy(p: JobParams, home: str, la_dir: Optional[str] = None) -> 
         ("record", p.record_dir, "state", p.state_dir),
         ("account", account, "state", p.state_dir),
     ]
-    if la_dir is not None:
-        pairs += [("LaunchAgents", la_dir, "state", p.state_dir), ("LaunchAgents", la_dir, "record", p.record_dir), ("LaunchAgents", la_dir, "account", account)]
+    # Every verb checks the DEFAULT LaunchAgents dir as well as the effective one, so `install` and `run-once` (which only
+    # knows the default) can never disagree about whether a layout is disjoint.
+    la_dirs = [launchagents_dir_for(home, None)]
+    if la_dir is not None and la_dir not in la_dirs:
+        la_dirs.append(la_dir)
+    for la in la_dirs:
+        pairs += [("LaunchAgents", la, "state", p.state_dir), ("LaunchAgents", la, "record", p.record_dir), ("LaunchAgents", la, "account", account)]
     chains: Dict[str, Optional[List[Tuple[Any, ...]]]] = {}
 
     def chain_of(path: str) -> Optional[List[Tuple[Any, ...]]]:
@@ -2458,11 +2520,17 @@ def _stage_validator(record_fd: int, files: Dict[str, bytes]) -> str:
 
 
 def _discard_stage(record_fd: int, rel: str) -> None:
+    """Remove the stage THIS invocation created. A missing, moved or replaced `.stages` root or stage directory is a failure
+    (never a silent success): only the initial stale-stage discovery may treat a missing `.stages` as "nothing to clean"."""
     sroot = _open_stages_root(record_fd, create=False)
     if sroot is None:
-        return
+        raise LaunchAgentError("stage_cleanup_failed", "REFUSED: the staging root vanished before this run's stage was removed")
     try:
         name = rel.split("/", 1)[1]
+        try:
+            os.stat(name, dir_fd=sroot, follow_symlinks=False)
+        except FileNotFoundError:
+            raise LaunchAgentError("stage_cleanup_failed", "REFUSED: this run's stage directory vanished before its removal") from None
         _remove_stage(sroot, name, _scan_stage(sroot, name))
     finally:
         os.close(sroot)
@@ -2804,7 +2872,7 @@ def _run_locked(args: argparse.Namespace, p: JobParams, home: str, writer: Recor
     try:
         staged = "%s/%s/%s" % (p.record_dir, stage, os.path.basename(p.validator_path))
         interp = [p.python, "-I", "-S", "-B"]
-        rc_total = _step_a(p, state_facts, interp, staged, env, writer, base, args.child_timeout)
+        rc_total, actuated = _step_a(p, state_facts, interp, staged, env, writer, base, args.child_timeout)
         if p.pending_release_dir is not None:
             rc_b = _step_b(p, state_facts, interp, staged, env, writer, base, args.child_timeout)
             rc_total = rc_total or rc_b
@@ -2816,15 +2884,18 @@ def _run_locked(args: argparse.Namespace, p: JobParams, home: str, writer: Recor
         _discard_stage(writer.dir_fd, stage)
     except (LaunchAgentError, OSError) as exc:
         code = exc.code if isinstance(exc, LaunchAgentError) else "stage_cleanup_failed"
-        writer.write({**base, "ts": _utc_now(), "event": "integrity_failure", "halt_status": "integrity", "status": "refused", "exit_code": None, "finding_codes": [code]})
+        # The child already ran: carry its proven actuation outcome (`None` when it was inconclusive) forward, so this record
+        # cannot contradict the apply_user record written earlier in the same run.
+        writer.write({**base, "ts": _utc_now(), "event": "integrity_failure", "halt_status": "integrity", "status": "refused", "actuated": actuated, "exit_code": None, "finding_codes": [code]})
         return 1
     return rc_total
 
 
-def _step_a(p: JobParams, state_facts: Dict[str, Any], interp: List[str], staged: str, env: Dict[str, str], writer: RecordWriter, base: Dict[str, Any], timeout: float) -> int:
+def _step_a(p: JobParams, state_facts: Dict[str, Any], interp: List[str], staged: str, env: Dict[str, str], writer: RecordWriter, base: Dict[str, Any], timeout: float) -> Tuple[int, Optional[bool]]:
+    """Run Step A; returns (exit code, actuation outcome: True / False / None = inconclusive)."""
     if not state_facts.get("committed_markers"):
         writer.write({**base, "ts": _utc_now(), "event": "no_committed_generation", "mode": "apply-user", "committed_generation_present": False, "generation_id": None, "status": None, "exit_code": None, "halt_status": None})
-        return 0
+        return 0, False  # no child ran
     argv = interp + [staged, "apply-user", "--state-dir", p.state_dir]
     if p.rollback_anchor:
         argv += ["--rollback-anchor", p.rollback_anchor]
@@ -2860,10 +2931,10 @@ def _step_a(p: JobParams, state_facts: Dict[str, Any], interp: List[str], staged
         # Success must be proved by the validator's own shape: parsed JSON, `applied`, and a generation id.
         rec.update({"event": "apply_user_contract_violation", "halt_status": "integrity", "status": status if status is not None else "unparsed"})
         writer.write(rec)
-        return 1
+        return 1, actuated
     rec.update({"event": "apply_user", "status": status if status is not None else ("refused" if rc not in (0, None) else "unparsed")})
     writer.write(rec)
-    return 0 if rc == 0 else 1
+    return (0 if rc == 0 else 1), actuated
 
 
 def _step_b(p: JobParams, state_facts: Dict[str, Any], interp: List[str], staged: str, env: Dict[str, str], writer: RecordWriter, base: Dict[str, Any], timeout: float) -> int:

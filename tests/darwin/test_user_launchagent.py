@@ -2802,6 +2802,52 @@ class LoaderScanStrictness(unittest.TestCase):
                 with self.subTest(helper=name, rebind=rebind):
                     self.refused(template.format(name=name, rebind=rebind))
 
+    def test_a_nested_nonlocal_rebinding_of_a_helper_filename_parameter_is_refused(self) -> None:
+        template = (
+            "def {name}(module_name, filename):\n"
+            "    {rebind}\n"
+            "    tool_path = Path(__file__).resolve().with_name(filename)\n"
+            "    return importlib.util.spec_from_file_location(module_name, tool_path)\n"
+            "a = {name}('_a', 'tuf_release.py')\n"
+        )
+        rebinds = {
+            "one_level": "def inner():\n        nonlocal filename\n        filename = 'evil.py'\n    inner()",
+            "two_levels": "def a():\n        def b():\n            nonlocal filename\n            filename = 'evil.py'\n        b()\n    a()",
+            "one_level_augassign": "def inner():\n        nonlocal filename\n        filename += 'x'\n    inner()",
+            "walrus_in_default": "def inner(x=(filename := 'evil.py')):\n        pass",
+            "walrus_in_kw_default": "def inner(*, x=(filename := 'evil.py')):\n        pass",
+            "walrus_in_lambda_default": "f = lambda x=(filename := 'evil.py'): x",
+            "walrus_in_annotation": "def inner(x: (filename := 'evil.py')):\n        pass",
+            "walrus_in_return_annotation": "def inner() -> (filename := 'evil.py'):\n        pass",
+        }
+        if sys.version_info >= (3, 9):  # arbitrary decorator expressions
+            rebinds["walrus_in_decorator"] = "@(print(filename := 'evil.py') or (lambda f: f))\n    def inner():\n        pass"
+        for name in ("_load_sibling_tool", "_load_sibling"):
+            for label, rebind in rebinds.items():
+                with self.subTest(helper=name, rebind=label):
+                    self.refused(template.format(name=name, rebind=rebind))
+            harmless = "def inner():\n        other = 1\n        return other\n    inner()"  # a nested def with its own locals is fine
+            self.assertEqual(ula.scan_loader_edges(template.format(name=name, rebind=harmless).encode(), "m.py"), frozenset({"tuf_release.py"}))
+
+    def test_a_nested_nonlocal_rebinding_or_default_walrus_of_a_path_local_is_refused(self) -> None:
+        template = (
+            "def own():\n"
+            "    p = Path(__file__).resolve().with_name('v11_contract.py')\n"
+            "    {rebind}\n"
+            "    return importlib.util.spec_from_file_location('c', p)\n"
+        )
+        rebinds = {
+            "one_level": "def inner():\n        nonlocal p\n        p = Path('/elsewhere/evil.py')\n    inner()",
+            "two_levels": "def a():\n        def b():\n            nonlocal p\n            p = Path('/elsewhere/evil.py')\n        b()\n    a()",
+            "walrus_in_default": "def inner(x=(p := Path('/elsewhere/evil.py'))):\n        pass",
+            "walrus_in_lambda_default": "f = lambda x=(p := Path('/elsewhere/evil.py')): x",
+        }
+        for label, rebind in rebinds.items():
+            with self.subTest(rebind=label):
+                self.refused(template.format(rebind=rebind))
+        ok = template.format(rebind="def inner(x=1):\n        q = x\n        return q\n    inner()")
+        self.assertEqual(ula.scan_loader_edges(ok.encode(), "m.py"), frozenset({"v11_contract.py"}))
+
     def test_a_path_local_rebound_through_an_exception_handler_or_import_is_refused(self) -> None:
         for extra in ("try:\n        pass\n    except OSError as p:\n        pass", "import os as p", "def p():\n        pass"):
             with self.subTest(extra=extra):
@@ -2884,6 +2930,14 @@ class ChildJsonStrictness(Base):
 
 
 class PolishAndPrimitives(Base):
+    def test_a_label_with_a_trailing_newline_is_refused(self) -> None:
+        self.assertEqual(ula.validate_label("org.tendcf.user-converge"), "org.tendcf.user-converge")
+        for bad in ("org.tendcf.user-converge\n", "org.tendcf.user-converge\n\n", "\norg.tendcf.user-converge"):
+            with self.subTest(label=bad):
+                with self.assertRaises(ula.LaunchAgentError) as cm:
+                    ula.validate_label(bad)
+                self.assertEqual(cm.exception.code, "label_invalid")
+
     def test_malformed_expected_state_id_is_a_mismatch(self) -> None:
         self.assertEqual(self.install()[0], 0)
         real_id = "%d:%d" % (os.stat(self.fx.state).st_dev, os.stat(self.fx.state).st_ino)
@@ -3148,6 +3202,101 @@ class DisjointFilesystemIdentity(Base):
         self.assertEqual(self.fx.stub_calls(), [])
 
 
+def depth_alias_opener(links: dict):
+    """A stand-in for `_open_dir_component` where `(parent_dir, name)` resolves to `target_dir` at ANOTHER depth.
+
+    Models a macOS firmlink (`/Users/..` versus `/System/Volumes/Data/Users/..`) or a bind mount: the alias entry does not
+    exist on this volume, the opener hands back the target directory when the walk looks the name up under that parent.
+    """
+    real = ula._open_dir_component
+    keyed = {}
+    for (parent, name), target in links.items():
+        st = os.stat(parent)
+        keyed[(st.st_dev, st.st_ino, name)] = target
+
+    def opener(parent_fd: int, name: str) -> int:
+        st = os.fstat(parent_fd)
+        target = keyed.get((st.st_dev, st.st_ino, name))
+        if target is not None:
+            return os.open(target, ula._DIR_FLAGS)
+        return real(parent_fd, name)
+
+    return opener
+
+
+class DifferentDepthAliases(Base):
+    def setUp(self) -> None:
+        super().setUp()
+        self.h = self.fx.home
+        self.sub = self.fx.mk("home/sub")
+        self.alias = self.sub + "/bind"  # does not exist on disk: the opener resolves it to the state dir
+        self.patch = mock.patch.object(ula, "_open_dir_component", side_effect=depth_alias_opener({(self.sub, "bind"): self.fx.state}))
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+
+    def policy(self, state: str, record: str, la: "str | None" = None) -> list:
+        p = ula.JobParams("org.tendcf.user-converge", "/p", "/w", state, record, "/v", "a" * 64, "b" * 64)
+        return [f["code"] for f in ula.check_path_policy(p, self.h, la)]
+
+    def test_chain_comparison_is_by_identity_at_any_depth(self) -> None:
+        R, SYS, VOL, DATA, USERS, H, S, T = (("id", 1, i) for i in range(1, 9))
+        name = lambda n: ("name", n)  # noqa: E731
+        users = [R, USERS, H, S]
+        data = [R, SYS, VOL, DATA, USERS, H, S]
+        for a, b, want in (
+            (users, data, True),  # existing == existing, reached at different depths
+            (data, users, True),
+            (users, data + [name("records")], True),  # existing containing a missing suffix
+            (data + [name("records")], users, True),  # reverse nesting
+            (users + [name("x")], data + [name("x")], True),  # missing suffixes under the same aliased parent
+            (users + [name("x")], data + [name("x"), name("y")], True),
+            (users + [name("x")], data + [name("y")], False),  # disjoint siblings under an aliased parent
+            ([R, USERS, H, S, T], data, True),  # nested below, existing, either way
+            (users, [R, USERS, H, T], False),  # two different existing directories
+            ([R, USERS, H, S], [R, USERS, H], True),  # plain prefix
+            ([R, USERS, H], [R, USERS, H, S], True),  # ... in either order
+            ([R, USERS, H], [R, SYS, VOL, DATA, USERS, H, S, name("records")], True),  # an existing ancestor of an aliased missing path
+            ([R, SYS, VOL, DATA, USERS, H, S, name("records")], [R, USERS, H], True),
+            ([R, USERS, H, name("a")], [R, USERS, H, name("a"), name("b")], True),
+            ([R, USERS, H, name("a")], [R, USERS, H, name("b")], False),
+        ):
+            with self.subTest(a=a, b=b):
+                self.assertIs(ula._chains_overlap(a, b), want)
+
+    def test_policy_sees_an_alias_reached_at_a_different_depth(self) -> None:
+        h = self.h
+        self.assertEqual(self.policy(self.fx.state, self.alias), ["path_overlap"])  # existing == existing
+        self.assertEqual(self.policy(self.fx.state, self.alias + "/records"), ["path_overlap"])  # alias contains a missing suffix
+        self.assertEqual(self.policy(self.alias + "/st", self.fx.state), ["path_overlap"])  # reverse nesting
+        self.assertEqual(self.policy(self.fx.state + "/x", self.alias + "/x"), ["path_overlap"])  # same missing suffix, same aliased parent
+        self.assertEqual(self.policy(self.fx.state + "/x", self.alias + "/x/y"), ["path_overlap"])
+        self.assertEqual(self.policy(self.fx.state + "/x", self.alias + "/y"), [])  # disjoint siblings under the aliased parent
+        self.assertEqual(self.policy(h + "/elsewhere", self.alias + "/records"), [])
+
+    def test_record_dir_below_a_different_depth_alias_of_state_is_refused_before_any_write(self) -> None:
+        for cmd in ("render", "install"):
+            with self.subTest(cmd=cmd):
+                before = self.fx.tree_snapshot()
+                rc, _out, err = run(argv_with(self.fx, cmd, record=self.alias + "/records"))
+                self.assertEqual((rc, refusal_code(err)), (1, "path_overlap"))
+                self.assertEqual(self.fx.tree_snapshot(), before)
+        before = self.fx.tree_snapshot()
+        with mock.patch.dict(os.environ, {"XPC_SERVICE_NAME": "0"}):
+            rc, _out, err = run(argv_with(self.fx, "run-once", record=self.alias + "/records"))
+        self.assertEqual((rc, refusal_code(err)), (1, "path_overlap"))
+        self.assertEqual(self.fx.tree_snapshot(), before)
+        self.assertEqual(self.fx.stub_calls(), [])
+
+    def test_launchagents_dir_as_a_different_depth_alias_of_state_is_refused(self) -> None:
+        for cmd in ("render", "install"):
+            with self.subTest(cmd=cmd):
+                before = self.fx.tree_snapshot()
+                rc, _out, err = run(argv_with(self.fx, cmd, extra=("--launchagents-dir", self.alias)))
+                self.assertEqual((rc, refusal_code(err)), (1, "path_overlap"))
+                self.assertEqual(self.fx.tree_snapshot(), before)
+        self.assertFalse(os.path.exists(self.fx.plist_path()))
+
+
 class DisjointPlistDestination(Base):
     def setUp(self) -> None:
         super().setUp()
@@ -3207,6 +3356,27 @@ class DisjointPlistDestination(Base):
         self.assertEqual(rc, 1)
         self.assertIn("path_overlap", {f["code"] for f in report["findings"]})
         self.assertFalse(report["u2a_ready"])
+
+    def test_a_custom_plist_destination_still_refuses_a_record_dir_under_the_unused_default_one(self) -> None:
+        # `run-once` always checks the default LaunchAgents dir, so every verb must agree with it up front.
+        default_la = self.h + "/Library/LaunchAgents"
+        custom = self.fx.mk("custom-la")
+        for cmd in ("render", "install"):
+            for kw in ({"record": default_la + "/records"}, {"state": default_la + "/s"}):
+                with self.subTest(cmd=cmd, kw=sorted(kw)):
+                    before = self.fx.tree_snapshot()
+                    rc, _out, err = run(argv_with(self.fx, cmd, extra=("--launchagents-dir", custom), **kw))
+                    self.assertEqual((rc, refusal_code(err)), (1, "path_overlap"))
+                    self.assertEqual(self.fx.tree_snapshot(), before)
+        self.assertFalse(os.path.exists(custom + "/" + ula.DEFAULT_LABEL + ".plist"))
+
+    def test_a_disjoint_custom_plist_destination_installs_and_runs_once(self) -> None:
+        custom = self.fx.mk("custom-la")
+        self.assertEqual(self.install("--launchagents-dir", custom)[0], 0)
+        self.fx.commit_generation()
+        with mock.patch.dict(os.environ, {"XPC_SERVICE_NAME": "0"}):
+            rc = run(self.fx.job_argv("run-once"))[0]
+        self.assertEqual((rc, self.fx.records()[-1]["event"]), (0, "apply_user"))
 
     def test_disjoint_default_and_custom_plist_destinations_still_install(self) -> None:
         self.assertEqual(self.install()[0], 0)
@@ -3344,6 +3514,91 @@ class StageCleanupStrictness(Base):
         records = self.fx.records()
         self.assertEqual((rc, rec["event"], rec["finding_codes"]), (1, "integrity_failure", ["stage_cleanup_failed"]))
         self.assertEqual(records[-2]["event"], "apply_user")
+        self.assertIs(records[-2]["actuated"], True)
+        self.assertIs(rec["actuated"], True)  # the cleanup failure may not contradict the actuating child's own record
+
+    def test_the_cleanup_failure_record_carries_the_childs_proven_actuation_outcome(self) -> None:
+        os.rmdir(self.stale)
+        real = os.unlink
+
+        def failing(path: str, *, dir_fd: "int | None" = None) -> None:
+            if dir_fd is not None and str(path).endswith(".py"):
+                raise PermissionError(13, "denied")
+            real(path, dir_fd=dir_fd)
+
+        cases = (
+            ("applied", {"apply_user_stdout": {"status": "applied", "generation": "g"}}, True),
+            ("incomplete", {"apply_user_stdout": {"status": "incomplete", "generation": "g"}, "apply_user_rc": 1}, True),
+            ("refused", {"apply_user_stdout": {"status": "refused", "code": "x"}, "apply_user_rc": 1}, False),
+            ("unparsed", {"apply_user_raw": "not json"}, None),
+            ("unknown_status", {"apply_user_stdout": {"status": "weird", "generation": "g"}}, None),
+        )
+        for label, cfg, want in cases:
+            with self.subTest(child=label):
+                shutil.rmtree(self.stages)  # the previous case left its undeletable stage behind; the failing unlink below would also block the stale cleanup
+                os.mkdir(self.stages, 0o700)
+                self.fx.config(**cfg)
+                with mock.patch("os.unlink", failing):
+                    rc, rec = self.run_once()
+                records = self.fx.records()
+                self.assertEqual((rc, rec["event"], rec["finding_codes"]), (1, "integrity_failure", ["stage_cleanup_failed"]))
+                self.assertIs(records[-2]["actuated"], want)
+                self.assertIs(rec["actuated"], want)
+
+    def test_a_staging_root_or_stage_that_vanishes_during_the_run_is_a_cleanup_failure(self) -> None:
+        os.rmdir(self.stale)
+        real_run = ula._run_child
+
+        def remover(kind: str):
+            def child_then_vanish(*a: object, **k: object) -> object:
+                res = real_run(*a, **k)
+                if kind == "root_removed":
+                    shutil.rmtree(self.stages)
+                elif kind == "root_moved":
+                    os.rename(self.stages, self.fx.record_dir + "/.aside")
+                else:
+                    (name,) = os.listdir(self.stages)
+                    shutil.rmtree(self.stages + "/" + name)
+                return res
+
+            return child_then_vanish
+
+        for kind in ("root_removed", "root_moved", "stage_removed"):
+            with self.subTest(vanished=kind):
+                aside = self.fx.record_dir + "/.aside"
+                if os.path.isdir(aside):
+                    shutil.rmtree(aside)
+                os.makedirs(self.stages, mode=0o700, exist_ok=True)
+                with mock.patch.object(ula, "_run_child", side_effect=remover(kind)):
+                    rc, rec = self.run_once()
+                self.assertEqual((rc, rec["event"], rec["finding_codes"]), (1, "integrity_failure", ["stage_cleanup_failed"]))
+                self.assertIs(rec["actuated"], True)
+                self.assertEqual(self.fx.records()[-2]["event"], "apply_user")
+
+    def test_a_run_with_no_committed_generation_reports_no_actuation_when_the_cleanup_fails(self) -> None:
+        for leftover in ("/current", "/hwm.json"):  # undo the committed generation: Step A runs no child at all
+            os.unlink(self.fx.state + leftover)
+        shutil.rmtree(self.fx.state + "/gen")
+        os.rmdir(self.stale)
+        real = os.unlink
+
+        def failing(path: str, *, dir_fd: "int | None" = None) -> None:
+            if dir_fd is not None and str(path).endswith(".py"):
+                raise PermissionError(13, "denied")
+            real(path, dir_fd=dir_fd)
+
+        with mock.patch("os.unlink", failing):
+            rc, rec = self.run_once()
+        self.assertEqual(self.fx.records()[-2]["event"], "no_committed_generation")
+        self.assertEqual((rc, rec["event"], rec["finding_codes"]), (1, "integrity_failure", ["stage_cleanup_failed"]))
+        self.assertIs(rec["actuated"], False)
+        self.assertEqual(self.fx.stub_calls(), [])
+
+    def test_a_missing_staging_root_is_still_fine_for_the_initial_stale_discovery(self) -> None:
+        shutil.rmtree(self.stages)  # nothing to clean: the run itself then creates and removes its own stage
+        rc, rec = self.run_once()
+        self.assertEqual((rc, rec["event"]), (0, "apply_user"))
+        self.assertEqual(os.listdir(self.stages), [])
 
 
 class RollbackAnchorSystemLocator(Base):
@@ -3456,16 +3711,48 @@ class RollbackAnchorSystemLocator(Base):
         with mock.patch.object(ula, "SYSTEM_ANCHOR_LOCATOR", self.fx.state + "/rollback-anchor.path"):
             self.assertEqual(self.code(), "rollback_anchor_unsafe")
 
+    def test_a_duplicate_key_or_a_non_finite_constant_in_a_json_locator_fails_closed(self) -> None:
+        self.fx.independent_volume(self.anchor_dir)
+        for label, raw in (
+            ("duplicate_same_value", '{"%s": "%s", "%s": "%s"}' % (KEY_A, self.anchor, KEY_A, self.anchor)),
+            ("duplicate_other_value", '{"%s": "%s", "%s": "%s"}' % (KEY_A, self.other, KEY_A, self.anchor)),
+            ("nan_constant", '{"%s": "%s", "x": NaN}' % (KEY_A, self.anchor)),
+            ("infinity_constant", '{"%s": "%s", "x": -Infinity}' % (KEY_A, self.anchor)),
+        ):
+            with self.subTest(case=label):
+                self.locate(raw)
+                self.assertEqual(self.code(), "rollback_anchor_locator_invalid")
+        self.locate('{"%s": "%s"}' % (KEY_A, self.anchor))  # the same document without a duplicate is accepted
+        ula._check_rollback_anchor(self.anchor, None, self.fx.state, KEY_A)
+
+    def test_a_symlinked_final_locator_directory_is_refused_but_a_platform_alias_above_it_is_not(self) -> None:
+        self.fx.independent_volume(self.anchor_dir)
+        self.locate(self.anchor)
+        real_dir = self.fx.base + "/real-locator-dir"
+        os.rename(self.fx.locator_dir, real_dir)
+        os.symlink(real_dir, self.fx.locator_dir)  # `/etc/tendcf` itself is a symlink: the validator refuses it, so must we
+        self.assertEqual(self.code(), "rollback_anchor_locator_invalid")
+        os.unlink(self.fx.locator_dir)
+        os.rename(real_dir, self.fx.locator_dir)
+        ula._check_rollback_anchor(self.anchor, None, self.fx.state, KEY_A)  # an ordinary directory is fine again
+        real_parent = self.fx.mk("real-parent")  # `/etc` -> `/private/etc` style: an alias ABOVE the final directory is resolved
+        os.mkdir(real_parent + "/tendcf", 0o700)
+        self.fx.write_bytes(real_parent + "/tendcf/rollback-anchor.path", self.anchor.encode(), 0o600)
+        os.symlink(real_parent, self.fx.base + "/alias-parent")
+        with mock.patch.object(ula, "SYSTEM_ANCHOR_LOCATOR", self.fx.base + "/alias-parent/tendcf/rollback-anchor.path"):
+            ula._check_rollback_anchor(self.anchor, None, self.fx.state, KEY_A)
+            self.assertEqual(self.code(self.other, None), "rollback_anchor_conflict")  # and the locator really was read
+
     def test_an_existing_anchor_leaf_must_be_owner_only(self) -> None:
         self.fx.independent_volume(self.anchor_dir)
-        for mode in (0o644, 0o640, 0o604, 0o660):
+        for mode in (0o644, 0o640, 0o604, 0o660, 0o400, 0o700, 0o500):  # exactly 0600 and nothing else (as the validator)
             with self.subTest(mode=oct(mode)):
+                if os.path.lexists(self.anchor):
+                    os.unlink(self.anchor)
                 self.fx.write_bytes(self.anchor, b"{}", mode)
                 self.assertEqual(self.code(self.anchor, None), "file_unsafe")
-        for mode in (0o600, 0o400):
-            with self.subTest(mode=oct(mode)):
-                os.chmod(self.anchor, mode)
-                ula._check_rollback_anchor(self.anchor, None, self.fx.state, KEY_A)
+        os.chmod(self.anchor, 0o600)
+        ula._check_rollback_anchor(self.anchor, None, self.fx.state, KEY_A)
         os.chmod(self.anchor, 0o644)
         self.fx.write_device_config(rollback_anchor_path=self.anchor)
         rc, _out, err = self.install()
