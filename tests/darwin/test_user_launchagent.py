@@ -143,9 +143,13 @@ class Fixture:
         self.refreeze()
         self.python = os.path.realpath(sys.executable)
         self.write_device_config()
+        # The host's real `/etc` locator must never leak into a test: point it at a (initially absent) private file.
+        self.locator_dir = self.mk("etc-tendcf")
+        self.locator = self.locator_dir + "/rollback-anchor.path"
         self.patches = [
             mock.patch.object(ula, "_account_home", return_value=self.home),
             mock.patch.object(ula, "boot_epoch", return_value=1700000000),
+            mock.patch.object(ula, "SYSTEM_ANCHOR_LOCATOR", self.locator),
         ]
         for p in self.patches:
             p.start()
@@ -1915,6 +1919,17 @@ class FailClosedPreview(Base):
         self.violation(rec)
         self.assertIs(rec["state_unchanged_verified"], False)
 
+    def test_state_root_mode_change_is_a_violation_even_with_an_unchanged_entry_named_at_root(self) -> None:
+        # An existing, unchanged file literally named `@root` must not stand in for (or hide a change to) the root metadata.
+        self.fx.write(self.fx.state + "/@root", "x", 0o600)
+        self.assertEqual(self.go(preview_stdout=self.good)["_rc"], 0)
+        try:
+            rec = self.go(preview_stdout=self.good, chmod_state=0o755)
+        finally:
+            os.chmod(self.fx.state, 0o700)
+        self.violation(rec)
+        self.assertIs(rec["state_unchanged_verified"], False)
+
     def test_configured_generations_root_is_snapshotted(self) -> None:
         gens = self.fx.mk("gens")
         self.fx.write_device_config(generations_root=gens)
@@ -2063,15 +2078,27 @@ class SnapshotTests(unittest.TestCase):
         os.symlink(other, self.root + "/link")
         snap = ula.snapshot_state([("s", self.root)])
         self.assertEqual(snap["s:link"], ("l", other))
-        self.assertFalse(any(k.startswith("s:link/") for k in snap))
+        self.assertFalse(any(isinstance(k, str) and k.startswith("s:link/") for k in snap))
         os.unlink(self.root + "/link")
         os.symlink(self.root, self.root + "/link")
         self.assertNotEqual(ula.snapshot_state([("s", self.root)]), snap)
 
     def test_missing_extra_root_is_a_marker_and_missing_state_root_is_inconclusive(self) -> None:
         snap = ula.snapshot_state([("s", self.root), ("g", self.root + "/absent")])
-        self.assertEqual(snap["g:"], ("absent",))
+        self.assertEqual(snap[(ula.ROOT_META_KEY, "g")], ("absent",))
         self.assertIsNone(ula.snapshot_state([("s", self.root + "/absent")]))
+
+    def test_root_metadata_never_shares_a_key_with_an_entry_named_at_root(self) -> None:
+        open(self.root + "/@root", "w").close()
+        before = ula.snapshot_state([("s", self.root)])
+        self.assertIn("s:@root", before)  # the entry
+        self.assertIn((ula.ROOT_META_KEY, "s"), before)  # the root's own metadata, in a disjoint key space
+        self.assertEqual(before["s:@root"][0], "f")
+        self.assertEqual(before[(ula.ROOT_META_KEY, "s")][0], "root")
+        os.chmod(self.root, 0o755)
+        after = ula.snapshot_state([("s", self.root)])
+        self.assertEqual(before["s:@root"], after["s:@root"])
+        self.assertIs(ula.snapshots_compatible_for_preview(before, after), False)
 
     def test_content_and_metadata_changes_are_visible(self) -> None:
         open(self.root + "/f", "w").write("a")
@@ -2730,6 +2757,59 @@ class LoaderScanStrictness(unittest.TestCase):
         )
 
 
+    def test_a_with_name_literal_outside_the_sibling_basename_grammar_is_refused_not_omitted(self) -> None:
+        for lit in ("Bad-Name.py", "notes.txt", "../evil.py", "tuf_release.py\n", "a/b.py", "UPPER.py", ".py", ""):
+            body = "p = Path(__file__).resolve().with_name(%r)\n    return importlib.util.spec_from_file_location('c', p)" % lit
+            with self.subTest(literal=lit):
+                self.refused("def own():\n    " + body + "\n")
+        self.refused('x = Path(__file__).resolve().with_name("Evil.py")\n')  # not even bound to a spec call
+        self.assertEqual(
+            ula.scan_loader_edges(b'def own():\n    p = Path(__file__).resolve().with_name("v11_contract.py")\n    return importlib.util.spec_from_file_location("c", p)\n', "m.py"),
+            frozenset({"v11_contract.py"}),
+        )
+
+    def test_a_loader_helper_must_never_rebind_its_filename_parameter(self) -> None:
+        template = (
+            "def {name}(module_name, filename):\n"
+            "    {rebind}\n"
+            "    tool_path = Path(__file__).resolve().with_name(filename)\n"
+            "    return importlib.util.spec_from_file_location(module_name, tool_path)\n"
+            "a = {name}('_a', 'tuf_release.py')\n"
+        )
+        rebinds = [
+            'filename = "evil.py"',
+            'filename += "x"',
+            'filename: str = "x"',
+            "for filename in ():\n        pass",
+            "with open('f') as filename:\n        pass",
+            "(filename := 'e.py')",
+            "del filename",
+            "import os as filename",
+            "from os import path as filename",
+            "def filename():\n        pass",
+            "class filename:\n        pass",
+            "try:\n        pass\n    except OSError as filename:\n        pass",
+            "global filename",
+            "[1 for filename in ()]",
+            "filename, other = 'a', 'b'",
+        ]
+        if sys.version_info >= (3, 10):
+            rebinds.append("match module_name:\n        case filename:\n            pass")
+        for name in ("_load_sibling_tool", "_load_sibling"):
+            ok = template.format(name=name, rebind="pass")
+            self.assertEqual(ula.scan_loader_edges(ok.encode(), "m.py"), frozenset({"tuf_release.py"}))
+            for rebind in rebinds:
+                with self.subTest(helper=name, rebind=rebind):
+                    self.refused(template.format(name=name, rebind=rebind))
+
+    def test_a_path_local_rebound_through_an_exception_handler_or_import_is_refused(self) -> None:
+        for extra in ("try:\n        pass\n    except OSError as p:\n        pass", "import os as p", "def p():\n        pass"):
+            with self.subTest(extra=extra):
+                self.refused(
+                    'def own():\n    p = Path(__file__).resolve().with_name("v11_contract.py")\n    %s\n    return importlib.util.spec_from_file_location("c", p)\n' % extra
+                )
+
+
 class ChildJsonStrictness(Base):
     def setUp(self) -> None:
         super().setUp()
@@ -2780,10 +2860,23 @@ class ChildJsonStrictness(Base):
     def test_step_a_actuated_is_false_for_parsed_non_actuating_outputs(self) -> None:
         rc, rec = self.go(apply_user_stdout={"status": "refused", "code": "x"}, apply_user_rc=1)
         self.assertEqual((rc, rec["actuated"], rec["status"]), (1, False, "refused"))
-        rc, rec = self.go(apply_user_stdout={"status": "weird", "generation": "g"})
-        self.assertEqual((rc, rec["event"], rec["actuated"]), (1, "apply_user_contract_violation", False))
+        rc, rec = self.go(apply_user_stdout={"status": "busy"}, apply_user_rc=1)
+        self.assertEqual((rc, rec["actuated"], rec["status"]), (1, False, "busy"))
         rc, rec = self.go(apply_user_stdout={"status": "applied", "generation": "g"})
         self.assertEqual((rc, rec["actuated"]), (0, True))
+        rc, rec = self.go(apply_user_stdout={"status": "incomplete", "generation": "g"}, apply_user_rc=1)
+        self.assertEqual((rc, rec["actuated"], rec["status"]), (1, True, "incomplete"))
+
+    def test_step_a_actuated_is_unknown_for_empty_or_unrecognized_parsed_statuses(self) -> None:
+        # A parsed object whose status is not one the validator's apply-user is known to print is INCONCLUSIVE, never "no actuation".
+        for rc_in in (0, 1):
+            for doc in ({"status": "weird", "generation": "g"}, {}, {"generation": "g"}, {"status": "", "generation": "g"}, {"status": "Applied", "generation": "g"}):
+                with self.subTest(doc=doc, rc=rc_in):
+                    rc, rec = self.go(apply_user_stdout=doc, apply_user_rc=rc_in)
+                    self.assertEqual(rc, 1)
+                    self.assertIsNone(rec["actuated"])
+                    if rc_in == 0:
+                        self.assertEqual((rec["event"], rec["halt_status"]), ("apply_user_contract_violation", "integrity"))
 
     def test_step_b_exit_zero_with_unparseable_output_is_a_violation_not_a_plain_refusal(self) -> None:
         rc, rec = self.go(("--pending-release-dir", self.fx.pending), apply_user_stdout={"status": "applied", "generation": "g"}, preview_raw="not json")
@@ -2953,10 +3046,18 @@ class PlistProgramArgumentsRunVerbatim(unittest.TestCase):
         self.addCleanup(shutil.rmtree, parent, True)
         os.chmod(parent, 0o700)
         fx = Fixture(self, parent=parent)
+        # The ONLY environmental conditions that may skip this test are checked here, explicitly and before `install`: the
+        # wrapper's no-follow ancestor policy for the scratch dir and for the interpreter path. Everything else is a failure.
+        for what, path, leaf in (("scratch dir", fx.base, ula._DIR_FLAGS), ("interpreter", fx.python, ula._FILE_FLAGS)):
+            try:
+                fd, _st = ula._open_chain(path, leaf_flags=leaf, what=what)
+            except ula.LaunchAgentError as exc:
+                self.skipTest("environment: the %s does not satisfy the wrapper's ancestor policy (%s)" % (what, exc.code))
+            os.close(fd)
         python_sha = hashlib.sha256(open(fx.python, "rb").read()).hexdigest()
         rc, _out, err = run(fx.job_argv("install", "--expected-python-sha256", python_sha))
         if rc != 0:
-            self.skipTest("the real account home does not satisfy the install path rules here: %s" % err.strip()[-200:])
+            self.fail("install failed although every known environmental prerequisite holds: %s" % err.strip()[-400:])
         doc = plistlib.loads(open(fx.plist_path(), "rb").read())
         args = doc["ProgramArguments"]
         self.assertEqual(args[:5], [fx.python, "-I", "-S", os.path.realpath(ula.__file__), "run-once"])
@@ -2971,6 +3072,408 @@ class PlistProgramArgumentsRunVerbatim(unittest.TestCase):
         rec = fx.records()[-1]
         self.assertEqual((rec["event"], rec["status"], rec["actuated"]), ("apply_user", "applied", True))
         self.assertEqual(os.listdir(fx.record_dir + "/" + ula.STAGES_DIR), [])
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# Round 4: filesystem-identity disjointness (incl. the plist destination), stage cleanup strictness, the system anchor
+# locator, loader-binding grammar.
+# --------------------------------------------------------------------------------------------------------------------
+
+
+def case_insensitive_opener(aliases: "dict | None" = None):
+    """A stand-in for `_open_dir_component` that models a case-insensitive volume (and, via `aliases`, a bind-mount style alias)."""
+    real = ula._open_dir_component
+
+    def opener(parent_fd: int, name: str) -> int:
+        try:
+            return real(parent_fd, name)
+        except FileNotFoundError:
+            for entry in os.listdir(parent_fd):
+                if entry.casefold() == name.casefold():
+                    return real(parent_fd, entry)
+            if aliases and name in aliases:
+                return real(parent_fd, aliases[name])
+            raise
+
+    return opener
+
+
+class DisjointFilesystemIdentity(Base):
+    def setUp(self) -> None:
+        super().setUp()
+        self.h = self.fx.home
+        self.account = ula.account_state_dir(self.h)
+
+    def policy(self, state: str, record: str, la: "str | None" = None) -> list:
+        p = ula.JobParams("org.tendcf.user-converge", "/p", "/w", state, record, "/v", "a" * 64, "b" * 64)
+        return [f["code"] for f in ula.check_path_policy(p, self.h, la)]
+
+    def test_a_case_variant_of_an_existing_dir_overlaps_on_a_case_insensitive_volume(self) -> None:
+        with mock.patch.object(ula, "_open_dir_component", side_effect=case_insensitive_opener()):
+            self.assertEqual(self.policy(self.h + "/state", self.h + "/STATE/records"), ["path_overlap"])
+            self.assertEqual(self.policy(self.h + "/STATE/x", self.h + "/state"), ["path_overlap"])
+            self.assertEqual(self.policy(self.h + "/state", self.h + "/state2/records"), [])
+        if not os.path.exists(self.h + "/STATE"):  # a case-sensitive host volume: the two spellings really are different dirs
+            self.assertEqual(self.policy(self.h + "/state", self.h + "/STATE/records"), [])
+
+    def test_an_alias_of_an_existing_directory_overlaps(self) -> None:
+        with mock.patch.object(ula, "_open_dir_component", side_effect=case_insensitive_opener({"alias": "state"})):
+            self.assertEqual(self.policy(self.h + "/state", self.h + "/alias/records"), ["path_overlap"])
+            self.assertEqual(self.policy(self.h + "/state", self.h + "/elsewhere/records"), [])
+
+    def test_not_yet_existing_suffixes_are_compared_case_folded_and_normalized(self) -> None:
+        self.assertEqual(self.policy(self.h + "/New/Dir", self.h + "/new/dir/records"), ["path_overlap"])
+        self.assertEqual(self.policy(self.h + "/new/dir", self.h + "/NEW/DIR"), ["path_overlap"])
+        self.assertEqual(self.policy(self.h + "/caf\u00e9", self.h + "/cafe\u0301/r"), ["path_overlap"])
+        self.assertEqual(self.policy(self.h + "/new/dir", self.h + "/new/dir2"), [])
+
+    def test_a_symlinked_component_fails_closed(self) -> None:
+        os.symlink(self.fx.state, self.h + "/ln")
+        self.assertEqual(self.policy(self.fx.state, self.h + "/ln/records"), ["path_symlink"])
+        # a plain string overlap is still reported as one even when a path of the pair cannot be walked
+        self.assertIn("path_overlap", self.policy(self.h + "/ln", self.h + "/ln/records"))
+
+    def test_every_command_refuses_a_case_variant_before_any_write(self) -> None:
+        cases = {
+            "existing_case_variant": {"record": self.h + "/STATE/records"},
+            "missing_suffix_case_variant": {"state": self.h + "/New/Dir", "record": self.h + "/new/dir/records"},
+        }
+        for name, kw in cases.items():
+            with self.subTest(case=name), mock.patch.object(ula, "_open_dir_component", side_effect=case_insensitive_opener()):
+                before = self.fx.tree_snapshot()
+                with mock.patch.dict(os.environ, {"XPC_SERVICE_NAME": "0"}):
+                    rc, _out, err = run(argv_with(self.fx, "run-once", **kw))
+                self.assertEqual((rc, refusal_code(err)), (1, "path_overlap"))
+                self.assertEqual(self.fx.tree_snapshot(), before)
+        self.assertEqual(self.fx.stub_calls(), [])
+
+
+class DisjointPlistDestination(Base):
+    def setUp(self) -> None:
+        super().setUp()
+        self.h = self.fx.home
+        self.account = ula.account_state_dir(self.h)
+
+    def test_the_plist_destination_may_not_coincide_with_or_nest_with_the_dirs_this_tool_uses(self) -> None:
+        h = self.h
+        default_la = h + "/Library/LaunchAgents"
+        cases = [
+            ("la_is_state", {"extra": ("--launchagents-dir", self.fx.state)}),
+            ("la_in_state", {"extra": ("--launchagents-dir", self.fx.state + "/la")}),
+            ("state_in_la", {"extra": ("--launchagents-dir", h)}),
+            ("la_is_record", {"extra": ("--launchagents-dir", self.fx.record_dir)}),
+            ("la_in_record", {"extra": ("--launchagents-dir", self.fx.record_dir + "/la")}),
+            ("la_is_account", {"extra": ("--launchagents-dir", self.account)}),
+            ("la_in_account", {"extra": ("--launchagents-dir", self.account + "/la")}),
+            ("la_contains_account", {"extra": ("--launchagents-dir", h + "/.local/state")}),
+            ("default_la_is_state", {"state": default_la}),
+            ("state_in_default_la", {"state": default_la + "/s"}),
+            ("record_in_default_la", {"record": default_la + "/records"}),
+        ]
+        for name, kw in cases:
+            for cmd in ("render", "install"):
+                with self.subTest(case=name, cmd=cmd):
+                    before = self.fx.tree_snapshot()
+                    rc, _out, err = run(argv_with(self.fx, cmd, **kw))
+                    self.assertEqual((rc, refusal_code(err)), (1, "path_overlap"))
+                    self.assertEqual(self.fx.tree_snapshot(), before)
+                    self.assertFalse(os.path.exists(default_la + "/" + ula.DEFAULT_LABEL + ".plist"))
+        self.assertEqual(self.fx.stub_calls(), [])
+
+    def test_run_once_refuses_a_state_dir_inside_the_default_plist_destination(self) -> None:
+        default_la = self.h + "/Library/LaunchAgents"
+        before = self.fx.tree_snapshot()
+        with mock.patch.dict(os.environ, {"XPC_SERVICE_NAME": "0"}):
+            rc, _out, err = run(argv_with(self.fx, "run-once", state=default_la + "/s"))
+        self.assertEqual((rc, refusal_code(err)), (1, "path_overlap"))
+        self.assertEqual(self.fx.tree_snapshot(), before)
+
+    def test_a_case_variant_alias_of_the_plist_destination_is_refused(self) -> None:
+        for kw, what in (({"extra": ("--launchagents-dir", self.h + "/STATE/la")}, "case variant"), ({"extra": ("--launchagents-dir", self.h + "/alias")}, "alias")):
+            with self.subTest(what=what), mock.patch.object(ula, "_open_dir_component", side_effect=case_insensitive_opener({"alias": "state"})):
+                before = self.fx.tree_snapshot()
+                rc, _out, err = run(argv_with(self.fx, "install", **kw))
+                self.assertEqual((rc, refusal_code(err)), (1, "path_overlap"))
+                self.assertEqual(self.fx.tree_snapshot(), before)
+
+    def test_inspect_flags_an_installed_job_whose_state_dir_is_inside_the_plist_destination(self) -> None:
+        la = self.h + "/Library/LaunchAgents"
+        os.makedirs(la, mode=0o700)
+        pins = self.fx.pins()
+        p = ula.JobParams(ula.DEFAULT_LABEL, self.fx.python, os.path.realpath(ula.__file__), la + "/s", self.fx.record_dir, self.fx.validator, pins["validator"], pins["bundle"])
+        self.fx.write_bytes(self.fx.plist_path(), ula.render_plist(p), 0o600)
+        rc, out, _err = run(["inspect"])
+        report = json.loads(out)
+        self.assertEqual(rc, 1)
+        self.assertIn("path_overlap", {f["code"] for f in report["findings"]})
+        self.assertFalse(report["u2a_ready"])
+
+    def test_disjoint_default_and_custom_plist_destinations_still_install(self) -> None:
+        self.assertEqual(self.install()[0], 0)
+        self.assertEqual(run(["uninstall"])[0], 0)
+        custom = self.fx.mk("custom-la")
+        self.assertEqual(self.install("--launchagents-dir", custom)[0], 0)
+        self.assertTrue(os.path.exists(custom + "/" + ula.DEFAULT_LABEL + ".plist"))
+
+
+class StageCleanupStrictness(Base):
+    def setUp(self) -> None:
+        super().setUp()
+        self.assertEqual(self.install()[0], 0)
+        self.fx.commit_generation()
+        self.stages = self.fx.record_dir + "/" + ula.STAGES_DIR
+        self.stale = self.stages + "/stage-0123456789abcdef"
+        os.mkdir(self.stages, 0o700)
+        os.mkdir(self.stale, 0o700)
+
+    def run_once(self) -> tuple:
+        with mock.patch.dict(os.environ, {"XPC_SERVICE_NAME": "0"}):
+            rc = run(self.fx.job_argv("run-once"))[0]
+        return rc, self.fx.records()[-1]
+
+    def refused_with(self, code: str) -> None:
+        rc, rec = self.run_once()
+        self.assertEqual((rc, rec["event"], rec["finding_codes"]), (1, "integrity_failure", [code]))
+        self.assertEqual(self.fx.stub_calls(), [])
+
+    def test_only_the_staged_basenames_may_be_in_a_stage_directory(self) -> None:
+        self.fx.write(self.stale + "/tendcf_validate.py", "pass", 0o400)
+        self.fx.write(self.stale + "/notes.py", "mine", 0o600)  # matches the filename grammar, but is not a staged file
+        self.refused_with("stage_unexpected_entry")
+        self.assertEqual(sorted(os.listdir(self.stale)), ["notes.py", "tendcf_validate.py"])
+
+    def test_a_trailing_newline_never_matches_a_stage_or_a_staged_file_name(self) -> None:
+        keep = self.stages + "/stage-fedcba9876543210\n"
+        os.mkdir(keep, 0o700)
+        self.fx.write(keep + "/notes.py", "mine", 0o600)
+        self.fx.write(self.stale + "/tendcf_validate.py", "pass", 0o400)
+        rc, rec = self.run_once()
+        self.assertEqual((rc, rec["event"]), (0, "apply_user"))
+        self.assertEqual(open(keep + "/notes.py").read(), "mine")  # a look-alike directory is not a stage: left alone
+        self.assertEqual(os.listdir(self.stale) if os.path.exists(self.stale) else [], [])
+        os.unlink(self.fx.log)  # forget the first run's stub call: the refusals below must make none
+        for case in ("tendcf_validate.py\n", "tuf_release.py\n"):
+            with self.subTest(file=case):
+                os.makedirs(self.stale, mode=0o700, exist_ok=True)
+                for entry in os.listdir(self.stale):
+                    os.unlink(self.stale + "/" + entry)
+                self.fx.write(self.stale + "/" + case, "pass", 0o400)
+                self.refused_with("stage_unexpected_entry")
+                self.assertTrue(os.path.lexists(self.stale + "/" + case))
+
+    def test_a_partially_written_stage_is_removed(self) -> None:
+        self.fx.write(self.stale + "/tuf_release.py", "pass", 0o400)
+        self.fx.write(self.stale + "/projector.py", "pass", 0o400)
+        rc, rec = self.run_once()
+        self.assertEqual((rc, rec["event"]), (0, "apply_user"))
+        self.assertEqual(os.listdir(self.stages), [])
+
+    def test_an_unlink_failure_in_the_stale_cleanup_refuses(self) -> None:
+        self.fx.write(self.stale + "/tendcf_validate.py", "pass", 0o400)
+        real = os.unlink
+
+        def failing(path: str, *, dir_fd: "int | None" = None) -> None:
+            if dir_fd is not None and str(path).endswith(".py"):
+                raise PermissionError(13, "denied")
+            real(path, dir_fd=dir_fd)
+
+        with mock.patch("os.unlink", failing):
+            self.refused_with("stage_cleanup_failed")
+        self.assertTrue(os.path.exists(self.stale + "/tendcf_validate.py"))
+
+    def test_an_rmdir_failure_in_the_stale_cleanup_refuses(self) -> None:
+        self.fx.write(self.stale + "/tendcf_validate.py", "pass", 0o400)
+        real = os.rmdir
+
+        def failing(path: str, *, dir_fd: "int | None" = None) -> None:
+            if dir_fd is not None and str(path).startswith("stage-"):
+                raise PermissionError(13, "denied")
+            real(path, dir_fd=dir_fd)
+
+        with mock.patch("os.rmdir", failing):
+            self.refused_with("stage_cleanup_failed")
+        self.assertTrue(os.path.isdir(self.stale))
+
+    def test_a_file_replaced_between_the_scan_and_the_removal_is_never_deleted(self) -> None:
+        self.fx.write(self.stale + "/tendcf_validate.py", "pass", 0o400)
+        real_scan = ula._scan_stage
+        swapped = []
+
+        def scan_then_swap(stages_fd: int, name: str):
+            inv = real_scan(stages_fd, name)
+            if not swapped:
+                swapped.append(True)
+                self.fx.write(self.stale + "/.new", "replacement", 0o400)
+                os.rename(self.stale + "/.new", self.stale + "/tendcf_validate.py")
+            return inv
+
+        with mock.patch.object(ula, "_scan_stage", side_effect=scan_then_swap):
+            self.refused_with("stage_cleanup_failed")
+        self.assertEqual(open(self.stale + "/tendcf_validate.py").read(), "replacement")
+
+    def test_a_replaced_stage_directory_is_refused_before_any_file_is_unlinked(self) -> None:
+        self.fx.write(self.stale + "/tendcf_validate.py", "pass", 0o400)
+        real_scan = ula._scan_stage
+        swapped = []
+
+        def scan_then_swap_dir(stages_fd: int, name: str):
+            inv = real_scan(stages_fd, name)
+            if not swapped:
+                swapped.append(True)
+                aside = self.stages + "/aside"
+                os.rename(self.stale, aside)
+                os.mkdir(self.stale, 0o700)
+                os.link(aside + "/tendcf_validate.py", self.stale + "/tendcf_validate.py")  # same (dev, ino) as the scanned file
+            return inv
+
+        with mock.patch.object(ula, "_scan_stage", side_effect=scan_then_swap_dir):
+            self.refused_with("stage_cleanup_failed")
+        self.assertTrue(os.path.lexists(self.stale + "/tendcf_validate.py"), "nothing may be unlinked inside a directory that is not the scanned one")
+
+    def test_an_incomplete_discard_after_a_run_is_an_integrity_failure_not_silence(self) -> None:
+        os.rmdir(self.stale)
+        real = os.unlink
+
+        def failing(path: str, *, dir_fd: "int | None" = None) -> None:
+            if dir_fd is not None and str(path).endswith(".py"):
+                raise PermissionError(13, "denied")
+            real(path, dir_fd=dir_fd)
+
+        with mock.patch("os.unlink", failing):
+            rc, rec = self.run_once()
+        records = self.fx.records()
+        self.assertEqual((rc, rec["event"], rec["finding_codes"]), (1, "integrity_failure", ["stage_cleanup_failed"]))
+        self.assertEqual(records[-2]["event"], "apply_user")
+
+
+class RollbackAnchorSystemLocator(Base):
+    def setUp(self) -> None:
+        super().setUp()
+        self.anchor_dir = self.fx.mk("anchors")
+        self.anchor = self.anchor_dir + "/anchor.json"
+        self.other = self.anchor_dir + "/other.json"
+
+    def locate(self, data: "str | bytes", mode: int = 0o600) -> None:
+        raw = data.encode() if isinstance(data, str) else data
+        self.fx.write_bytes(self.fx.locator, raw, mode)
+
+    def code(self, cli: "str | None" = None, pinned: "str | None" = None, host_key: "str | None" = KEY_A) -> str:
+        with self.assertRaises(ula.LaunchAgentError) as cm:
+            ula._check_rollback_anchor(cli, pinned, self.fx.state, host_key)
+        return cm.exception.code
+
+    def test_an_absent_locator_is_no_source(self) -> None:
+        ula._check_rollback_anchor(None, None, self.fx.state, KEY_A)
+        self.assertEqual(self.install()[0], 0)
+
+    def test_the_locator_is_the_effective_anchor_even_without_the_cli_flag_or_a_pin(self) -> None:
+        self.locate(self.anchor)
+        self.assertEqual(self.code(), "rollback_anchor_same_domain")
+        rc, _out, err = self.install()
+        self.assertEqual((rc, refusal_code(err)), (1, "rollback_anchor_same_domain"))
+        self.assertFalse(os.path.exists(self.fx.plist_path()))
+        patcher = self.fx.independent_volume(self.anchor_dir)
+        self.assertEqual(self.install()[0], 0)
+        self.assertTrue(self.inspect()["u2a_ready"])
+        patcher.stop()
+        self.assertIn("rollback_anchor_same_domain", {f["code"] for f in self.inspect()["findings"]})
+
+    def test_the_runner_refuses_a_locator_that_appeared_after_install(self) -> None:
+        self.assertEqual(self.install()[0], 0)
+        self.fx.commit_generation()
+        self.locate(self.anchor)
+        with mock.patch.dict(os.environ, {"XPC_SERVICE_NAME": "0"}):
+            rc = run(self.fx.job_argv("run-once"))[0]
+        rec = self.fx.records()[-1]
+        self.assertEqual((rc, rec["event"]), (1, "integrity_failure"))
+        self.assertIn("rollback_anchor_same_domain", rec["finding_codes"])
+        self.assertEqual(self.fx.stub_calls(), [])
+
+    def test_all_present_sources_must_agree(self) -> None:
+        self.fx.independent_volume(self.anchor_dir)
+        self.locate(self.other)
+        self.assertEqual(self.code(self.anchor, None), "rollback_anchor_conflict")
+        self.assertEqual(self.code(None, self.anchor), "rollback_anchor_conflict")
+        self.assertEqual(self.code(self.anchor, self.anchor), "rollback_anchor_conflict")
+        self.fx.write_device_config(rollback_anchor_path=self.anchor)
+        rc, _out, err = self.install()
+        self.assertEqual((rc, refusal_code(err)), (1, "rollback_anchor_conflict"))
+        self.locate(self.anchor)
+        ula._check_rollback_anchor(self.anchor, self.anchor, self.fx.state, KEY_A)
+        self.assertEqual(self.install("--rollback-anchor", self.anchor)[0], 0)
+
+    def test_a_locator_spelling_that_normalizes_to_the_same_path_agrees(self) -> None:
+        self.fx.independent_volume(self.anchor_dir)
+        self.locate(self.anchor_dir + "//anchor.json\n")
+        ula._check_rollback_anchor(self.anchor, None, self.fx.state, KEY_A)
+
+    def test_a_host_keyed_json_locator_selects_this_hosts_entry(self) -> None:
+        self.fx.independent_volume(self.anchor_dir)
+        self.locate(json.dumps({KEY_A: self.anchor, KEY_B: self.other}))
+        ula._check_rollback_anchor(self.anchor, None, self.fx.state, KEY_A)
+        self.assertEqual(self.code(self.other, None), "rollback_anchor_conflict")
+        self.assertEqual(self.install()[0], 0)  # the device-config host_key selects the entry end to end
+        self.locate(json.dumps({KEY_B: self.other}))  # no entry for this host: no source at all
+        ula._check_rollback_anchor(None, None, self.fx.state, KEY_A)
+        self.assertEqual(self.code(None, None, host_key=None), "rollback_anchor_locator_invalid")  # host unknown: cannot select
+
+    def test_an_unreadable_or_invalid_locator_fails_closed(self) -> None:
+        self.fx.independent_volume(self.anchor_dir)
+        for label, data, mode in (
+            ("empty", b"", 0o600),
+            ("blank", b"  \n", 0o600),
+            ("not_utf8", b"\xff\xfe", 0o600),
+            ("relative", b"rel/anchor.json", 0o600),
+            ("two_lines", ("%s\n%s" % (self.anchor, self.other)).encode(), 0o600),
+            ("nul", (self.anchor + "\x00x").encode(), 0o600),
+            ("json_array", b"[1]", 0o600),
+            ("json_broken", b'{"a": ', 0o600),
+            ("json_bad_entry", json.dumps({KEY_A: "relative"}).encode(), 0o600),
+            ("json_nonstring_entry", json.dumps({KEY_A: 7}).encode(), 0o600),
+            ("oversize", b"/" + b"a" * 5000, 0o600),
+            ("trailing_invalid_utf8", self.anchor.encode() + b"\xff", 0o600),
+            ("group_writable", self.anchor.encode(), 0o620),
+            ("world_writable", self.anchor.encode(), 0o666),
+        ):
+            with self.subTest(case=label):
+                self.locate(data, mode)
+                self.assertEqual(self.code(), "rollback_anchor_locator_invalid")
+        rc, _out, err = self.install()
+        self.assertEqual((rc, refusal_code(err)), (1, "rollback_anchor_locator_invalid"))
+        self.assertFalse(os.path.exists(self.fx.plist_path()))
+
+    def test_a_locator_that_is_a_symlink_or_a_directory_fails_closed(self) -> None:
+        self.locate(self.anchor)
+        real = self.fx.locator_dir + "/real"
+        os.rename(self.fx.locator, real)
+        os.symlink(real, self.fx.locator)
+        self.assertEqual(self.code(), "rollback_anchor_locator_invalid")
+        os.unlink(self.fx.locator)
+        os.mkdir(self.fx.locator, 0o700)
+        self.assertEqual(self.code(), "rollback_anchor_locator_invalid")
+
+    def test_a_locator_inside_the_state_dir_is_refused(self) -> None:
+        with mock.patch.object(ula, "SYSTEM_ANCHOR_LOCATOR", self.fx.state + "/rollback-anchor.path"):
+            self.assertEqual(self.code(), "rollback_anchor_unsafe")
+
+    def test_an_existing_anchor_leaf_must_be_owner_only(self) -> None:
+        self.fx.independent_volume(self.anchor_dir)
+        for mode in (0o644, 0o640, 0o604, 0o660):
+            with self.subTest(mode=oct(mode)):
+                self.fx.write_bytes(self.anchor, b"{}", mode)
+                self.assertEqual(self.code(self.anchor, None), "file_unsafe")
+        for mode in (0o600, 0o400):
+            with self.subTest(mode=oct(mode)):
+                os.chmod(self.anchor, mode)
+                ula._check_rollback_anchor(self.anchor, None, self.fx.state, KEY_A)
+        os.chmod(self.anchor, 0o644)
+        self.fx.write_device_config(rollback_anchor_path=self.anchor)
+        rc, _out, err = self.install()
+        self.assertEqual((rc, refusal_code(err)), (1, "rollback_anchor_unsafe"))
+        os.chmod(self.anchor, 0o600)
+        self.assertEqual(self.install()[0], 0)
+        os.chmod(self.anchor, 0o644)
+        self.assertIn("rollback_anchor_unsafe", {f["code"] for f in self.inspect()["findings"]})
 
 
 if __name__ == "__main__":

@@ -35,8 +35,10 @@ over every module reachable through the loader graph (`--expected-bundle-sha256`
 loader call, an unknown loader form, or any added or removed edge refuses until the manifest is reviewed and updated.
 At `run-once` the entry script and every sibling are read once through pinned descriptors, hashed, and written to a
 private `0700` staging directory `<record dir>/.stages/stage-<hex>` (this tool's own namespace: only stage directories
-below `.stages` are ever cleaned, and only after every one of them verifies as ours and holds only plain `*.py` files;
-anything else in the record dir or in `.stages` is never touched); the validator runs from that source-only copy with `python -I -S -B`, so neither a
+below `.stages` are ever cleaned, and only after every one of them verifies as ours and holds only (a subset of) the
+exact staged basenames of the reviewed bundle; the verified identities are re-checked while removing and an incomplete
+removal is an `integrity_failure`; anything else in the record dir or in `.stages` is never touched); the validator runs
+from that source-only copy with `python -I -S -B`, so neither a
 stale `__pycache__/*.pyc` nor a swap between hash and exec can change the executed bytes. The interpreter itself is
 pinned by resolved regular-file path (and optionally by digest) and must equal `sys.executable` and the plist's
 `ProgramArguments[0]`; the macOS `/usr/bin/python3` shim is refused.
@@ -45,17 +47,23 @@ Directories and evidence files
 ------------------------------
 This tool writes only below its own account directory `<home>/.local/state/tendcf-launchagent` (install lock, default
 record dir `records/`, staging) and the plist; it never writes into the validator's `--state-dir` (canonically
-`~/.local/state/tendcf`). The record dir, the account directory and the state dir must be pairwise disjoint (either
-direction of containment is `path_overlap`) and below the account home; `run-once` checks this before it creates a
-record dir or takes any lock. The plist sets `Umask` 077 (`plist_not_canonical` otherwise), `install` pre-creates
+`~/.local/state/tendcf`). The state dir must be disjoint from the record dir, the account directory and the LaunchAgents
+dir (the plist destination, default `<home>/Library/LaunchAgents` or `--launchagents-dir`), and the LaunchAgents dir from
+the record dir and the account directory (either direction of containment is `path_overlap`); the state and record dirs
+must be below the account home. Disjointness is judged by name AND by filesystem identity (`st_dev`, `st_ino` of every
+existing ancestor, with not-yet-existing suffixes compared NFC-normalized and case-folded), so a case variant on a
+case-insensitive volume or any other alias is refused. `render`, `install` and `run-once` check this before they create a
+directory, take a lock or publish anything. The plist sets `Umask` 077 (`plist_not_canonical` otherwise), `install` pre-creates
 `launchd.out.log` / `launchd.err.log` as `0600`, and `inspect`/`run-once` require every existing evidence and log file to
 be a regular, user-owned, single-link, exactly-`0600` file with no non-deny ACL.
 
-Rollback anchor: the EFFECTIVE anchor (`--rollback-anchor` and the `rollback_anchor_path` pin of `device-config.json`,
-which must agree) is checked read-only with the validator's own rules: strictly outside the state dir, a user-owned
-`0700` parent that is on a different `st_dev` than the state dir, and an existing anchor a private regular file. The
-other pin sources the validator knows (`TENDCF_ROLLBACK_ANCHOR`, `/etc/tendcf/rollback-anchor.path`) are NOT consulted,
-and the check is not a substitute for the validator's own refusal at run time.
+Rollback anchor: the EFFECTIVE anchor (`--rollback-anchor`, the `rollback_anchor_path` pin of `device-config.json` and the
+system locator `/etc/tendcf/rollback-anchor.path`, which the validator always reads when it exists; every present source
+must agree) is checked read-only with the validator's own rules: strictly outside the state dir, a user-owned `0700`
+parent that is on a different `st_dev` than the state dir, and an existing anchor a private (owner-only) regular file. An
+unreadable, invalid or conflicting locator fails closed. The environment sources (`TENDCF_ROLLBACK_ANCHOR`,
+`TENDCF_ANCHOR_LOCATOR_FILE`) are NOT consulted because the validator runs with a scrubbed environment, and the check is
+not a substitute for the validator's own refusal at run time.
 
 Residual risks stated plainly (see also the report): a same-UID process that can rewrite the pinned files can also
 rewrite this wrapper and the plist, so the digests detect swaps and accidents but are not a defence against a
@@ -77,6 +85,7 @@ import hashlib
 import json
 import math
 import os
+import pathlib
 import plistlib
 import pwd
 import re
@@ -86,6 +95,7 @@ import stat
 import subprocess
 import sys
 import time
+import unicodedata
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 DEFAULT_LABEL = "org.tendcf.user-converge"
@@ -186,15 +196,22 @@ FORBIDDEN_LOADER_CALLS = frozenset(
     }
 )
 SHIM_PYTHONS = frozenset({"/usr/bin/python3", "/usr/bin/python"})
-SIBLING_NAME_RE = re.compile(r"^[a-z0-9_]+\.py$")
-SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-STATE_ID_RE = re.compile(r"^[0-9]{1,20}:[0-9]{1,20}$")
-SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
-STATUS_RE = re.compile(r"^[a-z0-9_]{1,48}$")
-STAGE_RE = re.compile(r"^stage-[0-9a-f]{16}$")
-STAGE_FILE_RE = re.compile(r"^[a-z0-9_]+\.py$")
-ARCHIVE_RE = re.compile(r"^invocations\.jsonl\.[0-9]{8}T[0-9]{6}Z\.[0-9a-f]{8}$")
+SIBLING_NAME_RE = re.compile(r"^[a-z0-9_]+\.py\Z")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
+STATE_ID_RE = re.compile(r"^[0-9]{1,20}:[0-9]{1,20}\Z")
+SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}\Z")
+STATUS_RE = re.compile(r"^[a-z0-9_]{1,48}\Z")
+STAGE_RE = re.compile(r"^stage-[0-9a-f]{16}\Z")
+STAGE_FILE_RE = re.compile(r"^[a-z0-9_]+\.py\Z")
+# A stage directory may hold only (a subset of) the exact files `_stage_validator` writes: the reviewed validator bundle.
+STAGE_FILE_NAMES = frozenset(REVIEWED_SIBLING_MANIFEST)
+ARCHIVE_RE = re.compile(r"^invocations\.jsonl\.[0-9]{8}T[0-9]{6}Z\.[0-9a-f]{8}\Z")
 FORBIDDEN_ENV_MARKER = b"TENDCF_ALLOW_SIMULATED_ANCHOR"
+# `apply-user` prints a JSON status object only when it ran its activation: `applied`, or `incomplete` (activated, sweep not
+# complete). Those are the actuating outcomes. A parsed object carrying one of the NON_ACTUATING statuses declares that
+# nothing was activated. Every other parsed status (including an empty object) is unknown: the effect is INCONCLUSIVE.
+APPLY_ACTUATING_STATUSES = frozenset({"applied", "incomplete"})
+APPLY_NON_ACTUATING_STATUSES = frozenset({"refused", "busy"})
 PREVIEW_OWNER_STATUS = "previewed"
 PREVIEW_NO_ACTION_STATUSES = ("already_applied", "metadata_refresh_only")
 
@@ -831,10 +848,44 @@ class _LoaderScan(ast.NodeVisitor):
         self._scopes.pop()
         self._resolve(scope)
 
+    def _store(self, name: str) -> None:
+        """Count one more binding (any form) of `name` in the innermost function scope."""
+        if self._scopes:
+            scope = self._scopes[-1]
+            scope.stores[name] = scope.stores.get(name, 0) + 1
+
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._store(node.name)
         self._enter(node, node.args)
 
     visit_AsyncFunctionDef = visit_FunctionDef  # type: ignore[assignment]
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        self._store(node.name)
+        self.generic_visit(node)
+
+    def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
+        if node.name:
+            self._store(node.name)
+        self.generic_visit(node)
+
+    def visit_Global(self, node: ast.Global) -> None:
+        for name in node.names:
+            self._store(name)
+
+    visit_Nonlocal = visit_Global  # type: ignore[assignment]
+
+    def visit_MatchAs(self, node: Any) -> None:  # `match` captures (Python >= 3.10 only; never called on older parsers)
+        if getattr(node, "name", None):
+            self._store(node.name)
+        self.generic_visit(node)
+
+    visit_MatchStar = visit_MatchAs
+
+    def visit_MatchMapping(self, node: Any) -> None:
+        if getattr(node, "rest", None):
+            self._store(node.rest)
+        self.generic_visit(node)
 
     def visit_Lambda(self, node: ast.Lambda) -> None:
         self._enter(node, node.args)
@@ -845,6 +896,10 @@ class _LoaderScan(ast.NodeVisitor):
         return None
 
     def _resolve(self, scope: _Scope) -> None:
+        helper_param = self._helper_param(scope)
+        if helper_param is not None and scope.stores.get(helper_param, 0) != 1:
+            # The edges of a helper are its literal call sites ONLY while its filename parameter reaches `with_name` unchanged.
+            raise self._bad(scope.node, "a reviewed loader helper rebinds its filename parameter")
         for call in scope.specs:
             arg = call.args[1]
             kind = scope.binds.get(arg.id) if isinstance(arg, ast.Name) else None
@@ -860,6 +915,7 @@ class _LoaderScan(ast.NodeVisitor):
             if alias.name in LOADER_MODULES or top in ("runpy", "imp", "importlib", "pkgutil", "zipimport"):
                 if alias.name != "importlib.util" or alias.asname is not None:
                     raise self._bad(node, "only a plain `import importlib.util` is a reviewed loader import")
+            self._store(alias.asname or top)
         self.generic_visit(node)
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
@@ -869,6 +925,7 @@ class _LoaderScan(ast.NodeVisitor):
         for alias in node.names:
             if alias.name in _RESERVED_LOADER_NAMES or alias.name in LOADER_MODULES:
                 raise self._bad(node, "importing the loader name %s is not reviewed" % alias.name)
+            self._store(alias.asname or alias.name)
         self.generic_visit(node)
 
     def visit_Constant(self, node: ast.Constant) -> None:
@@ -876,9 +933,8 @@ class _LoaderScan(ast.NodeVisitor):
             raise self._bad(node, "string form of a loader name (dynamic lookup) is not reviewed")
 
     def visit_Name(self, node: ast.Name) -> None:
-        if isinstance(node.ctx, ast.Store) and self._scopes:
-            scope = self._scopes[-1]
-            scope.stores[node.id] = scope.stores.get(node.id, 0) + 1
+        if isinstance(node.ctx, (ast.Store, ast.Del)):
+            self._store(node.id)
         if isinstance(node.ctx, ast.Load) and node.id in _RESERVED_LOADER_NAMES and id(node) not in self._call_funcs:
             raise self._bad(node, "loader name %s used other than as a direct call (alias or indirection)" % node.id)
 
@@ -932,8 +988,10 @@ class _LoaderScan(ast.NodeVisitor):
         elif name == "with_name":
             lit = self._literal(node.args[0]) if len(node.args) == 1 and not node.keywords else None
             if lit is not None:
-                if SIBLING_NAME_RE.match(lit):
-                    self.direct.add(lit)
+                if not SIBLING_NAME_RE.match(lit):
+                    # Never omit an edge: a literal outside the reviewed basename grammar is itself a refusal.
+                    raise self._bad(node, "with_name literal is not a reviewed sibling basename")
+                self.direct.add(lit)
             else:
                 arg = node.args[0] if len(node.args) == 1 and not node.keywords else None
                 helper_param = self._helper_param(scope) if scope is not None else None
@@ -1287,6 +1345,8 @@ def check_state(state_dir: str) -> Tuple[Dict[str, Any], List[Dict[str, str]]]:
         facts["generations_root"] = gens.rstrip("/") if isinstance(gens, str) else None
         pinned_anchor = cfg.get("rollback_anchor_path")
         facts["rollback_anchor_path"] = pinned_anchor if isinstance(pinned_anchor, str) else None
+        host_key = cfg.get("host_key")
+        facts["host_key"] = host_key if isinstance(host_key, str) else None
         try:
             markers = _committed_markers_fd(fd)
         except LaunchAgentError as exc:
@@ -1605,19 +1665,99 @@ def _normalize_anchor_path(path: str) -> str:
     return os.path.join(os.path.realpath(parent or "/"), name)
 
 
-def _check_rollback_anchor(cli_path: Optional[str], pinned_path: Optional[str], state_dir: str) -> None:
+# The validator ALWAYS inspects this system-wide locator when it exists (alongside `--rollback-anchor` and the device-config
+# pin), so the effective-anchor check must too. It is a module constant (read at call time) so tests can point it elsewhere.
+SYSTEM_ANCHOR_LOCATOR = "/etc/tendcf/rollback-anchor.path"
+MAX_LOCATOR_BYTES = 4096
+
+
+def _locator_invalid(why: str) -> LaunchAgentError:
+    return LaunchAgentError("rollback_anchor_locator_invalid", "REFUSED: the system rollback-anchor locator %s" % why)
+
+
+def _read_anchor_locator(locator: str, host_key: Optional[str]) -> Optional[str]:
+    """Read-only mirror of the validator's `_read_anchor_locator_file` for the system locator; `None` if absent or no entry for this host.
+
+    Absent (`lexists` false) is no source. Present, it must be a regular, single-open file owned by root or this user, not
+    group/world writable, at most 4096 bytes of strict UTF-8, holding either one absolute path or (when it starts with `{`)
+    a JSON object mapping `host_key` to an absolute path. Anything else, or an unreadable locator, fails closed.
+    """
+    if not os.path.lexists(locator):
+        return None
+    parent, name = os.path.split(locator)
+    try:
+        pfd, _pst = _open_chain(os.path.realpath(parent or "/"), leaf_flags=_DIR_FLAGS, what="anchor locator dir")
+    except LaunchAgentError:
+        raise _locator_invalid("directory cannot be opened safely") from None
+    try:
+        try:
+            fd = os.open(name, _FILE_FLAGS, dir_fd=pfd)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            raise _locator_invalid("cannot be opened (a symlink or an unreadable file)") from None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise _locator_invalid("is not a regular file")
+            if st.st_uid not in (0, os.geteuid()) or st.st_mode & 0o022:
+                raise _locator_invalid("has an unsafe owner or mode")
+            _acl_guard(fd, "anchor locator")
+            raw = os.read(fd, MAX_LOCATOR_BYTES + 1)
+        except OSError:
+            raise _locator_invalid("cannot be read") from None
+        finally:
+            os.close(fd)
+    finally:
+        os.close(pfd)
+    if len(raw) > MAX_LOCATOR_BYTES:
+        raise _locator_invalid("exceeds %d bytes" % MAX_LOCATOR_BYTES)
+    try:
+        text = raw.decode("utf-8", errors="strict").strip()
+    except UnicodeDecodeError:
+        raise _locator_invalid("is not valid UTF-8") from None
+    if not text:
+        raise _locator_invalid("is empty")
+    if text.startswith("{"):
+        try:
+            mapping = json.loads(text)
+        except (ValueError, RecursionError):
+            raise _locator_invalid("is not valid JSON") from None
+        if not isinstance(mapping, dict):
+            raise _locator_invalid("JSON is not an object")
+        if host_key is None:
+            raise _locator_invalid("is host-keyed but this host's key is unknown (device-config.json is unreadable)")
+        entry = mapping.get(host_key)
+        if entry is None:
+            return None
+        if not isinstance(entry, str) or not entry.startswith("/") or "\x00" in entry:
+            raise _locator_invalid("holds an invalid path for this host")
+        return str(pathlib.PurePosixPath(entry))
+    if not text.startswith("/") or "\x00" in text or "\n" in text:
+        raise _locator_invalid("must contain a single absolute path")
+    return str(pathlib.PurePosixPath(text))
+
+
+def _check_rollback_anchor(cli_path: Optional[str], pinned_path: Optional[str], state_dir: str, host_key: Optional[str] = None) -> None:
     """Read-only check of the EFFECTIVE rollback anchor against the validator's own non-mutating rules.
 
-    `cli_path` is `--rollback-anchor`, `pinned_path` the `rollback_anchor_path` pin of `device-config.json`; when both are
-    set they must name the same file. The anchor must be strictly outside the state dir, its parent a private (`0700`,
-    user-owned) directory that is on a different filesystem (`st_dev`) than the state dir, and an existing anchor a
-    private regular file. Nothing is created or changed. (Environment and `/etc` locators are not consulted.)
+    The effective anchor is the one every source names: `--rollback-anchor` (`cli_path`), the `rollback_anchor_path` pin of
+    `device-config.json` (`pinned_path`) and the system locator `SYSTEM_ANCHOR_LOCATOR` (always consulted when present, even
+    if the other two are absent; `host_key` selects the entry of a host-keyed JSON locator). All present sources must name
+    the same file. The anchor must be strictly outside the state dir, its parent a private (`0700`, user-owned) directory
+    that is on a different filesystem (`st_dev`) than the state dir, and an existing anchor a private (owner-only) regular
+    file. Nothing is created or changed. (The `TENDCF_ROLLBACK_ANCHOR` / `TENDCF_ANCHOR_LOCATOR_FILE` environment sources
+    are not consulted: the wrapper runs the validator with a scrubbed environment.)
     """
-    candidates = [c for c in (cli_path, pinned_path) if c is not None]
+    locator = SYSTEM_ANCHOR_LOCATOR
+    if locator == state_dir or locator.startswith(state_dir + "/"):
+        raise LaunchAgentError("rollback_anchor_unsafe", "REFUSED: the anchor locator file must live strictly outside the state dir")
+    located = _read_anchor_locator(locator, host_key)
+    candidates = [c for c in (cli_path, pinned_path, located) if c is not None]
     if not candidates:
         return
-    if len(candidates) == 2 and _normalize_anchor_path(candidates[0]) != _normalize_anchor_path(candidates[1]):
-        raise LaunchAgentError("rollback_anchor_conflict", "REFUSED: --rollback-anchor differs from the rollback_anchor_path pinned in device-config.json")
+    if len({_normalize_anchor_path(c) for c in candidates}) > 1:
+        raise LaunchAgentError("rollback_anchor_conflict", "REFUSED: the rollback anchors named by --rollback-anchor, device-config.json and the system locator differ")
     path = candidates[0]
     _split_abs(path, "rollback anchor")
     if path == state_dir or path.startswith(state_dir + "/"):
@@ -1643,7 +1783,7 @@ def _check_rollback_anchor(cli_path: Optional[str], pinned_path: Optional[str], 
         except OSError:
             raise LaunchAgentError("rollback_anchor_unsafe", "REFUSED: the rollback anchor is a symlink or cannot be opened") from None
         try:
-            _check_regular_fd(fd, os.fstat(fd), what="rollback anchor", user_only=True)
+            _check_regular_fd(fd, os.fstat(fd), what="rollback anchor", user_only=True, private=True)
         finally:
             os.close(fd)
     finally:
@@ -1683,17 +1823,100 @@ def _paths_overlap(a: str, b: str) -> bool:
     return a == b or a.startswith(b + "/") or b.startswith(a + "/")
 
 
-def check_path_policy(p: JobParams, home: str) -> List[Dict[str, str]]:
-    """Pure string checks (no I/O): home containment, and the state dir is disjoint from every dir this tool writes."""
+def _open_dir_component(parent_fd: int, name: str) -> int:
+    """The one lookup the identity walk performs (a test seam: a case-insensitive volume is modelled by patching this)."""
+    return os.open(name, _DIR_FLAGS | os.O_NOFOLLOW, dir_fd=parent_fd)
+
+
+def _fold_name(name: str) -> str:
+    """A name that has no directory entry yet is compared NFC-normalized and case-folded (APFS volumes are case-insensitive)."""
+    return unicodedata.normalize("NFC", name).casefold()
+
+
+def _identity_chain(path: str, what: str) -> List[Tuple[Any, ...]]:
+    """The filesystem identity of every component of `path`, walked from `/` with `O_NOFOLLOW` and no policy applied.
+
+    A component that exists contributes `("id", st_dev, st_ino)`, so two spellings of one directory (a case variant on a
+    case-insensitive volume, a bind or firmlink alias) produce the same element. Once a component is missing, it and every
+    later component contribute a case-folded `("name", ...)` element (nothing can exist below a missing directory).
+    Nothing is created. A symlink, a non-directory or an unreadable component fails closed.
+    """
+    parts = _split_abs(path, what)
+    chain: List[Tuple[Any, ...]] = []
+    fd = os.open("/", _DIR_FLAGS)
+    try:
+        st = os.fstat(fd)
+        chain.append(("id", st.st_dev, st.st_ino))
+        missing = False
+        for comp in parts:
+            if missing:
+                chain.append(("name", _fold_name(comp)))
+                continue
+            try:
+                nfd = _open_dir_component(fd, comp)
+            except FileNotFoundError:
+                missing = True
+                chain.append(("name", _fold_name(comp)))
+                continue
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise LaunchAgentError("path_symlink", "REFUSED: %s: symlink or non-directory component" % what) from None
+                raise LaunchAgentError("path_unsafe", "REFUSED: %s: cannot establish the directory identity (errno %d)" % (what, exc.errno)) from None
+            os.close(fd)
+            fd = nfd
+            st = os.fstat(fd)
+            chain.append(("id", st.st_dev, st.st_ino))
+    finally:
+        os.close(fd)
+    return chain
+
+
+def _chains_overlap(a: Sequence[Tuple[Any, ...]], b: Sequence[Tuple[Any, ...]]) -> bool:
+    """Equal or nested: one chain is a prefix of the other."""
+    n = min(len(a), len(b))
+    return list(a[:n]) == list(b[:n])
+
+
+def check_path_policy(p: JobParams, home: str, la_dir: Optional[str] = None) -> List[Dict[str, str]]:
+    """Home containment, and the dirs this tool writes are pairwise disjoint (nested either way) by NAME and by IDENTITY.
+
+    The name test is a string comparison; the identity test walks each path (read-only, nothing created) so that a case
+    variant on a case-insensitive volume, or any other alias of an existing directory, cannot slip past it. The record dir
+    may live inside the account directory (the default layout), but the state dir may not overlap the record dir, the
+    account directory or the LaunchAgents dir (`la_dir`, when given), and the LaunchAgents dir may not overlap the record
+    dir either. Runs before any mkdir, lock or publication.
+    """
     findings: List[Dict[str, str]] = []
     for must in (p.state_dir, p.record_dir):
         if not must.startswith(home + "/"):
             findings.append({"code": "path_outside_home", "detail": "state or record dir is outside the account home"})
             break
-    if _paths_overlap(p.record_dir, p.state_dir):
-        findings.append({"code": "path_overlap", "detail": "the record dir and the state dir must be disjoint (this tool never writes into the state dir)"})
-    if _paths_overlap(account_state_dir(home), p.state_dir):
-        findings.append({"code": "path_overlap", "detail": "the state dir overlaps this tool's own account directory"})
+    account = account_state_dir(home)
+    pairs: List[Tuple[str, str, str, str]] = [
+        ("record", p.record_dir, "state", p.state_dir),
+        ("account", account, "state", p.state_dir),
+    ]
+    if la_dir is not None:
+        pairs += [("LaunchAgents", la_dir, "state", p.state_dir), ("LaunchAgents", la_dir, "record", p.record_dir), ("LaunchAgents", la_dir, "account", account)]
+    chains: Dict[str, Optional[List[Tuple[Any, ...]]]] = {}
+
+    def chain_of(path: str) -> Optional[List[Tuple[Any, ...]]]:
+        if path not in chains:
+            try:
+                chains[path] = _identity_chain(path, "path")
+            except LaunchAgentError as exc:
+                chains[path] = None
+                findings.append({"code": exc.code, "detail": _detail(exc)})  # path_symlink / path_unsafe / path_invalid: fail closed
+        return chains[path]
+
+    for name_a, path_a, name_b, path_b in pairs:
+        detail = "the %s dir and the %s dir must be disjoint (nested or aliased paths are refused)" % (name_a, name_b)
+        if _paths_overlap(path_a, path_b):
+            findings.append({"code": "path_overlap", "detail": detail})
+            continue
+        ca, cb = chain_of(path_a), chain_of(path_b)
+        if ca is not None and cb is not None and _chains_overlap(ca, cb):
+            findings.append({"code": "path_overlap", "detail": detail + " [same filesystem object]"})
     return findings
 
 
@@ -1702,8 +1925,8 @@ def _raise_first(findings: Sequence[Dict[str, str]]) -> None:
         raise LaunchAgentError(findings[0]["code"], "REFUSED: %s" % findings[0]["detail"])
 
 
-def check_job_paths(p: JobParams, home: str, *, record_must_exist: bool, state_facts: Optional[Dict[str, Any]] = None) -> List[Dict[str, str]]:
-    findings = check_path_policy(p, home)
+def check_job_paths(p: JobParams, home: str, *, record_must_exist: bool, state_facts: Optional[Dict[str, Any]] = None, la_dir: Optional[str] = None) -> List[Dict[str, str]]:
+    findings = check_path_policy(p, home, la_dir)
     try:
         _check_record_dir(p.record_dir)
     except LaunchAgentError as exc:
@@ -1715,11 +1938,10 @@ def check_job_paths(p: JobParams, home: str, *, record_must_exist: bool, state_f
         except LaunchAgentError as exc:
             findings.append({"code": "pending_release_unsafe", "detail": _detail(exc)})
     pinned = (state_facts or {}).get("rollback_anchor_path")
-    if p.rollback_anchor is not None or pinned is not None:
-        try:
-            _check_rollback_anchor(p.rollback_anchor, pinned, p.state_dir)
-        except LaunchAgentError as exc:
-            findings.append({"code": exc.code if exc.code.startswith("rollback_anchor_") else "rollback_anchor_unsafe", "detail": _detail(exc)})
+    try:
+        _check_rollback_anchor(p.rollback_anchor, pinned, p.state_dir, (state_facts or {}).get("host_key"))
+    except LaunchAgentError as exc:
+        findings.append({"code": exc.code if exc.code.startswith("rollback_anchor_") else "rollback_anchor_unsafe", "detail": _detail(exc)})
     return findings
 
 
@@ -1841,7 +2063,7 @@ def inspect_job(
         report["committed_markers"] = state_facts.get("committed_markers", [])
         if state_facts.get("committed_generation_present") is not False:
             findings.append({"code": "committed_generation_present", "detail": "a generation is committed (or unreadable); U2a requires none before the first actuation"})
-        findings.extend(check_job_paths(params, home, record_must_exist=True, state_facts=state_facts))
+        findings.extend(check_job_paths(params, home, record_must_exist=True, state_facts=state_facts, la_dir=la_dir))
     else:
         report["committed_generation_present"] = None
         report["pins"] = {n: False for n in PIN_NAMES}
@@ -1960,6 +2182,10 @@ def _snapshot_entry(dfd: int, name: str, st: os.stat_result) -> Tuple[Any, ...]:
 
 
 STATE_ROOT_LABEL = "state"
+# Root metadata lives under TUPLE keys `(ROOT_META_KEY, label)`; every directory entry lives under a STRING key
+# `"<label>:<path>"`. The two key spaces are disjoint by type, so an entry literally named `@root` (or anything else a
+# state dir may contain) can never collide with, and so can never hide a change to, the root's own metadata.
+ROOT_META_KEY = "@root-meta"
 LOCK_ABSENT = ("lock", "absent")
 
 
@@ -1976,7 +2202,7 @@ def _valid_empty_lock(entry: Tuple[Any, ...]) -> bool:
     return stat.S_ISREG(mode) and stat.S_IMODE(mode) == 0o600 and uid == os.geteuid() and nlink == 1 and size == 0
 
 
-def _snapshot_dir(dfd: int, prefix: str, snap: Dict[str, Tuple[Any, ...]], counter: List[int], depth: int, *, is_state_root: bool) -> bool:
+def _snapshot_dir(dfd: int, prefix: str, snap: Dict[Any, Tuple[Any, ...]], counter: List[int], depth: int, *, is_state_root: bool) -> bool:
     if depth > MAX_SNAPSHOT_DEPTH:
         return False
     lock_seen = False
@@ -2006,14 +2232,14 @@ def _snapshot_dir(dfd: int, prefix: str, snap: Dict[str, Tuple[Any, ...]], count
     return True
 
 
-def snapshot_state(roots: Sequence[Tuple[str, str]]) -> Optional[Dict[str, Tuple[Any, ...]]]:
+def snapshot_state(roots: Sequence[Tuple[str, str]]) -> Optional[Dict[Any, Tuple[Any, ...]]]:
     """Streaming, no-follow, descriptor-based metadata snapshot of the given `(label, path)` roots; `None` if inconclusive.
 
     The first root must be the state dir (its `lock` file keeps its full identity, see `snapshots_compatible_for_preview`).
     Every opened root contributes its own `(st_dev, st_ino, st_mode, st_uid, st_gid)` so a change to the root itself shows.
     Other roots may be absent. Entries are counted as they stream, so an oversized tree is cut off without materializing it.
     """
-    snap: Dict[str, Tuple[Any, ...]] = {}
+    snap: Dict[Any, Tuple[Any, ...]] = {}
     counter = [0]
     try:
         for index, (label, path) in enumerate(roots):
@@ -2021,11 +2247,11 @@ def snapshot_state(roots: Sequence[Tuple[str, str]]) -> Optional[Dict[str, Tuple
                 fd, rst = _open_chain(path, leaf_flags=_DIR_FLAGS, what="snapshot root")
             except LaunchAgentError as exc:
                 if exc.code == "path_missing" and index > 0:
-                    snap[label + ":"] = ("absent",)
+                    snap[(ROOT_META_KEY, label)] = ("absent",)
                     continue
                 return None
             try:
-                snap[label + ":@root"] = ("root", rst.st_dev, rst.st_ino, rst.st_mode, rst.st_uid, rst.st_gid)
+                snap[(ROOT_META_KEY, label)] = ("root", rst.st_dev, rst.st_ino, rst.st_mode, rst.st_uid, rst.st_gid)
                 if not _snapshot_dir(fd, label + ":", snap, counter, 0, is_state_root=index == 0):
                     return None
             finally:
@@ -2035,7 +2261,7 @@ def snapshot_state(roots: Sequence[Tuple[str, str]]) -> Optional[Dict[str, Tuple
     return snap
 
 
-def snapshots_compatible_for_preview(before: Optional[Dict[str, Tuple[Any, ...]]], after: Optional[Dict[str, Tuple[Any, ...]]]) -> Optional[bool]:
+def snapshots_compatible_for_preview(before: Optional[Dict[Any, Tuple[Any, ...]]], after: Optional[Dict[Any, Tuple[Any, ...]]]) -> Optional[bool]:
     """Directional comparison for the non-persisting `preview`: `None` if either snapshot is inconclusive.
 
     Everything must be identical, with exactly one allowed transition: the validator's flock file `<state>/lock` may go
@@ -2104,24 +2330,16 @@ def _open_stages_root(record_fd: int, *, create: bool) -> Optional[int]:
     return fd
 
 
-def _remove_stage(stages_fd: int, name: str) -> None:
-    """Remove one stage directory this tool created; only expected regular `*.py` files are unlinked."""
-    try:
-        sfd = os.open(name, _DIR_FLAGS, dir_fd=stages_fd)
-    except OSError:
-        return
-    try:
-        for entry in os.listdir(sfd):
-            with contextlib.suppress(OSError):
-                os.unlink(entry, dir_fd=sfd)
-    finally:
-        os.close(sfd)
-    with contextlib.suppress(OSError):
-        os.rmdir(name, dir_fd=stages_fd)
+StageInventory = Tuple[Tuple[int, int], Dict[str, Tuple[int, int]]]
 
 
-def _scan_stage(stages_fd: int, name: str) -> bool:
-    """Is `name` a stage directory this tool made (private, ours, only regular `*.py` single-link files)? Refuses otherwise."""
+def _scan_stage(stages_fd: int, name: str) -> StageInventory:
+    """Inventory one stage directory this tool made; refuse (deleting nothing) anything else.
+
+    The directory must be private and ours, and may hold only regular, single-link, ours files whose names are a subset of
+    the exact staged basenames (`STAGE_FILE_NAMES`; a partially written stage is fine). Returns the directory identity and
+    each file's `(st_dev, st_ino)`, which the removal re-verifies.
+    """
     try:
         sfd = os.open(name, _DIR_FLAGS, dir_fd=stages_fd)
     except OSError:
@@ -2130,11 +2348,58 @@ def _scan_stage(stages_fd: int, name: str) -> bool:
         st = os.fstat(sfd)
         if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o700:
             raise LaunchAgentError("stage_unexpected_entry", "REFUSED: a stage directory is not private and ours; nothing was deleted")
+        files: Dict[str, Tuple[int, int]] = {}
         for entry in os.listdir(sfd):
             est = os.stat(entry, dir_fd=sfd, follow_symlinks=False)
-            if not STAGE_FILE_RE.match(entry) or not stat.S_ISREG(est.st_mode) or est.st_uid != os.geteuid() or est.st_nlink != 1:
+            if (
+                not STAGE_FILE_RE.match(entry)
+                or entry not in STAGE_FILE_NAMES
+                or not stat.S_ISREG(est.st_mode)
+                or est.st_uid != os.geteuid()
+                or est.st_nlink != 1
+            ):
                 raise LaunchAgentError("stage_unexpected_entry", "REFUSED: a stage directory holds an unexpected entry; nothing was deleted")
-        return True
+            files[entry] = (est.st_dev, est.st_ino)
+        return (st.st_dev, st.st_ino), files
+    finally:
+        os.close(sfd)
+
+
+def _remove_stage(stages_fd: int, name: str, inventory: StageInventory) -> None:
+    """Remove one inventoried stage directory. Every identity is re-verified, and ANY failure raises (never a silent partial clean)."""
+    (dev, ino), files = inventory
+    try:
+        sfd = os.open(name, _DIR_FLAGS, dir_fd=stages_fd)
+    except OSError:
+        raise LaunchAgentError("stage_cleanup_failed", "REFUSED: a stage directory changed or vanished before its removal") from None
+    try:
+        st = os.fstat(sfd)
+        if (st.st_dev, st.st_ino) != (dev, ino):
+            raise LaunchAgentError("stage_cleanup_failed", "REFUSED: a stage directory was replaced before its removal; nothing more was deleted")
+        for entry in os.listdir(sfd):
+            want = files.get(entry)
+            try:
+                est = os.stat(entry, dir_fd=sfd, follow_symlinks=False)
+            except OSError:
+                raise LaunchAgentError("stage_cleanup_failed", "REFUSED: a staged file vanished during removal") from None
+            if want is None or (est.st_dev, est.st_ino) != want or not stat.S_ISREG(est.st_mode):
+                raise LaunchAgentError("stage_cleanup_failed", "REFUSED: a staged file changed during removal; nothing more was deleted")
+            try:
+                os.unlink(entry, dir_fd=sfd)
+            except OSError:
+                raise LaunchAgentError("stage_cleanup_failed", "REFUSED: a staged file could not be removed") from None
+        if os.listdir(sfd):
+            raise LaunchAgentError("stage_cleanup_failed", "REFUSED: a stage directory was not empty after its files were removed")
+        try:
+            dst = os.stat(name, dir_fd=stages_fd, follow_symlinks=False)
+        except OSError:
+            raise LaunchAgentError("stage_cleanup_failed", "REFUSED: a stage directory vanished before its removal") from None
+        if (dst.st_dev, dst.st_ino) != (dev, ino):
+            raise LaunchAgentError("stage_cleanup_failed", "REFUSED: a stage directory was replaced before its removal")
+        try:
+            os.rmdir(name, dir_fd=stages_fd)
+        except OSError:
+            raise LaunchAgentError("stage_cleanup_failed", "REFUSED: a stage directory could not be removed") from None
     finally:
         os.close(sfd)
 
@@ -2142,18 +2407,19 @@ def _scan_stage(stages_fd: int, name: str) -> bool:
 def _clean_stale_stages(record_fd: int) -> None:
     """Remove leftover `stage-<hex>` dirs, but only inside the owned `.stages` namespace and only after EVERY one is verified.
 
-    Entries of `.stages` that do not look like stages are left alone; a stage with unexpected content aborts before any
-    unlink. Unrelated files or directories anywhere else in the record dir are never inspected or removed.
+    Entries of `.stages` that do not look like stages are left alone; a stage with unexpected content (any name outside the
+    staged basenames) aborts before any unlink. The identities verified in the first pass are verified again during the
+    removal, and an incomplete removal raises. Unrelated files or directories anywhere else in the record dir are never
+    inspected or removed.
     """
     sroot = _open_stages_root(record_fd, create=False)
     if sroot is None:
         return
     try:
         stale = [n for n in os.listdir(sroot) if STAGE_RE.match(n)]
+        inventories = {n: _scan_stage(sroot, n) for n in stale}
         for name in stale:
-            _scan_stage(sroot, name)
-        for name in stale:
-            _remove_stage(sroot, name)
+            _remove_stage(sroot, name, inventories[name])
     finally:
         os.close(sroot)
 
@@ -2183,7 +2449,8 @@ def _stage_validator(record_fd: int, files: Dict[str, bytes]) -> str:
             finally:
                 os.close(sfd)
         except BaseException:
-            _remove_stage(sroot, name)
+            with contextlib.suppress(LaunchAgentError, OSError):  # never mask the original failure; the next run cleans a leftover
+                _remove_stage(sroot, name, _scan_stage(sroot, name))
             raise
     finally:
         os.close(sroot)
@@ -2195,7 +2462,8 @@ def _discard_stage(record_fd: int, rel: str) -> None:
     if sroot is None:
         return
     try:
-        _remove_stage(sroot, rel.split("/", 1)[1])
+        name = rel.split("/", 1)[1]
+        _remove_stage(sroot, name, _scan_stage(sroot, name))
     finally:
         os.close(sroot)
 
@@ -2258,16 +2526,16 @@ def _preflight_launchagents(la_dir: str, home: str, filename: str, *, override: 
         os.close(fd)
 
 
-def _install_checks(p: JobParams, *, home: str, allow_committed: bool) -> Dict[str, Any]:
+def _install_checks(p: JobParams, *, home: str, allow_committed: bool, la_dir: str) -> Dict[str, Any]:
     validate_params(p)
-    _raise_first(check_path_policy(p, home))
+    _raise_first(check_path_policy(p, home, la_dir))
     facts, findings = check_artifacts(p)
     facts.pop("_files", None)
     state_facts, state_findings = check_state(p.state_dir)
     findings += state_findings
     if state_facts.get("committed_generation_present") is not False:
         findings.append({"code": "committed_generation_present", "detail": "a generation is committed (or unreadable); install refused without --allow-committed"})
-    findings += check_job_paths(p, home, record_must_exist=False, state_facts=state_facts)
+    findings += check_job_paths(p, home, record_must_exist=False, state_facts=state_facts, la_dir=la_dir)
     bad = _blocking(findings, allow_committed=allow_committed)
     if bad:
         raise LaunchAgentError(bad[0]["code"], "REFUSED: %s (%d blocking finding(s): %s)" % (bad[0]["detail"], len(bad), ",".join(sorted({f["code"] for f in bad}))))
@@ -2305,7 +2573,7 @@ def cmd_render(args: argparse.Namespace) -> int:
     _refuse_root()
     home = _account_home()
     p = _params_from_args(args, home=home)
-    _install_checks(p, home=home, allow_committed=args.allow_committed)
+    _install_checks(p, home=home, allow_committed=args.allow_committed, la_dir=launchagents_dir_for(home, args.launchagents_dir))
     sys.stdout.write(render_plist(p).decode("utf-8"))
     return 0
 
@@ -2333,11 +2601,11 @@ def cmd_install(args: argparse.Namespace) -> int:
     la_dir = launchagents_dir_for(home, args.launchagents_dir)
     filename = p.label + ".plist"
     # Preflight (no writes at all): every refusal below leaves the account untouched.
-    _install_checks(p, home=home, allow_committed=args.allow_committed)
+    _install_checks(p, home=home, allow_committed=args.allow_committed, la_dir=la_dir)
     _preflight_launchagents(la_dir, home, filename, override=args.launchagents_dir is not None, replace=args.replace, plist_mode=args.plist_mode)
     data = render_plist(p)
     with _account_lock(home):
-        facts = _install_checks(p, home=home, allow_committed=args.allow_committed)  # again, now serialized
+        facts = _install_checks(p, home=home, allow_committed=args.allow_committed, la_dir=la_dir)  # again, now serialized
         _preflight_launchagents(la_dir, home, filename, override=args.launchagents_dir is not None, replace=args.replace, plist_mode=args.plist_mode)
         writer = RecordWriter(p.record_dir, home)
         try:
@@ -2495,7 +2763,7 @@ def cmd_run_once(args: argparse.Namespace) -> int:
     home = _account_home()
     p = _params_from_args(args, home=home)
     validate_params(p)
-    _raise_first(check_path_policy(p, home))  # before ANY write: no record dir, record or lock outside the home
+    _raise_first(check_path_policy(p, home, launchagents_dir_for(home, None)))  # before ANY write: no record dir, record or lock outside the home
     writer = RecordWriter(p.record_dir, home)
     trigger, trig_facts = trigger_kind(p.label)
     base = _base_record(p, trigger, trig_facts)
@@ -2518,7 +2786,7 @@ def _run_locked(args: argparse.Namespace, p: JobParams, home: str, writer: Recor
     findings += state_findings
     if _resolved_running_python() != p.python:
         findings.append({"code": "python_executable_mismatch", "detail": "sys.executable differs from the pinned interpreter path"})
-    findings += check_job_paths(p, home, record_must_exist=True, state_facts=state_facts)
+    findings += check_job_paths(p, home, record_must_exist=True, state_facts=state_facts, la_dir=launchagents_dir_for(home, None))
     if findings or files is None:
         writer.write({**base, "ts": _utc_now(), "event": "integrity_failure", "halt_status": "integrity", "status": "refused", "exit_code": None, "finding_codes": sorted({f["code"] for f in findings})[:16]})
         return 1
@@ -2540,9 +2808,17 @@ def _run_locked(args: argparse.Namespace, p: JobParams, home: str, writer: Recor
         if p.pending_release_dir is not None:
             rc_b = _step_b(p, state_facts, interp, staged, env, writer, base, args.child_timeout)
             rc_total = rc_total or rc_b
-        return rc_total
-    finally:
+    except BaseException:
+        with contextlib.suppress(LaunchAgentError, OSError):  # never mask the original failure
+            _discard_stage(writer.dir_fd, stage)
+        raise
+    try:
         _discard_stage(writer.dir_fd, stage)
+    except (LaunchAgentError, OSError) as exc:
+        code = exc.code if isinstance(exc, LaunchAgentError) else "stage_cleanup_failed"
+        writer.write({**base, "ts": _utc_now(), "event": "integrity_failure", "halt_status": "integrity", "status": "refused", "exit_code": None, "finding_codes": [code]})
+        return 1
+    return rc_total
 
 
 def _step_a(p: JobParams, state_facts: Dict[str, Any], interp: List[str], staged: str, env: Dict[str, str], writer: RecordWriter, base: Dict[str, Any], timeout: float) -> int:
@@ -2558,9 +2834,15 @@ def _step_a(p: JobParams, state_facts: Dict[str, Any], interp: List[str], staged
     status = _typed_token(doc.get("status"), STATUS_RE) if doc else None
     gen = _typed_token(doc.get("generation"), SAFE_TOKEN_RE) if doc else None
     rc = res["exit_code"]
-    # The child ran. Its effects are only knowable from parsed, unambiguous output: an unparseable, ambiguous (duplicate
-    # keys), overflowed or timed-out run is INCONCLUSIVE (`None`), never a claim of "no actuation".
-    actuated: Optional[bool] = None if (doc is None or res["overflow"] or res["timed_out"]) else status in ("applied", "incomplete")
+    # The child ran. Its effects are only knowable from parsed, unambiguous output with a KNOWN status: an unparseable,
+    # ambiguous (duplicate keys), overflowed, timed-out or unrecognized-status run is INCONCLUSIVE (`None`), never a claim
+    # of "no actuation".
+    actuated: Optional[bool] = None
+    if doc is not None and not res["overflow"] and not res["timed_out"]:
+        if status in APPLY_ACTUATING_STATUSES:
+            actuated = True
+        elif status in APPLY_NON_ACTUATING_STATUSES:
+            actuated = False  # a known non-actuating outcome; empty, missing or unrecognized statuses stay `None`
     rec: Dict[str, Any] = {
         **base,
         "ts": _utc_now(),
