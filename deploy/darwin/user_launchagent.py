@@ -6,9 +6,9 @@
 
 Scope and non-goals
 -------------------
-* NON-ROOT USER `LaunchAgent` ONLY. Every subcommand refuses `os.geteuid() == 0`. The only plist directory is
-  `<account home>/Library/LaunchAgents` (the account home comes from the password database, never from `$HOME`);
-  `/Library/LaunchAgents` and `/Library/LaunchDaemons` are never written. The VM-only root `launchd` units in
+* NON-ROOT USER `LaunchAgent` ONLY. Every subcommand refuses `os.geteuid() == 0` (or a real uid of 0). The only plist
+  directory is `<account home>/Library/LaunchAgents` (the account home comes from the password database, never from
+  `$HOME`); `/Library/LaunchAgents` and `/Library/LaunchDaemons` are never written. The VM-only root `launchd` units in
   `deploy/darwin/tendcf-install.sh` are a different thing and untouched.
 * Pure Python 3 stdlib, no third-party imports, and it runs under `python3 -I -S` (no environment, no user site).
   It avoids syntax newer than Python 3.8 so the system interpreter on macOS can run it.
@@ -18,45 +18,56 @@ Subcommands
 -----------
 `digest`    print the SHA-256 pins of the interpreter, wrapper and validator bundle (operator copies them).
 `render`    run every install check and print the plist to stdout; writes nothing.
-`install`   run every install check, write the plist atomically, write an `installed` record, optionally
-            `launchctl bootstrap` (darwin only, never implied).
-`uninstall` optionally `launchctl bootout`, then remove the plist. Never touches `--state-dir`.
+`install`   run every install check, publish the plist atomically (serialized, rolled back on any later failure), write
+            an `installed` record, optionally `launchctl bootstrap` (darwin only, default directory only, never implied).
+`uninstall` optionally `launchctl bootout` (session type taken from the installed plist), then remove the plist and
+            verify it is gone. Never touches `--state-dir`.
 `inspect`   strictly read-only structured `U2a` audit artifact (`u2a_ready`, `findings`). Writes nothing.
-`run-once`  what the plist runs: re-verify, then Step A (committed-generation `apply-user`) and optional Step B
-            (non-persisting `preview` of a pending release, halting at `needs-owner`).
+`run-once`  what the plist runs: re-verify, stage the verified source bytes, then Step A (committed-generation
+            `apply-user`) and optional Step B (non-persisting `preview` of a pending release, halting at `needs-owner`).
 
 What is pinned (and why more than one file)
 -------------------------------------------
-`tools/tendcf_validate.py` loads its siblings (`tuf_release.py`, `projector.py`, `approval_enforce.py`,
-`v11_contract.py`, `v11_device_stage4.py`) from its own directory with `importlib`. A digest of the entry script
-alone would leave that code unpinned, so the pin is the entry script's SHA-256 (`--expected-validator-sha256`) AND a
-bundle digest over every sibling the (already digest-pinned) script names in `_load_sibling_tool("...", "x.py")`
-calls (`--expected-bundle-sha256`). A new sibling in a later validator changes the script digest, so it can never be
-silently unpinned. The interpreter is pinned by resolved regular-file path (and optionally by digest).
+`tools/tendcf_validate.py` loads its siblings by file path with `importlib`. A digest of the entry script alone would
+leave that code unpinned, so the pin is the entry script's SHA-256 (`--expected-validator-sha256`) AND a bundle digest
+over every module reachable through the loader graph (`--expected-bundle-sha256`). The loader graph is discovered with
+`ast` (never a regex) and compared EXACTLY against the reviewed `REVIEWED_SIBLING_MANIFEST` below: a non-literal
+loader call, an unknown loader form, or any added or removed edge refuses until the manifest is reviewed and updated.
+At `run-once` the entry script and every sibling are read once through pinned descriptors, hashed, and written to a
+private `0700` staging directory; the validator runs from that source-only copy with `python -I -S -B`, so neither a
+stale `__pycache__/*.pyc` nor a swap between hash and exec can change the executed bytes. The interpreter itself is
+pinned by resolved regular-file path (and optionally by digest) and must equal `sys.executable` and the plist's
+`ProgramArguments[0]`; the macOS `/usr/bin/python3` shim is refused.
 
 Residual risks stated plainly (see also the report): a same-UID process that can rewrite the pinned files can also
 rewrite this wrapper and the plist, so the digests detect swaps and accidents but are not a defence against a
-same-UID attacker who controls the wrapper; there is a hash-then-exec window; the invocation record is a
-user-writable file, so it is evidence of behavior, not tamper-proof.
+same-UID attacker who controls the wrapper; the interpreter binary has a hash-then-exec window (it cannot be staged);
+the invocation record is a user-writable file, so it is evidence of behavior, not tamper-proof; the preview state
+comparison is a metadata comparison before and after the child and does not prove no transient write happened.
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
+import contextlib
 import dataclasses
 import errno
+import fcntl
 import hashlib
 import json
+import math
 import os
 import plistlib
 import pwd
 import re
+import selectors
+import signal
 import stat
 import subprocess
 import sys
-import tempfile
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 DEFAULT_LABEL = "org.tendcf.user-converge"
 LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{1,126}[a-z0-9]$")
@@ -74,9 +85,15 @@ MAX_DEVICE_CONFIG_BYTES = 64 * 1024
 MAX_CHILD_OUTPUT_BYTES = 4 * 1024 * 1024
 MAX_RECORD_LINE_BYTES = 4096
 RECORD_ROTATE_BYTES = 8 * 1024 * 1024
+MAX_RECORD_ARCHIVES = 8
 MAX_SNAPSHOT_ENTRIES = 20000
+MAX_SNAPSHOT_DEPTH = 64
 DEFAULT_CHILD_TIMEOUT = 900.0
+LOCK_TIMEOUT_SECONDS = 30.0
 RECORD_FILE = "invocations.jsonl"
+RECORD_LOCK = ".record.lock"
+RUN_LOCK = ".run.lock"
+ACCOUNT_LOCK = "launchagent-install.lock"
 RECORD_SCHEMA = "tendcf-launchagent-record/1"
 INSPECTION_SCHEMA = "tendcf-u2a-launchagent-inspection/1"
 LAUNCHCTL = "/bin/launchctl"
@@ -87,15 +104,86 @@ PIN_NAMES = (
     "require_briefing_sha256",  # N2
     "require_complete_display",  # N6 / E10
 )
-SIBLING_RE = re.compile(rb'_load_sibling_tool\(\s*"[A-Za-z0-9_]+"\s*,\s*"([a-z0-9_]+\.py)"\s*\)')
+REQUIRED_DEVICE_SCHEMA = 11
+REQUIRED_SUPERVISOR = "launchd"
+# Mirrors `tools/tendcf_validate.py` `ALLOWED_DEVICE_MAX_SCHEMA_VERSIONS` / `ALLOWED_SUPERVISORS` / `HOST_ID_RE`.
+ALLOWED_DEVICE_MAX_SCHEMA_VERSIONS = frozenset({1, 2, 3, 4, 5, 6, 7, 8, 9, 11})
+ALLOWED_SUPERVISORS = frozenset({"launchd", "systemd", "runit", "nixos"})
+HOST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+ED25519_KEY_ID_RE = re.compile(r"^ed25519:([0-9a-f]{64})\Z")
+UTC_TS_RE = re.compile(
+    r"^([0-9]{4})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):([0-5][0-9]):([0-5][0-9])Z\Z"
+)
+DEVICE_CONFIG_KEYS = frozenset(
+    {
+        "schema_version",
+        "host_id",
+        "host_key",
+        "max_schema_version",
+        "created_at",
+        "expected_supervisor",
+        "bootstrap_owner_keys",
+        "rollback_anchor_path",
+        "generations_root",
+        "disallow_simulated_anchor",
+        "disallow_standing_grants",
+        "require_briefing_sha256",
+        "require_complete_display",
+    }
+)
+DEVICE_CONFIG_REQUIRED = frozenset({"schema_version", "host_id", "host_key", "max_schema_version", "created_at"})
+VALIDATOR_ENTRY_NAME = "tendcf_validate.py"
+# The reviewed loader graph of the validator bundle: module -> exactly the sibling modules it loads by file path.
+# Any difference found by the `ast` scan (added edge, removed edge, non-literal call, unknown loader form) refuses.
+REVIEWED_SIBLING_MANIFEST: Dict[str, Tuple[str, ...]] = {
+    "tendcf_validate.py": ("approval_enforce.py", "projector.py", "tuf_release.py", "v11_contract.py", "v11_device_stage4.py"),
+    "tuf_release.py": ("approval_enforce.py", "projector.py", "v11_contract.py"),
+    "projector.py": ("v11_contract.py",),
+    "approval_enforce.py": ("projector.py", "v11_contract.py"),
+    "v11_contract.py": (),
+    "v11_device_stage4.py": ("tuf_release.py", "v11_contract.py"),
+}
+LOADER_HELPERS = frozenset({"_load_sibling_tool", "_load_sibling"})
+FORBIDDEN_LOADER_CALLS = frozenset(
+    {
+        "import_module",
+        "__import__",
+        "exec",
+        "eval",
+        "run_path",
+        "run_module",
+        "SourceFileLoader",
+        "SourcelessFileLoader",
+        "ExtensionFileLoader",
+        "spec_from_loader",
+        "load_source",
+        "load_module",
+    }
+)
+SHIM_PYTHONS = frozenset({"/usr/bin/python3", "/usr/bin/python"})
 SIBLING_NAME_RE = re.compile(r"^[a-z0-9_]+\.py$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+STATE_ID_RE = re.compile(r"^[0-9]{1,20}:[0-9]{1,20}$")
 SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 STATUS_RE = re.compile(r"^[a-z0-9_]{1,48}$")
+STAGE_RE = re.compile(r"^stage-[0-9a-f]{16}$")
+ARCHIVE_RE = re.compile(r"^invocations\.jsonl\.[0-9]{8}T[0-9]{6}Z\.[0-9a-f]{8}$")
 FORBIDDEN_ENV_MARKER = b"TENDCF_ALLOW_SIMULATED_ANCHOR"
+PREVIEW_OWNER_STATUS = "previewed"
+PREVIEW_NO_ACTION_STATUSES = ("already_applied", "metadata_refresh_only")
 
 _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
 _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
+_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+# Darwin `<sys/acl.h>`: `ACL_TYPE_EXTENDED`, entry tags and `acl_get_entry` ids (mirrors tools/tendcf_validate.py).
+_DARWIN_ACL_TYPE_EXTENDED = 0x00000100
+_DARWIN_ACL_EXTENDED_ALLOW = 1
+_DARWIN_ACL_EXTENDED_DENY = 2
+_DARWIN_ACL_FIRST_ENTRY = 0
+_DARWIN_ACL_NEXT_ENTRY = -1
+_DARWIN_ACL_LAST_ENTRY = -2
+_DARWIN_ACL_MAX_ENTRIES = 128
 
 
 class LaunchAgentError(Exception):
@@ -108,7 +196,7 @@ class LaunchAgentError(Exception):
 
 
 # --------------------------------------------------------------------------------------------------------------------
-# Environment seams (tests patch these two functions, never `$HOME`).
+# Environment seams (tests patch these functions, never `$HOME`).
 # --------------------------------------------------------------------------------------------------------------------
 
 
@@ -118,14 +206,112 @@ def _account_home() -> str:
 
 
 def _refuse_root() -> None:
-    if os.geteuid() == 0:
+    if os.geteuid() == 0 or os.getuid() == 0:
         raise LaunchAgentError(
             "euid_root", "REFUSED: user-scope LaunchAgent only; refusing to run as root (never root launchd)", 1
         )
 
 
+def _detail(exc: BaseException) -> str:
+    """A short finding detail: the refusal text without its `REFUSED: ` prefix (the caller adds its own)."""
+    text = str(exc)
+    return (text[len("REFUSED: ") :] if text.startswith("REFUSED: ") else text)[:200]
+
+
 def _utc_now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# Darwin extended-ACL guard (a no-op elsewhere): POSIX mode and owner do not bound ACL grants.
+# --------------------------------------------------------------------------------------------------------------------
+
+
+def _darwin_fd_acl_tags(fd: int) -> Optional[List[int]]:
+    """Entry tags of the extended ACL on an open descriptor, or `None` when it carries no ACL. Seam for tests.
+
+    `acl_get_fd_np` returning NULL is "no ACL" only with `ENOENT`; any other errno, missing symbol, NULL entry, tag
+    failure, oversized ACL, or an enumeration that cannot be proven complete raises (fail closed).
+    """
+    import ctypes
+
+    def _closed(msg: str) -> LaunchAgentError:
+        return LaunchAgentError("acl_probe_failed", "REFUSED: cannot establish that a path object has no third-party ACL grant: %s" % msg)
+
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        get_fd = getattr(libc, "acl_get_fd_np", None)
+        get_entry = getattr(libc, "acl_get_entry", None)
+        get_tag = getattr(libc, "acl_get_tag_type", None)
+        free = getattr(libc, "acl_free", None)
+    except (OSError, ImportError) as exc:
+        raise _closed("libc unavailable (%s)" % exc) from None
+    if get_fd is None or get_entry is None or get_tag is None or free is None:
+        raise _closed("ACL libc symbols are unavailable")
+    get_fd.argtypes = [ctypes.c_int, ctypes.c_int]
+    get_fd.restype = ctypes.c_void_p
+    get_entry.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
+    get_entry.restype = ctypes.c_int
+    get_tag.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+    get_tag.restype = ctypes.c_int
+    free.argtypes = [ctypes.c_void_p]
+    free.restype = ctypes.c_int
+    ctypes.set_errno(0)
+    acl = get_fd(fd, _DARWIN_ACL_TYPE_EXTENDED)
+    if not acl:
+        err = ctypes.get_errno()
+        if err == errno.ENOENT:
+            return None
+        raise _closed("acl_get_fd_np failed (errno %d)" % err)
+    try:
+        tags: List[int] = []
+        last_seen: Optional[int] = None
+        entry_id = _DARWIN_ACL_FIRST_ENTRY
+        while True:
+            entry = ctypes.c_void_p()
+            ctypes.set_errno(0)
+            rc = get_entry(acl, entry_id, ctypes.byref(entry))
+            if rc == 0:
+                if not entry.value:
+                    raise _closed("acl_get_entry returned a NULL entry")
+                if len(tags) >= _DARWIN_ACL_MAX_ENTRIES:
+                    raise _closed("ACL has more than %d entries" % _DARWIN_ACL_MAX_ENTRIES)
+                tag = ctypes.c_int(-1)
+                if get_tag(entry.value, ctypes.byref(tag)) != 0:
+                    raise _closed("acl_get_tag_type failed")
+                tags.append(tag.value)
+                last_seen = entry.value
+                entry_id = _DARWIN_ACL_NEXT_ENTRY
+                continue
+            err = ctypes.get_errno()
+            if rc == -1 and err == errno.EINVAL:
+                break
+            raise _closed("acl_get_entry failed (rc %d, errno %d)" % (rc, err))
+        last_entry = ctypes.c_void_p()
+        ctypes.set_errno(0)
+        last_rc = get_entry(acl, _DARWIN_ACL_LAST_ENTRY, ctypes.byref(last_entry))
+        last_err = ctypes.get_errno()
+        if not tags:
+            if not (last_rc == -1 and last_err == errno.EINVAL):
+                raise _closed("empty ACL enumeration could not be confirmed")
+        elif not (last_rc == 0 and last_entry.value == last_seen):
+            raise _closed("ACL enumeration ended before the last entry")
+        return tags
+    finally:
+        free(acl)
+
+
+def _acl_guard(fd: int, what: str) -> None:
+    """On darwin refuse an object whose extended ACL could grant anyone access beyond the owner (deny-only is fine)."""
+    if sys.platform != "darwin":
+        return
+    tags = _darwin_fd_acl_tags(fd)
+    if tags is None:
+        return
+    for tag in tags:
+        if tag != _DARWIN_ACL_EXTENDED_DENY:
+            kind = "allow entry" if tag == _DARWIN_ACL_EXTENDED_ALLOW else "unknown entry tag %d" % tag
+            raise LaunchAgentError("acl_unsafe", "REFUSED: %s has an extended ACL that is not deny-only (%s)" % (what, kind))
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -134,11 +320,14 @@ def _utc_now() -> str:
 
 
 def _split_abs(path: str, what: str) -> List[str]:
+    """Split a normalized absolute path (no `.`, `..`, empty or trailing component); `/` yields `[]`."""
     if not isinstance(path, str) or not path.startswith("/") or "\x00" in path or len(path) > 1024:
         raise LaunchAgentError("path_invalid", "REFUSED: %s must be an absolute path" % what)
-    parts = [p for p in path.split("/") if p]
-    if any(p in (".", "..") for p in parts) or ("/" + "/".join(parts) != path.rstrip("/") and path != "/"):
-        raise LaunchAgentError("path_invalid", "REFUSED: %s must be a normalized absolute path" % what)
+    if path == "/":
+        return []
+    parts = path.split("/")[1:]
+    if any(p in ("", ".", "..") for p in parts):
+        raise LaunchAgentError("path_invalid", "REFUSED: %s must be a normalized absolute path (no trailing or doubled slash)" % what)
     return parts
 
 
@@ -153,21 +342,38 @@ def _check_dir_stat(st: os.stat_result, *, immediate: bool, what: str) -> None:
             raise LaunchAgentError("path_unsafe", "REFUSED: %s: directory is group/world writable" % what)
 
 
-def _open_chain(path: str, *, leaf_flags: int, what: str) -> Tuple[int, os.stat_result]:
-    """Open `path` component by component with `O_NOFOLLOW`, applying the ancestor policy to every directory.
+def _check_dir_fd(fd: int, *, immediate: bool, what: str) -> None:
+    _check_dir_stat(os.fstat(fd), immediate=immediate, what=what)
+    _acl_guard(fd, what)
 
-    Returns the leaf fd and its fstat. Any symlink component (including a symlinked leaf) is refused.
+
+def _walk(path: str, *, leaf_flags: int, what: str, create_below: Optional[str] = None) -> Tuple[int, os.stat_result]:
+    """Open `path` component by component with `O_NOFOLLOW`, applying the ancestor policy and ACL guard to every directory.
+
+    With `create_below`, missing directory levels strictly below that (existing) base are created `0700`. Returns the
+    leaf fd and its fstat. Any symlink component (including a symlinked leaf) is refused.
     """
     parts = _split_abs(path, what)
     if not parts:
         raise LaunchAgentError("path_invalid", "REFUSED: %s must not be the filesystem root" % what)
+    base = _split_abs(create_below, "base") if create_below is not None else None
     fd = os.open("/", _DIR_FLAGS)
     try:
         for i, comp in enumerate(parts):
             last = i == len(parts) - 1
-            _check_dir_stat(os.fstat(fd), immediate=last, what=what)
+            _check_dir_fd(fd, immediate=last, what=what)
+            flags = (leaf_flags if last else _DIR_FLAGS) | os.O_NOFOLLOW
             try:
-                nfd = os.open(comp, (leaf_flags if last else _DIR_FLAGS) | os.O_NOFOLLOW, dir_fd=fd)
+                try:
+                    nfd = os.open(comp, flags, dir_fd=fd)
+                except FileNotFoundError:
+                    if base is None or i < len(base) or parts[: len(base)] != base:
+                        raise
+                    try:
+                        os.mkdir(comp, 0o700, dir_fd=fd)
+                    except FileExistsError:
+                        pass
+                    nfd = os.open(comp, flags, dir_fd=fd)
             except OSError as exc:
                 if exc.errno in (errno.ELOOP, errno.ENOTDIR):
                     raise LaunchAgentError("path_symlink", "REFUSED: %s: symlink or non-directory component" % what) from None
@@ -177,10 +383,15 @@ def _open_chain(path: str, *, leaf_flags: int, what: str) -> Tuple[int, os.stat_
             os.close(fd)
             fd = nfd
         st = os.fstat(fd)
+        _acl_guard(fd, what)
         return fd, st
     except BaseException:
         os.close(fd)
         raise
+
+
+def _open_chain(path: str, *, leaf_flags: int, what: str) -> Tuple[int, os.stat_result]:
+    return _walk(path, leaf_flags=leaf_flags, what=what)
 
 
 def _read_fd(fd: int, cap: int, what: str) -> bytes:
@@ -197,25 +408,84 @@ def _read_fd(fd: int, cap: int, what: str) -> bytes:
     return b"".join(chunks)
 
 
-def _read_regular(
-    path: str, *, cap: int, what: str, executable: bool = False, private: bool = False, single_link: bool = True
-) -> bytes:
-    """Read a no-follow regular file owned by the user/root, not group/world writable, with `st_nlink == 1`."""
+def _write_all(fd: int, data: bytes) -> None:
+    """Write every byte, looping over short writes; a non-positive count is a failure (never silently truncate)."""
+    view = memoryview(data)
+    off = 0
+    while off < len(view):
+        n = os.write(fd, view[off:])
+        if n <= 0:
+            raise LaunchAgentError("write_failed", "REFUSED: short or failed write")
+        off += n
+
+
+def _user_can_execute(st: os.stat_result) -> bool:
+    if st.st_uid == os.geteuid():
+        return bool(st.st_mode & 0o100)
+    if st.st_mode & 0o001:
+        return True
+    in_group = st.st_gid == os.getegid() or st.st_gid in os.getgroups()
+    return bool(st.st_mode & 0o010 and in_group)
+
+
+def _check_regular_fd(
+    fd: int,
+    st: os.stat_result,
+    *,
+    what: str,
+    executable: bool = False,
+    private: bool = False,
+    single_link: bool = True,
+    user_only: bool = False,
+) -> None:
+    if not stat.S_ISREG(st.st_mode):
+        raise LaunchAgentError("file_not_regular", "REFUSED: %s is not a regular file" % what)
+    if st.st_uid not in ((os.geteuid(),) if user_only else (0, os.geteuid())):
+        raise LaunchAgentError("file_unsafe", "REFUSED: %s is owned by another user" % what)
+    if st.st_mode & 0o022:
+        raise LaunchAgentError("file_unsafe", "REFUSED: %s is group/world writable" % what)
+    if private and st.st_mode & 0o077:
+        raise LaunchAgentError("file_unsafe", "REFUSED: %s must be owner-only" % what)
+    if single_link and st.st_nlink != 1:
+        raise LaunchAgentError("file_unsafe", "REFUSED: %s has more than one hard link" % what)
+    if executable and not _user_can_execute(st):
+        raise LaunchAgentError("file_unsafe", "REFUSED: %s is not executable by this user" % what)
+    _acl_guard(fd, what)
+
+
+def _read_regular_st(
+    path: str,
+    *,
+    cap: int,
+    what: str,
+    executable: bool = False,
+    private: bool = False,
+    single_link: bool = True,
+    user_only: bool = False,
+) -> Tuple[bytes, os.stat_result]:
+    """Single no-follow open of a regular file: returns its bytes and the `fstat` of the SAME descriptor."""
     fd, st = _open_chain(path, leaf_flags=_FILE_FLAGS, what=what)
     try:
-        if not stat.S_ISREG(st.st_mode):
-            raise LaunchAgentError("file_not_regular", "REFUSED: %s is not a regular file" % what)
-        if st.st_uid not in (0, os.geteuid()):
-            raise LaunchAgentError("file_unsafe", "REFUSED: %s is owned by another user" % what)
-        if st.st_mode & 0o022:
-            raise LaunchAgentError("file_unsafe", "REFUSED: %s is group/world writable" % what)
-        if private and st.st_mode & 0o077:
-            raise LaunchAgentError("file_unsafe", "REFUSED: %s must be owner-only" % what)
-        if single_link and st.st_nlink != 1:
-            raise LaunchAgentError("file_unsafe", "REFUSED: %s has more than one hard link" % what)
-        if executable and not st.st_mode & 0o100:
-            raise LaunchAgentError("file_unsafe", "REFUSED: %s is not executable" % what)
-        return _read_fd(fd, cap, what)
+        _check_regular_fd(fd, st, what=what, executable=executable, private=private, single_link=single_link, user_only=user_only)
+        return _read_fd(fd, cap, what), st
+    finally:
+        os.close(fd)
+
+
+def _read_regular(path: str, *, cap: int, what: str, executable: bool = False, private: bool = False, single_link: bool = True) -> bytes:
+    return _read_regular_st(path, cap=cap, what=what, executable=executable, private=private, single_link=single_link)[0]
+
+
+def _read_regular_at(dir_fd: int, name: str, *, cap: int, what: str) -> Tuple[bytes, os.stat_result]:
+    """Read a regular file by name relative to a pinned directory fd (no-follow, single open)."""
+    try:
+        fd = os.open(name, _FILE_FLAGS, dir_fd=dir_fd)
+    except OSError as exc:
+        raise LaunchAgentError("file_unreadable", "REFUSED: cannot open %s (errno %d)" % (what, exc.errno)) from None
+    try:
+        st = os.fstat(fd)
+        _check_regular_fd(fd, st, what=what)
+        return _read_fd(fd, cap, what), st
     finally:
         os.close(fd)
 
@@ -226,8 +496,73 @@ def _sha256(data: bytes) -> str:
 
 def _real_path_equals(path: str, what: str) -> None:
     """Require the path be its own `realpath` (no symlink anywhere), the 'exact resolved path' rule."""
-    if os.path.realpath(path) != path.rstrip("/"):
+    if os.path.realpath(path) != path:
         raise LaunchAgentError("path_symlink", "REFUSED: %s must be a resolved path (no symlinks); use %s" % (what, os.path.realpath(path)))
+
+
+def _fsync(fd: int) -> None:
+    os.fsync(fd)
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# Locks (private `flock` files).
+# --------------------------------------------------------------------------------------------------------------------
+
+
+def _flock_file(dir_fd: int, name: str, *, wait_seconds: Optional[float]) -> Optional[int]:
+    """Open (creating `0600`) and exclusively `flock` a private lock file; `wait_seconds=None` is a try-lock (None if busy)."""
+    try:
+        fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | _CLOEXEC | getattr(os, "O_NONBLOCK", 0), 0o600, dir_fd=dir_fd)
+    except OSError as exc:
+        raise LaunchAgentError("lock_unwritable", "REFUSED: cannot open lock file (errno %d)" % exc.errno) from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077 or st.st_nlink != 1:
+            raise LaunchAgentError("lock_unsafe", "REFUSED: lock file is not a private regular file")
+        _acl_guard(fd, "lock file")
+        deadline = time.monotonic() + (wait_seconds or 0.0)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except OSError as exc:
+                if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                    raise LaunchAgentError("lock_unwritable", "REFUSED: cannot lock (errno %d)" % exc.errno) from None
+            if wait_seconds is None:
+                os.close(fd)
+                return None
+            if time.monotonic() >= deadline:
+                raise LaunchAgentError("lock_timeout", "REFUSED: another install or uninstall holds the lock")
+            time.sleep(0.05)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
+
+
+def account_state_dir(home: str) -> str:
+    return home + "/.local/state/tendcf"
+
+
+@contextlib.contextmanager
+def _account_lock(home: str, *, create: bool) -> Iterator[bool]:
+    """Serialize install/uninstall per account. Yields whether a lock is held (False only when `create` is off and the dir is absent)."""
+    try:
+        dfd = ensure_private_dir(account_state_dir(home), create_below=home if create else None, what="account state dir")
+    except LaunchAgentError as exc:
+        if not create and exc.code == "path_missing":
+            yield False
+            return
+        raise
+    try:
+        lfd = _flock_file(dfd, ACCOUNT_LOCK, wait_seconds=LOCK_TIMEOUT_SECONDS)
+        try:
+            yield True
+        finally:
+            if lfd is not None:
+                os.close(lfd)
+    finally:
+        os.close(dfd)
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -286,11 +621,16 @@ def validate_params(p: JobParams) -> None:
     for name in ("pending_release_dir", "rollback_anchor"):
         if getattr(p, name) is not None:
             _split_abs(getattr(p, name), name)
+    if p.python in SHIM_PYTHONS:
+        raise LaunchAgentError("python_shim", "REFUSED: %s is the macOS developer-tools trampoline; pin the resolved interpreter binary" % p.python, 2)
+    if os.path.basename(p.validator_path) != VALIDATOR_ENTRY_NAME:
+        raise LaunchAgentError("validator_name_unexpected", "REFUSED: the validator entry script must be named %s" % VALIDATOR_ENTRY_NAME, 2)
 
 
 def _job_args(p: JobParams) -> List[str]:
     args = [
         "--label", p.label,
+        "--python", p.python,
         "--state-dir", p.state_dir,
         "--record-dir", p.record_dir,
         "--validator-path", p.validator_path,
@@ -307,7 +647,7 @@ def _job_args(p: JobParams) -> List[str]:
 
 
 def log_paths(record_dir: str) -> Tuple[str, str]:
-    return record_dir.rstrip("/") + "/launchd.out.log", record_dir.rstrip("/") + "/launchd.err.log"
+    return record_dir + "/launchd.out.log", record_dir + "/launchd.err.log"
 
 
 def render_plist(p: JobParams) -> bytes:
@@ -328,6 +668,7 @@ def render_plist(p: JobParams) -> bytes:
 
 _OPTION_FIELDS = {
     "--label": "label",
+    "--python": "python",
     "--state-dir": "state_dir",
     "--record-dir": "record_dir",
     "--validator-path": "validator_path",
@@ -337,7 +678,7 @@ _OPTION_FIELDS = {
     "--pending-release-dir": "pending_release_dir",
     "--rollback-anchor": "rollback_anchor",
 }
-_REQUIRED_FIELDS = ("label", "state_dir", "record_dir", "validator_path", "validator_sha256", "bundle_sha256")
+_REQUIRED_FIELDS = ("label", "python", "state_dir", "record_dir", "validator_path", "validator_sha256", "bundle_sha256")
 
 
 def params_from_plist(doc: Any) -> JobParams:
@@ -364,10 +705,11 @@ def params_from_plist(doc: Any) -> JobParams:
         fields[field] = rest[i + 1]
     if any(f not in fields for f in _REQUIRED_FIELDS):
         raise LaunchAgentError("plist_not_canonical", "REFUSED: ProgramArguments lack a required pin")
+    if fields["python"] != pa[0]:
+        raise LaunchAgentError("plist_not_canonical", "REFUSED: --python differs from ProgramArguments[0]")
     interval = doc.get("StartInterval")
     session = doc.get("LimitLoadToSessionType")
     params = JobParams(
-        python=pa[0],
         wrapper=pa[3],
         interval=interval if isinstance(interval, int) and not isinstance(interval, bool) else -1,
         session_type=session if isinstance(session, str) else "",
@@ -378,41 +720,150 @@ def params_from_plist(doc: Any) -> JobParams:
 
 
 # --------------------------------------------------------------------------------------------------------------------
-# Artifact (interpreter, wrapper, validator bundle) checks.
+# Artifact (interpreter, wrapper, validator bundle) checks: AST loader graph + reviewed manifest.
 # --------------------------------------------------------------------------------------------------------------------
+
+_SCAN_CACHE: Dict[str, frozenset] = {}
+
+
+class _LoaderScan(ast.NodeVisitor):
+    """Find literal sibling-module names reachable through the loader forms the validator tree uses; refuse the rest."""
+
+    def __init__(self, filename: str) -> None:
+        self.filename = filename
+        self.direct: Set[str] = set()
+        self._func_stack: List[ast.AST] = []
+        self._spec_funcs: List[Optional[ast.AST]] = []
+        self._with_name_funcs: Set[int] = set()
+
+    def _bad(self, node: ast.AST, why: str) -> LaunchAgentError:
+        return LaunchAgentError("validator_siblings_unresolved", "REFUSED: %s line %s: %s" % (self.filename, getattr(node, "lineno", "?"), why))
+
+    def _visit_func(self, node: ast.AST) -> None:
+        self._func_stack.append(node)
+        self.generic_visit(node)
+        self._func_stack.pop()
+
+    visit_FunctionDef = _visit_func
+    visit_AsyncFunctionDef = _visit_func
+
+    @staticmethod
+    def _literal_py(node: ast.AST) -> Optional[str]:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        return None
+
+    def _in_helper(self) -> bool:
+        return bool(self._func_stack) and getattr(self._func_stack[-1], "name", None) in LOADER_HELPERS
+
+    def visit_Call(self, node: ast.Call) -> None:
+        func = node.func
+        name = func.id if isinstance(func, ast.Name) else (func.attr if isinstance(func, ast.Attribute) else None)
+        if name in LOADER_HELPERS:
+            lit = self._literal_py(node.args[1]) if len(node.args) == 2 and not node.keywords else None
+            if lit is None or not SIBLING_NAME_RE.match(lit):
+                raise self._bad(node, "non-literal sibling loader call")
+            self.direct.add(lit)
+        elif name == "with_name":
+            lit = self._literal_py(node.args[0]) if len(node.args) == 1 and not node.keywords else None
+            if lit is not None:
+                if SIBLING_NAME_RE.match(lit):
+                    self.direct.add(lit)
+                    if self._func_stack:
+                        self._with_name_funcs.add(id(self._func_stack[-1]))
+            elif not self._in_helper():
+                raise self._bad(node, "non-literal with_name outside a reviewed loader helper")
+        elif name == "spec_from_file_location":
+            self._spec_funcs.append(self._func_stack[-1] if self._func_stack else None)
+        elif name in FORBIDDEN_LOADER_CALLS:
+            raise self._bad(node, "unreviewed dynamic loader form %s" % name)
+        self.generic_visit(node)
+
+    def finish(self) -> Set[str]:
+        for fn in self._spec_funcs:
+            if fn is None:
+                raise self._bad(ast.Module(body=[], type_ignores=[]), "module-level spec_from_file_location")
+            if getattr(fn, "name", None) not in LOADER_HELPERS and id(fn) not in self._with_name_funcs:
+                raise self._bad(fn, "spec_from_file_location in a function that names no literal sibling")
+        return self.direct
+
+
+def scan_loader_edges(source: bytes, filename: str) -> frozenset:
+    """The literal sibling module names this source loads by file path (cached by content hash)."""
+    key = _sha256(source) + ":" + filename
+    cached = _SCAN_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        tree = ast.parse(source, filename=filename)
+        scan = _LoaderScan(filename)
+        scan.visit(tree)
+        edges = frozenset(scan.finish())
+    except LaunchAgentError:
+        raise
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        raise LaunchAgentError("validator_siblings_unresolved", "REFUSED: %s cannot be parsed for loader edges" % filename) from None
+    _SCAN_CACHE[key] = edges
+    return edges
 
 
 def validator_bundle(validator_path: str) -> Dict[str, Any]:
-    """Hash the entry script and every sibling module it loads; return digests and the bundle digest."""
+    """Hash the entry script and every sibling module in its loader graph; return digests, the bundle digest and the bytes.
+
+    Every file is read exactly once through its own no-follow descriptor; the returned `files` are the very bytes that were
+    hashed, so staging them removes the hash-then-exec window for the validator tree.
+    """
     _real_path_equals(validator_path, "validator path")
+    entry = os.path.basename(validator_path)
+    if entry != VALIDATOR_ENTRY_NAME:
+        raise LaunchAgentError("validator_name_unexpected", "REFUSED: the validator entry script must be named %s" % VALIDATOR_ENTRY_NAME)
     script = _read_regular(validator_path, cap=MAX_FILE_BYTES, what="validator script")
-    names = sorted({m.group(1).decode("ascii") for m in SIBLING_RE.finditer(script)})
-    if not names:
-        raise LaunchAgentError("validator_siblings_unresolved", "REFUSED: validator names no sibling modules; refusing an unrecognized layout")
     directory = os.path.dirname(validator_path)
-    siblings: Dict[str, str] = {}
-    for name in names:
-        if not SIBLING_NAME_RE.match(name) or name == os.path.basename(validator_path):
-            raise LaunchAgentError("validator_siblings_unresolved", "REFUSED: unexpected sibling module name")
-        siblings[name] = _sha256(_read_regular(directory + "/" + name, cap=MAX_FILE_BYTES, what="validator sibling %s" % name))
-    manifest = "".join("%s %s\n" % (n, siblings[n]) for n in names).encode("ascii")
+    manifest = REVIEWED_SIBLING_MANIFEST
+    direct = scan_loader_edges(script, entry)
+    if not direct or direct != frozenset(manifest[entry]):
+        raise LaunchAgentError("validator_siblings_unresolved", "REFUSED: the validator's loader graph differs from the reviewed manifest")
+    files: Dict[str, bytes] = {}
+    queue = sorted(direct)
+    while queue:
+        name = queue.pop()
+        if name in files:
+            continue
+        if not SIBLING_NAME_RE.match(name) or name == entry or name not in manifest:
+            raise LaunchAgentError("validator_siblings_unresolved", "REFUSED: unreviewed sibling module in the loader graph")
+        data = _read_regular(directory + "/" + name, cap=MAX_FILE_BYTES, what="validator sibling %s" % name)
+        edges = scan_loader_edges(data, name)
+        if edges != frozenset(manifest[name]):
+            raise LaunchAgentError("validator_siblings_unresolved", "REFUSED: sibling %s loader graph differs from the reviewed manifest" % name)
+        files[name] = data
+        queue.extend(sorted(edges - set(files)))
+    names = sorted(files)
+    siblings = {n: _sha256(files[n]) for n in names}
+    manifest_text = "".join("%s %s\n" % (n, siblings[n]) for n in names).encode("ascii")
     return {
         "validator_sha256": _sha256(script),
         "siblings": siblings,
-        "bundle_sha256": _sha256(manifest),
+        "bundle_sha256": _sha256(manifest_text),
+        "entry": entry,
+        "files": dict(files, **{entry: script}),
     }
 
 
 def check_artifacts(p: JobParams) -> Tuple[Dict[str, Any], List[Dict[str, str]]]:
-    """Verify interpreter, wrapper and validator bundle against the pinned digests; return facts and findings."""
+    """Verify interpreter, wrapper and validator bundle against the pinned digests; return facts and findings.
+
+    `facts["_files"]` holds the verified validator-tree bytes (private; callers drop it before reporting).
+    """
     facts: Dict[str, Any] = {"python": p.python, "wrapper": {"path": p.wrapper}, "validator": {"path": p.validator_path}}
     findings: List[Dict[str, str]] = []
 
     def add(code: str, exc: LaunchAgentError) -> None:
-        findings.append({"code": code, "detail": str(exc)[:200]})
+        findings.append({"code": exc.code if exc.code.startswith("acl_") else code, "detail": _detail(exc)})
 
     try:
         _real_path_equals(p.python, "python path")
+        if p.python in SHIM_PYTHONS:
+            raise LaunchAgentError("python_shim", "REFUSED: %s is the macOS developer-tools trampoline" % p.python)
         py = _read_regular(p.python, cap=MAX_FILE_BYTES, what="python interpreter", executable=True, single_link=False)
         facts["python_sha256"] = _sha256(py)
         if p.python_sha256 is not None and facts["python_sha256"] != p.python_sha256:
@@ -428,6 +879,7 @@ def check_artifacts(p: JobParams) -> Tuple[Dict[str, Any], List[Dict[str, str]]]
     try:
         info = validator_bundle(p.validator_path)
         facts["validator"].update({"sha256": info["validator_sha256"], "bundle_sha256": info["bundle_sha256"], "siblings": sorted(info["siblings"])})
+        facts["_files"] = info["files"]
         if info["validator_sha256"] != p.validator_sha256:
             findings.append({"code": "validator_digest_mismatch", "detail": "validator script digest differs from the pin"})
         if info["bundle_sha256"] != p.bundle_sha256:
@@ -438,8 +890,67 @@ def check_artifacts(p: JobParams) -> Tuple[Dict[str, Any], List[Dict[str, str]]]
 
 
 # --------------------------------------------------------------------------------------------------------------------
-# State directory: device-config pins and committed-generation markers (read-only, zero writes).
+# Device-config parity with `DeviceConfig.from_bytes` (tools/tendcf_validate.py) and the state directory (read-only).
 # --------------------------------------------------------------------------------------------------------------------
+
+_ED_P = 2**255 - 19
+_ED_D = (-121665 * pow(121666, _ED_P - 2, _ED_P)) % _ED_P
+_ED_SQRT_M1 = pow(2, (_ED_P - 1) // 4, _ED_P)
+_ED_NEUTRAL = (0, 1, 1, 0)
+
+
+def _ed_recover_x(y: int, sign: int) -> Optional[int]:
+    if y < 0 or y >= _ED_P:
+        return None
+    u = (y * y - 1) % _ED_P
+    v = (_ED_D * y * y + 1) % _ED_P
+    v3 = pow(v, 3, _ED_P)
+    v7 = (v3 * v3 % _ED_P) * v % _ED_P
+    x = (u * v3 % _ED_P) * pow((u * v7) % _ED_P, (_ED_P - 5) // 8, _ED_P) % _ED_P
+    vx2 = (v * x * x) % _ED_P
+    if vx2 == u:
+        pass
+    elif vx2 == (-u) % _ED_P:
+        x = (x * _ED_SQRT_M1) % _ED_P
+    else:
+        return None
+    if x == 0 and sign == 1:
+        return None
+    if (x & 1) != sign:
+        x = _ED_P - x
+    return x
+
+
+def _ed_add(p1: Tuple[int, int, int, int], p2: Tuple[int, int, int, int]) -> Tuple[int, int, int, int]:
+    x1, y1, z1, t1 = p1
+    x2, y2, z2, t2 = p2
+    a = ((y1 - x1) * (y2 - x2)) % _ED_P
+    b = ((y1 + x1) * (y2 + x2)) % _ED_P
+    c = (2 * t1 * t2 * _ED_D) % _ED_P
+    d = (2 * z1 * z2) % _ED_P
+    e, f, g, h = (b - a) % _ED_P, (d - c) % _ED_P, (d + c) % _ED_P, (b + a) % _ED_P
+    return ((e * f) % _ED_P, (g * h) % _ED_P, (f * g) % _ED_P, (e * h) % _ED_P)
+
+
+def _ed25519_key_ok(raw: bytes) -> bool:
+    """Canonical, on-curve, non-small-order Ed25519 public key (mirrors `tuf_release.parse_ed25519_keyid`)."""
+    val = int.from_bytes(raw, "little")
+    y = val & ((1 << 255) - 1)
+    x = _ed_recover_x(y, val >> 255)
+    if x is None:
+        return False
+    pt = (x, y, 1, (x * y) % _ED_P)
+    acc = pt
+    for _ in range(3):  # [8]A
+        acc = _ed_add(acc, acc)
+    return (acc[0] * _ED_NEUTRAL[2] - _ED_NEUTRAL[0] * acc[2]) % _ED_P != 0 or (acc[1] * _ED_NEUTRAL[2] - _ED_NEUTRAL[1] * acc[2]) % _ED_P != 0
+
+
+def _valid_key(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    m = ED25519_KEY_ID_RE.match(value)
+    return bool(m) and _ed25519_key_ok(bytes.fromhex(m.group(1)))
 
 
 def _no_dup_pairs(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
@@ -451,20 +962,82 @@ def _no_dup_pairs(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
     return out
 
 
-def read_device_config(state_dir: str) -> Dict[str, Any]:
-    raw = _read_regular(state_dir.rstrip("/") + "/device-config.json", cap=MAX_DEVICE_CONFIG_BYTES, what="device-config.json", private=False)
+def _reject_constant(token: str) -> Any:
+    raise ValueError("forbidden JSON constant")
+
+
+def _bad_config(why: str) -> LaunchAgentError:
+    return LaunchAgentError("device_config_invalid", "REFUSED: device-config.json %s" % why)
+
+
+def parse_device_config(raw: bytes) -> Dict[str, Any]:
+    """Validate `device-config.json` against the same contract as `DeviceConfig.from_bytes`; return the document.
+
+    Canonical JSON (RFC 8785 for this key/type set), no duplicate keys, no non-finite constants, exact key set, valid
+    `host_id` / `host_key` / `created_at`, supported `max_schema_version`, and the optional-field rules. The wrapper
+    is only ever stricter than the validator (for example it rejects a boolean `schema_version`).
+    """
+    if not isinstance(raw, (bytes, bytearray)) or not 0 < len(raw) <= MAX_DEVICE_CONFIG_BYTES:
+        raise _bad_config("has an unacceptable size")
     try:
-        doc = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_dup_pairs)
-    except (ValueError, UnicodeDecodeError):
-        raise LaunchAgentError("device_config_unreadable", "REFUSED: device-config.json is not strict JSON") from None
+        doc = json.loads(bytes(raw).decode("utf-8"), object_pairs_hook=_no_dup_pairs, parse_constant=_reject_constant)
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        raise _bad_config("is not strict JSON") from None
     if not isinstance(doc, dict):
-        raise LaunchAgentError("device_config_unreadable", "REFUSED: device-config.json root is not an object")
+        raise _bad_config("root is not an object")
+    try:
+        canonical = json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (ValueError, TypeError, UnicodeEncodeError, RecursionError):
+        raise _bad_config("cannot be canonicalized") from None
+    if canonical != bytes(raw):
+        raise _bad_config("is not canonical JSON")
+    if not DEVICE_CONFIG_REQUIRED.issubset(doc) or not set(doc).issubset(DEVICE_CONFIG_KEYS):
+        raise _bad_config("has an invalid key set")
+    if isinstance(doc["schema_version"], bool) or doc["schema_version"] != 1 or not isinstance(doc["schema_version"], int):
+        raise _bad_config("has an unsupported schema_version")
+    host_id = doc["host_id"]
+    if not isinstance(host_id, str) or not HOST_ID_RE.match(host_id) or host_id in (".", ".."):
+        raise _bad_config("has an invalid host_id")
+    if not _valid_key(doc["host_key"]):
+        raise _bad_config("has an invalid host_key")
+    msv = doc["max_schema_version"]
+    if isinstance(msv, bool) or not isinstance(msv, int) or msv not in ALLOWED_DEVICE_MAX_SCHEMA_VERSIONS:
+        raise _bad_config("has an unsupported max_schema_version")
+    sup = doc.get("expected_supervisor")
+    if sup is not None and (not isinstance(sup, str) or sup not in ALLOWED_SUPERVISORS):
+        raise _bad_config("has an invalid expected_supervisor")
+    boot = doc.get("bootstrap_owner_keys")
+    if boot is not None:
+        if not isinstance(boot, list) or not boot:
+            raise _bad_config("has an invalid bootstrap_owner_keys")
+        seen: Set[str] = set()
+        for k in boot:
+            if not _valid_key(k) or k == doc["host_key"] or k in seen:
+                raise _bad_config("has an invalid bootstrap_owner_keys entry")
+            seen.add(k)
+    anchor = doc.get("rollback_anchor_path")
+    if anchor is not None and (not isinstance(anchor, str) or not anchor.startswith("/") or "\x00" in anchor):
+        raise _bad_config("has an invalid rollback_anchor_path")
+    gens = doc.get("generations_root")
+    if gens is not None and (not isinstance(gens, str) or not gens.startswith("/") or gens == "/" or "\x00" in gens):
+        raise _bad_config("has an invalid generations_root")
+    for flag in PIN_NAMES:
+        if flag in doc and not isinstance(doc[flag], bool):
+            raise _bad_config("has a non-boolean %s" % flag)
+    if doc.get("require_complete_display") is True and msv < 11:
+        raise _bad_config("pins require_complete_display below schema 11")
+    created = doc["created_at"]
+    if not isinstance(created, str) or not UTC_TS_RE.match(created):
+        raise _bad_config("has an invalid created_at")
+    try:
+        time.strptime(created, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        raise _bad_config("has an invalid created_at calendar date") from None
     return doc
 
 
-def committed_markers(state_dir: str) -> List[str]:
-    """Names of committed-generation markers present: `current` (symlink), `hwm.json`, a non-empty `gen/`."""
-    fd, _st = _open_chain(state_dir, leaf_flags=_DIR_FLAGS, what="state dir")
+def _committed_markers_fd(fd: int) -> List[str]:
+    """Names of committed-generation markers present in a pinned state dir: `current`, `hwm.json`, a non-empty `gen/`."""
     found: List[str] = []
     try:
         for name in ("current", "hwm.json"):
@@ -486,51 +1059,69 @@ def committed_markers(state_dir: str) -> List[str]:
                     found.append("gen")
             finally:
                 os.close(gfd)
-    finally:
-        os.close(fd)
+    except OSError as exc:
+        raise LaunchAgentError("state_dir_unsafe", "REFUSED: cannot inspect the state dir (errno %d)" % exc.errno) from None
     return sorted(found)
 
 
-def check_state(state_dir: str, expected_supervisor: str = "launchd") -> Tuple[Dict[str, Any], List[Dict[str, str]]]:
+def committed_markers(state_dir: str) -> List[str]:
+    fd, _st = _open_chain(state_dir, leaf_flags=_DIR_FLAGS, what="state dir")
+    try:
+        return _committed_markers_fd(fd)
+    finally:
+        os.close(fd)
+
+
+def check_state(state_dir: str) -> Tuple[Dict[str, Any], List[Dict[str, str]]]:
+    """Read-only state facts through ONE pinned directory descriptor (mode, config, markers all from the same inode)."""
     facts: Dict[str, Any] = {"path": state_dir}
     findings: List[Dict[str, str]] = []
-    try:
-        fd, st = _open_chain(state_dir, leaf_flags=_DIR_FLAGS, what="state dir")
-        os.close(fd)
-        if st.st_uid != os.geteuid() or st.st_mode & 0o077:
-            raise LaunchAgentError("state_dir_unsafe", "REFUSED: state dir must be owned by the user and mode 0700")
-        facts.update({"dev": st.st_dev, "ino": st.st_ino})
-    except LaunchAgentError as exc:
-        findings.append({"code": "state_dir_unsafe", "detail": str(exc)[:200]})
+
+    def unsafe(exc: LaunchAgentError) -> Tuple[Dict[str, Any], List[Dict[str, str]]]:
+        findings.append({"code": "state_dir_unsafe", "detail": _detail(exc)})
         facts["committed_generation_present"] = None
         facts["pins"] = {n: False for n in PIN_NAMES}
         return facts, findings
+
     try:
-        cfg = read_device_config(state_dir)
+        fd, st = _open_chain(state_dir, leaf_flags=_DIR_FLAGS, what="state dir")
     except LaunchAgentError as exc:
-        findings.append({"code": "device_config_unreadable", "detail": str(exc)[:200]})
-        cfg = {}
-    pins = {n: cfg.get(n) is True for n in PIN_NAMES}
-    facts["pins"] = pins
-    for n in PIN_NAMES:
-        if not pins[n]:
-            findings.append({"code": "pin_%s_missing" % n, "detail": "device-config.json does not pin %s to true" % n})
-    msv = cfg.get("max_schema_version")
-    facts["max_schema_version"] = msv if isinstance(msv, int) and not isinstance(msv, bool) else None
-    if facts["max_schema_version"] is None or facts["max_schema_version"] < 11:
-        findings.append({"code": "schema_version_below_11", "detail": "device-config.json max_schema_version must be >= 11"})
-    sup = cfg.get("expected_supervisor")
-    facts["expected_supervisor"] = sup if isinstance(sup, str) else None
-    if sup != expected_supervisor:
-        findings.append({"code": "supervisor_mismatch", "detail": "device-config.json expected_supervisor must be %s" % expected_supervisor})
+        return unsafe(exc)
     try:
-        markers = committed_markers(state_dir)
-    except LaunchAgentError as exc:
-        findings.append({"code": "state_dir_unsafe", "detail": str(exc)[:200]})
-        markers = ["unreadable"]
-    facts["committed_markers"] = markers
-    facts["committed_generation_present"] = bool(markers)
-    return facts, findings
+        if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o700:
+            return unsafe(LaunchAgentError("state_dir_unsafe", "REFUSED: state dir must be owned by the user with mode exactly 0700"))
+        facts.update({"dev": st.st_dev, "ino": st.st_ino})
+        cfg: Dict[str, Any] = {}
+        try:
+            raw, _cst = _read_regular_at(fd, "device-config.json", cap=MAX_DEVICE_CONFIG_BYTES, what="device-config.json")
+            cfg = parse_device_config(raw)
+        except LaunchAgentError as exc:
+            findings.append({"code": "device_config_invalid" if exc.code == "device_config_invalid" else "device_config_unreadable", "detail": _detail(exc)})
+        pins = {n: cfg.get(n) is True for n in PIN_NAMES}
+        facts["pins"] = pins
+        for n in PIN_NAMES:
+            if not pins[n]:
+                findings.append({"code": "pin_%s_missing" % n, "detail": "device-config.json does not pin %s to true" % n})
+        msv = cfg.get("max_schema_version")
+        facts["max_schema_version"] = msv if isinstance(msv, int) and not isinstance(msv, bool) else None
+        if facts["max_schema_version"] != REQUIRED_DEVICE_SCHEMA:
+            findings.append({"code": "max_schema_version_not_11", "detail": "device-config.json max_schema_version must be exactly %d" % REQUIRED_DEVICE_SCHEMA})
+        sup = cfg.get("expected_supervisor")
+        facts["expected_supervisor"] = sup if isinstance(sup, str) else None
+        if sup != REQUIRED_SUPERVISOR:
+            findings.append({"code": "supervisor_mismatch", "detail": "device-config.json expected_supervisor must be %s" % REQUIRED_SUPERVISOR})
+        gens = cfg.get("generations_root")
+        facts["generations_root"] = gens.rstrip("/") if isinstance(gens, str) else None
+        try:
+            markers = _committed_markers_fd(fd)
+        except LaunchAgentError as exc:
+            findings.append({"code": "state_dir_unsafe", "detail": _detail(exc)})
+            markers = ["unreadable"]
+        facts["committed_markers"] = markers
+        facts["committed_generation_present"] = bool(markers)
+        return facts, findings
+    finally:
+        os.close(fd)
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -538,40 +1129,20 @@ def check_state(state_dir: str, expected_supervisor: str = "launchd") -> Tuple[D
 # --------------------------------------------------------------------------------------------------------------------
 
 
-def ensure_private_dir(path: str, *, create_below: str, what: str) -> int:
+def ensure_private_dir(path: str, *, create_below: Optional[str], what: str) -> int:
     """Open (creating `0700` levels strictly below `create_below`) a private directory; return its fd.
 
-    The leaf must be owned by the user with mode exactly `0700`.
+    The leaf must be owned by the user with mode exactly `0700`; every directory on the way is prefix-checked again.
     """
-    parts = _split_abs(path, what)
-    base_len = len(_split_abs(create_below, "home"))
-    fd = os.open("/", _DIR_FLAGS)
-    try:
-        for i, comp in enumerate(parts):
-            last = i == len(parts) - 1
-            _check_dir_stat(os.fstat(fd), immediate=last, what=what)
-            try:
-                nfd = os.open(comp, _DIR_FLAGS, dir_fd=fd)
-            except FileNotFoundError:
-                if i < base_len or parts[:base_len] != _split_abs(create_below, "home"):
-                    raise LaunchAgentError("path_missing", "REFUSED: %s: parent path does not exist" % what) from None
-                os.mkdir(comp, 0o700, dir_fd=fd)
-                nfd = os.open(comp, _DIR_FLAGS, dir_fd=fd)
-            except OSError as exc:
-                raise LaunchAgentError("path_symlink" if exc.errno in (errno.ELOOP, errno.ENOTDIR) else "path_unsafe", "REFUSED: %s: unsafe component" % what) from None
-            os.close(fd)
-            fd = nfd
-        st = os.fstat(fd)
-        if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o700:
-            raise LaunchAgentError("dir_not_private", "REFUSED: %s must be owned by the user with mode 0700" % what)
-        return fd
-    except BaseException:
+    fd, st = _walk(path, leaf_flags=_DIR_FLAGS, what=what, create_below=create_below)
+    if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o700:
         os.close(fd)
-        raise
+        raise LaunchAgentError("dir_not_private", "REFUSED: %s must be owned by the user with mode 0700" % what)
+    return fd
 
 
 class RecordWriter:
-    """Appends one bounded JSON line per event to `<record_dir>/invocations.jsonl` (`0600`, `O_NOFOLLOW`)."""
+    """Appends one bounded JSON line per event to `<record_dir>/invocations.jsonl` (`0600`, `O_NOFOLLOW`, locked rotation)."""
 
     def __init__(self, record_dir: str, home: str) -> None:
         self.record_dir = record_dir
@@ -581,115 +1152,321 @@ class RecordWriter:
     def close(self) -> None:
         os.close(self.dir_fd)
 
+    def _open_validated(self, *, create: bool, excl: bool = False) -> int:
+        """Open the record file without blocking and validate the DESCRIPTOR (regular, ours, exactly 0600, one link)."""
+        flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | _CLOEXEC | getattr(os, "O_NONBLOCK", 0)
+        if create:
+            flags |= os.O_CREAT
+        if excl:
+            flags |= os.O_EXCL
+        try:
+            fd = os.open(RECORD_FILE, flags, 0o600, dir_fd=self.dir_fd)
+        except OSError as exc:
+            if exc.errno in (errno.ENXIO, errno.ELOOP, errno.EEXIST):
+                raise LaunchAgentError("record_unsafe", "REFUSED: invocation record is not a private regular file") from None
+            raise LaunchAgentError("record_unwritable", "REFUSED: cannot open invocation record (errno %d)" % exc.errno) from None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o600 or st.st_nlink != 1:
+                raise LaunchAgentError("record_unsafe", "REFUSED: invocation record is not a private regular file")
+            _acl_guard(fd, "invocation record")
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
     def write(self, fields: Dict[str, Any]) -> None:
         line = (json.dumps(fields, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
         if len(line) > MAX_RECORD_LINE_BYTES:
             raise LaunchAgentError("record_too_large", "REFUSED: invocation record line exceeds its bound")
-        self._rotate_if_needed()
-        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        lock = _flock_file(self.dir_fd, RECORD_LOCK, wait_seconds=LOCK_TIMEOUT_SECONDS)
         try:
-            fd = os.open(RECORD_FILE, flags, 0o600, dir_fd=self.dir_fd)
-        except OSError as exc:
-            raise LaunchAgentError("record_unwritable", "REFUSED: cannot open invocation record (errno %d)" % exc.errno) from None
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077 or st.st_nlink != 1:
-                raise LaunchAgentError("record_unsafe", "REFUSED: invocation record is not a private regular file")
-            if os.write(fd, line) != len(line):
-                raise LaunchAgentError("record_unwritable", "REFUSED: short write to invocation record")
-            os.fsync(fd)
+            fd = self._open_validated(create=True)
+            try:
+                if os.fstat(fd).st_size >= RECORD_ROTATE_BYTES:
+                    ident = os.fstat(fd)
+                    os.close(fd)
+                    fd = -1
+                    self._rotate(ident)
+                    fd = self._open_validated(create=True, excl=True)
+                _write_all(fd, line)
+                os.fsync(fd)
+            finally:
+                if fd >= 0:
+                    os.close(fd)
         finally:
-            os.close(fd)
+            if lock is not None:
+                os.close(lock)
 
-    def _rotate_if_needed(self) -> None:
-        try:
-            st = os.stat(RECORD_FILE, dir_fd=self.dir_fd, follow_symlinks=False)
-        except FileNotFoundError:
+    def _rotate(self, ident: os.stat_result) -> None:
+        """Move the (already validated) record to a collision-free archive name; verify it is the same inode."""
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        for _ in range(8):
+            archive = "%s.%s.%s" % (RECORD_FILE, stamp, os.urandom(4).hex())
+            try:
+                os.link(RECORD_FILE, archive, src_dir_fd=self.dir_fd, dst_dir_fd=self.dir_fd)
+            except FileExistsError:
+                continue
+            except OSError as exc:
+                raise LaunchAgentError("record_unwritable", "REFUSED: cannot rotate invocation record (errno %d)" % exc.errno) from None
+            moved = os.stat(archive, dir_fd=self.dir_fd, follow_symlinks=False)
+            if (moved.st_dev, moved.st_ino) != (ident.st_dev, ident.st_ino):
+                raise LaunchAgentError("record_unsafe", "REFUSED: invocation record was replaced during rotation")
+            os.unlink(RECORD_FILE, dir_fd=self.dir_fd)
+            os.fsync(self.dir_fd)
+            self._prune_archives()
             return
-        if st.st_size >= RECORD_ROTATE_BYTES:
-            stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-            os.rename(RECORD_FILE, "%s.%s" % (RECORD_FILE, stamp), src_dir_fd=self.dir_fd, dst_dir_fd=self.dir_fd)
+        raise LaunchAgentError("record_unwritable", "REFUSED: cannot choose a collision-free archive name")
+
+    def _prune_archives(self) -> None:
+        try:
+            names = sorted(n for n in os.listdir(self.dir_fd) if ARCHIVE_RE.match(n))
+            for old in names[:-MAX_RECORD_ARCHIVES]:
+                st = os.stat(old, dir_fd=self.dir_fd, follow_symlinks=False)
+                if stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid():
+                    os.unlink(old, dir_fd=self.dir_fd)
+        except OSError:
+            pass  # best-effort retention; never lose the live record because pruning failed
 
 
 # --------------------------------------------------------------------------------------------------------------------
-# Atomic plist write / removal under a held directory fd.
+# LaunchAgents directory, atomic plist publication, rollback and removal under a held directory fd.
 # --------------------------------------------------------------------------------------------------------------------
 
 
 def launchagents_dir_for(home: str, override: Optional[str]) -> str:
-    return override if override is not None else home.rstrip("/") + "/Library/LaunchAgents"
+    return override if override is not None else home + "/Library/LaunchAgents"
+
+
+def _la_dir_leaf_ok(fd: int, st: os.stat_result) -> None:
+    if st.st_uid != os.geteuid() or st.st_mode & 0o022:
+        raise LaunchAgentError("path_unsafe", "REFUSED: LaunchAgents dir must be owned by the user and not group/world writable")
+    _acl_guard(fd, "LaunchAgents dir")
 
 
 def _open_launchagents_dir(path: str, home: str, *, create: bool) -> int:
-    parts_ok = path.startswith(home.rstrip("/") + "/")
-    if create and parts_ok:
-        fd = ensure_private_dir_or_safe(path, home)
-        return fd
-    fd, st = _open_chain(path, leaf_flags=_DIR_FLAGS, what="LaunchAgents dir")
-    if st.st_uid != os.geteuid() or st.st_mode & 0o022:
+    """Open the LaunchAgents dir (creating missing `0700` levels only below the home); never follows a symlink."""
+    fd, st = _walk(path, leaf_flags=_DIR_FLAGS, what="LaunchAgents dir", create_below=home if create and path.startswith(home + "/") else None)
+    try:
+        _la_dir_leaf_ok(fd, st)
+    except BaseException:
         os.close(fd)
-        raise LaunchAgentError("path_unsafe", "REFUSED: LaunchAgents dir must be owned by the user and not group/world writable")
+        raise
     return fd
 
 
-def ensure_private_dir_or_safe(path: str, home: str) -> int:
-    """Open `<home>/Library/LaunchAgents`; create missing levels `0700`; accept an existing user-owned non-writable dir."""
-    parts = _split_abs(path, "LaunchAgents dir")
-    base = _split_abs(home, "home")
-    fd = os.open("/", _DIR_FLAGS)
-    try:
-        for i, comp in enumerate(parts):
-            last = i == len(parts) - 1
-            _check_dir_stat(os.fstat(fd), immediate=last, what="LaunchAgents dir")
-            try:
-                nfd = os.open(comp, _DIR_FLAGS, dir_fd=fd)
-            except FileNotFoundError:
-                if i < len(base):
-                    raise LaunchAgentError("path_missing", "REFUSED: LaunchAgents dir: home path does not exist") from None
-                os.mkdir(comp, 0o700, dir_fd=fd)
-                nfd = os.open(comp, _DIR_FLAGS, dir_fd=fd)
-            except OSError as exc:
-                raise LaunchAgentError("path_symlink" if exc.errno in (errno.ELOOP, errno.ENOTDIR) else "path_unsafe", "REFUSED: LaunchAgents dir: unsafe component") from None
-            os.close(fd)
-            fd = nfd
-        st = os.fstat(fd)
-        if st.st_uid != os.geteuid() or st.st_mode & 0o022:
-            raise LaunchAgentError("path_unsafe", "REFUSED: LaunchAgents dir must be owned by the user and not group/world writable")
-        return fd
-    except BaseException:
-        os.close(fd)
-        raise
+@dataclasses.dataclass
+class Publication:
+    """What an install put on disk, so a later failure can restore exactly the prior state (only this install's inode)."""
+
+    dev: int
+    ino: int
+    prior: Optional[bytes]
+    prior_mode: Optional[int]
 
 
-def write_plist_atomic(dir_fd: int, filename: str, data: bytes, mode: int, *, replace: bool) -> None:
-    if mode not in PLIST_MODES:
-        raise LaunchAgentError("plist_mode_invalid", "REFUSED: plist mode must be 0600 or 0644", 2)
+def _read_prior_plist(dir_fd: int, filename: str) -> Optional[Tuple[bytes, int]]:
     try:
-        existing = os.stat(filename, dir_fd=dir_fd, follow_symlinks=False)
+        fd = os.open(filename, _FILE_FLAGS, dir_fd=dir_fd)
     except FileNotFoundError:
-        existing = None
-    if existing is not None:
-        if stat.S_ISLNK(existing.st_mode) or not stat.S_ISREG(existing.st_mode):
-            raise LaunchAgentError("plist_unsafe", "REFUSED: existing plist path is a symlink or not a regular file")
-        if not replace:
-            raise LaunchAgentError("plist_exists", "REFUSED: plist already exists; pass --replace to overwrite it")
+        return None
+    except OSError as exc:
+        raise LaunchAgentError("plist_unsafe", "REFUSED: existing plist path is a symlink or cannot be opened (errno %d)" % exc.errno) from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
+            raise LaunchAgentError("plist_unsafe", "REFUSED: existing plist is not a regular file owned by the user")
+        return _read_fd(fd, MAX_PLIST_BYTES, "existing plist"), stat.S_IMODE(st.st_mode)
+    finally:
+        os.close(fd)
+
+
+def _write_tmp(dir_fd: int, filename: str, data: bytes, mode: int) -> Tuple[str, os.stat_result]:
     tmp = ".%s.%s.tmp" % (filename, os.urandom(6).hex())
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), 0o600, dir_fd=dir_fd)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | _CLOEXEC, 0o600, dir_fd=dir_fd)
     try:
         try:
-            os.write(fd, data)
+            _acl_guard(fd, "new plist")
+            _write_all(fd, data)
             os.fchmod(fd, mode)
             os.fsync(fd)
+            st = os.fstat(fd)
         finally:
             os.close(fd)
-        os.replace(tmp, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     except BaseException:
-        try:
+        with contextlib.suppress(OSError):
             os.unlink(tmp, dir_fd=dir_fd)
-        except OSError:
-            pass
         raise
+    return tmp, st
+
+
+def write_plist_atomic(dir_fd: int, filename: str, data: bytes, mode: int, *, replace: bool) -> Publication:
+    """Publish `data` as `filename` atomically; refuses to clobber unless `replace`; returns what rollback needs."""
+    if mode not in PLIST_MODES:
+        raise LaunchAgentError("plist_mode_invalid", "REFUSED: plist mode must be 0600 or 0644", 2)
+    prior = _read_prior_plist(dir_fd, filename)
+    if prior is not None and not replace:
+        raise LaunchAgentError("plist_exists", "REFUSED: plist already exists; pass --replace to overwrite it")
+    tmp, st = _write_tmp(dir_fd, filename, data, mode)
+    try:
+        if prior is None:
+            try:
+                os.link(tmp, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            except FileExistsError:
+                raise LaunchAgentError("plist_exists", "REFUSED: plist appeared concurrently; pass --replace to overwrite it") from None
+            except OSError as exc:
+                if exc.errno not in (errno.EPERM, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP), errno.ENOSYS, errno.EMLINK):
+                    raise
+                os.replace(tmp, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)  # no hard links here: rely on the held lock
+                tmp = ""
+        else:
+            os.replace(tmp, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            tmp = ""
+    finally:
+        if tmp:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp, dir_fd=dir_fd)
     os.fsync(dir_fd)
+    return Publication(st.st_dev, st.st_ino, prior[0] if prior else None, prior[1] if prior else None)
+
+
+def restore_publication(dir_fd: int, filename: str, pub: Publication) -> None:
+    """Undo `write_plist_atomic`: unlink only OUR inode, or put the prior bytes back; verify; raise if it cannot be proven."""
+    try:
+        cur: Optional[os.stat_result] = os.stat(filename, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        cur = None
+    if cur is not None and (cur.st_dev, cur.st_ino) != (pub.dev, pub.ino):
+        raise LaunchAgentError("rollback_foreign", "REFUSED: the plist was replaced by another process; leaving it untouched")
+    if pub.prior is None:
+        if cur is not None:
+            os.unlink(filename, dir_fd=dir_fd)
+    else:
+        tmp, _st = _write_tmp(dir_fd, filename, pub.prior, pub.prior_mode if pub.prior_mode in PLIST_MODES else DEFAULT_PLIST_MODE)
+        try:
+            os.replace(tmp, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp, dir_fd=dir_fd)
+            raise
+    os.fsync(dir_fd)
+    now = _read_prior_plist(dir_fd, filename)
+    if (pub.prior is None and now is not None) or (pub.prior is not None and (now is None or now[0] != pub.prior)):
+        raise LaunchAgentError("rollback_unverified", "REFUSED: could not verify the plist was restored")
+
+
+def _remove_plist(la_dir: str, filename: str, home: str) -> bool:
+    """Remove the plist and VERIFY it is gone. `False` only when it (or its directory) genuinely does not exist."""
+    try:
+        dir_fd = _open_launchagents_dir(la_dir, home, create=False)
+    except LaunchAgentError as exc:
+        if exc.code == "path_missing":
+            return False
+        raise
+    try:
+        try:
+            st = os.stat(filename, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
+            raise LaunchAgentError("plist_unsafe", "REFUSED: plist is not a regular file owned by the user; not removing")
+        os.unlink(filename, dir_fd=dir_fd)
+        os.fsync(dir_fd)
+        try:
+            os.stat(filename, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return True
+        raise LaunchAgentError("plist_remove_unverified", "REFUSED: the plist is still present after removal")
+    finally:
+        os.close(dir_fd)
+
+
+def _installed_session_type(la_dir: str, filename: str, home: str) -> Optional[str]:
+    """`LimitLoadToSessionType` of the installed plist, or `None` when it is absent or unreadable."""
+    try:
+        raw, _st = _read_regular_st(la_dir + "/" + filename, cap=MAX_PLIST_BYTES, what="plist", user_only=True)
+        doc = plistlib.loads(raw)
+    except (LaunchAgentError, ValueError, OSError, plistlib.InvalidFileException):
+        return None
+    except Exception:  # noqa: BLE001 - plistlib raises many types for malformed input
+        return None
+    sess = doc.get("LimitLoadToSessionType") if isinstance(doc, dict) else None
+    return sess if sess in SESSION_TYPES else None
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# Job path checks shared by install preflight and inspect (read-only).
+# --------------------------------------------------------------------------------------------------------------------
+
+
+def _check_release_dir(path: str) -> None:
+    fd, st = _open_chain(path, leaf_flags=_DIR_FLAGS, what="pending release dir")
+    os.close(fd)
+    if st.st_uid != os.geteuid() or st.st_mode & 0o022:
+        raise LaunchAgentError("path_unsafe", "REFUSED: pending release dir must be owned by the user and not group/world writable")
+
+
+def _check_rollback_anchor(path: str, state_dir: str) -> None:
+    if path == state_dir or path.startswith(state_dir + "/"):
+        raise LaunchAgentError("rollback_anchor_unsafe", "REFUSED: the rollback anchor must be strictly outside the state dir")
+    parent = os.path.dirname(path) or "/"
+    pfd, pst = _open_chain(parent, leaf_flags=_DIR_FLAGS, what="rollback anchor parent")
+    try:
+        if pst.st_uid != os.geteuid() or pst.st_mode & 0o022:
+            raise LaunchAgentError("rollback_anchor_unsafe", "REFUSED: the rollback anchor's directory must be owned by the user and not group/world writable")
+        try:
+            fd = os.open(os.path.basename(path), _FILE_FLAGS, dir_fd=pfd)
+        except FileNotFoundError:
+            return  # not created yet: the validator owns first creation
+        except OSError:
+            raise LaunchAgentError("rollback_anchor_unsafe", "REFUSED: the rollback anchor is a symlink or cannot be opened") from None
+        try:
+            _check_regular_fd(fd, os.fstat(fd), what="rollback anchor", user_only=True)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(pfd)
+
+
+def _check_record_dir(record_dir: str) -> None:
+    """Read-only: the runner needs a private user-owned dir with safe launchd log destinations."""
+    fd, st = _open_chain(record_dir, leaf_flags=_DIR_FLAGS, what="record dir")
+    try:
+        if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o700:
+            raise LaunchAgentError("dir_not_private", "REFUSED: record dir must be owned by the user with mode 0700")
+        for name in ("launchd.out.log", "launchd.err.log", RECORD_FILE):
+            try:
+                lst = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(lst.st_mode) or lst.st_uid != os.geteuid() or lst.st_mode & 0o077 or lst.st_nlink != 1:
+                raise LaunchAgentError("launchd_log_unsafe", "REFUSED: %s is not a private regular file" % name)
+    finally:
+        os.close(fd)
+
+
+def check_job_paths(p: JobParams, home: str, *, record_must_exist: bool) -> List[Dict[str, str]]:
+    findings: List[Dict[str, str]] = []
+    for must in (p.state_dir, p.record_dir):
+        if not must.startswith(home + "/"):
+            findings.append({"code": "path_outside_home", "detail": "state or record dir is outside the account home"})
+            break
+    try:
+        _check_record_dir(p.record_dir)
+    except LaunchAgentError as exc:
+        if not (exc.code == "path_missing" and not record_must_exist):
+            findings.append({"code": "record_dir_unsafe", "detail": _detail(exc)})
+    if p.pending_release_dir is not None:
+        try:
+            _check_release_dir(p.pending_release_dir)
+        except LaunchAgentError as exc:
+            findings.append({"code": "pending_release_unsafe", "detail": _detail(exc)})
+    if p.rollback_anchor is not None:
+        try:
+            _check_rollback_anchor(p.rollback_anchor, p.state_dir)
+        except LaunchAgentError as exc:
+            findings.append({"code": "rollback_anchor_unsafe", "detail": _detail(exc)})
+    return findings
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -705,12 +1482,17 @@ def inspect_job(
     expected_validator_sha256: Optional[str] = None,
     expected_bundle_sha256: Optional[str] = None,
     expected_wrapper_sha256: Optional[str] = None,
-    expected_supervisor: str = "launchd",
+    expected_python_sha256: Optional[str] = None,
+    expected_plist_sha256: Optional[str] = None,
+    expected_state_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Build the canonical `U2a` inspection report. Writes nothing and spawns nothing."""
+    """Build the canonical `U2a` inspection report. Writes nothing and spawns nothing.
+
+    The `expected_*` arguments bind the audit to values the operator retained independently of the installed job.
+    """
     validate_label(label)
     la_dir = launchagents_dir_for(home, launchagents_override)
-    plist_path = la_dir.rstrip("/") + "/" + label + ".plist"
+    plist_path = la_dir + "/" + label + ".plist"
     findings: List[Dict[str, str]] = []
     report: Dict[str, Any] = {
         "schema": INSPECTION_SCHEMA,
@@ -721,32 +1503,39 @@ def inspect_job(
     }
     if launchagents_override is not None and la_dir != launchagents_dir_for(home, None):
         findings.append({"code": "launchagents_dir_override", "detail": "plist directory is not <home>/Library/LaunchAgents"})
-    params: Optional[JobParams] = None
-    raw = b""
     try:
-        raw = _read_regular(plist_path, cap=MAX_PLIST_BYTES, what="plist")
-        fd, st = _open_chain(plist_path, leaf_flags=_FILE_FLAGS, what="plist")
-        os.close(fd)
+        lfd, lst = _open_chain(la_dir, leaf_flags=_DIR_FLAGS, what="LaunchAgents dir")
+        try:
+            _la_dir_leaf_ok(lfd, lst)
+        finally:
+            os.close(lfd)
+    except LaunchAgentError as exc:
+        findings.append({"code": "launchagents_dir_unsafe", "detail": _detail(exc)})
+    params: Optional[JobParams] = None
+    raw: Optional[bytes] = None
+    try:
+        raw, st = _read_regular_st(plist_path, cap=MAX_PLIST_BYTES, what="plist", user_only=True)
         mode = stat.S_IMODE(st.st_mode)
         report["plist_mode"] = "%04o" % mode
         report["plist_sha256"] = _sha256(raw)
         if mode not in PLIST_MODES:
             findings.append({"code": "plist_unsafe", "detail": "plist mode must be 0600 or 0644"})
     except LaunchAgentError as exc:
-        findings.append({"code": "plist_unsafe", "detail": str(exc)[:200]})
-    if raw:
+        findings.append({"code": "plist_unsafe", "detail": _detail(exc)})
+    if raw is not None:
+        if expected_plist_sha256 is not None and expected_plist_sha256 != report["plist_sha256"]:
+            findings.append({"code": "expected_plist_digest_mismatch", "detail": "operator-supplied plist digest differs from the installed plist"})
         if FORBIDDEN_ENV_MARKER in raw:
             findings.append({"code": "simulated_anchor_env_in_plist", "detail": "plist mentions TENDCF_ALLOW_SIMULATED_ANCHOR"})
+        doc: Any = None
         try:
             doc = plistlib.loads(raw)
-        except Exception:  # noqa: BLE001 - plistlib raises many types for malformed input
-            doc = None
-            findings.append({"code": "plist_unparseable", "detail": "plist is not valid XML property-list data"})
+        except Exception:  # noqa: BLE001 - plistlib raises many types for malformed (or empty) input
+            findings.append({"code": "plist_unparseable", "detail": "plist is empty or not valid XML property-list data"})
         if doc is not None:
             if isinstance(doc, dict):
                 env = doc.get("EnvironmentVariables")
-                env_keys = sorted(env) if isinstance(env, dict) else []
-                report["environment_keys"] = env_keys
+                report["environment_keys"] = sorted(env) if isinstance(env, dict) else []
                 if env != {"PATH": PLIST_ENV_PATH}:
                     findings.append({"code": "environment_not_minimal", "detail": "EnvironmentVariables must be exactly PATH=/usr/bin:/bin"})
                 if doc.get("Label") != label:
@@ -761,29 +1550,34 @@ def inspect_job(
                         "limit_load_to_session_type": params.session_type,
                         "run_at_load": bool(doc.get("RunAtLoad")) if isinstance(doc, dict) else False,
                         "pending_release_dir": params.pending_release_dir,
+                        "rollback_anchor": params.rollback_anchor,
+                        "record_dir": params.record_dir,
                     }
                 )
             except LaunchAgentError as exc:
-                findings.append({"code": exc.code if exc.code.startswith("plist_") else "plist_not_canonical", "detail": str(exc)[:200]})
+                findings.append({"code": exc.code if exc.code.startswith("plist_") else "plist_not_canonical", "detail": _detail(exc)})
     if params is not None:
         facts, art_findings = check_artifacts(params)
+        facts.pop("_files", None)
         findings.extend(art_findings)
         report["python"] = facts["python"]
         report["python_sha256"] = facts.get("python_sha256")
         report["wrapper"] = facts["wrapper"]
         report["validator"] = facts["validator"]
-        pinned = {"validator_sha256": params.validator_sha256, "bundle_sha256": params.bundle_sha256}
-        report["pinned"] = pinned
+        report["pinned"] = {"validator_sha256": params.validator_sha256, "bundle_sha256": params.bundle_sha256}
         for exp, actual, code in (
             (expected_validator_sha256, params.validator_sha256, "expected_validator_digest_mismatch"),
             (expected_bundle_sha256, params.bundle_sha256, "expected_bundle_digest_mismatch"),
             (expected_wrapper_sha256, facts["wrapper"].get("sha256"), "expected_wrapper_digest_mismatch"),
+            (expected_python_sha256, facts.get("python_sha256"), "expected_python_digest_mismatch"),
         ):
             if exp is not None and exp != actual:
                 findings.append({"code": code, "detail": "operator-supplied expectation differs from the installed value"})
-        state_facts, state_findings = check_state(params.state_dir, expected_supervisor)
+        state_facts, state_findings = check_state(params.state_dir)
         findings.extend(state_findings)
         report["state_dir"] = {k: state_facts.get(k) for k in ("path", "dev", "ino")}
+        if expected_state_id is not None and expected_state_id != "%s:%s" % (state_facts.get("dev"), state_facts.get("ino")):
+            findings.append({"code": "expected_state_id_mismatch", "detail": "operator-supplied state dir identity differs from the installed state dir"})
         report["pins"] = state_facts["pins"]
         report["max_schema_version"] = state_facts.get("max_schema_version")
         report["expected_supervisor"] = state_facts.get("expected_supervisor")
@@ -791,14 +1585,10 @@ def inspect_job(
         report["committed_markers"] = state_facts.get("committed_markers", [])
         if state_facts.get("committed_generation_present") is not False:
             findings.append({"code": "committed_generation_present", "detail": "a generation is committed (or unreadable); U2a requires none before the first actuation"})
-        for must in (params.state_dir, params.record_dir):
-            if not must.startswith(home.rstrip("/") + "/"):
-                findings.append({"code": "path_outside_home", "detail": "state or record dir is outside the account home"})
-                break
+        findings.extend(check_job_paths(params, home, record_must_exist=True))
     else:
         report["committed_generation_present"] = None
         report["pins"] = {n: False for n in PIN_NAMES}
-    # De-duplicate and order deterministically.
     uniq: Dict[Tuple[str, str], Dict[str, str]] = {}
     for f in findings:
         uniq[(f["code"], f["detail"])] = f
@@ -820,83 +1610,150 @@ def canonical_json(obj: Any) -> str:
 
 
 def child_env(home: str) -> Dict[str, str]:
-    """The only environment a validator child receives: no `TENDCF_*`, no secrets, no caller `TMPDIR`."""
-    return {"PATH": PLIST_ENV_PATH, "HOME": home}
+    """The only environment a validator child receives: no `TENDCF_*`, no secrets, no caller `TMPDIR`.
+
+    `PYTHONDONTWRITEBYTECODE` is belt and braces next to `-B` (`-I` ignores `PYTHON*` variables anyway).
+    """
+    return {"PATH": PLIST_ENV_PATH, "HOME": home, "PYTHONDONTWRITEBYTECODE": "1"}
 
 
-def _run_child(argv: List[str], env: Dict[str, str], record_dir: str, timeout: float) -> Dict[str, Any]:
-    """Run one validator invocation with bounded output; return typed results only (never raw output)."""
-    import signal
-
-    out = tempfile.TemporaryFile(dir=record_dir)
-    err = tempfile.TemporaryFile(dir=record_dir)
-    timed_out = False
+def _parse_json_object(data: bytes) -> Optional[Dict[str, Any]]:
     try:
-        proc = subprocess.Popen(
-            argv, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err, close_fds=True, start_new_session=True
-        )
+        doc = json.loads(data.decode("utf-8"), parse_constant=_reject_constant)
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def _run_child(argv: List[str], env: Dict[str, str], timeout: float) -> Dict[str, Any]:
+    """Run one validator invocation; stdout/stderr are read through pipes with a hard per-stream cap, never spooled to disk.
+
+    Returns typed results only (never raw output). On timeout or overflow the whole process group is killed.
+    """
+    proc = subprocess.Popen(  # noqa: S603 - argv is built from verified pins, never a shell string
+        argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True, start_new_session=True
+    )
+    bufs: Dict[str, bytearray] = {"stdout": bytearray(), "stderr": bytearray()}
+    timed_out = False
+    overflow = False
+    sel = selectors.DefaultSelector()
+    deadline = time.monotonic() + timeout
+
+    def kill() -> None:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+
+    try:
+        sel.register(proc.stdout, selectors.EVENT_READ, "stdout")
+        sel.register(proc.stderr, selectors.EVENT_READ, "stderr")
+        while sel.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                kill()
+                break
+            for key, _ev in sel.select(min(remaining, 0.5)):
+                chunk = os.read(key.fileobj.fileno(), 65536)
+                if not chunk:
+                    sel.unregister(key.fileobj)
+                    continue
+                buf = bufs[key.data]
+                if len(buf) + len(chunk) > MAX_CHILD_OUTPUT_BYTES:
+                    overflow = True
+                    kill()
+                    sel.unregister(key.fileobj)
+                else:
+                    buf.extend(chunk)
+            if overflow:
+                break
         try:
-            rc = proc.wait(timeout=timeout)
+            rc = proc.wait(timeout=max(1.0, deadline - time.monotonic()) if not (timed_out or overflow) else 10.0)
         except subprocess.TimeoutExpired:
             timed_out = True
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                pass
-            proc.wait()
-            rc = proc.returncode
-        parsed: Dict[str, Any] = {}
-        for label, f in (("stdout", out), ("stderr", err)):
-            size = os.fstat(f.fileno()).st_size
-            f.seek(0)
-            data = f.read(MAX_CHILD_OUTPUT_BYTES + 1)
-            if size > MAX_CHILD_OUTPUT_BYTES:
-                parsed[label] = None
-                parsed[label + "_truncated"] = True
-                continue
-            try:
-                doc = json.loads(data.decode("utf-8"))
-                parsed[label] = doc if isinstance(doc, dict) else None
-            except (ValueError, UnicodeDecodeError):
-                parsed[label] = None
-        return {"exit_code": rc, "timed_out": timed_out, "stdout": parsed.get("stdout"), "stderr": parsed.get("stderr")}
+            kill()
+            rc = proc.wait()
     finally:
-        out.close()
-        err.close()
+        kill()  # reap any grandchildren still in the process group
+        sel.close()
+        for stream in (proc.stdout, proc.stderr):
+            with contextlib.suppress(OSError):
+                stream.close()
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            proc.wait(timeout=5)
+    out = None if overflow else _parse_json_object(bytes(bufs["stdout"]))
+    err = None if overflow else _parse_json_object(bytes(bufs["stderr"]))
+    return {"exit_code": rc, "timed_out": timed_out, "overflow": overflow, "stdout": out, "stderr": err}
 
 
 def _typed_token(value: Any, pattern: "re.Pattern[str]") -> Optional[str]:
     return value if isinstance(value, str) and pattern.match(value) else None
 
 
-def snapshot_state(state_dir: str) -> Optional[Dict[str, Tuple[Any, ...]]]:
-    """Best-effort no-follow listing of the state dir (excluding the lock file); `None` if not boundable."""
-    snap: Dict[str, Tuple[Any, ...]] = {}
-    root = state_dir.rstrip("/")
-    stack = [root]
-    while stack:
-        cur = stack.pop()
-        try:
-            entries = list(os.scandir(cur))
-        except OSError:
-            return None
-        for e in entries:
-            rel = e.path[len(root) + 1 :]
-            if rel == "lock":
+def _snapshot_entry(dfd: int, name: str, st: os.stat_result) -> Tuple[Any, ...]:
+    if stat.S_ISDIR(st.st_mode):
+        return ("d", stat.S_IMODE(st.st_mode), st.st_uid, st.st_ino)
+    if stat.S_ISLNK(st.st_mode):
+        return ("l", os.readlink(name, dir_fd=dfd))
+    if stat.S_ISREG(st.st_mode):
+        return ("f", stat.S_IMODE(st.st_mode), st.st_uid, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino)
+    return ("o", st.st_mode, st.st_ino)
+
+
+def _snapshot_dir(dfd: int, prefix: str, snap: Dict[str, Tuple[Any, ...]], counter: List[int], depth: int, *, is_state_root: bool) -> bool:
+    if depth > MAX_SNAPSHOT_DEPTH:
+        return False
+    lock_seen = False
+    with os.scandir(dfd) as it:
+        for entry in it:
+            counter[0] += 1
+            if counter[0] > MAX_SNAPSHOT_ENTRIES:
+                return False
+            name = entry.name
+            st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+            if is_state_root and name == "lock":
+                lock_seen = True
+                # The validator's `preview` legitimately creates/chmods its flock file: compare presence-insensitively,
+                # but any wrong type, owner, mode or content is still a recorded (different) value.
+                ok = stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid() and stat.S_IMODE(st.st_mode) == 0o600 and st.st_size == 0
+                snap[prefix + name] = ("lock", "ok") if ok else _snapshot_entry(dfd, name, st)
                 continue
-            try:
-                st = e.stat(follow_symlinks=False)
-            except OSError:
-                return None
+            snap[prefix + name] = _snapshot_entry(dfd, name, st)
             if stat.S_ISDIR(st.st_mode):
-                snap[rel] = ("d", stat.S_IMODE(st.st_mode), st.st_ino)
-                stack.append(e.path)
-            elif stat.S_ISLNK(st.st_mode):
-                snap[rel] = ("l", os.readlink(e.path))
-            else:
-                snap[rel] = ("f", stat.S_IMODE(st.st_mode), st.st_size, st.st_mtime_ns, st.st_ino)
-            if len(snap) > MAX_SNAPSHOT_ENTRIES:
+                cfd = os.open(name, _DIR_FLAGS, dir_fd=dfd)
+                try:
+                    if not _snapshot_dir(cfd, prefix + name + "/", snap, counter, depth + 1, is_state_root=False):
+                        return False
+                finally:
+                    os.close(cfd)
+    if is_state_root and not lock_seen:
+        snap[prefix + "lock"] = ("lock", "ok")
+    return True
+
+
+def snapshot_state(roots: Sequence[Tuple[str, str]]) -> Optional[Dict[str, Tuple[Any, ...]]]:
+    """Streaming, no-follow, descriptor-based metadata snapshot of the given `(label, path)` roots; `None` if inconclusive.
+
+    The first root must be the state dir (its `lock` file is compared presence-insensitively). Other roots may be absent.
+    Entries are counted as they stream, so an oversized tree is cut off without materializing it.
+    """
+    snap: Dict[str, Tuple[Any, ...]] = {}
+    counter = [0]
+    try:
+        for index, (label, path) in enumerate(roots):
+            try:
+                fd, _st = _open_chain(path, leaf_flags=_DIR_FLAGS, what="snapshot root")
+            except LaunchAgentError as exc:
+                if exc.code == "path_missing" and index > 0:
+                    snap[label + ":"] = ("absent",)
+                    continue
                 return None
+            try:
+                if not _snapshot_dir(fd, label + ":", snap, counter, 0, is_state_root=index == 0):
+                    return None
+            finally:
+                os.close(fd)
+    except OSError:
+        return None
     return snap
 
 
@@ -920,14 +1777,76 @@ def trigger_kind(label: str) -> Tuple[str, Dict[str, bool]]:
 
 
 # --------------------------------------------------------------------------------------------------------------------
+# Staging of the verified validator bytes (source-only, private, removed after the run).
+# --------------------------------------------------------------------------------------------------------------------
+
+
+def _remove_stage(record_fd: int, name: str) -> None:
+    try:
+        sfd = os.open(name, _DIR_FLAGS, dir_fd=record_fd)
+    except OSError:
+        return
+    try:
+        for entry in os.listdir(sfd):
+            with contextlib.suppress(OSError):
+                os.unlink(entry, dir_fd=sfd)
+    finally:
+        os.close(sfd)
+    with contextlib.suppress(OSError):
+        os.rmdir(name, dir_fd=record_fd)
+
+
+def _clean_stale_stages(record_fd: int) -> None:
+    for name in os.listdir(record_fd):
+        if STAGE_RE.match(name):
+            _remove_stage(record_fd, name)
+
+
+def _stage_validator(record_fd: int, files: Dict[str, bytes]) -> str:
+    """Write the exact verified bytes into a fresh private directory below the record dir; return its name."""
+    name = "stage-" + os.urandom(8).hex()
+    os.mkdir(name, 0o700, dir_fd=record_fd)
+    try:
+        sfd = os.open(name, _DIR_FLAGS, dir_fd=record_fd)
+        try:
+            st = os.fstat(sfd)
+            if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o700:
+                raise LaunchAgentError("stage_unsafe", "REFUSED: staging directory is not private")
+            _acl_guard(sfd, "staging dir")
+            for fname, data in files.items():
+                fd = os.open(fname, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | _CLOEXEC, 0o400, dir_fd=sfd)
+                try:
+                    _acl_guard(fd, "staged file")
+                    _write_all(fd, data)
+                finally:
+                    os.close(fd)
+        finally:
+            os.close(sfd)
+    except BaseException:
+        _remove_stage(record_fd, name)
+        raise
+    return name
+
+
+# --------------------------------------------------------------------------------------------------------------------
 # Subcommands.
 # --------------------------------------------------------------------------------------------------------------------
 
 
+def _resolved_running_python() -> str:
+    return os.path.realpath(sys.executable)
+
+
 def _params_from_args(args: argparse.Namespace, *, home: str, wrapper: Optional[str] = None) -> JobParams:
     wrapper_path = wrapper if wrapper is not None else getattr(args, "wrapper_path", None) or os.path.realpath(os.path.abspath(__file__))
-    record_dir = args.record_dir or home.rstrip("/") + "/.local/state/tendcf/launchagent"
-    python = getattr(args, "python", None) or os.path.realpath(sys.executable)
+    record_dir = args.record_dir or home + "/.local/state/tendcf/launchagent"
+    running = _resolved_running_python()
+    requested = getattr(args, "python", None) or running
+    if requested != running and os.path.realpath(requested) != running:
+        raise LaunchAgentError(
+            "python_mismatch", "REFUSED: --python must resolve to the interpreter running this tool (%s) so the pin is the real binary" % running, 2
+        )
+    python = running  # always pin the resolved binary, never a symlink path
     return JobParams(
         label=args.label,
         python=python,
@@ -949,42 +1868,62 @@ def _blocking(findings: Sequence[Dict[str, str]], *, allow_committed: bool) -> L
     return [f for f in findings if not (allow_committed and f["code"] == "committed_generation_present")]
 
 
+def _preflight_launchagents(la_dir: str, home: str, filename: str, *, override: bool, replace: bool, plist_mode: int) -> None:
+    """Read-only checks of the plist destination (run before ANY write): mode, directory safety, existing plist."""
+    if plist_mode not in PLIST_MODES:
+        raise LaunchAgentError("plist_mode_invalid", "REFUSED: plist mode must be 0600 or 0644", 2)
+    _split_abs(la_dir, "LaunchAgents dir")
+    try:
+        fd = _open_launchagents_dir(la_dir, home, create=False)
+    except LaunchAgentError as exc:
+        if exc.code == "path_missing" and not override:
+            return  # the default directory will be created `0700` below the home
+        raise
+    try:
+        if _read_prior_plist(fd, filename) is not None and not replace:
+            raise LaunchAgentError("plist_exists", "REFUSED: plist already exists; pass --replace to overwrite it")
+    finally:
+        os.close(fd)
+
+
 def _install_checks(p: JobParams, *, home: str, allow_committed: bool) -> Dict[str, Any]:
     validate_params(p)
+    for must in (p.state_dir, p.record_dir):
+        if not must.startswith(home + "/"):
+            raise LaunchAgentError("path_outside_home", "REFUSED: state and record dirs must be inside the account home")
     facts, findings = check_artifacts(p)
-    state_facts, state_findings = check_state(p.state_dir, "launchd")
+    facts.pop("_files", None)
+    state_facts, state_findings = check_state(p.state_dir)
     findings += state_findings
     if state_facts.get("committed_generation_present") is not False:
         findings.append({"code": "committed_generation_present", "detail": "a generation is committed (or unreadable); install refused without --allow-committed"})
+    findings += check_job_paths(p, home, record_must_exist=False)
     bad = _blocking(findings, allow_committed=allow_committed)
     if bad:
         raise LaunchAgentError(bad[0]["code"], "REFUSED: %s (%d blocking finding(s): %s)" % (bad[0]["detail"], len(bad), ",".join(sorted({f["code"] for f in bad}))))
-    if p.pending_release_dir is not None:
-        _check_release_dir(p.pending_release_dir)
     facts["state"] = state_facts
     return facts
 
 
-def _check_release_dir(path: str) -> None:
-    fd, st = _open_chain(path, leaf_flags=_DIR_FLAGS, what="pending release dir")
-    os.close(fd)
-    if st.st_uid != os.geteuid() or st.st_mode & 0o022:
-        raise LaunchAgentError("path_unsafe", "REFUSED: pending release dir must be owned by the user and not group/world writable")
-
-
 def cmd_digest(args: argparse.Namespace) -> int:
     _refuse_root()
+    running = _resolved_running_python()
+    requested = args.python or running
+    if requested != running and os.path.realpath(requested) != running:
+        raise LaunchAgentError("python_mismatch", "REFUSED: --python must resolve to the interpreter running this tool (%s)" % running, 2)
+    python = running
+    if python in SHIM_PYTHONS:
+        raise LaunchAgentError("python_shim", "REFUSED: %s is the macOS developer-tools trampoline; use the resolved interpreter binary" % python, 2)
     info = validator_bundle(args.validator_path)
+    _real_path_equals(python, "python path")
     out: Dict[str, Any] = {
         "validator_path": args.validator_path,
         "validator_sha256": info["validator_sha256"],
         "bundle_sha256": info["bundle_sha256"],
         "siblings": info["siblings"],
+        "python": python,
+        "python_sha256": _sha256(_read_regular(python, cap=MAX_FILE_BYTES, what="python interpreter", executable=True, single_link=False)),
     }
-    if args.python:
-        _real_path_equals(args.python, "python path")
-        out["python"] = args.python
-        out["python_sha256"] = _sha256(_read_regular(args.python, cap=MAX_FILE_BYTES, what="python interpreter", executable=True, single_link=False))
     wrapper = os.path.realpath(os.path.abspath(__file__))
     out["wrapper"] = wrapper
     out["wrapper_sha256"] = _sha256(_read_regular(wrapper, cap=MAX_FILE_BYTES, what="wrapper script"))
@@ -1015,87 +1954,91 @@ def _domain(session_type: str) -> str:
 def cmd_install(args: argparse.Namespace) -> int:
     _refuse_root()
     home = _account_home()
+    if args.bootstrap:
+        if sys.platform != "darwin":
+            raise LaunchAgentError("not_darwin", "REFUSED: --bootstrap is only available on darwin", 2)
+        if args.launchagents_dir is not None:
+            raise LaunchAgentError("bootstrap_requires_default_dir", "REFUSED: --bootstrap is never combined with --launchagents-dir", 2)
     p = _params_from_args(args, home=home)
-    if args.bootstrap and sys.platform != "darwin":
-        raise LaunchAgentError("not_darwin", "REFUSED: --bootstrap is only available on darwin", 2)
-    facts = _install_checks(p, home=home, allow_committed=args.allow_committed)
-    data = render_plist(p)
     la_dir = launchagents_dir_for(home, args.launchagents_dir)
     filename = p.label + ".plist"
-    writer = RecordWriter(p.record_dir, home)
-    out_path, err_path = log_paths(p.record_dir)
-    try:
-        dir_fd = _open_launchagents_dir(la_dir, home, create=args.launchagents_dir is None)
+    # Preflight (no writes at all): every refusal below leaves the account untouched.
+    _install_checks(p, home=home, allow_committed=args.allow_committed)
+    _preflight_launchagents(la_dir, home, filename, override=args.launchagents_dir is not None, replace=args.replace, plist_mode=args.plist_mode)
+    data = render_plist(p)
+    with _account_lock(home, create=True):
+        facts = _install_checks(p, home=home, allow_committed=args.allow_committed)  # again, now serialized
+        _preflight_launchagents(la_dir, home, filename, override=args.launchagents_dir is not None, replace=args.replace, plist_mode=args.plist_mode)
+        writer = RecordWriter(p.record_dir, home)
         try:
-            write_plist_atomic(dir_fd, filename, data, args.plist_mode, replace=args.replace)
+            return _install_locked(args, p, home, la_dir, filename, data, facts, writer)
         finally:
-            os.close(dir_fd)
-        report = inspect_job(
-            p.label,
-            home=home,
-            launchagents_override=args.launchagents_dir,
-            expected_validator_sha256=p.validator_sha256,
-            expected_bundle_sha256=p.bundle_sha256,
-        )
-        gate = [f for f in report["findings"] if f["code"] not in ("launchagents_dir_override",) and not (args.allow_committed and f["code"] == "committed_generation_present")]
-        ok = not gate and report.get("plist_sha256") is not None
-        if not ok:
-            _remove_plist(la_dir, filename, home)
-            raise LaunchAgentError("post_install_inspect_failed", "REFUSED: post-install inspection failed (%s); plist removed" % ",".join(sorted({f['code'] for f in report['findings']})))
-        record = {
-            "schema": RECORD_SCHEMA,
-            "ts": _utc_now(),
-            "event": "installed",
-            "label": p.label,
-            "trigger": "manual",
-            "actuated": False,
-            "nonce_issued": False,
-            "touch_id_prompted": False,
-            "consent_method": "none",
-            "committed_generation_present": report["committed_generation_present"],
-            "plist_sha256": report["plist_sha256"],
-            "validator_sha256": p.validator_sha256,
-            "bundle_sha256": p.bundle_sha256,
-            "wrapper_sha256": facts["wrapper"].get("sha256"),
-            "state_dir_dev": facts["state"].get("dev"),
-            "state_dir_ino": facts["state"].get("ino"),
-            "pins": report["pins"],
-            "launchagents_dir_override": args.launchagents_dir is not None,
-        }
-        writer.write(record)
-        result: Dict[str, Any] = {"status": "installed", "plist_path": report["plist_path"], "plist_sha256": report["plist_sha256"], "bootstrapped": False, "stdout_log": out_path, "stderr_log": err_path}
-        if args.bootstrap:
-            again = committed_markers(p.state_dir)
-            if again and not args.allow_committed:
-                raise LaunchAgentError("committed_generation_present", "REFUSED: a generation was committed before bootstrap")
-            rc = _launchctl(["bootstrap", _domain(p.session_type), report["plist_path"]])
-            writer.write({**record, "ts": _utc_now(), "event": "bootstrapped" if rc == 0 else "bootstrap_failed", "launchctl_exit_code": rc})
-            if rc != 0:
-                raise LaunchAgentError("bootstrap_failed", "REFUSED: launchctl bootstrap exited %d (plist remains installed, not loaded)" % rc)
-            result["bootstrapped"] = True
-        print(canonical_json(result))
-        return 0
-    finally:
-        writer.close()
+            writer.close()
 
 
-def _remove_plist(la_dir: str, filename: str, home: str) -> bool:
+def _install_locked(args: argparse.Namespace, p: JobParams, home: str, la_dir: str, filename: str, data: bytes, facts: Dict[str, Any], writer: RecordWriter) -> int:
+    out_path, err_path = log_paths(p.record_dir)
+    dir_fd = _open_launchagents_dir(la_dir, home, create=args.launchagents_dir is None)
     try:
-        dir_fd = _open_launchagents_dir(la_dir, home, create=False)
-    except LaunchAgentError:
-        return False
-    try:
+        pub = write_plist_atomic(dir_fd, filename, data, args.plist_mode, replace=args.replace)
         try:
-            st = os.stat(filename, dir_fd=dir_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            return False
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
-            raise LaunchAgentError("plist_unsafe", "REFUSED: plist is not a regular file owned by the user; not removing")
-        os.unlink(filename, dir_fd=dir_fd)
-        os.fsync(dir_fd)
-        return True
+            report = inspect_job(
+                p.label,
+                home=home,
+                launchagents_override=args.launchagents_dir,
+                expected_validator_sha256=p.validator_sha256,
+                expected_bundle_sha256=p.bundle_sha256,
+                expected_plist_sha256=_sha256(data),
+            )
+            gate = [f for f in report["findings"] if f["code"] != "launchagents_dir_override" and not (args.allow_committed and f["code"] == "committed_generation_present")]
+            if gate or report.get("plist_sha256") is None:
+                raise LaunchAgentError("post_install_inspect_failed", "REFUSED: post-install inspection failed (%s); previous state restored" % ",".join(sorted({f["code"] for f in report["findings"]})))
+            record = {
+                "schema": RECORD_SCHEMA,
+                "ts": _utc_now(),
+                "event": "installed",
+                "label": p.label,
+                "trigger": "manual",
+                "actuated": False,
+                "nonce_issued": False,
+                "touch_id_prompted": False,
+                "consent_method": "none",
+                "committed_generation_present": report["committed_generation_present"],
+                "plist_sha256": report["plist_sha256"],
+                "validator_sha256": p.validator_sha256,
+                "bundle_sha256": p.bundle_sha256,
+                "wrapper_sha256": facts["wrapper"].get("sha256"),
+                "state_dir_dev": facts["state"].get("dev"),
+                "state_dir_ino": facts["state"].get("ino"),
+                "pins": report["pins"],
+                "launchagents_dir_override": args.launchagents_dir is not None,
+            }
+            writer.write(record)
+        except BaseException as exc:
+            try:
+                restore_publication(dir_fd, filename, pub)
+            except (LaunchAgentError, OSError) as rb:
+                raise LaunchAgentError(
+                    "rollback_failed", "REFUSED: install failed (%s) and the rollback could not be verified (%s)" % (getattr(exc, "code", type(exc).__name__), getattr(rb, "code", type(rb).__name__))
+                ) from None
+            raise
     finally:
         os.close(dir_fd)
+    result: Dict[str, Any] = {"status": "installed", "plist_path": report["plist_path"], "plist_sha256": report["plist_sha256"], "bootstrapped": False, "stdout_log": out_path, "stderr_log": err_path}
+    if args.bootstrap:
+        again = committed_markers(p.state_dir)
+        if again and not args.allow_committed:
+            raise LaunchAgentError("committed_generation_present", "REFUSED: a generation was committed before bootstrap (plist installed, not loaded)")
+        rc = _launchctl(["bootstrap", _domain(p.session_type), report["plist_path"]])
+        writer.write({**record, "ts": _utc_now(), "event": "bootstrapped" if rc == 0 else "bootstrap_failed", "launchctl_exit_code": rc, "loaded_state": "loaded" if rc == 0 else "unknown"})
+        if rc != 0:
+            raise LaunchAgentError(
+                "bootstrap_failed",
+                "REFUSED: launchctl bootstrap exited %d; the plist remains installed and the load state of the label is UNKNOWN (an older job may still be loaded)" % rc,
+            )
+        result["bootstrapped"] = True
+    print(canonical_json(result))
+    return 0
 
 
 def cmd_uninstall(args: argparse.Namespace) -> int:
@@ -1103,12 +2046,20 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
     home = _account_home()
     validate_label(args.label)
     la_dir = launchagents_dir_for(home, args.launchagents_dir)
-    if args.bootout:
-        sess = args.session_type
-        rc = _launchctl(["bootout", "%s/%s" % (_domain(sess), args.label)])
-        if rc != 0:
-            raise LaunchAgentError("bootout_failed", "REFUSED: launchctl bootout exited %d; plist left in place" % rc)
-    removed = _remove_plist(la_dir, args.label + ".plist", home)
+    if args.launchagents_dir is not None:
+        _split_abs(la_dir, "LaunchAgents dir")
+    filename = args.label + ".plist"
+    if args.bootout and sys.platform != "darwin":
+        raise LaunchAgentError("not_darwin", "REFUSED: --bootout is only available on darwin", 2)
+    with _account_lock(home, create=False):
+        if args.bootout:
+            sess = _installed_session_type(la_dir, filename, home) or args.session_type
+            if sess is None:
+                raise LaunchAgentError("session_type_unknown", "REFUSED: no readable installed plist; pass --session-type for --bootout", 2)
+            rc = _launchctl(["bootout", "%s/%s" % (_domain(sess), args.label)])
+            if rc != 0:
+                raise LaunchAgentError("bootout_failed", "REFUSED: launchctl bootout exited %d; plist left in place" % rc)
+        removed = _remove_plist(la_dir, filename, home)
     print(canonical_json({"status": "uninstalled" if removed else "absent", "label": args.label, "plist_removed": removed, "state_dir_touched": False}))
     return 0
 
@@ -1123,20 +2074,16 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         expected_validator_sha256=args.expected_validator_sha256,
         expected_bundle_sha256=args.expected_bundle_sha256,
         expected_wrapper_sha256=args.expected_wrapper_sha256,
-        expected_supervisor=args.expected_supervisor,
+        expected_python_sha256=args.expected_python_sha256,
+        expected_plist_sha256=args.expected_plist_sha256,
+        expected_state_id=args.expected_state_id,
     )
     print(canonical_json(report))
     return 0 if report["u2a_ready"] else 1
 
 
-def cmd_run_once(args: argparse.Namespace) -> int:
-    _refuse_root()
-    home = _account_home()
-    p = _params_from_args(args, home=home)
-    validate_params(p)
-    writer = RecordWriter(p.record_dir, home)
-    trigger, trig_facts = trigger_kind(p.label)
-    base: Dict[str, Any] = {
+def _base_record(p: JobParams, trigger: str, trig_facts: Dict[str, bool]) -> Dict[str, Any]:
+    return {
         "schema": RECORD_SCHEMA,
         "label": p.label,
         "trigger": trigger,
@@ -1148,91 +2095,148 @@ def cmd_run_once(args: argparse.Namespace) -> int:
         "consent_method": "none",
         **trig_facts,
     }
-    rc_total = 0
+
+
+def cmd_run_once(args: argparse.Namespace) -> int:
+    _refuse_root()
+    if not math.isfinite(args.child_timeout) or args.child_timeout <= 0:
+        raise LaunchAgentError("child_timeout_invalid", "REFUSED: --child-timeout must be a finite number greater than zero", 2)
+    home = _account_home()
+    p = _params_from_args(args, home=home)
+    validate_params(p)
+    writer = RecordWriter(p.record_dir, home)
+    trigger, trig_facts = trigger_kind(p.label)
+    base = _base_record(p, trigger, trig_facts)
+    runlock = _flock_file(writer.dir_fd, RUN_LOCK, wait_seconds=None)
     try:
-        facts, findings = check_artifacts(p)
-        state_facts, state_findings = check_state(p.state_dir, "launchd")
-        findings += state_findings
-        if findings:
-            writer.write({**base, "ts": _utc_now(), "event": "integrity_failure", "halt_status": "integrity", "status": "refused", "exit_code": None, "finding_codes": sorted({f["code"] for f in findings})[:16]})
-            return 1
-        env = child_env(home)
-        base["pins_verified"] = True
-        base["state_dir_dev"] = state_facts.get("dev")
-        base["state_dir_ino"] = state_facts.get("ino")
-        # ---- Step A: committed-generation reconvergence --------------------------------------------------------
-        if not state_facts.get("committed_markers"):
-            writer.write({**base, "ts": _utc_now(), "event": "no_committed_generation", "mode": "apply-user", "committed_generation_present": False, "generation_id": None, "status": None, "exit_code": None, "halt_status": None})
-        else:
-            argv = [p.python, "-I", "-S", p.validator_path, "apply-user", "--state-dir", p.state_dir]
-            if p.rollback_anchor:
-                argv += ["--rollback-anchor", p.rollback_anchor]
-            res = _run_child(argv, env, p.record_dir, args.child_timeout)
-            doc = res["stdout"] if isinstance(res["stdout"], dict) else None
-            err = res["stderr"] if isinstance(res["stderr"], dict) else None
-            status = _typed_token(doc.get("status"), STATUS_RE) if doc else None
-            gen = _typed_token(doc.get("generation"), SAFE_TOKEN_RE) if doc else None
-            code = _typed_token(err.get("code"), STATUS_RE) if err else None
-            rc = res["exit_code"]
-            writer.write(
-                {
-                    **base,
-                    "ts": _utc_now(),
-                    "event": "apply_user",
-                    "mode": "apply-user",
-                    "committed_generation_present": True,
-                    "actuated": status in ("applied", "incomplete"),
-                    "exit_code": rc,
-                    "timed_out": res["timed_out"],
-                    "status": status if status is not None else ("refused" if rc not in (0, None) else "unparsed"),
-                    "refusal_code": code,
-                    "generation_id": gen,
-                    "halt_status": None,
-                }
-            )
-            if rc != 0:
-                rc_total = 1
-        # ---- Step B: absent-owner new-release check (non-persisting preview only) ------------------------------
-        if p.pending_release_dir is not None:
-            rc_b = _step_b(p, env, writer, base, args.child_timeout)
-            rc_total = rc_total or rc_b
-        return rc_total
+        if runlock is None:
+            writer.write({**base, "ts": _utc_now(), "event": "skipped_concurrent_run", "halt_status": None, "status": None, "exit_code": None})
+            return 0
+        _clean_stale_stages(writer.dir_fd)
+        return _run_locked(args, p, home, writer, base)
     finally:
+        if runlock is not None:
+            os.close(runlock)
         writer.close()
 
 
-def _step_b(p: JobParams, env: Dict[str, str], writer: RecordWriter, base: Dict[str, Any], timeout: float) -> int:
+def _run_locked(args: argparse.Namespace, p: JobParams, home: str, writer: RecordWriter, base: Dict[str, Any]) -> int:
+    facts, findings = check_artifacts(p)
+    files = facts.pop("_files", None)
+    state_facts, state_findings = check_state(p.state_dir)
+    findings += state_findings
+    if _resolved_running_python() != p.python:
+        findings.append({"code": "python_executable_mismatch", "detail": "sys.executable differs from the pinned interpreter path"})
+    findings += check_job_paths(p, home, record_must_exist=True)
+    if findings or files is None:
+        writer.write({**base, "ts": _utc_now(), "event": "integrity_failure", "halt_status": "integrity", "status": "refused", "exit_code": None, "finding_codes": sorted({f["code"] for f in findings})[:16]})
+        return 1
+    env = child_env(home)
+    base["pins_verified"] = True
+    base["state_dir_dev"] = state_facts.get("dev")
+    base["state_dir_ino"] = state_facts.get("ino")
+    stage = _stage_validator(writer.dir_fd, files)
     try:
-        _check_release_dir(p.pending_release_dir or "")
+        staged = "%s/%s/%s" % (p.record_dir, stage, os.path.basename(p.validator_path))
+        interp = [p.python, "-I", "-S", "-B"]
+        rc_total = _step_a(p, state_facts, interp, staged, env, writer, base, args.child_timeout)
+        if p.pending_release_dir is not None:
+            rc_b = _step_b(p, state_facts, interp, staged, env, writer, base, args.child_timeout)
+            rc_total = rc_total or rc_b
+        return rc_total
+    finally:
+        _remove_stage(writer.dir_fd, stage)
+
+
+def _step_a(p: JobParams, state_facts: Dict[str, Any], interp: List[str], staged: str, env: Dict[str, str], writer: RecordWriter, base: Dict[str, Any], timeout: float) -> int:
+    if not state_facts.get("committed_markers"):
+        writer.write({**base, "ts": _utc_now(), "event": "no_committed_generation", "mode": "apply-user", "committed_generation_present": False, "generation_id": None, "status": None, "exit_code": None, "halt_status": None})
+        return 0
+    argv = interp + [staged, "apply-user", "--state-dir", p.state_dir]
+    if p.rollback_anchor:
+        argv += ["--rollback-anchor", p.rollback_anchor]
+    res = _run_child(argv, env, timeout)
+    doc = res["stdout"]
+    err = res["stderr"]
+    status = _typed_token(doc.get("status"), STATUS_RE) if doc else None
+    gen = _typed_token(doc.get("generation"), SAFE_TOKEN_RE) if doc else None
+    rc = res["exit_code"]
+    rec: Dict[str, Any] = {
+        **base,
+        "ts": _utc_now(),
+        "mode": "apply-user",
+        "committed_generation_present": True,
+        "actuated": status in ("applied", "incomplete"),
+        "exit_code": rc,
+        "timed_out": res["timed_out"],
+        "output_overflow": res["overflow"],
+        "refusal_code": _typed_token(err.get("code"), STATUS_RE) if err else None,
+        "generation_id": gen,
+        "halt_status": None,
+    }
+    if rc == 0 and (res["timed_out"] or res["overflow"] or status != "applied" or gen is None):
+        # Success must be proved by the validator's own shape: parsed JSON, `applied`, and a generation id.
+        rec.update({"event": "apply_user_contract_violation", "halt_status": "integrity", "status": status if status is not None else "unparsed"})
+        writer.write(rec)
+        return 1
+    rec.update({"event": "apply_user", "status": status if status is not None else ("refused" if rc not in (0, None) else "unparsed")})
+    writer.write(rec)
+    return 0 if rc == 0 else 1
+
+
+def _step_b(p: JobParams, state_facts: Dict[str, Any], interp: List[str], staged: str, env: Dict[str, str], writer: RecordWriter, base: Dict[str, Any], timeout: float) -> int:
+    release = p.pending_release_dir or ""
+    try:
+        _check_release_dir(release)
     except LaunchAgentError as exc:
         writer.write({**base, "ts": _utc_now(), "event": "pending_release_unsafe", "mode": "preview", "halt_status": "integrity", "status": "refused", "exit_code": None, "refusal_code": exc.code})
         return 1
-    before = snapshot_state(p.state_dir)
-    argv = [p.python, "-I", "-S", p.validator_path, "preview", "--state-dir", p.state_dir, "--release-dir", p.pending_release_dir or ""]
+    roots = [("state", p.state_dir)]
+    if state_facts.get("generations_root"):
+        roots.append(("generations", state_facts["generations_root"]))
+    before = snapshot_state(roots)
+    argv = interp + [staged, "preview", "--state-dir", p.state_dir, "--release-dir", release]
     if p.rollback_anchor:
         argv += ["--rollback-anchor", p.rollback_anchor]
-    res = _run_child(argv, env, p.record_dir, timeout)
-    after = snapshot_state(p.state_dir)
+    res = _run_child(argv, env, timeout)
+    after = snapshot_state(roots)
     rc = res["exit_code"]
-    doc = res["stdout"] if isinstance(res["stdout"], dict) else None
-    err = res["stderr"] if isinstance(res["stderr"], dict) else None
-    rec: Dict[str, Any] = {**base, "ts": _utc_now(), "mode": "preview", "exit_code": rc, "timed_out": res["timed_out"], "committed_generation_present": None, "generation_id": None}
-    state_unchanged: Optional[bool] = None if before is None or after is None else before == after
-    rec["state_unchanged_verified"] = state_unchanged
-    if rc != 0 or doc is None:
-        rec.update({"event": "preview_refused", "status": "refused", "refusal_code": _typed_token(err.get("code"), STATUS_RE) if err else None, "halt_status": None, "nonce_issued": False})
+    doc = res["stdout"]
+    err = res["stderr"]
+    unchanged: Optional[bool] = None if before is None or after is None else before == after
+    nonce_issued: Optional[bool] = None
+    if doc is not None and "nonce" in doc:
+        nonce_issued = doc["nonce"] is not None
+    status = _typed_token(doc.get("status"), STATUS_RE) if doc else None
+    rec: Dict[str, Any] = {
+        **base,
+        "ts": _utc_now(),
+        "mode": "preview",
+        "exit_code": rc,
+        "timed_out": res["timed_out"],
+        "output_overflow": res["overflow"],
+        "committed_generation_present": None,
+        "generation_id": None,
+        "state_unchanged_verified": unchanged,
+        "nonce_issued": nonce_issued,
+        "status": status,
+        "briefing_sha256": _typed_token(doc.get("briefing_sha256"), SHA256_RE) if doc else None,
+    }
+    if unchanged is not True:
+        # An inconclusive or failed comparison is an integrity event whatever the child said or how it exited.
+        rec.update({"event": "preview_contract_violation", "halt_status": "integrity"})
         writer.write(rec)
         return 1
-    nonce_issued = doc.get("nonce") is not None
-    persisted = doc.get("persisted") is not False
-    status = _typed_token(doc.get("status"), STATUS_RE)
-    briefing = _typed_token(doc.get("briefing_sha256"), SHA256_RE)
-    rec.update({"status": status, "nonce_issued": nonce_issued, "persisted": persisted, "briefing_sha256": briefing})
-    if nonce_issued or persisted or state_unchanged is False or doc.get("preview_only") is not True:
-        rec.update({"event": "preview_contract_violation", "halt_status": "integrity", "state_unchanged_verified": state_unchanged})
+    if rc != 0 or doc is None or res["timed_out"] or res["overflow"]:
+        rec.update({"event": "preview_refused", "status": "refused", "refusal_code": _typed_token(err.get("code"), STATUS_RE) if err else None, "halt_status": None})
         writer.write(rec)
         return 1
-    if status == "previewed":
+    contract_ok = nonce_issued is False and doc.get("persisted") is False and doc.get("preview_only") is True
+    if not contract_ok or (status != PREVIEW_OWNER_STATUS and status not in PREVIEW_NO_ACTION_STATUSES):
+        rec.update({"event": "preview_contract_violation", "halt_status": "integrity"})
+        writer.write(rec)
+        return 1
+    if status == PREVIEW_OWNER_STATUS:
         rec.update({"event": "preview_halt_needs_owner", "halt_status": "needs-owner"})
     else:
         rec.update({"event": "preview_no_owner_action", "halt_status": None})
@@ -1245,6 +2249,16 @@ def _step_b(p: JobParams, env: Dict[str, str], writer: RecordWriter, base: Dict[
 # --------------------------------------------------------------------------------------------------------------------
 
 
+def _positive_finite_float(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("not a number") from None
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError("must be a finite number greater than zero")
+    return value
+
+
 def _add_job_args(sp: argparse.ArgumentParser, *, run: bool = False) -> None:
     sp.add_argument("--label", default=DEFAULT_LABEL)
     sp.add_argument("--state-dir", required=True)
@@ -1255,9 +2269,9 @@ def _add_job_args(sp: argparse.ArgumentParser, *, run: bool = False) -> None:
     sp.add_argument("--expected-python-sha256", default=None)
     sp.add_argument("--pending-release-dir", default=None, help="enable Step B: non-persisting preview of this release dir")
     sp.add_argument("--rollback-anchor", default=None)
-    sp.add_argument("--python", default=None, help="resolved interpreter path (default: this interpreter)")
+    sp.add_argument("--python", default=None, help="resolved interpreter path; must equal the interpreter running this tool (default)")
     if run:
-        sp.add_argument("--child-timeout", type=float, default=DEFAULT_CHILD_TIMEOUT)
+        sp.add_argument("--child-timeout", type=_positive_finite_float, default=DEFAULT_CHILD_TIMEOUT)
         sp.add_argument("--wrapper-path", default=None, help=argparse.SUPPRESS)
     else:
         sp.add_argument("--interval", type=int, default=DEFAULT_INTERVAL)
@@ -1269,7 +2283,7 @@ def _add_job_args(sp: argparse.ArgumentParser, *, run: bool = False) -> None:
             " Background: user/<uid> domain, also usable without a GUI login",
         )
         sp.add_argument("--allow-committed", action="store_true", help="install even though a generation is already committed (never for U2a)")
-        sp.add_argument("--launchagents-dir", default=None, help="test seam; any other directory makes `inspect` report launchagents_dir_override")
+        sp.add_argument("--launchagents-dir", default=None, help="test seam; never combined with --bootstrap, and `inspect` reports launchagents_dir_override")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1291,8 +2305,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("uninstall", help="remove the plist (never touches the state dir)")
     sp.add_argument("--label", default=DEFAULT_LABEL)
     sp.add_argument("--launchagents-dir", default=None)
-    sp.add_argument("--bootout", action="store_true", help="darwin only: launchctl bootout first")
-    sp.add_argument("--session-type", choices=SESSION_TYPES, default=DEFAULT_SESSION_TYPE)
+    sp.add_argument("--bootout", action="store_true", help="darwin only: launchctl bootout first (session type read from the installed plist)")
+    sp.add_argument("--session-type", choices=SESSION_TYPES, default=None, help="only used with --bootout when no readable installed plist exists")
     sp.set_defaults(func=cmd_uninstall)
     sp = sub.add_parser("inspect", help="strictly read-only U2a audit artifact")
     sp.add_argument("--label", default=DEFAULT_LABEL)
@@ -1300,7 +2314,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--expected-validator-sha256", default=None)
     sp.add_argument("--expected-bundle-sha256", default=None)
     sp.add_argument("--expected-wrapper-sha256", default=None)
-    sp.add_argument("--expected-supervisor", default="launchd")
+    sp.add_argument("--expected-python-sha256", default=None)
+    sp.add_argument("--expected-plist-sha256", default=None, help="independently retained digest of the plist this job must be")
+    sp.add_argument("--expected-state-id", default=None, help="independently retained '<st_dev>:<st_ino>' of the state dir")
     sp.set_defaults(func=cmd_inspect)
     sp = sub.add_parser("run-once", help="what the LaunchAgent runs")
     _add_job_args(sp, run=True)
