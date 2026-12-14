@@ -532,15 +532,15 @@ def _read_regular(path: str, *, cap: int, what: str, executable: bool = False, p
     return _read_regular_st(path, cap=cap, what=what, executable=executable, private=private, single_link=single_link)[0]
 
 
-def _read_regular_at(dir_fd: int, name: str, *, cap: int, what: str) -> Tuple[bytes, os.stat_result]:
-    """Read a regular file by name relative to a pinned directory fd (no-follow, single open)."""
+def _read_regular_at(dir_fd: int, name: str, *, cap: int, what: str, user_only: bool = False) -> Tuple[bytes, os.stat_result]:
+    """Read a regular file by name relative to a pinned directory fd (no-follow, single open); `user_only` also refuses a root-owned file."""
     try:
         fd = os.open(name, _FILE_FLAGS, dir_fd=dir_fd)
     except OSError as exc:
         raise LaunchAgentError("file_unreadable", "REFUSED: cannot open %s (errno %d)" % (what, exc.errno)) from None
     try:
         st = os.fstat(fd)
-        _check_regular_fd(fd, st, what=what)
+        _check_regular_fd(fd, st, what=what, user_only=user_only)
         return _read_fd(fd, cap, what), st
     finally:
         os.close(fd)
@@ -1355,7 +1355,8 @@ def check_state(state_dir: str) -> Tuple[Dict[str, Any], List[Dict[str, str]]]:
         facts.update({"dev": st.st_dev, "ino": st.st_ino})
         cfg: Dict[str, Any] = {}
         try:
-            raw, _cst = _read_regular_at(fd, "device-config.json", cap=MAX_DEVICE_CONFIG_BYTES, what="device-config.json")
+            # The validator loads its config only when the file's uid equals the effective uid (a root-owned `0644` file is refused).
+            raw, _cst = _read_regular_at(fd, "device-config.json", cap=MAX_DEVICE_CONFIG_BYTES, what="device-config.json", user_only=True)
             cfg = parse_device_config(raw)
         except LaunchAgentError as exc:
             findings.append({"code": "device_config_invalid" if exc.code == "device_config_invalid" else "device_config_unreadable", "detail": _detail(exc)})
@@ -1455,14 +1456,36 @@ class RecordWriter:
                     fd = -1
                     self._rotate(ident)
                     fd = self._open_validated(create=True, excl=True)
-                _write_all(fd, line)
-                os.fsync(fd)
+                eof = os.fstat(fd).st_size  # under the record lock: nobody else appends between here and the write
+                try:
+                    _write_all(fd, line)
+                    os.fsync(fd)
+                except BaseException as exc:
+                    self._undo_append(fd, eof, exc)
+                    raise
             finally:
                 if fd >= 0:
                     os.close(fd)
         finally:
             if lock is not None:
                 os.close(lock)
+
+    @staticmethod
+    def _undo_append(fd: int, eof: int, cause: BaseException) -> None:
+        """A failed append (a partial write, or a line that was written but not provably synced) is cut back to the EOF seen
+        under the lock, so a fragment can never corrupt the next append and a never-confirmed line is never left behind.
+
+        If the cut-back itself fails the record file is in an unknown state: report that it needs repair (the caller treats
+        the evidence as uncertain) instead of the original error.
+        """
+        try:
+            os.ftruncate(fd, eof)
+            os.fsync(fd)
+        except OSError as exc:
+            raise LaunchAgentError(
+                "record_repair_needed",
+                "REFUSED: the invocation record append failed (%s) and could not be undone (errno %d); the record file needs repair and its evidence is uncertain" % (type(cause).__name__, exc.errno),
+            ) from None
 
     def _rotate(self, ident: os.stat_result) -> None:
         """Move the (already validated) record to a collision-free archive name; verify it is the same inode."""
@@ -1478,7 +1501,16 @@ class RecordWriter:
             moved = os.stat(archive, dir_fd=self.dir_fd, follow_symlinks=False)
             if (moved.st_dev, moved.st_ino) != (ident.st_dev, ident.st_ino):
                 raise LaunchAgentError("record_unsafe", "REFUSED: invocation record was replaced during rotation")
-            os.unlink(RECORD_FILE, dir_fd=self.dir_fd)
+            try:
+                os.unlink(RECORD_FILE, dir_fd=self.dir_fd)
+            except OSError as exc:
+                # The archive is a second link to the live inode (verified above); drop it, or the next write would refuse the
+                # live file for having two links and rotation could never be retried.
+                try:
+                    os.unlink(archive, dir_fd=self.dir_fd)
+                except OSError:
+                    raise LaunchAgentError("record_repair_needed", "REFUSED: record rotation failed (errno %d) and its archive link could not be removed; the record file needs repair" % exc.errno) from None
+                raise LaunchAgentError("record_unwritable", "REFUSED: cannot rotate invocation record (errno %d)" % exc.errno) from None
             os.fsync(self.dir_fd)
             self._prune_archives()
             return
@@ -1585,8 +1617,12 @@ def write_plist_atomic(dir_fd: int, filename: str, data: bytes, mode: int, *, re
             except OSError as exc:
                 if exc.errno not in (errno.EPERM, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP), errno.ENOSYS, errno.EMLINK):
                     raise
-                os.replace(tmp, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)  # no hard links here: rely on the held lock
-                tmp = ""
+                # No atomic no-clobber primitive here, and `os.replace` would overwrite a plist that appeared after the read
+                # above (the account lock only excludes callers that take it). Refuse first publication; `--replace` still works.
+                raise LaunchAgentError(
+                    "plist_publish_unsupported",
+                    "REFUSED: this filesystem offers no atomic no-clobber publication (hard links are unsupported, errno %d); nothing was installed" % exc.errno,
+                ) from None
         else:
             os.replace(tmp, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
             tmp = ""
@@ -1621,7 +1657,8 @@ def restore_publication(dir_fd: int, filename: str, pub: Publication) -> None:
         if cur is not None:
             os.unlink(filename, dir_fd=dir_fd)
     else:
-        tmp, _st = _write_tmp(dir_fd, filename, pub.prior, pub.prior_mode if pub.prior_mode in PLIST_MODES else DEFAULT_PLIST_MODE)
+        # The captured mode is restored exactly (an owned `0400` plist is a legal replacement target), not coerced to a default.
+        tmp, _st = _write_tmp(dir_fd, filename, pub.prior, pub.prior_mode if pub.prior_mode is not None else DEFAULT_PLIST_MODE)
         try:
             os.replace(tmp, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         except BaseException:
@@ -1630,8 +1667,8 @@ def restore_publication(dir_fd: int, filename: str, pub: Publication) -> None:
             raise
     _fsync(dir_fd)
     now = _read_prior_plist(dir_fd, filename)
-    if (pub.prior is None and now is not None) or (pub.prior is not None and (now is None or now[0] != pub.prior)):
-        raise LaunchAgentError("rollback_unverified", "REFUSED: could not verify the plist was restored")
+    if (pub.prior is None and now is not None) or (pub.prior is not None and (now is None or now[0] != pub.prior or now[1] != pub.prior_mode)):
+        raise LaunchAgentError("rollback_unverified", "REFUSED: could not verify the plist (bytes and mode) was restored")
 
 
 def _remove_plist(la_dir: str, filename: str, home: str) -> bool:
@@ -1656,6 +1693,29 @@ def _remove_plist(la_dir: str, filename: str, home: str) -> bool:
         except FileNotFoundError:
             return True
         raise LaunchAgentError("plist_remove_unverified", "REFUSED: the plist is still present after removal")
+    finally:
+        os.close(dir_fd)
+
+
+def _preflight_removal(la_dir: str, filename: str, home: str) -> None:
+    """Read-only: the checks `_remove_plist` will make, so a refusal comes BEFORE any `launchctl bootout`.
+
+    A genuinely absent directory or plist passes (an explicit `--session-type` may still stop a loaded job); an unsafe
+    directory, or a plist that is not a regular file owned by the user, raises.
+    """
+    try:
+        dir_fd = _open_launchagents_dir(la_dir, home, create=False)
+    except LaunchAgentError as exc:
+        if exc.code == "path_missing":
+            return
+        raise
+    try:
+        try:
+            st = os.stat(filename, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
+            raise LaunchAgentError("plist_unsafe", "REFUSED: plist is not a regular file owned by the user; not removing")
     finally:
         os.close(dir_fd)
 
@@ -1781,7 +1841,8 @@ def _check_rollback_anchor(cli_path: Optional[str], pinned_path: Optional[str], 
     if the other two are absent; `host_key` selects the entry of a host-keyed JSON locator). All present sources must name
     the same file. The anchor must be strictly outside the state dir, its parent a private (`0700`, user-owned) directory
     that is on a different filesystem (`st_dev`) than the state dir, and an existing anchor a regular file of mode exactly
-    `0600`. Nothing is created or changed. (The `TENDCF_ROLLBACK_ANCHOR` / `TENDCF_ANCHOR_LOCATOR_FILE` environment sources
+    `0600`. At least one source must name an anchor (the pinned `disallow_simulated_anchor` forbids a simulated one); a valid
+    system locator alone is enough. Nothing is created or changed. (The `TENDCF_ROLLBACK_ANCHOR` / `TENDCF_ANCHOR_LOCATOR_FILE` environment sources
     are not consulted: the wrapper runs the validator with a scrubbed environment.)
     """
     locator = SYSTEM_ANCHOR_LOCATOR
@@ -1790,7 +1851,12 @@ def _check_rollback_anchor(cli_path: Optional[str], pinned_path: Optional[str], 
     located = _read_anchor_locator(locator, host_key)
     candidates = [c for c in (cli_path, pinned_path, located) if c is not None]
     if not candidates:
-        return
+        # Every accepted job pins `disallow_simulated_anchor`, so the validator refuses an apply with no independent anchor
+        # source at all (`rollback_anchor_unavailable`); a profile certified without one could never actuate.
+        raise LaunchAgentError(
+            "rollback_anchor_unavailable",
+            "REFUSED: no rollback anchor is configured (--rollback-anchor, the device-config.json pin and the system locator all name none) and simulated anchors are disallowed",
+        )
     if len({_normalize_anchor_path(c) for c in candidates}) > 1:
         raise LaunchAgentError("rollback_anchor_conflict", "REFUSED: the rollback anchors named by --rollback-anchor, device-config.json and the system locator differ")
     path = candidates[0]
@@ -2771,15 +2837,25 @@ def cmd_render(args: argparse.Namespace) -> int:
     _refuse_root()
     home = _account_home()
     p = _params_from_args(args, home=home)
-    _install_checks(p, home=home, allow_committed=args.allow_committed, la_dir=launchagents_dir_for(home, args.launchagents_dir))
+    la_dir = launchagents_dir_for(home, args.launchagents_dir)
+    _install_checks(p, home=home, allow_committed=args.allow_committed, la_dir=la_dir)
+    # The same read-only destination checks `install` makes (directory safety); an existing plist is not an error for a preview.
+    _preflight_launchagents(la_dir, home, p.label + ".plist", override=args.launchagents_dir is not None, replace=True, plist_mode=DEFAULT_PLIST_MODE)
     sys.stdout.write(render_plist(p).decode("utf-8"))
     return 0
 
 
-def _launchctl(argv: List[str]) -> int:
+LAUNCHCTL_TIMEOUT_SECONDS = 60
+
+
+def _launchctl(argv: List[str]) -> Optional[int]:
+    """Run `launchctl`; the exit code, or `None` when it did not finish in time (what launchd did is then UNKNOWN)."""
     if sys.platform != "darwin":
         raise LaunchAgentError("not_darwin", "REFUSED: launchctl actions are only available on darwin", 2)
-    r = subprocess.run([LAUNCHCTL] + argv, env={"PATH": PLIST_ENV_PATH}, stdin=subprocess.DEVNULL, capture_output=True, timeout=60, check=False)
+    try:
+        r = subprocess.run([LAUNCHCTL] + argv, env={"PATH": PLIST_ENV_PATH}, stdin=subprocess.DEVNULL, capture_output=True, timeout=LAUNCHCTL_TIMEOUT_SECONDS, check=False)
+    except subprocess.TimeoutExpired:
+        return None
     return r.returncode
 
 
@@ -2850,6 +2926,16 @@ def _install_locked(args: argparse.Namespace, p: JobParams, home: str, la_dir: s
             gate = [f for f in report["findings"] if f["code"] != "launchagents_dir_override" and not (args.allow_committed and f["code"] == "committed_generation_present")]
             if gate or report.get("plist_sha256") is None:
                 raise LaunchAgentError("post_install_inspect_failed", "REFUSED: post-install inspection failed (%s); previous state restored" % ",".join(sorted({f["code"] for f in report["findings"]})))
+            # The identities the record carries come from the post-install audit; they must be the very ones that were checked.
+            audit_wrapper = (report.get("wrapper") or {}).get("sha256")
+            audit_state = report.get("state_dir") or {}
+            if (
+                audit_wrapper is None
+                or audit_wrapper != facts["wrapper"].get("sha256")
+                or audit_state.get("dev") is None
+                or (audit_state.get("dev"), audit_state.get("ino")) != (facts["state"].get("dev"), facts["state"].get("ino"))
+            ):
+                raise LaunchAgentError("post_install_identity_changed", "REFUSED: the wrapper or the state dir changed between preflight and the post-install audit; previous state restored")
             record = {
                 "schema": RECORD_SCHEMA,
                 "ts": _utc_now(),
@@ -2864,9 +2950,9 @@ def _install_locked(args: argparse.Namespace, p: JobParams, home: str, la_dir: s
                 "plist_sha256": report["plist_sha256"],
                 "validator_sha256": p.validator_sha256,
                 "bundle_sha256": p.bundle_sha256,
-                "wrapper_sha256": facts["wrapper"].get("sha256"),
-                "state_dir_dev": facts["state"].get("dev"),
-                "state_dir_ino": facts["state"].get("ino"),
+                "wrapper_sha256": audit_wrapper,
+                "state_dir_dev": audit_state.get("dev"),
+                "state_dir_ino": audit_state.get("ino"),
                 "pins": report["pins"],
                 "launchagents_dir_override": args.launchagents_dir is not None,
             }
@@ -2888,6 +2974,11 @@ def _install_locked(args: argparse.Namespace, p: JobParams, home: str, la_dir: s
             raise LaunchAgentError("committed_generation_present", "REFUSED: a generation was committed before bootstrap (plist installed, not loaded)")
         rc = _launchctl(["bootstrap", _domain(p.session_type), report["plist_path"]])
         writer.write({**record, "ts": _utc_now(), "event": "bootstrapped" if rc == 0 else "bootstrap_failed", "launchctl_exit_code": rc, "loaded_state": "loaded" if rc == 0 else "unknown"})
+        if rc is None:
+            raise LaunchAgentError(
+                "bootstrap_timeout",
+                "REFUSED: launchctl bootstrap did not finish in %d s; the plist remains installed and the load state of the label is UNKNOWN" % LAUNCHCTL_TIMEOUT_SECONDS,
+            )
         if rc != 0:
             raise LaunchAgentError(
                 "bootstrap_failed",
@@ -2913,7 +3004,12 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
             sess = _installed_session_type(la_dir, filename, home) or args.session_type
             if sess is None:
                 raise LaunchAgentError("session_type_unknown", "REFUSED: no readable installed plist; pass --session-type for --bootout", 2)
+            _preflight_removal(la_dir, filename, home)  # an unsafe destination is refused BEFORE the job is stopped
             rc = _launchctl(["bootout", "%s/%s" % (_domain(sess), args.label)])
+            if rc is None:
+                raise LaunchAgentError(
+                    "bootout_unconfirmed", "REFUSED: launchctl bootout did not finish in %d s; whether the job stopped is UNCONFIRMED; plist left in place" % LAUNCHCTL_TIMEOUT_SECONDS
+                )
             if rc != 0:
                 raise LaunchAgentError("bootout_failed", "REFUSED: launchctl bootout exited %d; plist left in place" % rc)
         removed = _remove_plist(la_dir, filename, home)
@@ -3181,7 +3277,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--validator-path", required=True)
     sp.add_argument("--python", default=None)
     sp.set_defaults(func=cmd_digest)
-    sp = sub.add_parser("render", help="run install checks and print the plist")
+    sp = sub.add_parser("render", help="run the read-only install checks (including the LaunchAgents directory's safety) and print the plist")
     _add_job_args(sp)
     sp.set_defaults(func=cmd_render)
     sp = sub.add_parser("install", help="install the user LaunchAgent plist")

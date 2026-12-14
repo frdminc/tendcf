@@ -8,6 +8,8 @@ All fixtures are synthetic. Run: `python3 -I -m unittest discover -s tests/darwi
 from __future__ import annotations
 
 import contextlib
+import dataclasses
+import errno
 import hashlib
 import io
 import json
@@ -15,6 +17,7 @@ import os
 import plistlib
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -154,6 +157,12 @@ class Fixture:
         for p in self.patches:
             p.start()
             tc.addCleanup(p.stop)
+        # N1 pins `disallow_simulated_anchor`, so every ready job needs an effective independent anchor: this fixture's default
+        # rides on `--rollback-anchor` (a later `--rollback-anchor` in a test's extra arguments wins), on its own "volume".
+        self.anchor_dir = self.mk("anchor-vol")
+        self.anchor = self.anchor_dir + "/rollback-anchor.json"
+        self.cli_anchor = True  # a test that needs the anchor to come ONLY from a pin or the locator turns this off
+        self.independent_volume(self.anchor_dir)
 
     def make_stub(self) -> str:
         loads = "\n    ".join(module_text("tendcf_validate.py", wrap=True).splitlines())
@@ -206,6 +215,7 @@ class Fixture:
             "--expected-validator-sha256", pins["validator"],
             "--expected-bundle-sha256", pins["bundle"],
             "--python", self.python,
+            *(["--rollback-anchor", self.anchor] if self.cli_anchor else []),
             *extra,
         ]  # fmt: skip
 
@@ -707,7 +717,7 @@ class U2bRunOnce(Base):
             self.assertEqual(self.run_once(scheduled=True), 0)
         calls = self.fx.stub_calls()
         self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0]["argv"], ["apply-user", "--state-dir", self.fx.state])
+        self.assertEqual(calls[0]["argv"], ["apply-user", "--state-dir", self.fx.state, "--rollback-anchor", self.fx.anchor])
         assert_clean_env(self, calls[0]["env"], self.fx.home)
         self.assertEqual(calls[0]["isolated"], 1)
         rec = self.last()
@@ -750,7 +760,7 @@ class U2bRunOnce(Base):
         for forbidden in ("propose", "accept", "enroll", "hold-confirm", "recover"):
             self.assertNotIn(forbidden, cmds)
         preview = self.fx.stub_calls()[1]
-        self.assertEqual(preview["argv"], ["preview", "--state-dir", self.fx.state, "--release-dir", self.fx.pending])
+        self.assertEqual(preview["argv"], ["preview", "--state-dir", self.fx.state, "--release-dir", self.fx.pending, "--rollback-anchor", self.fx.anchor])
         assert_clean_env(self, preview["env"], self.fx.home)
         rec = self.last()
         self.assertEqual(rec["event"], "preview_halt_needs_owner")
@@ -1053,8 +1063,8 @@ class AclGuard(Base):
                 with self.assertRaises(ula.LaunchAgentError) as cm:
                     ula._acl_guard(fd, "x")
                 self.assertEqual(cm.exception.code, "acl_probe_failed")
-        with mock.patch.object(ula, "_darwin_fd_acl_tags", side_effect=AssertionError("must not run off darwin")):
-            ula._acl_guard(fd, "x")
+        with mock.patch.object(sys, "platform", "linux"), mock.patch.object(ula, "_darwin_fd_acl_tags", side_effect=AssertionError("must not run off darwin")):
+            ula._acl_guard(fd, "x")  # pinned to a non-darwin platform, so it also passes when the suite runs on a real macOS host
 
     @unittest.skipIf(sys.platform == "darwin", "probe is exercised for real on darwin")
     def test_probe_fails_closed_without_the_darwin_acl_api(self) -> None:
@@ -2598,6 +2608,7 @@ class RollbackAnchorRules(Base):
         self.assertEqual(self.install("--rollback-anchor", self.anchor)[0], 0)
 
     def test_a_pin_without_the_cli_flag_is_still_the_effective_anchor(self) -> None:
+        self.fx.cli_anchor = False
         self.fx.write_device_config(rollback_anchor_path=self.anchor)
         rc, _out, err = self.install()
         self.assertEqual((rc, refusal_code(err)), (1, "rollback_anchor_same_domain"))
@@ -3110,7 +3121,22 @@ class PlistProgramArgumentsRunVerbatim(unittest.TestCase):
                 self.skipTest("environment: the %s does not satisfy the wrapper's ancestor policy (%s)" % (what, exc.code))
             os.close(fd)
         python_sha = hashlib.sha256(open(fx.python, "rb").read()).hexdigest()
-        rc, _out, err = run(fx.job_argv("install", "--expected-python-sha256", python_sha))
+        # The job runs in a real child process, where no `_device_id` seam applies: its rollback anchor must sit on a REAL second
+        # volume (the validator-independent-domain rule is not fakeable here), so look for one explicitly and skip only without it.
+        # (Its ancestors must pass the wrapper's no-follow policy too, so a world-writable `/dev/shm` does not qualify; a per-user
+        # runtime directory such as `/run/user/<uid>` does.)
+        second = "/run/user/%d" % os.geteuid()
+        try:
+            fd, second_st = ula._open_chain(second, leaf_flags=ula._DIR_FLAGS, what="second volume")
+        except ula.LaunchAgentError:
+            self.skipTest("environment: no user-writable second filesystem for the rollback anchor")
+        os.close(fd)
+        if second_st.st_dev == os.stat(fx.state).st_dev or not os.access(second, os.W_OK):
+            self.skipTest("environment: no user-writable second filesystem for the rollback anchor")
+        anchor_parent = tempfile.mkdtemp(dir=second, prefix="ula-anchor-")
+        self.addCleanup(shutil.rmtree, anchor_parent, True)
+        os.chmod(anchor_parent, 0o700)
+        rc, _out, err = run(fx.job_argv("install", "--expected-python-sha256", python_sha, "--rollback-anchor", anchor_parent + "/anchor.json"))
         if rc != 0:
             self.fail("install failed although every known environmental prerequisite holds: %s" % err.strip()[-400:])
         doc = plistlib.loads(open(fx.plist_path(), "rb").read())
@@ -3907,13 +3933,16 @@ class RollbackAnchorSystemLocator(Base):
         return cm.exception.code
 
     def test_an_absent_locator_is_no_source(self) -> None:
-        ula._check_rollback_anchor(None, None, self.fx.state, KEY_A)
+        ula._check_rollback_anchor(self.fx.anchor, None, self.fx.state, KEY_A)  # the CLI anchor alone is enough
         self.assertEqual(self.install()[0], 0)
+        self.assertEqual(self.code(), "rollback_anchor_unavailable")  # and with nothing else there is no anchor at all
 
     def test_only_a_genuinely_missing_locator_or_directory_is_absence(self) -> None:
         with mock.patch.object(ula, "SYSTEM_ANCHOR_LOCATOR", self.fx.base + "/no-such-dir/rollback-anchor.path"):
-            ula._check_rollback_anchor(None, None, self.fx.state, KEY_A)  # ENOENT for the directory: no locator
-        ula._check_rollback_anchor(None, None, self.fx.state, KEY_A)  # ENOENT for the file in an existing directory
+            ula._check_rollback_anchor(self.fx.anchor, None, self.fx.state, KEY_A)  # ENOENT for the directory: no locator
+            self.assertEqual(self.code(), "rollback_anchor_unavailable")
+        ula._check_rollback_anchor(self.fx.anchor, None, self.fx.state, KEY_A)  # ENOENT for the file in an existing directory
+        self.assertEqual(self.code(), "rollback_anchor_unavailable")
 
     def test_a_locator_lookup_failure_is_never_treated_as_absence(self) -> None:
         self.locate(self.anchor)
@@ -3944,6 +3973,7 @@ class RollbackAnchorSystemLocator(Base):
             self.assertEqual(self.code(), "rollback_anchor_locator_invalid")
 
     def test_the_locator_is_the_effective_anchor_even_without_the_cli_flag_or_a_pin(self) -> None:
+        self.fx.cli_anchor = False
         self.locate(self.anchor)
         self.assertEqual(self.code(), "rollback_anchor_same_domain")
         rc, _out, err = self.install()
@@ -3958,12 +3988,12 @@ class RollbackAnchorSystemLocator(Base):
     def test_the_runner_refuses_a_locator_that_appeared_after_install(self) -> None:
         self.assertEqual(self.install()[0], 0)
         self.fx.commit_generation()
-        self.locate(self.anchor)
+        self.locate(self.anchor)  # names another anchor than the one the job was installed with
         with mock.patch.dict(os.environ, {"XPC_SERVICE_NAME": "0"}):
             rc = run(self.fx.job_argv("run-once"))[0]
         rec = self.fx.records()[-1]
         self.assertEqual((rc, rec["event"]), (1, "integrity_failure"))
-        self.assertIn("rollback_anchor_same_domain", rec["finding_codes"])
+        self.assertIn("rollback_anchor_conflict", rec["finding_codes"])
         self.assertEqual(self.fx.stub_calls(), [])
 
     def test_all_present_sources_must_agree(self) -> None:
@@ -3985,13 +4015,15 @@ class RollbackAnchorSystemLocator(Base):
         ula._check_rollback_anchor(self.anchor, None, self.fx.state, KEY_A)
 
     def test_a_host_keyed_json_locator_selects_this_hosts_entry(self) -> None:
+        self.fx.cli_anchor = False
         self.fx.independent_volume(self.anchor_dir)
         self.locate(json.dumps({KEY_A: self.anchor, KEY_B: self.other}))
         ula._check_rollback_anchor(self.anchor, None, self.fx.state, KEY_A)
         self.assertEqual(self.code(self.other, None), "rollback_anchor_conflict")
         self.assertEqual(self.install()[0], 0)  # the device-config host_key selects the entry end to end
         self.locate(json.dumps({KEY_B: self.other}))  # no entry for this host: no source at all
-        ula._check_rollback_anchor(None, None, self.fx.state, KEY_A)
+        self.assertEqual(self.code(None, None), "rollback_anchor_unavailable")
+        ula._check_rollback_anchor(self.fx.anchor, None, self.fx.state, KEY_A)
         self.assertEqual(self.code(None, None, host_key=None), "rollback_anchor_locator_invalid")  # host unknown: cannot select
 
     def test_an_unreadable_or_invalid_locator_fails_closed(self) -> None:
@@ -4066,6 +4098,7 @@ class RollbackAnchorSystemLocator(Base):
             self.assertEqual(self.code(self.other, None), "rollback_anchor_conflict")  # and the locator really was read
 
     def test_an_existing_anchor_leaf_must_be_owner_only(self) -> None:
+        self.fx.cli_anchor = False
         self.fx.independent_volume(self.anchor_dir)
         for mode in (0o644, 0o640, 0o604, 0o660, 0o400, 0o700, 0o500):  # exactly 0600 and nothing else (as the validator)
             with self.subTest(mode=oct(mode)):
@@ -4083,6 +4116,401 @@ class RollbackAnchorSystemLocator(Base):
         self.assertEqual(self.install()[0], 0)
         os.chmod(self.anchor, 0o644)
         self.assertIn("rollback_anchor_unsafe", {f["code"] for f in self.inspect()["findings"]})
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# Round 8: bot-review findings (missing effective anchor, record append / rotation recovery, post-install identity, device-config
+# owner, no-clobber first publication, rollback mode, launchctl timeouts, removal destination checks).
+# --------------------------------------------------------------------------------------------------------------------
+
+
+class MissingEffectiveAnchor(Base):
+    """N1 pins `disallow_simulated_anchor`: with no anchor source at all no job may be certified ready or spawn `apply-user`."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.fx.cli_anchor = False
+
+    def test_install_and_render_refuse_when_no_source_names_an_anchor(self) -> None:
+        for cmd in ("install", "render"):
+            with self.subTest(cmd=cmd):
+                rc, _out, err = run(self.fx.job_argv(cmd))
+                self.assertEqual((rc, refusal_code(err)), (1, "rollback_anchor_unavailable"))
+        self.assertFalse(os.path.exists(self.fx.plist_path()))
+        self.assertEqual(self.fx.records(), [])
+
+    def _install_with_the_anchor_then_drop_it(self) -> None:
+        self.fx.cli_anchor = True
+        self.assertEqual(self.install()[0], 0)
+        self.fx.cli_anchor = False
+        doc = plistlib.loads(open(self.fx.plist_path(), "rb").read())
+        bare = dataclasses.replace(ula.params_from_plist(doc), rollback_anchor=None)
+        self.fx.write_bytes(self.fx.plist_path(), ula.render_plist(bare), 0o600)
+
+    def test_inspect_is_not_ready_without_an_anchor(self) -> None:
+        self._install_with_the_anchor_then_drop_it()
+        report = self.inspect()
+        self.assertFalse(report["u2a_ready"])
+        self.assertIn("rollback_anchor_unavailable", {f["code"] for f in report["findings"]})
+
+    def test_the_runner_records_an_integrity_failure_before_any_child(self) -> None:
+        self._install_with_the_anchor_then_drop_it()
+        self.fx.commit_generation()
+        with mock.patch.dict(os.environ, {"XPC_SERVICE_NAME": "0"}):
+            rc = run(self.fx.job_argv("run-once"))[0]
+        rec = self.fx.records()[-1]
+        self.assertEqual((rc, rec["event"], rec["halt_status"]), (1, "integrity_failure", "integrity"))
+        self.assertIn("rollback_anchor_unavailable", rec["finding_codes"])
+        self.assertEqual(self.fx.stub_calls(), [])
+
+    def test_a_valid_system_locator_alone_is_a_sufficient_anchor(self) -> None:
+        anchor_dir = self.fx.mk("anchors")
+        self.fx.independent_volume(anchor_dir)
+        self.fx.write_bytes(self.fx.locator, (anchor_dir + "/anchor.json").encode(), 0o600)
+        self.assertEqual(self.install()[0], 0)
+        self.assertTrue(self.inspect()["u2a_ready"])
+
+    def test_a_pin_alone_is_a_sufficient_anchor(self) -> None:
+        self.fx.write_device_config(rollback_anchor_path=self.fx.anchor)
+        self.assertEqual(self.install()[0], 0)
+        self.assertTrue(self.inspect()["u2a_ready"])
+
+
+class RecordAppendRecovery(Base):
+    def setUp(self) -> None:
+        super().setUp()
+        self.w = ula.RecordWriter(self.fx.record_dir, self.fx.home)
+        self.addCleanup(self.w.close)
+        self.path = self.fx.record_dir + "/" + ula.RECORD_FILE
+        self.w.write({"i": 0})
+        self.before = open(self.path, "rb").read()
+
+    def lines(self) -> list:
+        return [json.loads(x) for x in open(self.path).read().splitlines()]
+
+    def test_a_partial_write_is_cut_back_so_the_next_append_stays_parseable(self) -> None:
+        def partial(fd: int, data: bytes) -> None:
+            os.write(fd, data[:5])
+            raise OSError(errno.EFBIG, "file too large")
+
+        with mock.patch.object(ula, "_write_all", side_effect=partial):
+            with self.assertRaises(OSError):
+                self.w.write({"i": 1})
+        self.assertEqual(open(self.path, "rb").read(), self.before)
+        self.w.write({"i": 2})
+        self.assertEqual([r["i"] for r in self.lines()], [0, 2])
+
+    def test_a_failed_fsync_leaves_no_record_that_was_never_confirmed(self) -> None:
+        real = os.fsync
+        calls = []
+
+        def flaky(fd: int) -> None:
+            calls.append(fd)
+            if len(calls) == 1:
+                raise OSError(errno.EIO, "sync failed")
+            real(fd)
+
+        with mock.patch("os.fsync", side_effect=flaky):
+            with self.assertRaises(OSError):
+                self.w.write({"i": 1})
+        self.assertEqual(open(self.path, "rb").read(), self.before)
+        self.w.write({"i": 2})
+        self.assertEqual([r["i"] for r in self.lines()], [0, 2])
+
+    def test_a_successful_append_and_sync_leaves_exactly_one_record(self) -> None:
+        self.w.write({"i": 1})
+        self.assertEqual([r["i"] for r in self.lines()], [0, 1])
+
+    def test_a_cut_back_that_fails_reports_the_file_needs_repair(self) -> None:
+        with mock.patch.object(ula, "_write_all", side_effect=OSError(errno.EIO, "x")), mock.patch("os.ftruncate", side_effect=OSError(errno.EIO, "truncate")):
+            with self.assertRaises(ula.LaunchAgentError) as cm:
+                self.w.write({"i": 1})
+        self.assertEqual(cm.exception.code, "record_repair_needed")
+        self.assertIn("uncertain", str(cm.exception))
+
+    def test_an_install_whose_record_sync_fails_is_rolled_back_and_leaves_no_installed_record(self) -> None:
+        os.unlink(self.path)
+        real = os.fsync
+        state = {"failed": False}
+
+        def flaky(fd: int) -> None:
+            try:
+                is_record = os.path.samestat(os.fstat(fd), os.stat(self.path))
+            except OSError:
+                is_record = False
+            if is_record and not state["failed"]:
+                state["failed"] = True
+                raise OSError(errno.EIO, "sync failed")
+            real(fd)
+
+        with mock.patch("os.fsync", side_effect=flaky):
+            rc, _out, _err = self.install()
+        self.assertTrue(state["failed"])
+        self.assertEqual(rc, 1)
+        self.assertFalse(os.path.exists(self.fx.plist_path()))
+        self.assertEqual([r for r in self.fx.records() if r.get("event") == "installed"], [])
+
+
+class RotationUnlinkRecovery(Base):
+    def setUp(self) -> None:
+        super().setUp()
+        self.w = ula.RecordWriter(self.fx.record_dir, self.fx.home)
+        self.addCleanup(self.w.close)
+        self.path = self.fx.record_dir + "/" + ula.RECORD_FILE
+        self.w.write({"i": 0, "pad": "p" * 100})
+
+    def archives(self) -> list:
+        return [n for n in os.listdir(self.fx.record_dir) if ula.ARCHIVE_RE.match(n)]
+
+    def failing_unlink(self, times: int):
+        real = os.unlink
+        state = {"left": times}
+
+        def fake(path, *a, **kw):
+            if path == ula.RECORD_FILE and state["left"] > 0:
+                state["left"] -= 1
+                raise OSError(errno.EIO, "unlink failed")
+            return real(path, *a, **kw)
+
+        return mock.patch("os.unlink", side_effect=fake)
+
+    def test_a_one_time_unlink_failure_does_not_wedge_rotation(self) -> None:
+        with mock.patch.object(ula, "RECORD_ROTATE_BYTES", 10):
+            with self.failing_unlink(1):
+                with self.assertRaises(ula.LaunchAgentError) as cm:
+                    self.w.write({"i": 1})
+            self.assertEqual(cm.exception.code, "record_unwritable")
+            self.assertEqual(self.archives(), [])  # the verified archive link was dropped again
+            self.assertEqual(os.stat(self.path).st_nlink, 1)
+            self.w.write({"i": 2})  # the retry rotates normally
+        self.assertEqual(len(self.archives()), 1)
+        self.assertEqual([json.loads(x)["i"] for x in open(self.path).read().splitlines()], [2])
+        archived = open(self.fx.record_dir + "/" + self.archives()[0]).read()
+        self.assertEqual(json.loads(archived)["i"], 0)
+
+    def test_an_archive_link_that_cannot_be_dropped_reports_repair_needed(self) -> None:
+        real = os.unlink
+
+        def fake(path, *a, **kw):
+            if path == ula.RECORD_FILE or ula.ARCHIVE_RE.match(str(path)):
+                raise OSError(errno.EIO, "unlink failed")
+            return real(path, *a, **kw)
+
+        with mock.patch.object(ula, "RECORD_ROTATE_BYTES", 10), mock.patch("os.unlink", side_effect=fake):
+            with self.assertRaises(ula.LaunchAgentError) as cm:
+                self.w.write({"i": 1})
+        self.assertEqual(cm.exception.code, "record_repair_needed")
+
+
+class PostInstallIdentity(Base):
+    def audited(self, mutate):
+        real = ula.inspect_job
+
+        def fake(*a, **kw):
+            report = real(*a, **kw)
+            mutate(report)
+            return report
+
+        return mock.patch.object(ula, "inspect_job", side_effect=fake)
+
+    def test_a_changed_wrapper_digest_or_state_identity_is_rolled_back(self) -> None:
+        cases = {
+            "wrapper": lambda r: r["wrapper"].update(sha256="0" * 64),
+            "state_ino": lambda r: r["state_dir"].update(ino=r["state_dir"]["ino"] + 1),
+            "state_dev": lambda r: r["state_dir"].update(dev=r["state_dir"]["dev"] + 1),
+            "state_missing": lambda r: r["state_dir"].update(dev=None, ino=None),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(case=name):
+                with self.audited(mutate):
+                    rc, _out, err = self.install()
+                self.assertEqual((rc, refusal_code(err)), (1, "post_install_identity_changed"))
+                self.assertFalse(os.path.exists(self.fx.plist_path()))
+                self.assertEqual(self.fx.records(), [])
+
+    def test_the_installed_record_carries_the_audited_identities(self) -> None:
+        self.assertEqual(self.install()[0], 0)
+        rec = self.fx.records()[-1]
+        report = self.inspect()
+        self.assertEqual(rec["wrapper_sha256"], report["wrapper"]["sha256"])
+        self.assertEqual((rec["state_dir_dev"], rec["state_dir_ino"]), (report["state_dir"]["dev"], report["state_dir"]["ino"]))
+        self.assertEqual((rec["state_dir_dev"], rec["state_dir_ino"]), (os.stat(self.fx.state).st_dev, os.stat(self.fx.state).st_ino))
+
+
+class DeviceConfigOwner(Base):
+    def as_root_owned(self):
+        real = os.fstat
+        config_ino = os.stat(self.fx.state + "/device-config.json").st_ino
+
+        def fake(fd):
+            st = real(fd)
+            if stat.S_ISREG(st.st_mode) and st.st_ino == config_ino:
+                values = list(st)
+                values[4] = 0  # st_uid
+                return os.stat_result(values)
+            return st
+
+        return mock.patch("os.fstat", side_effect=fake)
+
+    def test_a_root_owned_device_config_is_not_ready(self) -> None:
+        with self.as_root_owned():
+            facts, findings = ula.check_state(self.fx.state)
+        self.assertIn("device_config_unreadable", {f["code"] for f in findings})
+        self.assertEqual(facts["pins"], {n: False for n in ula.PIN_NAMES})
+
+    def test_a_user_owned_0644_device_config_is_still_accepted(self) -> None:
+        os.chmod(self.fx.state + "/device-config.json", 0o644)
+        _facts, findings = ula.check_state(self.fx.state)
+        self.assertEqual([f for f in findings if f["code"].startswith("device_config")], [])
+
+
+class NoClobberFirstPublication(Base):
+    def dir_fd(self) -> int:
+        la = self.fx.mk("agents")
+        fd = os.open(la, ula._DIR_FLAGS)
+        self.addCleanup(os.close, fd)
+        return fd
+
+    def test_enotsup_on_link_refuses_instead_of_overwriting_a_competitor(self) -> None:
+        fd = self.dir_fd()
+        target = self.fx.base + "/agents/job.plist"
+
+        def no_links(*_a, **_k):
+            self.fx.write(target, "competitor", 0o600)  # appears after the prior read, before publication
+            raise OSError(errno.ENOTSUP, "hard links unsupported")
+
+        with mock.patch("os.link", side_effect=no_links):
+            with self.assertRaises(ula.LaunchAgentError) as cm:
+                ula.write_plist_atomic(fd, "job.plist", b"new", 0o600, replace=False)
+        self.assertEqual(cm.exception.code, "plist_publish_unsupported")
+        self.assertEqual(open(target).read(), "competitor")
+        self.assertEqual([n for n in os.listdir(self.fx.base + "/agents") if n.endswith(".tmp")], [])
+
+    def test_the_explicit_replacement_path_does_not_need_hard_links(self) -> None:
+        fd = self.dir_fd()
+        target = self.fx.base + "/agents/job.plist"
+        self.fx.write(target, "old", 0o600)
+        with mock.patch("os.link", side_effect=OSError(errno.ENOTSUP, "hard links unsupported")):
+            ula.write_plist_atomic(fd, "job.plist", b"new", 0o600, replace=True)
+        self.assertEqual(open(target).read(), "new")
+
+
+class RollbackRestoresMode(Base):
+    def test_a_failed_replacement_restores_the_prior_mode_with_the_bytes(self) -> None:
+        bad = {"findings": [{"code": "synthetic", "detail": "x"}], "plist_sha256": "a" * 64}
+        for mode in (0o600, 0o644, 0o400):
+            with self.subTest(mode=oct(mode)):
+                if os.path.lexists(self.fx.plist_path()):
+                    os.chmod(self.fx.plist_path(), 0o600)
+                    os.unlink(self.fx.plist_path())
+                self.assertEqual(self.install()[0], 0)
+                os.chmod(self.fx.plist_path(), mode)
+                prior = open(self.fx.plist_path(), "rb").read()
+                with mock.patch.object(ula, "inspect_job", return_value=bad):
+                    rc, _out, err = self.install("--replace", "--interval", "300")
+                self.assertEqual((rc, refusal_code(err)), (1, "post_install_inspect_failed"))
+                self.assertEqual(open(self.fx.plist_path(), "rb").read(), prior)
+                self.assertEqual(stat.S_IMODE(os.stat(self.fx.plist_path()).st_mode), mode)
+
+    def test_a_rollback_that_cannot_restore_the_mode_is_not_reported_as_verified(self) -> None:
+        la = self.fx.mk("agents")
+        fd = os.open(la, ula._DIR_FLAGS)
+        self.addCleanup(os.close, fd)
+        target = la + "/job.plist"
+        self.fx.write(target, "old", 0o400)
+        pub = ula.write_plist_atomic(fd, "job.plist", b"new", 0o600, replace=True)
+        real = ula._write_tmp
+
+        def wrong_mode(dir_fd, filename, data, mode):
+            return real(dir_fd, filename, data, 0o600)
+
+        with mock.patch.object(ula, "_write_tmp", side_effect=wrong_mode):
+            with self.assertRaises(ula.LaunchAgentError) as cm:
+                ula.restore_publication(fd, "job.plist", pub)
+        self.assertEqual(cm.exception.code, "rollback_unverified")
+
+
+class LaunchctlTimeouts(Base):
+    def darwin(self):
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(sys, "platform", "darwin"))
+        stack.enter_context(mock.patch.object(ula, "_darwin_fd_acl_tags", return_value=None))
+        return stack
+
+    def test_launchctl_returns_none_on_a_timeout_and_the_code_otherwise(self) -> None:
+        with self.darwin():
+            with mock.patch.object(ula.subprocess, "run", side_effect=subprocess.TimeoutExpired(["launchctl"], 60)):
+                self.assertIsNone(ula._launchctl(["bootstrap", "x"]))
+            with mock.patch.object(ula.subprocess, "run", return_value=mock.Mock(returncode=7)):
+                self.assertEqual(ula._launchctl(["bootstrap", "x"]), 7)
+
+    def test_bootstrap_timeout_is_a_structured_refusal_with_an_unknown_load_state(self) -> None:
+        with self.darwin(), mock.patch.object(ula.subprocess, "run", side_effect=subprocess.TimeoutExpired(["launchctl"], 60)):
+            rc, _out, err = self.install("--bootstrap")
+        self.assertEqual((rc, refusal_code(err)), (1, "bootstrap_timeout"))
+        self.assertIn("UNKNOWN", err)
+        self.assertTrue(os.path.exists(self.fx.plist_path()))
+        rec = self.fx.records()[-1]
+        self.assertEqual((rec["event"], rec["launchctl_exit_code"], rec["loaded_state"]), ("bootstrap_failed", None, "unknown"))
+
+    def test_bootout_timeout_keeps_the_plist_and_reports_the_stop_unconfirmed(self) -> None:
+        self.assertEqual(self.install()[0], 0)
+        with self.darwin(), mock.patch.object(ula.subprocess, "run", side_effect=subprocess.TimeoutExpired(["launchctl"], 60)):
+            rc, _out, err = run(["uninstall", "--bootout"])
+        self.assertEqual((rc, refusal_code(err)), (1, "bootout_unconfirmed"))
+        self.assertIn("UNCONFIRMED", err)
+        self.assertTrue(os.path.exists(self.fx.plist_path()))
+
+
+class RemovalDestinationBeforeBootout(Base):
+    def darwin(self):
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(sys, "platform", "darwin"))
+        stack.enter_context(mock.patch.object(ula, "_darwin_fd_acl_tags", return_value=None))
+        return stack
+
+    def test_an_unsafe_directory_is_refused_before_the_job_is_stopped_even_with_an_explicit_session(self) -> None:
+        self.assertEqual(self.install()[0], 0)
+        la = self.fx.home + "/Library/LaunchAgents"
+        os.chmod(la, 0o770)
+        with self.darwin(), mock.patch.object(ula, "_launchctl", return_value=0) as lc:
+            rc, _out, err = run(["uninstall", "--bootout", "--session-type", "Background"])
+        self.assertEqual((rc, refusal_code(err)), (1, "path_unsafe"))
+        lc.assert_not_called()
+        self.assertTrue(os.path.exists(self.fx.plist_path()))
+
+    def test_an_unsafe_plist_is_refused_before_the_job_is_stopped(self) -> None:
+        la = self.fx.home + "/Library/LaunchAgents"
+        os.makedirs(la, mode=0o700)
+        victim = self.fx.base + "/victim"
+        self.fx.write(victim, "keep", 0o600)
+        os.symlink(victim, self.fx.plist_path())
+        with self.darwin(), mock.patch.object(ula, "_launchctl", return_value=0) as lc:
+            rc, _out, err = run(["uninstall", "--bootout", "--session-type", "Background"])
+        self.assertEqual((rc, refusal_code(err)), (1, "plist_unsafe"))
+        lc.assert_not_called()
+        self.assertEqual(open(victim).read(), "keep")
+
+    def test_a_genuinely_absent_plist_or_directory_still_allows_an_explicit_session_bootout(self) -> None:
+        for make_dir in (False, True):
+            with self.subTest(directory_exists=make_dir):
+                if make_dir:
+                    os.makedirs(self.fx.home + "/Library/LaunchAgents", mode=0o700)
+                with self.darwin(), mock.patch.object(ula, "_launchctl", return_value=0) as lc:
+                    rc, out, _err = run(["uninstall", "--bootout", "--session-type", "Aqua"])
+                self.assertEqual((rc, json.loads(out)["status"]), (0, "absent"))
+                lc.assert_called_once_with(["bootout", "gui/%d/%s" % (os.geteuid(), ula.DEFAULT_LABEL)])
+
+    def test_render_refuses_an_unsafe_destination_like_install_and_ignores_an_existing_plist(self) -> None:
+        la = self.fx.home + "/Library/LaunchAgents"
+        os.makedirs(la, mode=0o700)
+        self.fx.write(self.fx.plist_path(), "existing", 0o600)
+        rc, out, _err = run(self.fx.job_argv("render"))
+        self.assertEqual(rc, 0)  # a preview never fails for a plist that is already there
+        self.assertIn("<plist", out)
+        os.chmod(la, 0o777)
+        rc, out, err = run(self.fx.job_argv("render"))
+        self.assertEqual((rc, out, refusal_code(err)), (1, "", "path_unsafe"))
 
 
 if __name__ == "__main__":
