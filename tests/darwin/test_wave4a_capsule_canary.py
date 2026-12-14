@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -45,6 +46,21 @@ import v11_canary_pack as v11pack
 import wave4a_capsule_pack as w4a
 from test_state1_vm import Base, FakeWorld
 
+
+def _load_contract():
+    """The REAL `tools/v11_contract.py`: the simulator enforces the production allowlist schema and goal evaluation."""
+    name = "_wave4a_sim_v11_contract"
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, REPO / "tools" / "v11_contract.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+VC = _load_contract()
+
 OLD_HOME = "/Users/admin"
 STAGE_DIR = "/var/tmp/tendcf-v11-stage.w4axyz"
 LEDGER_HEADER = "# tendcf-managed-links-v1\n"
@@ -61,7 +77,7 @@ def _make_fake_pack(tmpdir: Path) -> w4a.Wave4aCapsulePack:
     workdir = tmpdir / "host-wave4a-pack"
     workdir.mkdir(mode=0o700)
     specs: dict[str, v11pack.ReleasePackSpec] = {}
-    for name in ("rel1", "rel2", "rel3", w4a.TAMPERED_RELEASE_NAME):
+    for name in ("rel1", "rel2", "rel3", w4a.TAMPERED_RELEASE_NAME, w4a.INCOMPLETE_RELEASE_NAME):
         rel_dir = workdir / name
         rel_dir.mkdir(mode=0o700)
         body = f'{{"signed":{{"release":"{name}"}}}}'.encode()
@@ -100,6 +116,7 @@ def _make_fake_pack(tmpdir: Path) -> w4a.Wave4aCapsulePack:
         has_tampered_release=True,
         stage_tar_gz=stage_tar_gz,
         _sign_fn=_fake_sign,
+        has_incomplete_release=True,
     )
 
 
@@ -133,6 +150,11 @@ class _SimValidator:
                 hook=w4a.HOOK_V2_BYTES, policy="overwrite",
             ),
             "rel3": dict(version=3, tree=None, helper=None, skill=None, hook=None, policy="overwrite"),
+            # the oversize-helper release: its complete briefing cannot be displayed (N6/E10)
+            w4a.INCOMPLETE_RELEASE_NAME: dict(
+                version=4, tree=pack.rel1_tree_sha256, helper=w4a.HELPER_OVERSIZE_BYTES, skill=w4a.SKILL_V1_BYTES,
+                hook=w4a.HOOK_V1_BYTES, policy="refuse", incomplete=True,
+            ),
         }
 
     # ---- plumbing
@@ -234,13 +256,28 @@ class _SimValidator:
         st = self._state(args)
         if st.exists():
             raise _Refused("state_dir_exists")
+        # E1/E9: the allowlist file is parsed with the PRODUCTION strict parser BEFORE any write (an E9 prefix, a root owner,
+        # an excluded kind/domain... is a usage refusal and leaves nothing behind).
+        pilot_doc = None
+        pilot_path = self._opt(args, "--pilot-allowlist")
+        if pilot_path is not None and not self.w.pilot_pin_dropped:
+            try:
+                pa = VC.PilotAllowlist.from_json_bytes(self.w.stage_files[pilot_path])
+            except (ValueError, KeyError):
+                raise _Refused("usage_error", rc=2) from None
+            if pa.host_id != self._opt(args, "--host-id"):
+                raise _Refused("usage_error", rc=2)
+            pilot_doc = pa.to_dict()
         st.mkdir(parents=True, mode=0o700)
         cfg = {
             "require_briefing_sha256": "--require-briefing-sha256" in args,
             "disallow_standing_grants": "--disallow-standing-grants" in args,
+            "require_complete_display": "--require-complete-display" in args and not self.w.complete_display_pin_dropped,
             "max_schema_version": int(self._opt(args, "--max-schema-version")),
             "expected_supervisor": self._opt(args, "--expected-supervisor"),
         }
+        if pilot_doc is not None:
+            cfg["pilot_allowlist"] = pilot_doc
         (st / "device-config.json").write_text(json.dumps(cfg))
         for sub in ("gen", "rejects", "roots", "staging"):
             (st / sub).mkdir()
@@ -249,6 +286,52 @@ class _SimValidator:
         anchor = self._opt(args, "--rollback-anchor")
         self._write(Path(anchor), b"0", 0o600)
         return {"status": "initialized", **cfg}
+
+    def _release_goal(self, name: str) -> dict:
+        """The goal the signed release `name` declares for the capsule domain (destinations and kinds only)."""
+        home = w4a.CAPSULE_HOME
+        who = w4a.CAPSULE_USER
+        cap = w4a.cap
+
+        def present(**extra) -> dict:
+            return dict({"state": "present", "bundle": w4a.BUNDLE_ID, "owner": who, "group": "staff"}, **extra)
+
+        files: dict = {}
+        symlinks: dict = {}
+        entries: dict = {"file": files, "symlink": symlinks, "link-writer": {f"{home}/{cap.PASEO_PREFIX_REL}": {"state": "present", "writer": "paseo"}}}
+        if name == "rel3":
+            files[f"{home}/{cap.HELPER_REL}"] = {"state": "absent"}
+            for rel in (cap.SKILL_LINK_REL, cap.HOOK_LINK_REL):
+                symlinks[f"{home}/{rel}"] = {"state": "absent"}
+        else:
+            entries["artifact-tree"] = {w4a.TREE_ID: {"state": "present"}}
+            files[f"{home}/{cap.HELPER_REL}"] = present(mode="0755")
+            symlinks[f"{home}/{cap.SKILL_LINK_REL}"] = present(target={"tree": w4a.TREE_ID, "relpath": w4a.SKILL_RELPATH})
+            symlinks[f"{home}/{cap.HOOK_LINK_REL}"] = present(target={"tree": w4a.TREE_ID, "relpath": w4a.HOOK_RELPATH})
+        for rel in (cap.LEGACY_SKILL_LINK_REL, cap.LEGACY_HOOK_LINK_REL):
+            symlinks[f"{home}/{rel}"] = {"state": "absent"}
+        return {
+            "schema_version": 11,
+            "host": self.pack.host_key,
+            "domains": {
+                "device-trust": {"coverage": "comprehensive", "entries": {}},
+                w4a.DOMAIN_ID: {"coverage": "comprehensive", "entries": {k: v for k, v in entries.items() if v}},
+            },
+        }
+
+    def _device_gates(self, st: Path, name: str) -> None:
+        """Fail closed BEFORE any write: the E1/E9 allowlist (production evaluator) and the N6/E10 complete-display pin."""
+        cfg = json.loads((st / "device-config.json").read_text())
+        if cfg.get("pilot_allowlist") and not self.w.pilot_not_enforced:
+            pa = VC.PilotAllowlist.from_doc(cfg["pilot_allowlist"])
+            found = VC.validate_goal_against_pilot_allowlist(
+                self._release_goal(name), pa, host_id=self.pack.host_id, host_key=self.pack.host_key,
+                pw_dir_resolver=lambda user: w4a.CAPSULE_HOME if user == w4a.CAPSULE_USER else None,
+            )
+            if found:
+                raise _Refused("pilot_allowlist_violation")
+        if cfg.get("require_complete_display") and self.rel[name].get("incomplete") and not self.w.complete_display_not_enforced:
+            raise _Refused("display_incomplete")
 
     def _dry_run(self, args: list[str]) -> dict:
         st = self._state(args)
@@ -264,6 +347,7 @@ class _SimValidator:
         name = Path(self._opt(args, "--release-dir")).name
         if name == w4a.TAMPERED_RELEASE_NAME:
             raise _Refused("blob_digest_mismatch")
+        self._device_gates(st, name)
         if self._load(st).get("pending"):
             raise _Refused("pending_actuation_unreconciled", "integrity")
         d = self._load(st)
@@ -305,6 +389,7 @@ class _SimValidator:
         if self._load(st).get("pending"):
             raise _Refused("pending_actuation_unreconciled", "integrity")
         rec = json.loads(self.w.stage_files[self._opt(args, "--record")])
+        self._device_gates(st, Path(self._opt(args, "--release-dir")).name)
         d = self._check_record(st, rec)
         prop = d["proposals"][rec["nonce"]]
         d["last_seq"] = int(rec["approval_seq"])
@@ -526,6 +611,10 @@ class Wave4aFakeWorld(FakeWorld):
         self.tombstone_leaves_legacy = False
         self.n2_not_enforced = False
         self.e4_not_enforced = False
+        self.complete_display_not_enforced = False
+        self.pilot_not_enforced = False
+        self.complete_display_pin_dropped = False
+        self.pilot_pin_dropped = False
         self.interrupt_commits_hwm = False
         self.stage_rm_fail = False
         self.post_reboot_drift = False
@@ -726,7 +815,7 @@ class Wave4aCapsuleCanaryTests(_SandboxMixin, Base):
         self.assertFalse(any(n.endswith(".pem") or "/keys/" in n for n in names))
         for tool in v11pack.V11_DEVICE_TOOLS:
             self.assertIn(f"tools/{tool}", names)
-        for rel in ("rel1", "rel2", "rel3", w4a.TAMPERED_RELEASE_NAME):
+        for rel in ("rel1", "rel2", "rel3", w4a.TAMPERED_RELEASE_NAME, w4a.INCOMPLETE_RELEASE_NAME):
             self.assertIn(f"releases/{rel}/targets.json", names)
         # the 5 fault fixtures and the expiry probe all exercised: every halt_status value of the enum except
         # the two a clean capsule cannot reach on its own is asserted by the steps themselves
@@ -868,6 +957,87 @@ class Wave4aCapsuleCanaryTests(_SandboxMixin, Base):
         rc, summary, *_ = self._run(lambda w: setattr(w, "e4_not_enforced", True))
         self.assertEqual(rc, 1)
         self._assert_fails_at(summary, "w1", "E4 enroll-nonce")
+
+    def test_complete_display_not_enforced_fails_w1(self):
+        rc, summary, *_ = self._run(lambda w: setattr(w, "complete_display_not_enforced", True))
+        self.assertEqual(rc, 1)
+        self._assert_fails_at(summary, "w1", "N6 incomplete display propose")
+
+    def test_pilot_allowlist_not_enforced_fails_w1(self):
+        rc, summary, *_ = self._run(lambda w: setattr(w, "pilot_not_enforced", True))
+        self.assertEqual(rc, 1)
+        self._assert_fails_at(summary, "w1", "E1/E9 omitted destination")
+
+    def test_missing_fourth_pin_or_allowlist_fails_w1(self):
+        for knob in ("complete_display_pin_dropped", "pilot_pin_dropped"):
+            with self.subTest(knob=knob):
+                rc, summary, *_ = self._run(lambda w, k=knob: setattr(w, k, True))
+                self.assertEqual(rc, 1)
+                self._assert_fails_at(summary, "w1", "live init did not pin N2/E4/N6/E1+E9")
+
+    def test_w1_pins_all_four_flags_and_the_allowlist_file_and_runs_all_three_display_negatives(self):
+        rc, summary, world, pack = self._run()
+        self.assertEqual(rc, 0, json.dumps(summary, indent=2))
+        steps = self.steps(summary)
+        self.assertIn("N2+E4+N6+E1/E9 (4 pins", steps["w1"]["evidence"])
+        inits = [c for c in world.validator_calls if c[1] == "init" and w4a.CAPSULE_STATE_DIR in c]
+        self.assertEqual(len(inits), 1)
+        live = inits[0]
+        for flag in ("--require-briefing-sha256", "--disallow-standing-grants", "--require-complete-display", "--pilot-allowlist"):
+            self.assertIn(flag, live)
+        allow_path = live[live.index("--pilot-allowlist") + 1]
+        self.assertTrue(allow_path.endswith("/wave4a_allowlist.json"), allow_path)
+        self.assertEqual(
+            VC.PilotAllowlist.from_json_bytes(world.stage_files[allow_path]).to_dict(), w4a.capsule_pilot_allowlist_doc()
+        )
+        # the three distinct display-gate negatives, in order, each a signed record against the PINNED live device
+        recs = {
+            name: json.loads(world.stage_files[f"{STAGE_DIR}/{name}.json"])
+            for name in ("rec-n2-missing", "rec-n2-wrong", "rec-n6-incomplete")
+        }
+        self.assertNotIn("briefing_sha256", recs["rec-n2-missing"])
+        self.assertEqual(recs["rec-n2-wrong"]["briefing_sha256"], "sha256:" + "0" * 64)
+        digest = recs["rec-n6-incomplete"]["briefing_sha256"]
+        self.assertRegex(digest, r"^sha256:[0-9a-f]{64}$")
+        self.assertNotEqual(digest, recs["rec-n2-wrong"]["briefing_sha256"])
+        accepts = [c for c in world.validator_calls if c[1] == "accept"]
+        order = [Path(c[c.index("--record") + 1]).name for c in accepts[:3]]
+        self.assertEqual(order, ["rec-n2-missing.json", "rec-n2-wrong.json", "rec-n6-incomplete.json"])
+        self.assertTrue(accepts[2][accepts[2].index("--release-dir") + 1].endswith(w4a.INCOMPLETE_RELEASE_NAME))
+        # the four pilot negatives and the three E9 allowlists ran on isolated scratch state, never on the live capsule
+        scratch_proposes = [c for c in world.validator_calls if c[1] == "propose" and w4a.CAPSULE_SCRATCH_STATE_DIR in c]
+        self.assertGreaterEqual(len(scratch_proposes), 5)  # 1 incomplete-display fixture + 4 pilot negatives
+        self.assertFalse(any(w4a.CAPSULE_STATE_DIR in c and "pilot_allowlist_violation" in c for c in world.validator_calls))
+
+    def test_capsule_allowlist_covers_every_release_goal_and_each_negative_allowlist_refuses_its_release(self):
+        pack = _make_fake_pack(Path(tempfile.mkdtemp(dir=self.tmp if hasattr(self, "tmp") else None)))
+        self.addCleanup(shutil.rmtree, pack.workdir.parent, True)
+        sim = _SimValidator(Wave4aFakeWorld(pack), pack)
+        resolver = lambda user: w4a.CAPSULE_HOME if user == w4a.CAPSULE_USER else None  # noqa: E731
+
+        def found(doc, release):
+            return [
+                v.code
+                for v in VC.validate_goal_against_pilot_allowlist(
+                    sim._release_goal(release), VC.PilotAllowlist.from_doc(doc),
+                    host_id=pack.host_id, host_key=pack.host_key, pw_dir_resolver=resolver,
+                )
+            ]
+
+        good = w4a.capsule_pilot_allowlist_doc()
+        for release in ("rel1", "rel2", "rel3", w4a.INCOMPLETE_RELEASE_NAME):
+            self.assertEqual(found(good, release), [], release)
+        self.assertIn("dest_not_allowlisted", found(w4a.capsule_pilot_allowlist_doc(drop_prefix=w4a.cap.HOOK_LINK_REL), "rel1"))
+        self.assertIn("kind_not_allowed", found(w4a.capsule_pilot_allowlist_doc(drop_kind="symlink"), "rel1"))
+        self.assertIn("owner_mismatch", found(w4a.capsule_pilot_allowlist_doc(owner="pilotother"), "rel1"))
+        self.assertIn("dest_not_allowlisted", found(w4a.capsule_pilot_allowlist_doc(drop_prefix=w4a.cap.HELPER_REL), "rel3"))
+        self.assertIn("link_writer_escape", found(w4a.capsule_pilot_allowlist_doc(drop_prefix=w4a.cap.PASEO_PREFIX_REL), "rel1"))
+        # the E9 allowlists the guest probe feeds to `init` are refused by the production parser
+        for prefix in (".ssh", ".claude", ".SSH/authorized_keys"):
+            bad = w4a.capsule_pilot_allowlist_doc()
+            bad["allowed_dest_prefixes"] = sorted([*bad["allowed_dest_prefixes"], prefix])
+            with self.assertRaises(ValueError):
+                VC.PilotAllowlist.from_doc(bad)
 
     def test_hardlinked_staging_nlink_not_one_fails_w2(self):
         rc, summary, *_ = self._run(lambda w: setattr(w, "hardlink_helper", True))
@@ -1336,8 +1506,9 @@ class Wave4aRealBuildTests(unittest.TestCase):
             pack.cleanup()
 
     def test_signing_goes_through_production_job_b_prime_and_job_b(self):
-        self.assertEqual(len(self.job_b_calls), 3)
-        self.assertGreaterEqual(len(self.job_b_prime_calls), 3)
+        # rel1-rel3 plus the N6/E10 `rel4-incomplete` negative fixture, which chains after rel3
+        self.assertEqual(len(self.job_b_calls), 4)
+        self.assertGreaterEqual(len(self.job_b_prime_calls), 4)
         for n, call in enumerate(self.job_b_calls, start=1):
             self.assertFalse(call.get("break_glass", False), "canary releases must not be break-glass")
             self.assertIsNotNone(call["approval_path"])
@@ -1346,8 +1517,9 @@ class Wave4aRealBuildTests(unittest.TestCase):
             if n > 1:
                 self.assertIsNotNone(call["previous_hwm"])
         with tarfile.open(fileobj=io.BytesIO(self.pack.stage_tar_gz), mode="r:gz") as tf:
-            for n in (1, 2, 3):
-                doc = json.loads(tf.extractfile(f"releases/rel{n}/targets.json").read())
+            for n in (1, 2, 3, 4):
+                rel_name = w4a.INCOMPLETE_RELEASE_NAME if n == 4 else f"rel{n}"
+                doc = json.loads(tf.extractfile(f"releases/{rel_name}/targets.json").read())
                 custom = json.dumps(doc)
                 self.assertIn(f"canary-wave4a-bp-rel{n}", custom)
                 self.assertIn(f"canary-wave4a-rel{n}", custom)

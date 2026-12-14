@@ -1639,3 +1639,409 @@ class DisplayCompleteness:
         if out.to_doc() != doc:
             raise DisplayCompletenessError("display_completeness document is not canonical or `complete` disagrees")
         return out
+
+
+# ---------------------------------------------------------------------------
+# Positive pilot destination allowlist (plan E1 / E9; U2a)
+# ---------------------------------------------------------------------------
+#
+# A device that pins a `PilotAllowlist` (`device-config.json` `pilot_allowlist`) refuses, fail closed and before any durable
+# write, every release whose goal can touch anything outside ONE owner's single bounded pilot scope: the host, the owner,
+# the domains, the kinds and the home-relative destinations the allowlist names. It is device-pinned data, never a goal-file
+# field, so it needs no schema bump (`schema_version` stays 11). Destinations are compared with the Darwin comparison key on
+# EVERY platform (canonical casefold), so a case or Unicode variant of a validator-held home path can never slip through.
+
+PILOT_ALLOWLIST_KEYS = ("allowed_dest_prefixes", "allowed_domains", "allowed_kinds", "host_id", "owner_user")
+PILOT_KIND_UNIVERSE: tuple[str, ...] = ("artifact-tree", "file", "link-writer", "symlink")
+# Domains the pilot can never carry: `device-trust` is the trust root (it may only be present unchanged), `service` and
+# `interlock` are privileged enforcement kinds' domains. A name here is refused in `allowed_domains` AND in any evaluated goal.
+PILOT_RESERVED_DOMAINS: frozenset[str] = frozenset({"device-trust", "interlock", "service"})
+PILOT_MAX_ALLOWLIST_BYTES = 16 * 1024
+PILOT_MAX_PREFIXES = 64
+PILOT_MAX_VIOLATIONS = 64
+PILOT_MAX_DETAIL_CHARS = 200
+# Agent capability directories the single ADE capsule is the designated writer of (`.claude/skills/<leaf>`,
+# `.claude/hooks/<leaf>`: see `deploy/darwin/state1-vm/ade_capsule_fixture.py`). They stay on the validator-held floor
+# (`HOME_PRIVILEGED_RELPATHS_FOLDED`, per-change owner consent only), but an allowlist may name a LEAF strictly below one of
+# them. The directory itself, any ancestor, and every other floor path stay refused. DECIDED (U2a Slice A): reversible by
+# emptying this tuple (then no capsule destination under `.claude/skills` / `.claude/hooks` can be allowlisted).
+PILOT_CAPSULE_SURFACE_RELPATHS_FOLDED: tuple[str, ...] = (".claude/hooks", ".claude/skills")
+
+PILOT_HOST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+
+
+class PilotAllowlistError(ValueError):
+    """Raised for a malformed `PilotAllowlist` document (fail closed; never an empty or partial allowlist)."""
+
+
+def _pilot_floor_hit(folded_rel: str) -> bool:
+    """True iff `folded_rel` (a casefolded home-relative path) equals, is below or is an ancestor of the validator-held
+    home floor, except that a path STRICTLY below a capsule surface directory is not a hit by that directory alone."""
+    if not folded_rel:
+        return True
+    for hrel in HOME_PRIVILEGED_RELPATHS_FOLDED:
+        if folded_rel == hrel or hrel.startswith(folded_rel + "/"):
+            return True
+        if folded_rel.startswith(hrel + "/") and hrel not in PILOT_CAPSULE_SURFACE_RELPATHS_FOLDED:
+            return True
+    return False
+
+
+def _pilot_glob_floor_hit(parent_rel: str, stem: str) -> bool:
+    """Same as `_pilot_floor_hit` for the glob `<parent_rel>/<stem>*` (every possible match counts)."""
+    if not parent_rel or not stem:
+        return True
+    for hrel in HOME_PRIVILEGED_RELPATHS_FOLDED:
+        cur = ""
+        for part in hrel.split("/"):
+            if cur == parent_rel and part.startswith(stem):
+                return True
+            cur = f"{cur}/{part}" if cur else part
+        if parent_rel == hrel and hrel not in PILOT_CAPSULE_SURFACE_RELPATHS_FOLDED:
+            return True
+        if parent_rel.startswith(hrel + "/") and hrel not in PILOT_CAPSULE_SURFACE_RELPATHS_FOLDED:
+            return True
+    return False
+
+
+def _pilot_split_prefix(prefix: str) -> tuple[str, str | None]:
+    """Return `(folded_path, glob_stem)` for a VALIDATED prefix: `glob_stem` is None for an exact/segment prefix, else the
+    folded stem of a trailing `<stem>*` segment (then `folded_path` is the folded parent directory)."""
+    if prefix.endswith("*"):
+        parent, _, base = prefix[:-1].rpartition("/")
+        return _canonical_casefold(parent), _canonical_casefold(base)
+    return _canonical_casefold(prefix), None
+
+
+def pilot_prefix_problem(prefix: Any) -> str | None:
+    """Return a short reason iff `prefix` is not an acceptable `allowed_dest_prefixes` entry, else None."""
+    if not isinstance(prefix, str):
+        return "not a string"
+    if not 1 <= len(prefix) <= 512:
+        return "length out of range"
+    if find_unsafe_path_char(prefix) is not None or unicodedata.normalize("NFC", prefix) != prefix:
+        return "unsafe or non-NFC characters"
+    if "\\" in prefix or "~" in prefix:
+        return "backslash or tilde"
+    if prefix.startswith("/"):
+        return "absolute path (prefixes are home-relative)"
+    glob = prefix.endswith("*")
+    body = prefix[:-1] if glob else prefix
+    if "*" in body:
+        return "glob character outside a final non-empty segment stem"
+    if any(seg in ("", ".", "..") for seg in body.split("/")):
+        return "empty, '.' or '..' segment"
+    if glob and "/" not in body:
+        return "glob needs a parent directory and a non-empty stem"
+    folded, stem = _pilot_split_prefix(prefix)
+    if stem is None:
+        if _pilot_floor_hit(folded):
+            return "equals, is below or is an ancestor of a validator-held privileged home path (E9)"
+    elif _pilot_glob_floor_hit(folded, stem):
+        return "glob can match a validator-held privileged home path (E9)"
+    return None
+
+
+@dataclasses.dataclass(frozen=True)
+class PilotAllowlist:
+    """Frozen, strictly validated positive pilot allowlist (E1 / E9). All tuples are sorted and unique."""
+
+    host_id: str
+    owner_user: str
+    allowed_domains: tuple[str, ...]
+    allowed_kinds: tuple[str, ...]
+    allowed_dest_prefixes: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.host_id, str) or not PILOT_HOST_ID_RE.match(self.host_id) or self.host_id in (".", ".."):
+            raise PilotAllowlistError("host_id must be a non-empty host identifier")
+        owner = self.owner_user
+        if (
+            not isinstance(owner, str)
+            or not is_valid_unix_name(owner)
+            or _canonical_casefold(owner) in FORBIDDEN_HOME_USER_NAMES_FOLDED
+            or owner.startswith("_")
+        ):
+            raise PilotAllowlistError("owner_user must be a non-root, non-system local user name")
+        for name, values in (
+            ("allowed_domains", self.allowed_domains),
+            ("allowed_kinds", self.allowed_kinds),
+            ("allowed_dest_prefixes", self.allowed_dest_prefixes),
+        ):
+            if not isinstance(values, tuple) or not values or not all(isinstance(v, str) for v in values):
+                raise PilotAllowlistError(f"{name} must be a non-empty tuple of strings")
+            if list(values) != sorted(set(values)):
+                raise PilotAllowlistError(f"{name} must be sorted and unique")
+        for dom in self.allowed_domains:
+            if not is_valid_identifier(dom):
+                raise PilotAllowlistError(f"allowed_domains entry {dom!r} is not a valid domain identifier")
+            if dom in PILOT_RESERVED_DOMAINS:
+                raise PilotAllowlistError(f"allowed_domains may never name the reserved domain {dom!r}")
+        for kind in self.allowed_kinds:
+            if kind not in PILOT_KIND_UNIVERSE:
+                raise PilotAllowlistError(f"allowed_kinds entry {kind!r} is outside {list(PILOT_KIND_UNIVERSE)}")
+        if len(self.allowed_dest_prefixes) > PILOT_MAX_PREFIXES:
+            raise PilotAllowlistError(f"allowed_dest_prefixes has more than {PILOT_MAX_PREFIXES} entries")
+        seen: set[str] = set()
+        for prefix in self.allowed_dest_prefixes:
+            problem = pilot_prefix_problem(prefix)
+            if problem is not None:
+                raise PilotAllowlistError(f"allowed_dest_prefixes entry {prefix[:80]!r} refused: {problem}")
+            fkey = _canonical_casefold(prefix)
+            if fkey in seen:
+                raise PilotAllowlistError("allowed_dest_prefixes holds two entries equal under the Darwin comparison key")
+            seen.add(fkey)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "allowed_dest_prefixes": list(self.allowed_dest_prefixes),
+            "allowed_domains": list(self.allowed_domains),
+            "allowed_kinds": list(self.allowed_kinds),
+            "host_id": self.host_id,
+            "owner_user": self.owner_user,
+        }
+
+    @classmethod
+    def from_doc(cls, doc: Any) -> "PilotAllowlist":
+        """Strictly parse a decoded JSON document: exact keys, exact types, no coercion (fail closed)."""
+        if not isinstance(doc, dict) or set(doc) != set(PILOT_ALLOWLIST_KEYS):
+            raise PilotAllowlistError(f"pilot allowlist must be an object with exactly the keys {list(PILOT_ALLOWLIST_KEYS)}")
+        for key in ("allowed_dest_prefixes", "allowed_domains", "allowed_kinds"):
+            if not isinstance(doc[key], list):
+                raise PilotAllowlistError(f"{key} must be a JSON array")
+        return cls(
+            host_id=doc["host_id"],
+            owner_user=doc["owner_user"],
+            allowed_domains=tuple(doc["allowed_domains"]),
+            allowed_kinds=tuple(doc["allowed_kinds"]),
+            allowed_dest_prefixes=tuple(doc["allowed_dest_prefixes"]),
+        )
+
+    @classmethod
+    def from_json_bytes(cls, raw: bytes) -> "PilotAllowlist":
+        """Parse allowlist file bytes: bounded, strict UTF-8, duplicate keys and non-finite numbers refused."""
+        import json
+
+        if not isinstance(raw, (bytes, bytearray)) or not 2 <= len(raw) <= PILOT_MAX_ALLOWLIST_BYTES:
+            raise PilotAllowlistError(f"pilot allowlist must be 2..{PILOT_MAX_ALLOWLIST_BYTES} bytes")
+
+        def _no_dupes(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            out: dict[str, Any] = {}
+            for k, v in pairs:
+                if k in out:
+                    raise PilotAllowlistError("pilot allowlist holds a duplicate key")
+                out[k] = v
+            return out
+
+        def _no_constant(_name: str) -> Any:
+            raise PilotAllowlistError("pilot allowlist holds a non-finite number")
+
+        try:
+            doc = json.loads(bytes(raw).decode("utf-8"), object_pairs_hook=_no_dupes, parse_constant=_no_constant)
+        except PilotAllowlistError:
+            raise
+        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+            raise PilotAllowlistError("pilot allowlist is not valid UTF-8 JSON") from exc
+        return cls.from_doc(doc)
+
+
+@dataclasses.dataclass(frozen=True)
+class PilotViolation:
+    """One bounded, typed finding. `where` names the goal location; `detail` never carries content bytes."""
+
+    code: str
+    where: str
+    detail: str = ""
+
+    def to_doc(self) -> dict[str, str]:
+        return {"code": self.code, "detail": self.detail, "where": self.where}
+
+
+def _bounded(text: Any) -> str:
+    s = text if isinstance(text, str) else repr(text)
+    s = "".join(ch if 0x20 <= ord(ch) < 0x7F else "?" for ch in s)
+    return s if len(s) <= PILOT_MAX_DETAIL_CHARS else s[: PILOT_MAX_DETAIL_CHARS - 3] + "..."
+
+
+def _pilot_home_norm(pw_dir: Any) -> str | None:
+    """Canonical comparison key of an owner's home iff it is an absolute, resolved, non-system directory with >= 2 segments."""
+    if not isinstance(pw_dir, str) or not NON_ROOT_ABS_PATH_RE.match(pw_dir) or is_darwin_unresolved_alias(pw_dir):
+        return None
+    norm = darwin_norm_key(pw_dir)
+    if norm in HOME_ROOT_ANCESTORS_FOLDED or len(norm.strip("/").split("/")) < 2:
+        return None
+    for sp in SYSTEM_VALIDATOR_STATE_PATHS_FOLDED:
+        if norm == sp or norm.startswith(sp + "/") or sp.startswith(norm + "/"):
+            return None
+    return norm
+
+
+def _pilot_rel_covered(rel: str, specs: list[tuple[str, str | None]]) -> bool:
+    """True iff the folded home-relative path `rel` lies under some allowed segment prefix or glob."""
+    parts = rel.split("/")
+    for folded, stem in specs:
+        if stem is None:
+            if rel == folded or rel.startswith(folded + "/"):
+                return True
+            continue
+        dparts = folded.split("/")
+        if len(parts) > len(dparts) and parts[: len(dparts)] == dparts and parts[len(dparts)].startswith(stem):
+            return True
+    return False
+
+
+def _pilot_glob_covered(parent: str, stem: str, specs: list[tuple[str, str | None]]) -> bool:
+    """True iff EVERY path matching `<parent>/<stem>*` is covered by `specs`."""
+    for folded, sstem in specs:
+        if sstem is None:
+            if parent == folded or parent.startswith(folded + "/"):
+                return True
+        elif parent == folded and stem.startswith(sstem):
+            return True
+    return False
+
+
+def validate_goal_against_pilot_allowlist(
+    goal_doc: Any,
+    allowlist: PilotAllowlist,
+    *,
+    host_id: str,
+    host_key: str | None = None,
+    pw_dir_resolver: Callable[[str], str | None] | None = None,
+    baseline_goal_doc: Any | None = None,
+) -> list[PilotViolation]:
+    """Evaluate EVERY domain and entry of `goal_doc` against `allowlist`; return bounded typed violations (empty iff in scope).
+
+    Pure and deterministic. Absent tombstones are evaluated exactly like present entries (a removal outside the allowlist is
+    refused), and so is the reservation a `link-writer` key makes (a glob can never reach outside the allowlist). When
+    `baseline_goal_doc` is given, `device-trust` must be byte-identical to the baseline's (the pilot never changes trust).
+    """
+    out: list[PilotViolation] = []
+
+    def add(code: str, where: str, detail: str = "") -> None:
+        if len(out) < PILOT_MAX_VIOLATIONS:
+            out.append(PilotViolation(code, _bounded(where), _bounded(detail)))
+
+    if not isinstance(allowlist, PilotAllowlist):
+        return [PilotViolation("allowlist_invalid", "allowlist", "not a PilotAllowlist")]
+    if allowlist.host_id != host_id:
+        add("host_id_mismatch", "host_id", "the pinned allowlist names a different host")
+    if not isinstance(goal_doc, dict):
+        add("goal_malformed", "goal", "goal is not an object")
+        return out
+    sv = goal_doc.get("schema_version")
+    if not _is_exact_int(sv) or sv != 11:
+        add("goal_not_v11", "schema_version", "the pilot only accepts schema_version 11 goals")
+    if host_key is not None and goal_doc.get("host") != host_key:
+        add("goal_host_mismatch", "host", "goal host differs from the device host key")
+    domains = goal_doc.get("domains")
+    if not isinstance(domains, dict):
+        add("goal_malformed", "domains", "domains is not an object")
+        return out
+
+    resolver = pw_dir_resolver if pw_dir_resolver is not None else default_os_pw_dir_resolver
+    home = _pilot_home_norm(resolver(allowlist.owner_user))
+    if home is None:
+        add("owner_home_unresolved", "owner_user", "owner home directory is not a resolvable non-system directory")
+    specs = [_pilot_split_prefix(p) for p in allowlist.allowed_dest_prefixes]
+    allowed_domains = frozenset(allowlist.allowed_domains)
+    allowed_kinds = frozenset(allowlist.allowed_kinds)
+
+    if "device-trust" not in domains:
+        add("trust_domain_missing", "device-trust", "the goal carries no device-trust domain")
+    elif baseline_goal_doc is not None:
+        base_domains = baseline_goal_doc.get("domains") if isinstance(baseline_goal_doc, dict) else None
+        if not isinstance(base_domains, dict) or base_domains.get("device-trust") != domains["device-trust"]:
+            add("device_trust_changed", "device-trust", "the pilot never changes the trust root")
+
+    def home_rel(path: str, where: str) -> str | None:
+        if home is None:
+            return None
+        if is_darwin_unresolved_alias(path):
+            add("dest_alias", where, "unresolved Darwin alias prefix")
+            return None
+        norm = darwin_norm_key(path)
+        base = norm[:-1] if norm.endswith("*") else norm
+        if not base.startswith(home + "/"):
+            add("dest_outside_owner_home", where, "destination is not below the pinned owner's home")
+            return None
+        return norm[len(home) + 1 :]
+
+    def check_path(path: Any, where: str) -> None:
+        if not isinstance(path, str):
+            add("goal_malformed", where, "destination is not a string")
+            return
+        rel = home_rel(path, where)
+        if rel is None:
+            return
+        if _pilot_floor_hit(rel):
+            add("dest_privileged_home_path", where, "destination is on the validator-held privileged home floor (E9)")
+        elif not _pilot_rel_covered(rel, specs):
+            add("dest_not_allowlisted", where, "destination is not below any allowed prefix")
+
+    def check_glob(key: Any, where: str) -> None:
+        if not isinstance(key, str):
+            add("goal_malformed", where, "link-writer key is not a string")
+            return
+        if not key.endswith("*"):
+            check_path(key, where)
+            return
+        rel = home_rel(key, where)
+        if rel is None:
+            return
+        parent, _, stem = rel[:-1].rpartition("/")
+        if not parent or not stem:
+            add("link_writer_escape", where, "link-writer glob has no bounded parent and stem")
+        elif _pilot_glob_floor_hit(parent, stem):
+            add("dest_privileged_home_path", where, "link-writer glob can match the privileged home floor (E9)")
+        elif not _pilot_glob_covered(parent, stem, specs):
+            add("link_writer_escape", where, "link-writer glob can match paths outside the allowlist")
+
+    for dom_name, dom in domains.items():
+        if dom_name == "device-trust":
+            continue
+        dwhere = f"domains/{dom_name}"
+        # A coverage-only domain (no entries, e.g. `supervision: deliberately-unmanaged`) writes nothing, so it needs no allowance;
+        # a reserved name is refused regardless, and any domain that carries entries must be allowed.
+        has_entries = isinstance(dom, dict) and bool(dom.get("entries"))
+        if (
+            not isinstance(dom_name, str)
+            or dom_name in PILOT_RESERVED_DOMAINS
+            or (has_entries and dom_name not in allowed_domains)
+        ):
+            add("domain_not_allowed", dwhere, "domain is not in allowed_domains")
+        if not isinstance(dom, dict):
+            add("goal_malformed", dwhere, "domain is not an object")
+            continue
+        entries = dom.get("entries")
+        if entries is None:
+            continue
+        if not isinstance(entries, dict):
+            add("goal_malformed", dwhere, "entries is not an object")
+            continue
+        for kind, bucket in entries.items():
+            kwhere = f"{dwhere}/{kind}"
+            if not isinstance(kind, str) or kind not in allowed_kinds:
+                add("kind_not_allowed", kwhere, "kind is not in allowed_kinds")
+                continue
+            if not isinstance(bucket, dict):
+                add("goal_malformed", kwhere, "kind bucket is not an object")
+                continue
+            for key, body in bucket.items():
+                ewhere = f"{kwhere}/{key}"
+                if kind == "artifact-tree":
+                    continue
+                if kind == "link-writer":
+                    check_glob(key, ewhere)
+                    continue
+                check_path(key, ewhere)
+                if not isinstance(body, dict):
+                    add("goal_malformed", ewhere, "entry is not an object")
+                    continue
+                if body.get("state") == "present" and body.get("owner") != allowlist.owner_user:
+                    add("owner_mismatch", ewhere, "entry owner is not the pinned owner_user")
+                if kind == "symlink" and body.get("state") == "present":
+                    target = body.get("target")
+                    if isinstance(target, dict) and "dev_path" in target:
+                        add("symlink_dev_path_target", ewhere, "a mutable live-checkout dev_path target (E2)")
+    return out

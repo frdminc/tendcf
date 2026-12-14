@@ -5231,6 +5231,9 @@ _DOCTOR_OWNER_CODES: frozenset[str] = frozenset(
         # N6/E10 (#204): a `require_complete_display` device whose active generation carries no display evidence (accepted
         # before the pin) needs the owner to cut and accept a new release; a tampered/unbound digest is `integrity_error`.
         "display_incomplete",
+        # E1/E9 (U2a): the active generation is outside the device-pinned pilot allowlist (pinned after it was accepted, or
+        # out of scope); only an owner-accepted in-scope release (or an explicit owner re-scope) resolves it.
+        "pilot_allowlist_violation",
     }
 )
 # `needs-release`: the verified TUF metadata on the device is expired; only a fresh signed release resolves it.

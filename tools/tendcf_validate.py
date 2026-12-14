@@ -293,6 +293,9 @@ class DeviceConfig:
     disallow_standing_grants: bool = False
     require_briefing_sha256: bool = False
     require_complete_display: bool = False
+    # E1/E9 (U2a): optional device-pinned positive pilot allowlist (`v11_contract.PilotAllowlist`; `None` = not a pilot device).
+    # Serialized only when set, so every non-pilot device's `device-config.json` is byte-identical to before.
+    pilot_allowlist: Any | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -318,6 +321,8 @@ class DeviceConfig:
             out["require_briefing_sha256"] = True
         if self.require_complete_display:
             out["require_complete_display"] = True
+        if self.pilot_allowlist is not None:
+            out["pilot_allowlist"] = self.pilot_allowlist.to_dict()
         return out
 
     @classmethod
@@ -340,6 +345,7 @@ class DeviceConfig:
             "disallow_standing_grants",
             "require_briefing_sha256",
             "require_complete_display",
+            "pilot_allowlist",
         }
         required = {"schema_version", "host_id", "host_key", "max_schema_version", "created_at"}
         if not required.issubset(doc.keys()) or not set(doc.keys()).issubset(allowed):
@@ -423,6 +429,25 @@ class DeviceConfig:
                 "REFUSED: device-config.require_complete_display requires max_schema_version >= 11",
                 code="integrity_error",
             )
+        pilot_allowlist: Any | None = None
+        if "pilot_allowlist" in doc:
+            if max_sv < 11:
+                raise DeviceValidateError(
+                    "REFUSED: device-config.pilot_allowlist requires max_schema_version >= 11", code="integrity_error"
+                )
+            try:
+                pilot_allowlist = _get_v11_contract().PilotAllowlist.from_doc(doc["pilot_allowlist"])
+            except ValueError as exc:
+                if isinstance(exc, DeviceValidateError):
+                    raise
+                raise DeviceValidateError(
+                    f"REFUSED: invalid device-config.pilot_allowlist: {exc}", code="integrity_error"
+                ) from exc
+            if pilot_allowlist.host_id != host_id:
+                raise DeviceValidateError(
+                    "REFUSED: device-config.pilot_allowlist.host_id differs from device-config.host_id",
+                    code="integrity_error",
+                )
         created_at = doc["created_at"]
         try:
             _TUF.parse_utc_timestamp(created_at, label="device-config.created_at")
@@ -441,6 +466,7 @@ class DeviceConfig:
             disallow_standing_grants=pinned_flags["disallow_standing_grants"],
             require_briefing_sha256=pinned_flags["require_briefing_sha256"],
             require_complete_display=pinned_flags["require_complete_display"],
+            pilot_allowlist=pilot_allowlist,
         )
 
 
@@ -2352,6 +2378,7 @@ def _bootstrap_device_config(
     disallow_standing_grants: bool = False,
     require_briefing_sha256: bool = False,
     require_complete_display: bool = False,
+    pilot_allowlist: Any | None = None,
 ) -> DeviceConfig:
     """Validate first-adoption identity and trust inputs without touching state."""
     for flag_name, flag_val in (
@@ -2406,6 +2433,23 @@ def _bootstrap_device_config(
         )
     if expected_supervisor is not None and expected_supervisor not in ALLOWED_SUPERVISORS:
         raise DeviceValidateError(f"REFUSED: invalid expected_supervisor {expected_supervisor!r}", code="usage_error", exit_code=EXIT_USAGE)
+    if pilot_allowlist is not None:
+        if max_schema_version < 11:
+            raise DeviceValidateError(
+                "REFUSED: pilot_allowlist needs max_schema_version >= 11 (it scopes Schema v11 user-scope goals)",
+                code="usage_error",
+                exit_code=EXIT_USAGE,
+            )
+        if not isinstance(pilot_allowlist, _get_v11_contract().PilotAllowlist):
+            raise DeviceValidateError(
+                "REFUSED: pilot_allowlist must be a validated PilotAllowlist", code="usage_error", exit_code=EXIT_USAGE
+            )
+        if pilot_allowlist.host_id != host_id:
+            raise DeviceValidateError(
+                f"REFUSED: pilot_allowlist.host_id {pilot_allowlist.host_id!r} differs from host_id {host_id!r}",
+                code="usage_error",
+                exit_code=EXIT_USAGE,
+            )
 
     return DeviceConfig(
         host_id=host_id,
@@ -2418,6 +2462,7 @@ def _bootstrap_device_config(
         disallow_standing_grants=disallow_standing_grants,
         require_briefing_sha256=require_briefing_sha256,
         require_complete_display=require_complete_display,
+        pilot_allowlist=pilot_allowlist,
     )
 
 
@@ -2490,11 +2535,13 @@ def init_device_state(
     disallow_standing_grants: bool = False,
     require_briefing_sha256: bool = False,
     require_complete_display: bool = False,
+    pilot_allowlist: Any | None = None,
 ) -> dict[str, Any]:
     """Initialize device `<state_dir>` (`0700`, owned by `geteuid()`) with verified `trusted-root.json` and `device-config.json`.
 
     The optional device-pinned production flags (`disallow_simulated_anchor` `N1`, `disallow_standing_grants` `E4`,
-    `require_briefing_sha256` `N2`, `require_complete_display` `N6`/`E10`) are persisted in `device-config.json`; with `disallow_simulated_anchor` an
+    `require_briefing_sha256` `N2`, `require_complete_display` `N6`/`E10`, and the positive pilot allowlist `E1`/`E9`) are persisted in
+    `device-config.json`; with `disallow_simulated_anchor` an
     independent anchor must already be resolvable (given or externally pinned) and is validated BEFORE any write.
 
     Resumes cleanly ONLY if an earlier interrupted `init` wrote the exact same `bootstrap_root_bytes`
@@ -2512,6 +2559,7 @@ def init_device_state(
         disallow_standing_grants=disallow_standing_grants,
         require_briefing_sha256=require_briefing_sha256,
         require_complete_display=require_complete_display,
+        pilot_allowlist=pilot_allowlist,
     )
     host_id, host_key = cfg.host_id, cfg.host_key
     try:
@@ -2648,6 +2696,8 @@ def init_device_state(
         ):
             if getattr(cfg, pinned_name):
                 init_report[pinned_name] = True
+        if cfg.pilot_allowlist is not None:
+            init_report["pilot_allowlist"] = cfg.pilot_allowlist.to_dict()
         return init_report
 
 
@@ -3035,7 +3085,8 @@ def _unpack_host_bundle_safely(
 
 
 # `display_incomplete` (N6/E10, #204) is a read-only refusal: a pinned device writes no `rejects/` entry for it.
-_REJECTION_LOG_EXEMPT_CODES = ("lock_timeout", "usage_error", "display_incomplete")
+# `pilot_allowlist_violation` (E1/E9) is the same: a pinned pilot device refuses an out-of-scope release with zero writes.
+_REJECTION_LOG_EXEMPT_CODES = ("lock_timeout", "usage_error", "display_incomplete", "pilot_allowlist_violation")
 
 
 def _record_rejection(state_dir: Path, *, err: DeviceValidateError, now: datetime.datetime) -> str | None:
@@ -8978,6 +9029,98 @@ def _require_standing_grants_allowed(cfg: DeviceConfig, *, what: str) -> None:
         )
 
 
+def _pilot_effective_user_name() -> str | None:
+    """Account name of the effective uid (`None` if it has no passwd entry). Seam for tests; never `$USER` / `$HOME`."""
+    try:
+        return pwd.getpwuid(os.geteuid()).pw_name
+    except KeyError:
+        return None
+
+
+def _pilot_refusal(violations: Sequence[Any], *, what: str) -> DeviceValidateError:
+    """`pilot_allowlist_violation`: bounded typed findings only (codes and goal locations, never content bytes)."""
+    codes = sorted({v.code for v in violations})
+    first = violations[0]
+    return DeviceValidateError(
+        f"REFUSED: this device pins a pilot allowlist (E1/E9); {what} is outside it "
+        f"({len(violations)} finding(s): {', '.join(codes)}; first at {first.where})",
+        code="pilot_allowlist_violation",
+        details={"pilot_allowlist_violations": [v.to_doc() for v in violations]},
+    )
+
+
+def _require_pilot_allowlist_goal(
+    cfg: DeviceConfig | None,
+    goal_doc: Any,
+    *,
+    what: str,
+    pw_dir_resolver: Any | None = None,
+    baseline_goal_doc: Any | None = None,
+) -> None:
+    """E1/E9: refuse a goal that is not wholly inside the device-pinned positive pilot allowlist (no-op on an unpinned device).
+
+    Pure and read-only: it opens no file and takes no lock, so a refusal performs ZERO durable writes.
+    """
+    if cfg is None or cfg.pilot_allowlist is None:
+        return
+    violations = _get_v11_contract().validate_goal_against_pilot_allowlist(
+        goal_doc,
+        cfg.pilot_allowlist,
+        host_id=cfg.host_id,
+        host_key=cfg.host_key,
+        pw_dir_resolver=pw_dir_resolver if pw_dir_resolver is not None else _default_pw_dir_resolver,
+        baseline_goal_doc=baseline_goal_doc,
+    )
+    if violations:
+        raise _pilot_refusal(violations, what=what)
+
+
+def _require_pilot_effective_user(cfg: DeviceConfig | None, *, what: str) -> None:
+    """E1: actuation under a pinned pilot allowlist runs ONLY as the pinned non-root `owner_user`."""
+    if cfg is None or cfg.pilot_allowlist is None:
+        return
+    name = _pilot_effective_user_name()
+    if os.geteuid() == 0 or name is None or name != cfg.pilot_allowlist.owner_user:
+        c = _get_v11_contract()
+        raise _pilot_refusal(
+            [c.PilotViolation("effective_user_mismatch", "effective_user", "actuation must run as the pinned non-root owner_user")],
+            what=what,
+        )
+
+
+def _record_is_per_change_reject(record_bytes: bytes) -> bool:
+    """True iff `record_bytes` is shaped as a `per-change` record whose verdict is `reject` (unverified shape only).
+
+    E1/E9: rejecting an out-of-scope release is always allowed (it activates and actuates nothing), so `accept` skips ONLY the
+    pilot-allowlist gate for such a record. The same bytes are re-parsed under the lock; a record that is not a reject there
+    is refused as an `integrity_error` by `accept_release`, so this shape check can never admit an accept.
+    """
+    try:
+        shape = _AE.validate_approval_record_shape(_AE.parse_strict_json(record_bytes))
+    except _AE.EnforcementError:
+        return False
+    return shape["record_kind"] == "per-change" and shape["verdict"] == "reject"
+
+
+def _pilot_preflight_staged_release(cfg: DeviceConfig | None, release_dir: Path) -> None:
+    """E1/E9: refuse an out-of-allowlist candidate BEFORE the state lock, staging cleanup, quarantine or any nonce.
+
+    Reads the UNVERIFIED host goal of the release the caller already staged off-state. It can only refuse: a candidate it
+    lets through is verified, and checked again against the locked config, by `_verify_release_under_lock`. Anything it
+    cannot read or parse is "no decision here" (the verified path reports its own error).
+    """
+    if cfg is None or cfg.pilot_allowlist is None:
+        return
+    try:
+        raw = _TUF.read_file_in_dir_nofollow(
+            release_dir, ("targets", f"{cfg.host_id}.goal.json"), max_bytes=MAX_GOAL_FILE_BYTES, label="goal.json"
+        )
+        goal = _TUF.parse_canonical_json_bytes(raw, label="goal.json")
+    except (_TUF.TufReleaseError, OSError):
+        return
+    _require_pilot_allowlist_goal(cfg, goal, what="this release")
+
+
 def _preflight_no_standing_state_readonly(
     abs_state: Path,
     cfg: DeviceConfig | None,
@@ -10313,6 +10456,7 @@ def _staged_release_dir(
     bootstrap_config: DeviceConfig | None = None,
     off_state: bool = False,
     protected_paths: Sequence[Path | str | None] = (),
+    pilot_check: bool = True,
 ) -> Iterator[tuple[DeviceConfig, Path, str | None]]:
     """Unpack any unsigned per-host bundle BEFORE taking `<state_dir>/lock` (Fable L9 + Astra H2).
 
@@ -10336,6 +10480,8 @@ def _staged_release_dir(
                 exit_code=EXIT_USAGE,
             )
         _assert_not_symlink_dir(release_source, label="release_dir")
+        if pilot_check:
+            _pilot_preflight_staged_release(cfg_pre, release_source)
         yield cfg_pre, release_source, None
         return
 
@@ -10386,6 +10532,8 @@ def _staged_release_dir(
             max_schema_version=cfg_pre.max_schema_version,
         )
         exclude_name = tmp_dir.name if staging_parent is not None else None
+        if pilot_check:
+            _pilot_preflight_staged_release(cfg_pre, release_dir)
         yield cfg_pre, release_dir, exclude_name
 
 
@@ -10399,6 +10547,7 @@ def _verify_release_under_lock(
     enforce_push_only_consent: bool,
     write_quarantine: bool = True,
     bootstrap_root_bytes: bytes | None = None,
+    pilot_check: bool = True,
 ) -> _VerifiedRelease:
     """Verify against locked device state or an explicitly supplied first-adoption baseline."""
     if bootstrap_root_bytes is not None:
@@ -10562,6 +10711,9 @@ def _verify_release_under_lock(
                 f"REFUSED: v11 goal.json schema validation failed ({v11_errs_pre[0][0]}): {v11_errs_pre[0][1]}",
                 code="schema_invalid",
             )
+        # E1/E9: the LOCKED config decides, and it decides BEFORE any quarantine write (a refusal is zero-write).
+        if pilot_check:
+            _require_pilot_allowlist_goal(cfg, goal_pre, what="this release", baseline_goal_doc=prior_goal_doc)
         v11s4 = _get_v11_stage4()
         try:
             v11_quarantined = v11s4.verify_and_quarantine_v11_targets(
@@ -10582,6 +10734,10 @@ def _verify_release_under_lock(
         )
         staged_root_rel = os.fspath(abs_state)
         staged_gens_root_rel = os.fspath(eff_gens_root_rel) if eff_gens_root_rel is not None else None
+    else:
+        # A pinned pilot device never takes a goal that is not Schema v11 (the allowlist scopes v11 user-scope state only).
+        if pilot_check:
+            _require_pilot_allowlist_goal(cfg, goal_pre, what="this release", baseline_goal_doc=prior_goal_doc)
 
     goal_doc, projection_bytes = validate_device_goal_file(
         goal_bytes,
@@ -12190,6 +12346,7 @@ def preview_release(
     disallow_standing_grants: bool = False,
     require_briefing_sha256: bool = False,
     require_complete_display: bool = False,
+    pilot_allowlist: Any | None = None,
 ) -> dict[str, Any]:
     """Read-only Step 9 preview. Skip nonce issuance and anchor authority-pin write checks.
 
@@ -12221,6 +12378,7 @@ def preview_release(
             disallow_standing_grants=disallow_standing_grants,
             require_briefing_sha256=require_briefing_sha256,
             require_complete_display=require_complete_display,
+            pilot_allowlist=pilot_allowlist,
         )
         try:
             _TUF.verify_root_chain(bootstrap_root_bytes, root_updates=(), now=now)
@@ -12238,6 +12396,7 @@ def preview_release(
             or disallow_standing_grants
             or require_briefing_sha256
             or require_complete_display
+            or pilot_allowlist is not None
         ):
             raise DeviceValidateError(
                 "REFUSED: bootstrap preview settings require an explicit trusted bootstrap root",
@@ -13075,6 +13234,8 @@ def accept_release(
             _require_standing_grants_allowed(gate_cfg, what=f"accept of a {gate_shape['record_kind']!r} record")
     # N6/E10 (#204): decide display completeness read-only BEFORE the staging directory, the state/output locks, abandoned
     # staging cleanup, the mutating approval store and quarantine are touched.
+    # E1/E9: a `per-change` REJECT of an out-of-scope release stays allowed (it activates nothing); every other record is gated.
+    pilot_reject = gate_cfg is not None and gate_cfg.pilot_allowlist is not None and _record_is_per_change_reject(record_bytes)
     with _staged_release_dir(
         abs_state,
         release_source=release_source,
@@ -13082,6 +13243,7 @@ def accept_release(
         read_only=True,
         lock_timeout=lock_timeout,
         off_state=True,
+        pilot_check=not pilot_reject,
         protected_paths=_offstate_protected_parents(rollback_anchor_path, projection_out, policy_symlink, rollback_anchor=rollback_anchor),
     ) as (cfg_pre, release_dir, exclude_name):
         _pinned_display_preflight_readonly(
@@ -13134,12 +13296,17 @@ def accept_release(
                     # N6/E10 (#204): on a pinned device the quarantine copy is only persisted after the display-completeness
                     # gates pass (`_materialize_v11_quarantine` below), so a refusal writes nothing under quarantine/.
                     write_quarantine=not cfg_pre.require_complete_display,
+                    pilot_check=not pilot_reject,
                 )
                 try:
                     rec_doc = _AE.parse_strict_json(record_bytes)
                     rec_shape = _AE.validate_approval_record_shape(rec_doc)
                 except _AE.EnforcementError as exc:
                     raise _map_enforcement_error(exc) from exc
+                if pilot_reject and not (rec_shape["record_kind"] == "per-change" and rec_shape["verdict"] == "reject"):
+                    raise DeviceValidateError(
+                        "REFUSED: the pilot-allowlist reject exemption does not apply to this record", code="integrity_error"
+                    )
 
                 record_kind = rec_shape["record_kind"]
                 if record_kind not in ("per-change", "standing-application"):
@@ -18682,6 +18849,10 @@ def apply_v11_user_state(
         if current is None:
             raise DeviceValidateError("REFUSED: no active generation to actuate", code="no_active_generation")
         gen_name, meta, goal_doc, _goal_bytes, _proj_bytes = current
+        # E1/E9: re-verify the ACTIVE generation against the pinned allowlist before anything is opened or actuated (a
+        # generation accepted before the pin, or an out-of-scope one, never actuates), and actuate only as the pinned owner.
+        _require_pilot_allowlist_goal(cfg, goal_doc, what="actuation of the active generation", pw_dir_resolver=pw_dir_resolver)
+        _require_pilot_effective_user(cfg, what="actuation of v11 user state")
         if int(goal_doc.get("schema_version", 0)) < 11:
             raise DeviceValidateError(
                 f"REFUSED: apply-user requires active Schema v11 generation (got v{goal_doc.get('schema_version')})",
@@ -19047,6 +19218,21 @@ def doctor_device_state(
             consent_findings.append(
                 {
                     "kind": "consent_witness_error",
+                    "code": exc.code,
+                    "path": str(abs_state),
+                    "detail": str(exc),
+                }
+            )
+        # E1/E9: a pinned pilot allowlist is re-evaluated against the active generation, read-only, as a typed finding
+        # (never an exception, never a write): a pre-pin or out-of-scope generation needs the owner to cut an in-scope release.
+        try:
+            _require_pilot_allowlist_goal(
+                cfg, goal_doc, what="the active generation", pw_dir_resolver=eff_pw_doc
+            )
+        except DeviceValidateError as exc:
+            consent_findings.append(
+                {
+                    "kind": "pilot_allowlist_violation",
                     "code": exc.code,
                     "path": str(abs_state),
                     "detail": str(exc),
@@ -22963,6 +23149,10 @@ def _run_converge_impl(
             if current is None:
                 raise DeviceValidateError("REFUSED: no active verified generation in state_dir/current", code="integrity_error")
             gen_name, meta, goal_doc, _goal_bytes, projection_bytes = current
+            # E1/E9: re-verify the ACTIVE generation against the pinned allowlist before anything is read further, staged or
+            # launched (a pre-pin or out-of-scope generation never converges), and converge only as the pinned owner.
+            _require_pilot_allowlist_goal(cfg, goal_doc, what="running cf-agent on the active generation")
+            _require_pilot_effective_user(cfg, what="running cf-agent")
             # Read & SHA-256 verify `policy-tree.tar` into memory strictly through pinned `run_state_dfd`
             # (zero disk staging before contention/authority gates pass — R26 M1!).
             gen_dfd_run = _open_owned_subdir_at(
@@ -24640,6 +24830,18 @@ def _read_cli_input_file_nonblocking(path: Path, *, max_bytes: int, label: str) 
         os.close(fd)
 
 
+def _read_cli_pilot_allowlist(path: Path | None) -> Any | None:
+    """E1/E9: read and strictly parse `--pilot-allowlist PATH` (bounded no-follow regular-file read); `None` when not given."""
+    if path is None:
+        return None
+    c = _get_v11_contract()
+    raw = _read_cli_input_file_nonblocking(path, max_bytes=c.PILOT_MAX_ALLOWLIST_BYTES, label="pilot allowlist")
+    try:
+        return c.PilotAllowlist.from_json_bytes(raw)
+    except ValueError as exc:
+        raise DeviceValidateError(f"REFUSED: invalid pilot allowlist: {exc}", code="usage_error", exit_code=EXIT_USAGE) from exc
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     # Fable L7: refuse non-isolated interpreter execution so PYTHONPATH / site-packages / third-party
     # packages can never enter the device trust boundary.
@@ -24707,6 +24909,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--require-complete-display",
         action="store_true",
         help="N6/E10: pin this device to refuse any briefing whose display-completeness verdict is incomplete (propose and accept)",
+    )
+    p_init.add_argument(
+        "--pilot-allowlist",
+        type=Path,
+        default=None,
+        help="E1/E9: JSON file pinning the positive pilot allowlist (host, owner, domains, kinds, home-relative destinations)",
     )
     p_init.add_argument("--now", default=None)
 
@@ -24787,6 +24995,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             p.add_argument("--require-briefing-sha256", action="store_true", help="Bootstrap preview of an N2-pinned device")
             p.add_argument(
                 "--require-complete-display", action="store_true", help="Bootstrap preview of an N6/E10-pinned device"
+            )
+            p.add_argument(
+                "--pilot-allowlist", type=Path, default=None, help="Bootstrap preview of an E1/E9 pilot-allowlist-pinned device"
             )
         if cname == "accept":
             p.add_argument("--record", type=Path, required=True, help="Signed approval record JSON file")
@@ -25025,6 +25236,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 disallow_standing_grants=bool(args.disallow_standing_grants),
                 require_briefing_sha256=bool(args.require_briefing_sha256),
                 require_complete_display=bool(args.require_complete_display),
+                pilot_allowlist=_read_cli_pilot_allowlist(args.pilot_allowlist),
             )
             print(json.dumps(rep, sort_keys=True))
             return EXIT_OK
@@ -25094,6 +25306,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     disallow_standing_grants=bool(args.disallow_standing_grants),
                     require_briefing_sha256=bool(args.require_briefing_sha256),
                     require_complete_display=bool(args.require_complete_display),
+                    pilot_allowlist=_read_cli_pilot_allowlist(args.pilot_allowlist),
                 )
             elif args.cmd == "propose":
                 rep = propose_release(

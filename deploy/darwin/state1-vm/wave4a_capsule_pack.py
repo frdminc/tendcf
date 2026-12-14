@@ -148,6 +148,43 @@ _ROLE_KEYS = (
 )
 _RELEASE_NAMES = ("rel1", "rel2", "rel3")
 TAMPERED_RELEASE_NAME = "rel2-tampered"
+# N6/E10 display-gate negative: a REAL signed release (version 4, chained after `rel3`) whose helper blob is larger than the
+# bounded per-file display cap, so its complete briefing cannot be rendered. It is only ever proposed/accepted against a
+# `--require-complete-display` device, which must refuse it (`display_incomplete`) before any durable write.
+INCOMPLETE_RELEASE_NAME = "rel4-incomplete"
+HELPER_OVERSIZE_BYTES = b"#!/bin/sh\n# standalone ADE pre-tool hook helper, oversize display fixture\n" + b"".join(
+    b"# filler line %04d to push the helper past the bounded per-file display cap\n" % i for i in range(400)
+) + b"exit 0\n"
+
+# E1/E9 positive pilot destination allowlist for the capsule (the SINGLE source of the guest `wave4a_allowlist.json`):
+# exactly the capsule's declared destinations, nothing else under the owner's home.
+CAPSULE_ALLOWLIST_KINDS: tuple[str, ...] = ("artifact-tree", "file", "link-writer", "symlink")
+
+
+def capsule_pilot_allowlist_doc(
+    *,
+    owner: str | None = None,
+    host_id: str | None = None,
+    drop_prefix: str | None = None,
+    drop_kind: str | None = None,
+) -> dict[str, Any]:
+    """Pilot allowlist document pinning the capsule's own destinations (home-relative, device-pinned `DeviceConfig` data)."""
+    prefixes = {
+        cap.HELPER_REL,
+        cap.SKILL_LINK_REL,
+        cap.HOOK_LINK_REL,
+        cap.PASEO_PREFIX_REL,
+        *cap.RELEASED_AT_TRANSITION,
+    }
+    if drop_prefix is not None:
+        prefixes.discard(drop_prefix)
+    return {
+        "host_id": CAPSULE_HOST_ID if host_id is None else host_id,
+        "owner_user": CAPSULE_USER if owner is None else owner,
+        "allowed_domains": [cap.DOMAIN],
+        "allowed_kinds": [k for k in CAPSULE_ALLOWLIST_KINDS if k != drop_kind],
+        "allowed_dest_prefixes": sorted(prefixes),
+    }
 
 
 class Wave4aCapsulePackError(_v11.V11CanaryPackError):
@@ -183,6 +220,7 @@ class Wave4aCapsulePack:
     has_tampered_release: bool
     stage_tar_gz: bytes
     _sign_fn: Callable[[Mapping[str, Any]], bytes]
+    has_incomplete_release: bool = False
 
     def sign_approval_record(self, fields: Mapping[str, Any]) -> bytes:
         """Sign an approval record strictly on the host using the ephemeral owner key."""
@@ -279,6 +317,13 @@ def _prepare_release_site(
     elif release == 3:
         cap.select_release(ws, 3, **pin)
         _merge_legacy_tombstones(ws.private_dir / "user-scope.yml", host_id)
+    elif release == 4:
+        # The release-1 install body with an oversize helper: a complete briefing of it does not fit the display budget.
+        cap.select_release(ws, 2, **pin)
+        _merge_legacy_tombstones(ws.private_dir / "user-scope.yml", host_id)
+        _write_payload(
+            ws.private_dir, skill=cap.SKILL_BYTES, hook=cap.HOOK_TREE_BYTES, helper=HELPER_OVERSIZE_BYTES
+        )
     else:  # pragma: no cover - internal misuse
         raise Wave4aCapsulePackError(f"unknown capsule canary release {release!r}")
 
@@ -722,8 +767,8 @@ def build_wave4a_capsule_pack(
             now=current_time,
         )
 
-        for rel_ver in (1, 2, 3):
-            rel_name = f"rel{rel_ver}"
+        for rel_ver in (1, 2, 3, 4):
+            rel_name = INCOMPLETE_RELEASE_NAME if rel_ver == 4 else f"rel{rel_ver}"
             _prepare_release_site(ws, rel_ver, tendcf_rev=handoff.tendcf_rev, tendcf_tree=handoff.tendcf_tree)
             job_a_out = workdir / "job-a" / rel_name
             job_a_out.parent.mkdir(mode=0o700, exist_ok=True)
@@ -795,6 +840,11 @@ def build_wave4a_capsule_pack(
                 if rel_ver in (1, 2):
                     tree_sha[rel_ver] = str(entries["artifact-tree"][TREE_ID]["sha256"])
                     blob_sha[rel_ver] = str(entries["file"][helper_abs]["content"]["blob"]["sha256"])
+                elif rel_ver == 4:
+                    if entries["file"][helper_abs].get("state") != "present":
+                        raise Wave4aCapsulePackError("the incomplete-display release must install the helper")
+                    if int(entries["file"][helper_abs]["content"]["blob"]["size_bytes"]) <= 16 * 1024:
+                        raise Wave4aCapsulePackError("the incomplete-display helper must exceed the 16 KiB display cap")
                 else:
                     # Release 3 is pure signed tombstones: no tree, no blob, every capsule entry absent.
                     if "artifact-tree" in entries and entries["artifact-tree"]:
@@ -884,6 +934,7 @@ def build_wave4a_capsule_pack(
             has_tampered_release=True,
             stage_tar_gz=stage_tar_gz,
             _sign_fn=_sign_approval,
+            has_incomplete_release=True,
         )
     except BaseException as exc:
         cleanup_err: Exception | None = None

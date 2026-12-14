@@ -3832,6 +3832,11 @@ def wave4a_json_ok(r: Result, *, label: str) -> dict:
     return _parse_v11_json(r.stdout, label=label)
 
 
+def wave4a_allowlist_bytes(doc: dict) -> bytes:
+    """Canonical JSON bytes of a pilot-allowlist document (the guest `wave4a_allowlist.json`)."""
+    return json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
 def wave4a_refusal(r: Result, *, label: str, code: str) -> dict:
     """Require a fail-closed structured refusal (`rc != 0`, stderr JSON `status: refused`, exact `code`)."""
     if r.rc == 0:
@@ -4266,13 +4271,39 @@ def run_wave4a_capsule_steps(
         post = wave4a_snapshot(ctx, t, tracked)
         wave4a_assert_same(pre, post, label="signed dry-run")
         assert_absent([state], label="signed dry-run must not create the live capsule state dir")
+        # N6/E10 negative fixture: the UNPINNED scratch device proposes the oversize release, so its genuine briefing
+        # digest (the digest of an INCOMPLETE display) is known; a record that carries it is correctly hashed.
+        inc_name = wp.INCOMPLETE_RELEASE_NAME
+        inc_prop = wave4a_json_ok(
+            run_wave4a_validator(
+                ctx,
+                t,
+                stage,
+                [
+                    "propose",
+                    "--state-dir",
+                    scratch,
+                    "--release-dir",
+                    f"{stage}/releases/{inc_name}",
+                    *confirmed,
+                ],
+            ),
+            label=f"{inc_name} scratch propose (unpinned)",
+        )
+        if not isinstance(inc_prop.get("briefing_sha256"), str) or not isinstance(inc_prop.get("nonce"), str):
+            raise StepFail(f"{inc_name} scratch propose returned no briefing digest: {clip(json.dumps(inc_prop), 300)}")
         rm_scratch = rssh(
             ctx, t, ["/bin/sh", "-c", WAVE4A_PREP_RM_SH, "sh", scratch, scratch_anchor]
         )
         if rm_scratch.rc != 0:
             raise StepFail(f"failed to remove scratch state (rc {rm_scratch.rc})")
 
-        # Live capsule state dir, with the N2 and E4 device pins set at init.
+        # Live capsule state dir, with ALL FOUR device pins set at init: N2 `--require-briefing-sha256`, E4
+        # `--disallow-standing-grants`, N6/E10 `--require-complete-display` and E1/E9 `--pilot-allowlist` (the capsule's own
+        # destinations, `wave4a_allowlist.json`). Missing any one of them fails this step.
+        allow_doc = wp.capsule_pilot_allowlist_doc()
+        allow_path = f"{stage}/wave4a_allowlist.json"
+        write_guest_user_file(ctx, t, allow_path, wave4a_allowlist_bytes(allow_doc))
         init_doc = wave4a_json_ok(
             run_wave4a_validator(
                 ctx,
@@ -4287,6 +4318,9 @@ def run_wave4a_capsule_steps(
                     anchor,
                     "--require-briefing-sha256",
                     "--disallow-standing-grants",
+                    "--require-complete-display",
+                    "--pilot-allowlist",
+                    allow_path,
                 ],
             ),
             label="live capsule init",
@@ -4295,10 +4329,14 @@ def run_wave4a_capsule_steps(
             init_doc.get("status") != "initialized"
             or init_doc.get("require_briefing_sha256") is not True
             or init_doc.get("disallow_standing_grants") is not True
+            or init_doc.get("require_complete_display") is not True
+            or init_doc.get("pilot_allowlist") != allow_doc
             or init_doc.get("max_schema_version") != 11
             or init_doc.get("expected_supervisor") != "launchd"
         ):
-            raise StepFail(f"live init did not pin N2/E4/schema/supervisor: {clip(json.dumps(init_doc), 300)}")
+            raise StepFail(
+                f"live init did not pin N2/E4/N6/E1+E9/schema/supervisor: {clip(json.dumps(init_doc), 300)}"
+            )
 
         prop = propose("rel1", confirm=True)
         if prop.get("ceremony_class") != "baseline" or prop.get("new_version") != 1:
@@ -4348,11 +4386,100 @@ def run_wave4a_capsule_steps(
             label="E4 enroll-nonce",
             code="standing_grants_disallowed",
         )
-        wave4a_assert_same(gate_before, wave4a_snapshot(ctx, t, tracked), label="N2/E4 gate probes")
+        # N6/E10 `--require-complete-display`: a correctly hashed but INCOMPLETE display is refused. Proposing the oversize
+        # release is refused before any nonce is issued, and so is a record that binds its REAL (scratch-computed)
+        # briefing_sha256 (the digest matches; the display it hashes is truncated).
+        wave4a_refusal(
+            run_wave4a_validator(
+                ctx,
+                t,
+                stage,
+                [
+                    "propose",
+                    "--state-dir",
+                    state,
+                    "--release-dir",
+                    f"{stage}/releases/{inc_name}",
+                    *confirmed,
+                ],
+            ),
+            label="N6 incomplete display propose",
+            code="display_incomplete",
+        )
+        inc_path = f"{stage}/rec-n6-incomplete.json"
+        write_guest_user_file(ctx, t, inc_path, sign(inc_prop, 1))
+        wave4a_refusal(
+            run_wave4a_validator(ctx, t, stage, accept_args(inc_name, inc_path, confirm=True)),
+            label="N6 correctly hashed incomplete display",
+            code="display_incomplete",
+        )
+        wave4a_assert_same(gate_before, wave4a_snapshot(ctx, t, tracked), label="N2/E4/N6 gate probes")
+        assert_absent([f"{state}/blobs", f"{state}/generations"], label="refused gate probes stage no payload")
+
+        # E1/E9: the pin refuses everything outside the capsule. Each negative runs on its own ISOLATED scratch state dir
+        # (the live allowlist is fixed): an allowlist that omits a destination the signed release declares, omits its kind,
+        # names another owner, an out-of-allowlist signed `state: absent` removal, and allowlists that name E9 paths.
+        def fresh_scratch() -> None:
+            rm = rssh(ctx, t, ["/bin/sh", "-c", WAVE4A_PREP_RM_SH, "sh", scratch, scratch_anchor])
+            if rm.rc != 0:
+                raise StepFail(f"failed to remove scratch state (rc {rm.rc})")
+
+        def scratch_init_with(doc_bytes: bytes, name: str) -> Result:
+            path = f"{stage}/{name}.json"
+            write_guest_user_file(ctx, t, path, doc_bytes)
+            return run_wave4a_validator(
+                ctx,
+                t,
+                stage,
+                ["init", "--state-dir", scratch, *base_init, "--rollback-anchor", scratch_anchor, "--pilot-allowlist", path],
+            )
+
+        pilot_cases = (
+            ("omitted destination", wp.capsule_pilot_allowlist_doc(drop_prefix=wp.cap.HOOK_LINK_REL), "rel1"),
+            ("omitted kind", wp.capsule_pilot_allowlist_doc(drop_kind="symlink"), "rel1"),
+            ("wrong owner", wp.capsule_pilot_allowlist_doc(owner="pilotother"), "rel1"),
+            ("out-of-allowlist signed absent removal", wp.capsule_pilot_allowlist_doc(drop_prefix=wp.cap.HELPER_REL), "rel3"),
+        )
+        for label, doc, release in pilot_cases:
+            fresh_scratch()
+            wave4a_json_ok(
+                scratch_init_with(wave4a_allowlist_bytes(doc), "wave4a_allowlist_neg"), label=f"pilot negative init ({label})"
+            )
+            neg_before = wave4a_snapshot(ctx, t, [f"{scratch}/quarantine", f"{scratch}/hwm.json", scratch_anchor])
+            wave4a_refusal(
+                run_wave4a_validator(
+                    ctx,
+                    t,
+                    stage,
+                    ["propose", "--state-dir", scratch, "--release-dir", f"{stage}/releases/{release}", *confirmed],
+                ),
+                label=f"E1/E9 {label}",
+                code="pilot_allowlist_violation",
+            )
+            wave4a_assert_same(
+                neg_before,
+                wave4a_snapshot(ctx, t, [f"{scratch}/quarantine", f"{scratch}/hwm.json", scratch_anchor]),
+                label=f"E1/E9 {label} (zero writes)",
+            )
+        for label, prefix in (("E9 .ssh", ".ssh"), ("E9 ancestor .claude", ".claude"), ("E9 case variant", ".SSH/authorized_keys")):
+            fresh_scratch()
+            bad = wp.capsule_pilot_allowlist_doc()
+            bad["allowed_dest_prefixes"] = sorted([*bad["allowed_dest_prefixes"], prefix])
+            wave4a_refusal(
+                scratch_init_with(wave4a_allowlist_bytes(bad), "wave4a_allowlist_e9"),
+                label=f"E9 allowlist init ({label})",
+                code="usage_error",
+            )
+        fresh_scratch()
+        assert_absent([scratch, scratch_anchor], label="E1/E9 negatives leave no scratch state")
+        wave4a_assert_same(gate_before, wave4a_snapshot(ctx, t, tracked), label="E1/E9 negative probes leave the live capsule untouched")
         return (
             f"staged {stage}; signed verify + apply --dry-run (scratch state dir, status dry_run) left the live "
-            f"state dir absent and every capsule path untouched; live init pins N2+E4; rel1 proposed (baseline); "
-            f"refused: missing_briefing_sha256, briefing_sha256_mismatch, standing_grants_disallowed"
+            f"state dir absent and every capsule path untouched; live init pins N2+E4+N6+E1/E9 (4 pins, "
+            f"wave4a_allowlist.json); rel1 proposed (baseline); "
+            f"refused: missing_briefing_sha256, briefing_sha256_mismatch, standing_grants_disallowed, "
+            f"display_incomplete (propose + correctly hashed accept), pilot_allowlist_violation "
+            f"({len(pilot_cases)} cases, zero writes), E9 allowlists refused at init"
         )
 
     # ------------------------------------------------------------ w2
