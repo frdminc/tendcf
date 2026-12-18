@@ -418,6 +418,149 @@ def test_render_plain_neutralizes_hostile_diff_and_ai_injection() -> None:
     assert sha == compute_briefing_sha256(doc)
 
 
+def _decode_sanitized_plain_text(encoded: str) -> str:
+    """Inverse of `sanitize_plain_text` to prove strict injectivity."""
+    out: list[str] = []
+    idx = 0
+    n = len(encoded)
+    while idx < n:
+        ch = encoded[idx]
+        if ch != "\\":
+            assert 0x20 <= ord(ch) <= 0x7E
+            out.append(ch)
+            idx += 1
+            continue
+        assert idx + 1 < n, f"truncated escape at index {idx} in {encoded!r}"
+        tag = encoded[idx + 1]
+        if tag == "\\":
+            out.append("\\")
+            idx += 2
+        elif tag == "x":
+            out.append(chr(int(encoded[idx + 2 : idx + 4], 16)))
+            idx += 4
+        elif tag == "u":
+            out.append(chr(int(encoded[idx + 2 : idx + 6], 16)))
+            idx += 6
+        elif tag == "U":
+            out.append(chr(int(encoded[idx + 2 : idx + 10], 16)))
+            idx += 10
+        else:
+            raise AssertionError(f"unexpected escape tag {tag!r} at index {idx} in {encoded!r}")
+    return "".join(out)
+
+
+def test_sanitize_plain_text_escapes_literal_backslashes_unambiguously() -> None:
+    assert sanitize_plain_text("") == ""
+    assert sanitize_plain_text("\\") == "\\\\"
+    assert sanitize_plain_text("\\\\") == "\\\\\\\\"
+
+    # Distinct inputs that would collide without escaping literal backslashes.
+    distinct_pairs = [
+        ("café", r"caf\xe9", r"caf\xe9", r"caf\\xe9"),
+        ("a\nb", r"a\x0ab", r"a\x0ab", r"a\\x0ab"),
+        ("\x1b[31m", r"\x1b[31m", r"\x1b[31m", r"\\x1b[31m"),
+        ("\u202e", r"\u202e", r"\u202e", r"\\u202e"),
+        ("\U0001f4a3", r"\U0001f4a3", r"\U0001f4a3", r"\\U0001f4a3"),
+        ("\\\n", r"\\x0a", r"\\\x0a", r"\\\\x0a"),
+    ]
+    for real_str, literal_str, exp_real, exp_literal in distinct_pairs:
+        sanitized_real = sanitize_plain_text(real_str)
+        sanitized_literal = sanitize_plain_text(literal_str)
+        assert sanitized_real == exp_real
+        assert sanitized_literal == exp_literal
+        assert sanitized_real != sanitized_literal
+
+    # Prove strict injectivity via unambiguous left-to-right decoding across a wide corpus.
+    corpus = [
+        "",
+        "plain ASCII 0123456789 !@#$%^&*()",
+        "\\",
+        "\\\\",
+        r"\n",
+        r"\x0a",
+        r"\x1b[31m",
+        r"\u202e",
+        r"\U0001f4a3",
+        r"\\x0a",
+        "\\\n",
+        "café",
+        r"caf\xe9",
+        "a\nb",
+        "a\r\nb",
+        "\x00\x07\x1b\x7f\x80\x9b\xff",
+        "\u0100\u2028\u2029\u202e\ufeff",
+        "\U00010000\U0001f4a3",
+        r"C:\Users\admin\x00\u0041\n",
+    ]
+    encoded_values = [sanitize_plain_text(sample) for sample in corpus]
+    assert len(set(encoded_values)) == len(corpus)
+    for sample, encoded in zip(corpus, encoded_values, strict=True):
+        assert all(0x20 <= ord(ch) <= 0x7E for ch in encoded)
+        assert _decode_sanitized_plain_text(encoded) == sample
+
+
+def test_render_plain_distinguishes_literal_backslash_escapes_in_hunks_and_diffs() -> None:
+    # 1. Single document with both distinct entry_ids ('café' and literal 'caf\\xe9')
+    #    and diff lines mixing real control chars with literal escape text.
+    doc_both = build_review_document(
+        metadata=_sample_metadata(),
+        hunks=[
+            _sample_hunk(
+                entry_id="café",
+                summary="Real UTF-8 entry ID",
+                diff_lines=[
+                    "+ line\nbreak",
+                    "+ \x1b[31mred",
+                ],
+                old_value={"path": "café"},
+                new_value={"path": "a\nb"},
+            ),
+            _sample_hunk(
+                entry_id=r"caf\xe9",
+                summary=r"Literal backslash escape entry ID \xe9",
+                diff_lines=[
+                    r"+ line\x0abreak",
+                    r"+ \x1b[31mred",
+                ],
+                old_value={"path": r"caf\xe9"},
+                new_value={"path": r"a\nb"},
+            ),
+        ],
+        coverage=[{"domain": "supervision", "old_coverage": "comprehensive", "new_coverage": "comprehensive"}],
+        safety_score=_sample_score(deductions=[]),
+    )
+    plain_both = render_plain(doc_both)
+    assert all(ch == "\n" or (0x20 <= ord(ch) <= 0x7E) for ch in plain_both)
+
+    # Hunk headers are visually distinct.
+    assert "| supervision/service/caf\\xe9\n" in plain_both
+    assert "| supervision/service/caf\\\\xe9\n" in plain_both
+
+    # Diff lines are visually distinct.
+    assert "      + line\\x0abreak\n" in plain_both
+    assert "      + line\\\\x0abreak\n" in plain_both
+    assert "      + \\x1b[31mred\n" in plain_both
+    assert "      + \\\\x1b[31mred\n" in plain_both
+
+    # 2. Two single-hunk documents differing only by 'café' vs literal 'caf\\xe9'
+    #    must differ in rendered body lines (independent of the Briefing SHA256 footer).
+    doc_real = build_review_document(
+        metadata=_sample_metadata(),
+        hunks=[_sample_hunk(entry_id="café", diff_lines=["+ \x1b[0m"])],
+        coverage=[{"domain": "supervision", "old_coverage": "comprehensive", "new_coverage": "comprehensive"}],
+        safety_score=_sample_score(deductions=[]),
+    )
+    doc_lit = build_review_document(
+        metadata=_sample_metadata(),
+        hunks=[_sample_hunk(entry_id=r"caf\xe9", diff_lines=[r"+ \x1b[0m"])],
+        coverage=[{"domain": "supervision", "old_coverage": "comprehensive", "new_coverage": "comprehensive"}],
+        safety_score=_sample_score(deductions=[]),
+    )
+    body_real = [ln for ln in render_plain(doc_real).splitlines() if not ln.startswith("Briefing SHA256: ")]
+    body_lit = [ln for ln in render_plain(doc_lit).splitlines() if not ln.startswith("Briefing SHA256: ")]
+    assert body_real != body_lit
+
+
 # ---------------------------------------------------------------------------
 # 4. Fail-Closed Validation & Tamper Detection Tests
 # ---------------------------------------------------------------------------

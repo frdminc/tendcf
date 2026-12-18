@@ -21,7 +21,8 @@ Implements the single canonical review document required by operator rulings
 - **Terminal & fail-closed hardening:** `render_plain()` neutralizes every
   control character, ANSI/VT escape sequence, 8-bit C1 control, Unicode BiDi
   override/isolate, line separator, and non-ASCII character into visible ASCII
-  escapes. Parsing and validation fail closed on malformed inputs, duplicate
+  escapes (escaping literal backslashes first so the encoding is unambiguous).
+  Parsing and validation fail closed on malformed inputs, duplicate
   JSON keys, out-of-range scores (`<0` or `>95`), mismatched bands, scores
   above mechanical ceilings/caps, `advisory_only != True`, inconsistent
   `display_complete` / `auto_refused` / `retreat` flags, or `briefing_sha256`
@@ -377,15 +378,19 @@ def is_coverage_retreat(old_coverage: str, new_coverage: str) -> bool:
 def sanitize_plain_text(value: str) -> str:
     """Neutralize all control chars, ANSI/VT escapes, C1 controls, BiDi overrides, and non-ASCII for `--plain`.
 
-    Every character outside printable ASCII (`0x20..0x7e`) is rendered as an explicit,
-    visible ASCII escape (`\\xNN`, `\\uNNNN`, or `\\UNNNNNNNN`) so hostile strings can
-    neither inject terminal escape sequences / fake lines / BiDi spoofing nor vanish silently.
+    Literal backslashes (`\\`) are escaped as `\\\\` and every character outside printable
+    ASCII (`0x20..0x7e`) is rendered as an explicit, visible ASCII escape (`\\xNN`,
+    `\\uNNNN`, or `\\UNNNNNNNN`) so hostile strings can neither inject terminal escape
+    sequences / fake lines / BiDi spoofing, vanish silently, nor collide with literal
+    escape-like text (e.g. `café` vs literal `caf\\xe9`).
     """
     _validate_utf8_str(value, label="plain_text", allow_empty=True)
     out: list[str] = []
     for ch in value:
         code = ord(ch)
-        if 0x20 <= code <= 0x7E:
+        if ch == "\\":
+            out.append("\\\\")
+        elif 0x20 <= code <= 0x7E:
             out.append(ch)
         elif code <= 0xFF:
             out.append(f"\\x{code:02x}")
