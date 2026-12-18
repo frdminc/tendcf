@@ -1478,6 +1478,20 @@ def _enroll_grant(dev: Any, mode: str, *, grant_id: str = "g-204", hold_seconds:
         "not_after": "2027-06-01T00:00:00Z", **extra,
     }
     _DV.enroll_standing_grant(dev.state, record_bytes=_H._sign_approval_record(rec, _U.SEED_OWNER), **kw)
+    # 2026-12-18 Design A F3: unpinned v11 devices allowing standing grants enforce the default 10-entry
+    # mass_blast_radius safeguard automatically at runtime. These display-completeness tests build 32/33-file
+    # diffs specifically to exercise the 32-hunk display cap, so pin a 64-entry limit (with all 4 safeguards
+    # still enforced and zero opt-outs) when no custom safeguard_policy is already pinned.
+    cfg_cur = _DV._load_device_config_if_present(dev.state)
+    if cfg_cur is not None and cfg_cur.safeguard_policy is None:
+        dev.rewrite_config(
+            safeguard_policy={
+                "disabled_categories": [],
+                "max_changed_domains": 2,
+                "max_changed_entries": 64,
+                "r9_disclosure_acknowledged": False,
+            }
+        )
     return nonce
 
 

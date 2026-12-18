@@ -25,12 +25,13 @@ from __future__ import annotations
 
 from bisect import bisect_right
 import dataclasses
+import hashlib
 import json
 import pwd
 import re
 import sys
 import unicodedata
-from typing import Any, Callable, Collection, Sequence
+from typing import Any, Callable, Collection, Mapping, Sequence
 
 _UCD_VERSION_PARTS = tuple(int(p) for p in unicodedata.unidata_version.split(".")[:2])
 if _UCD_VERSION_PARTS < (14, 0):
@@ -2189,3 +2190,503 @@ def validate_goal_against_pilot_allowlist(
             # the recorded kind passed: the object recovery would actually restore (the slot's `entry` leaf) must pass too
             add("kind_not_allowed", cwhere, "the claim's actual entry kind is missing or not in allowed_kinds")
     return out
+
+
+# ---------------------------------------------------------------------------
+# Delegated AI Decisions: Default-On Plain-English Safeguard Policy (2026-12-18)
+# ---------------------------------------------------------------------------
+#
+# Operator rulings (2026-12-18, `fiefd` docs/06 §6 row 19 / PR #31):
+#   1. Timing: fold delegated AI decisions + default-on safeguards into the U2 pilot now.
+#   2. Design (Design A): distinct owner-enrolled AI `covered-signer` key via Schema v11
+#      `standing-enrollment` / `standing-application`, device-pinned validator-enforced default-on
+#      plain-English Safeguard Policy (4 categories), owner-signed per-category opt-out, persistent
+#      `doctor` indicator. No schema bump (`schema_version` stays 11).
+#   3. Floor: governance (enrolling/widening grants, turning safeguards off) and R1/R7
+#      (`trust_or_policy_boundary`: `device-trust`, `policy-tree`, schema bumps) stay permanently
+#      owner-authenticated and are NEVER AI self-approved; disabling `destructive_delete_or_overwrite`
+#      or `privilege_or_persistence_surface` requires explicit R9 same-UID/root disclosure.
+
+SAFEGUARD_TRUST_OR_POLICY = "trust_or_policy_boundary"
+SAFEGUARD_DESTRUCTIVE = "destructive_delete_or_overwrite"
+SAFEGUARD_PRIVILEGE_SURFACE = "privilege_or_persistence_surface"
+SAFEGUARD_MASS_BLAST_RADIUS = "mass_blast_radius"
+
+SAFEGUARD_CATEGORIES: tuple[str, ...] = (
+    SAFEGUARD_DESTRUCTIVE,
+    SAFEGUARD_MASS_BLAST_RADIUS,
+    SAFEGUARD_PRIVILEGE_SURFACE,
+    SAFEGUARD_TRUST_OR_POLICY,
+)
+SAFEGUARD_NON_OPTOUTABLE_CATEGORIES: frozenset[str] = frozenset({SAFEGUARD_TRUST_OR_POLICY})
+SAFEGUARD_OPTOUTABLE_CATEGORIES: tuple[str, ...] = (
+    SAFEGUARD_DESTRUCTIVE,
+    SAFEGUARD_MASS_BLAST_RADIUS,
+    SAFEGUARD_PRIVILEGE_SURFACE,
+)
+SAFEGUARD_R9_CATEGORIES: frozenset[str] = frozenset({SAFEGUARD_DESTRUCTIVE, SAFEGUARD_PRIVILEGE_SURFACE})
+
+SAFEGUARD_DEFAULT_MAX_CHANGED_ENTRIES = 10
+SAFEGUARD_DEFAULT_MAX_CHANGED_DOMAINS = 2
+SAFEGUARD_MAX_CHANGED_ENTRIES_CAP = 1000
+SAFEGUARD_MAX_CHANGED_DOMAINS_CAP = 64
+SAFEGUARD_MAX_POLICY_BYTES = 4096
+SAFEGUARD_MAX_TRIGGERS = 64
+SAFEGUARD_POLICY_KEYS: tuple[str, ...] = (
+    "disabled_categories",
+    "max_changed_domains",
+    "max_changed_entries",
+    "r9_disclosure_acknowledged",
+)
+SAFEGUARD_R9_DISCLOSURE_TEXT = (
+    "R9 DISCLOSURE: Disabling destructive or privilege/persistence safeguards allows an enrolled "
+    "covered-signer (AI) key to delete/overwrite files or write startup, shell, hook, or root-equivalent "
+    "surfaces. Code executed from an earlier approved change runs with full user/root privileges and can "
+    "alter state, the validator, or trust files outside the approval protocol; later revocation or expiry "
+    "stops only future approvals, never prior code or data loss."
+)
+SAFEGUARD_R9_DISCLOSURE_SHA256 = hashlib.sha256(SAFEGUARD_R9_DISCLOSURE_TEXT.encode("utf-8")).hexdigest()
+SAFEGUARD_UPDATE_DOMAIN_SEP = "tendcf-safeguard-policy-update-v1\n"
+SAFEGUARD_UPDATE_KIND = "safeguard-policy-update"
+SAFEGUARD_UPDATE_MAX_BYTES = 16384
+SAFEGUARD_UPDATE_BASE_KEYS: frozenset[str] = frozenset(
+    {
+        "host",
+        "host_id",
+        "issued_at",
+        "kind",
+        "nonce",
+        "safeguard_policy",
+        "sig_alg",
+        "signature",
+        "signer",
+    }
+)
+SAFEGUARD_UPDATE_ALLOWED_KEYS: frozenset[str] = SAFEGUARD_UPDATE_BASE_KEYS | frozenset({"r9_disclosure_sha256"})
+
+_COVERAGE_RANK: dict[str, int] = {
+    "undeclared": 0,
+    "deliberately-unmanaged": 1,
+    "not-yet-migrated": 2,
+    "comprehensive": 3,
+}
+
+
+class SafeguardPolicyError(ValueError):
+    """Raised for a malformed or floor-violating `SafeguardPolicy` document (fail closed)."""
+
+
+@dataclasses.dataclass(frozen=True)
+class SafeguardPolicy:
+    """Device-pinned delegated-decision Safeguard Policy (`device-config.json` `safeguard_policy`)."""
+
+    disabled_categories: tuple[str, ...] = ()
+    max_changed_entries: int = SAFEGUARD_DEFAULT_MAX_CHANGED_ENTRIES
+    max_changed_domains: int = SAFEGUARD_DEFAULT_MAX_CHANGED_DOMAINS
+    r9_disclosure_acknowledged: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.disabled_categories, tuple) or not all(
+            isinstance(c, str) for c in self.disabled_categories
+        ):
+            raise SafeguardPolicyError("disabled_categories must be a tuple of strings")
+        if list(self.disabled_categories) != sorted(set(self.disabled_categories)):
+            raise SafeguardPolicyError("disabled_categories must be sorted and unique")
+        for cat in self.disabled_categories:
+            if cat in SAFEGUARD_NON_OPTOUTABLE_CATEGORIES:
+                raise SafeguardPolicyError(
+                    f"{cat!r} is part of the permanently owner-authenticated floor (R1/R7) and cannot be disabled"
+                )
+            if cat not in SAFEGUARD_OPTOUTABLE_CATEGORIES:
+                raise SafeguardPolicyError(
+                    f"unknown safeguard category {cat!r}; opt-outable categories are {list(SAFEGUARD_OPTOUTABLE_CATEGORIES)}"
+                )
+        if not _is_exact_int(self.max_changed_entries) or not 1 <= self.max_changed_entries <= SAFEGUARD_MAX_CHANGED_ENTRIES_CAP:
+            raise SafeguardPolicyError(
+                f"max_changed_entries must be an integer in 1..{SAFEGUARD_MAX_CHANGED_ENTRIES_CAP}"
+            )
+        if not _is_exact_int(self.max_changed_domains) or not 1 <= self.max_changed_domains <= SAFEGUARD_MAX_CHANGED_DOMAINS_CAP:
+            raise SafeguardPolicyError(
+                f"max_changed_domains must be an integer in 1..{SAFEGUARD_MAX_CHANGED_DOMAINS_CAP}"
+            )
+        if type(self.r9_disclosure_acknowledged) is not bool:
+            raise SafeguardPolicyError("r9_disclosure_acknowledged must be a JSON boolean")
+        r9_disabled = any(cat in SAFEGUARD_R9_CATEGORIES for cat in self.disabled_categories)
+        if r9_disabled and not self.r9_disclosure_acknowledged:
+            raise SafeguardPolicyError(
+                "disabling destructive_delete_or_overwrite or privilege_or_persistence_surface requires "
+                "explicit r9_disclosure_acknowledged=true"
+            )
+        if not r9_disabled and self.r9_disclosure_acknowledged:
+            raise SafeguardPolicyError(
+                "r9_disclosure_acknowledged must be false when no R9 safeguard category is disabled"
+            )
+        if len(self.canonical_bytes()) > SAFEGUARD_MAX_POLICY_BYTES:
+            raise SafeguardPolicyError(f"canonical safeguard_policy exceeds {SAFEGUARD_MAX_POLICY_BYTES} bytes")
+
+    @property
+    def opt_out_active(self) -> bool:
+        return bool(self.disabled_categories)
+
+    @property
+    def r9_disclosure_active(self) -> bool:
+        return any(cat in SAFEGUARD_R9_CATEGORIES for cat in self.disabled_categories)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "disabled_categories": list(self.disabled_categories),
+            "max_changed_domains": self.max_changed_domains,
+            "max_changed_entries": self.max_changed_entries,
+            "r9_disclosure_acknowledged": self.r9_disclosure_acknowledged,
+        }
+
+    def canonical_bytes(self) -> bytes:
+        return json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+
+    def doctor_summary(self) -> dict[str, Any]:
+        """Structured persistent indicator for `doctor` reports (never leaks host secrets)."""
+        if self.opt_out_active:
+            cats = ", ".join(self.disabled_categories)
+            r9_note = " (R9 same-UID/root disclosure acknowledged)" if self.r9_disclosure_active else ""
+            indicator = f"SAFEGUARD OPT-OUT ACTIVE: owner disabled {cats}{r9_note}"
+        else:
+            indicator = "All default safeguards enforced"
+        return {
+            "enforced": True,
+            "opt_out_active": self.opt_out_active,
+            "disabled_categories": list(self.disabled_categories),
+            "max_changed_entries": self.max_changed_entries,
+            "max_changed_domains": self.max_changed_domains,
+            "r9_disclosure_active": self.r9_disclosure_active,
+            "indicator": indicator,
+        }
+
+    @classmethod
+    def from_doc(cls, doc: Any) -> "SafeguardPolicy":
+        if not isinstance(doc, dict) or set(doc.keys()) != set(SAFEGUARD_POLICY_KEYS):
+            raise SafeguardPolicyError(f"safeguard_policy must be an object with exact keys {list(SAFEGUARD_POLICY_KEYS)}")
+        disabled = doc["disabled_categories"]
+        if not isinstance(disabled, list) or not all(isinstance(c, str) for c in disabled):
+            raise SafeguardPolicyError("disabled_categories must be a JSON array of strings")
+        return cls(
+            disabled_categories=tuple(disabled),
+            max_changed_entries=doc["max_changed_entries"],
+            max_changed_domains=doc["max_changed_domains"],
+            r9_disclosure_acknowledged=doc["r9_disclosure_acknowledged"],
+        )
+
+    @classmethod
+    def from_json_bytes(cls, raw: bytes) -> "SafeguardPolicy":
+        if not isinstance(raw, (bytes, bytearray)) or not 2 <= len(raw) <= SAFEGUARD_MAX_POLICY_BYTES:
+            raise SafeguardPolicyError(f"safeguard_policy must be 2..{SAFEGUARD_MAX_POLICY_BYTES} bytes")
+
+        def _no_dupes(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            out: dict[str, Any] = {}
+            for k, v in pairs:
+                if k in out:
+                    raise SafeguardPolicyError("safeguard_policy holds a duplicate key")
+                out[k] = v
+            return out
+
+        def _no_constant(_name: str) -> Any:
+            raise SafeguardPolicyError("safeguard_policy holds a non-finite number")
+
+        try:
+            doc = json.loads(bytes(raw).decode("utf-8"), object_pairs_hook=_no_dupes, parse_constant=_no_constant)
+        except SafeguardPolicyError:
+            raise
+        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+            raise SafeguardPolicyError("safeguard_policy is not valid UTF-8 JSON") from exc
+        return cls.from_doc(doc)
+
+
+@dataclasses.dataclass(frozen=True)
+class SafeguardTrigger:
+    """One deterministic plain-English safeguard finding evaluated on the device."""
+
+    category: str
+    code: str
+    where: str
+    plain_english: str
+
+    def to_doc(self) -> dict[str, str]:
+        return {
+            "category": self.category,
+            "code": self.code,
+            "where": self.where,
+            "plain_english": self.plain_english,
+        }
+
+
+@dataclasses.dataclass(frozen=True)
+class SafeguardEvaluation:
+    blocking: tuple[SafeguardTrigger, ...]
+    suppressed: tuple[SafeguardTrigger, ...]
+    disabled_categories: tuple[str, ...]
+
+    @property
+    def delegated_auto_apply_allowed(self) -> bool:
+        return len(self.blocking) == 0
+
+    def to_doc(self) -> dict[str, Any]:
+        return {
+            "delegated_auto_apply_allowed": self.delegated_auto_apply_allowed,
+            "disabled_categories": list(self.disabled_categories),
+            "blocking": [t.to_doc() for t in self.blocking],
+            "suppressed": [t.to_doc() for t in self.suppressed],
+        }
+
+
+def canonical_safeguard_update_payload(doc: Mapping[str, Any]) -> bytes:
+    """Return domain-separated canonical bytes signed by an authoritative owner key for a safeguard policy update."""
+    if not isinstance(doc, Mapping):
+        raise SafeguardPolicyError("safeguard policy update record must be an object")
+    unsigned = {k: v for k, v in doc.items() if k != "signature"}
+    body = json.dumps(unsigned, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return SAFEGUARD_UPDATE_DOMAIN_SEP.encode("ascii") + body
+
+
+def evaluate_safeguards(
+    diff: Mapping[str, Any],
+    *,
+    policy: SafeguardPolicy | None = None,
+    baseline_goal: Mapping[str, Any] | None = None,
+    proposed_goal: Mapping[str, Any] | None = None,
+    pw_dir_resolver: Callable[[str], str | None] | None = None,
+    extra_state_dirs: Collection[str] = (),
+) -> SafeguardEvaluation:
+    """Deterministically evaluate default-on safeguards on a device-recomputed authoritative diff.
+
+    `trust_or_policy_boundary` triggers are ALWAYS blocking (never suppressible, floor ruling #3),
+    and are evaluated first so they can never be displaced by trigger-count caps.
+    Triggers in opt-outable categories block unless explicitly listed in `policy.disabled_categories`.
+    """
+    if not isinstance(diff, Mapping):
+        raise SafeguardPolicyError("authoritative diff must be a mapping")
+    eff_policy = policy if policy is not None else SafeguardPolicy()
+    disabled = set(eff_policy.disabled_categories) - SAFEGUARD_NON_OPTOUTABLE_CATEGORIES
+    floor_blocking: list[SafeguardTrigger] = []
+    opt_blocking: list[SafeguardTrigger] = []
+    suppressed: list[SafeguardTrigger] = []
+
+    def record(category: str, code: str, where: str, plain_english: str) -> None:
+        trig = SafeguardTrigger(category=category, code=code, where=where, plain_english=plain_english)
+        if category in SAFEGUARD_NON_OPTOUTABLE_CATEGORIES:
+            if len(floor_blocking) < SAFEGUARD_MAX_TRIGGERS:
+                floor_blocking.append(trig)
+        elif category in disabled:
+            if len(suppressed) < SAFEGUARD_MAX_TRIGGERS:
+                suppressed.append(trig)
+        elif len(opt_blocking) < SAFEGUARD_MAX_TRIGGERS:
+            opt_blocking.append(trig)
+
+    if "version_bump" in diff:
+        vb = diff["version_bump"]
+        if vb is not None:
+            if not isinstance(vb, Mapping):
+                raise SafeguardPolicyError("diff version_bump must be a mapping")
+            record(
+                SAFEGUARD_TRUST_OR_POLICY,
+                "schema_version_bump",
+                "$",
+                "Changes the goal-file schema version (requires direct owner approval).",
+            )
+
+    cov_changes = diff.get("coverage_changes")
+    if cov_changes is not None and not isinstance(cov_changes, Mapping):
+        raise SafeguardPolicyError("diff coverage_changes must be a mapping")
+    hunks = diff.get("hunks")
+    if hunks is not None and not isinstance(hunks, Mapping):
+        raise SafeguardPolicyError("diff hunks must be a mapping")
+
+    changed_domains: set[str] = set()
+    changed_entries = 0
+
+    def _domain_order(mapping: Mapping[str, Any]) -> list[str]:
+        keys = sorted(mapping.keys())
+        if "device-trust" in keys:
+            keys.remove("device-trust")
+            keys.insert(0, "device-trust")
+        return keys
+
+    for dom_name in _domain_order(cov_changes or {}):
+        cc = (cov_changes or {})[dom_name]
+        if not isinstance(dom_name, str) or not isinstance(cc, Mapping):
+            raise SafeguardPolicyError("malformed coverage_changes entry")
+        changed_domains.add(dom_name)
+        if dom_name == "device-trust":
+            record(
+                SAFEGUARD_TRUST_OR_POLICY,
+                "device_trust_coverage_change",
+                f"domains/{dom_name}",
+                "Changes coverage of the device-trust domain (requires direct owner approval).",
+            )
+        old_rank = _COVERAGE_RANK.get(str(cc.get("old", "")), -1)
+        new_rank = _COVERAGE_RANK.get(str(cc.get("new", "")), -1)
+        if old_rank < 0 or new_rank < 0 or new_rank < old_rank:
+            record(
+                SAFEGUARD_DESTRUCTIVE,
+                "coverage_retreat",
+                f"domains/{dom_name}",
+                f"Reduces management coverage for domain '{dom_name}' ({cc.get('old')} -> {cc.get('new')}).",
+            )
+
+    base_dict = dict(baseline_goal) if isinstance(baseline_goal, Mapping) else None
+    prop_dict = dict(proposed_goal) if isinstance(proposed_goal, Mapping) else None
+
+    for dom_name in _domain_order(hunks or {}):
+        dom_hunks = (hunks or {})[dom_name]
+        if not isinstance(dom_name, str) or not isinstance(dom_hunks, Mapping):
+            raise SafeguardPolicyError("malformed domain hunks entry")
+        changed_domains.add(dom_name)
+        if dom_name == "device-trust":
+            record(
+                SAFEGUARD_TRUST_OR_POLICY,
+                "device_trust_change",
+                "domains/device-trust",
+                "Modifies device trust-root keys, roles, or supervisor configuration (requires direct owner approval).",
+            )
+        for kind_name, kind_hunks in sorted(dom_hunks.items()):
+            if not isinstance(kind_name, str) or not isinstance(kind_hunks, Mapping):
+                raise SafeguardPolicyError("malformed kind hunks entry")
+            for eid, hbody in sorted(kind_hunks.items()):
+                if not isinstance(eid, str) or not isinstance(hbody, Mapping):
+                    raise SafeguardPolicyError("malformed hunk entry")
+                changed_entries += 1
+                where = f"{dom_name}/{kind_name}/{eid}"
+                old_obj = hbody.get("old")
+                new_obj = hbody.get("new")
+
+                if kind_name == "policy-tree":
+                    record(
+                        SAFEGUARD_TRUST_OR_POLICY,
+                        "policy_tree_change",
+                        where,
+                        "Modifies the device policy tree (requires direct owner approval).",
+                    )
+                    continue
+
+                if dom_name == "device-trust":
+                    continue
+
+                if new_obj is None or (isinstance(new_obj, Mapping) and new_obj.get("state") == "absent"):
+                    record(
+                        SAFEGUARD_DESTRUCTIVE,
+                        "entry_removal",
+                        where,
+                        f"Deletes or removes managed {kind_name} entry '{eid}' in domain '{dom_name}'.",
+                    )
+
+                if kind_name in ("file", "symlink"):
+                    if isinstance(new_obj, Mapping) and new_obj.get("conflict_policy") == "overwrite":
+                        record(
+                            SAFEGUARD_DESTRUCTIVE,
+                            "conflict_overwrite",
+                            where,
+                            f"Overwrites existing {kind_name} at '{eid}' without conflict refusal.",
+                        )
+                    owners_to_check: list[str | None] = []
+                    if isinstance(new_obj, Mapping) and new_obj.get("state") != "absent":
+                        owners_to_check.append(new_obj.get("owner") if isinstance(new_obj.get("owner"), str) else None)
+                    if isinstance(old_obj, Mapping) and old_obj.get("state") != "absent":
+                        owners_to_check.append(old_obj.get("owner") if isinstance(old_obj.get("owner"), str) else None)
+                    val_state_hit = any(
+                        is_validator_state_path(
+                            eid,
+                            owner=own,
+                            pw_dir_resolver=pw_dir_resolver,
+                            extra_state_dirs=extra_state_dirs,
+                        )
+                        for own in (*owners_to_check, None)
+                    )
+                    if val_state_hit:
+                        record(
+                            SAFEGUARD_TRUST_OR_POLICY,
+                            "validator_state_path",
+                            where,
+                            f"Targets validator state or trust storage path ('{eid}'; requires direct owner approval).",
+                        )
+                        continue
+                    priv_hit = False
+                    if not owners_to_check:
+                        priv_hit = _is_path_on_privileged_surface(
+                            eid, pw_dir_resolver=pw_dir_resolver, extra_state_dirs=extra_state_dirs
+                        )
+                    else:
+                        for own in owners_to_check:
+                            if is_privileged_path(
+                                eid,
+                                owner=own,
+                                pw_dir_resolver=pw_dir_resolver,
+                                extra_state_dirs=extra_state_dirs,
+                            ):
+                                priv_hit = True
+                                break
+                    if priv_hit:
+                        record(
+                            SAFEGUARD_PRIVILEGE_SURFACE,
+                            "privileged_path",
+                            where,
+                            f"Touches a privileged system, credential, shell, hook, or startup path ('{eid}').",
+                        )
+                elif kind_name == "link-writer":
+                    if is_privileged_link_writer_key(
+                        eid, pw_dir_resolver=pw_dir_resolver, extra_state_dirs=extra_state_dirs
+                    ):
+                        record(
+                            SAFEGUARD_PRIVILEGE_SURFACE,
+                            "privileged_link_writer",
+                            where,
+                            f"Modifies a link-writer reservation covering a privileged or startup surface ('{eid}').",
+                        )
+                elif kind_name == "artifact-tree":
+                    if base_dict is None or prop_dict is None:
+                        record(
+                            SAFEGUARD_PRIVILEGE_SURFACE,
+                            "artifact_tree_unverified_privilege",
+                            where,
+                            f"Modifies artifact-tree '{eid}' without baseline/proposed context to verify target privilege.",
+                        )
+                    elif tree_backs_privileged_path(
+                        dom_name,
+                        eid,
+                        base_dict,
+                        prop_dict,
+                        pw_dir_resolver=pw_dir_resolver,
+                        extra_state_dirs=extra_state_dirs,
+                    ):
+                        record(
+                            SAFEGUARD_PRIVILEGE_SURFACE,
+                            "privileged_artifact_tree",
+                            where,
+                            f"Modifies artifact-tree '{eid}' backing a privileged or startup symlink.",
+                        )
+                else:
+                    record(
+                        SAFEGUARD_PRIVILEGE_SURFACE,
+                        "privileged_kind",
+                        where,
+                        f"Modifies a privileged resource kind ('{kind_name}') in domain '{dom_name}'.",
+                    )
+
+    if changed_entries > eff_policy.max_changed_entries:
+        record(
+            SAFEGUARD_MASS_BLAST_RADIUS,
+            "entry_count_exceeded",
+            "$",
+            f"Changes {changed_entries} entries in one release (limit: {eff_policy.max_changed_entries}).",
+        )
+    if len(changed_domains) > eff_policy.max_changed_domains:
+        record(
+            SAFEGUARD_MASS_BLAST_RADIUS,
+            "domain_count_exceeded",
+            "$",
+            f"Changes {len(changed_domains)} domains in one release (limit: {eff_policy.max_changed_domains}).",
+        )
+
+    blocking = [*floor_blocking, *opt_blocking][:SAFEGUARD_MAX_TRIGGERS]
+    return SafeguardEvaluation(
+        blocking=tuple(blocking),
+        suppressed=tuple(suppressed),
+        disabled_categories=eff_policy.disabled_categories,
+    )

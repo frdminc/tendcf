@@ -51,6 +51,29 @@
             "properties": { "name": { "type": "string" }, "path": { "type": "string" } },
             "additionalProperties": false
           }
+        },
+        "safeguard_policy": {
+          "description": "Present when a device-pinned delegated SafeguardPolicy is configured; provides a persistent indicator whenever an owner has disabled any opt-outable safeguard category (2026-12-18 ruling).",
+          "type": "object",
+          "required": [
+            "enforced",
+            "opt_out_active",
+            "disabled_categories",
+            "max_changed_entries",
+            "max_changed_domains",
+            "r9_disclosure_active",
+            "indicator"
+          ],
+          "properties": {
+            "enforced": { "type": "boolean" },
+            "opt_out_active": { "type": "boolean" },
+            "disabled_categories": { "type": "array", "items": { "type": "string" } },
+            "max_changed_entries": { "type": "integer", "minimum": 1 },
+            "max_changed_domains": { "type": "integer", "minimum": 1 },
+            "r9_disclosure_active": { "type": "boolean" },
+            "indicator": { "type": "string", "minLength": 1 }
+          },
+          "additionalProperties": false
         }
       },
       "if": { "properties": { "status": { "const": "ok" } }, "required": ["status"] },
