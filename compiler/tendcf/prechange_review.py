@@ -38,6 +38,7 @@ import os
 import re
 import subprocess
 import sys
+import unicodedata
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -378,12 +379,12 @@ _SECRET_ARGV_FLAG_RE = re.compile(
 )
 
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", re.IGNORECASE),
     re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"),
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
     re.compile(r"\bsk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{20,}\b"),
     re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
     re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
     re.compile(r"\bAGE-SECRET-KEY-1[0-9A-Z]{20,}\b"),
     re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{20,}\b"),
@@ -395,37 +396,52 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 _PRIVATE_PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
     # Any user home directory path (/Users/<user>, /home/<user>, /root, ~/..., $HOME/..., Windows Users)
-    re.compile(r"(?:^|[\s\"'=:,;(@])(?:/private)?/(?:Users|home)/[^/\s\"']+"),
-    re.compile(r"(?:^|[\s\"'=:,;(@])/root(?:/|$|[\s\"',;:])"),
+    re.compile(r"(?:^|[\s\"'=:,;(@])(?:/private)?/(?:Users|home)/[^/\s\"']+", re.IGNORECASE),
+    re.compile(r"(?:^|[\s\"'=:,;(@])/root(?:/|$|[\s\"',;:])", re.IGNORECASE),
     re.compile(r"(?:^|[\s\"'=:,;(@])~(?:/|[A-Za-z0-9._-]+/)"),
-    re.compile(r"(?:^|[\s\"'=:,;(@])\$\{?HOME\}?(?:/|$|[\s\"',;:])"),
-    re.compile(r"(?:^|[\s\"'=:,;(@])[A-Za-z]:\\Users\\"),
+    re.compile(r"(?:^|[\s\"'=:,;(@])\$\{?HOME\}?(?:/|$|[\s\"',;:])", re.IGNORECASE),
+    re.compile(r"(?:^|[\s\"'=:,;(@])[A-Za-z]:\\Users\\", re.IGNORECASE),
     # Private user-data directories (path-delimited so ordinary English prose is unaffected)
     re.compile(
         r"(?:^|[\s\"'=:,;(@])(?:\.{0,2}/|~/|[^/\s\"']+/)"
-        r"(?:Documents|Desktop|Downloads|Keychains|Mail|Messages)(?:/|$|[\s\"',;:])"
+        r"(?:Documents|Desktop|Downloads|Keychains|Mail|Messages)(?:/|$|[\s\"',;:])",
+        re.IGNORECASE,
     ),
     re.compile(
         r"(?:^|[/\s\"'=:,;(@])"
-        r"(?:Documents|Desktop|Downloads|Keychains|Mail|Messages)/"
+        r"(?:Documents|Desktop|Downloads|Keychains|Mail|Messages)/",
+        re.IGNORECASE,
     ),
     # User credential dotfiles/dirs
     re.compile(
         r"(?:^|[/\s\"'=:,;(@])\.(?:"
         r"ssh|gnupg|aws|kube|password-store|netrc|pgpass|git-credentials|npmrc|pypirc"
-        r")(?:/|$|[\s\"',;:])"
+        r")(?:/|$|[\s\"',;:])",
+        re.IGNORECASE,
     ),
-    re.compile(r"(?:^|[/\s\"'=:,;(@])\.config/gh(?:/|$|[\s\"',;:])"),
-    re.compile(r"(?:^|[/\s\"'=:,;(@])\.docker/config\.json(?=$|[\s\"',;:])"),
-    # Sensitive OS/system credential & local-state paths
-    re.compile(r"(?:^|[\s\"'=:,;(@])(?:/private)?/etc/(?:shadow|gshadow|master\.passwd|sudoers|passwd)\b"),
-    re.compile(r"(?:^|[\s\"'=:,;(@])(?:/private)?/etc/(?:ssl/private|letsencrypt/live)(?:/|\b)"),
-    re.compile(r"(?:^|[\s\"'=:,;(@])(?:/private)?/var/db/(?:sudo-ask|dslocal)(?:/|\b)"),
-    re.compile(r"(?:^|[\s\"'=:,;(@])(?:/private)?/var/(?:folders|root|mail|spool/mail)(?:/|\b)"),
-    re.compile(r"(?:^|[\s\"'=:,;(@])(?:/Volumes|/System/Volumes/Data|/\.vol)(?:/|\b)"),
+    re.compile(r"(?:^|[/\s\"'=:,;(@])\.config/gh(?:/|$|[\s\"',;:])", re.IGNORECASE),
+    re.compile(r"(?:^|[/\s\"'=:,;(@])\.docker/config\.json(?=$|[\s\"',;:])", re.IGNORECASE),
+    # Sensitive OS/system credential & local-state paths (case-insensitive for macOS APFS)
+    re.compile(
+        r"(?:^|[\s\"'=:,;(@])(?:/private)?/etc/(?:shadow|gshadow|master\.passwd|sudoers|passwd)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:^|[\s\"'=:,;(@])(?:/private)?/etc/(?:ssl/private|letsencrypt/live)(?:/|\b)",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(?:^|[\s\"'=:,;(@])(?:/private)?/var/db/(?:sudo-ask|dslocal)(?:/|\b)", re.IGNORECASE),
+    re.compile(
+        r"(?:^|[\s\"'=:,;(@])(?:/private)?/var/(?:folders|root|mail|spool/mail)(?:/|\b)",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(?:^|[\s\"'=:,;(@])(?:/Volumes|/System/Volumes/Data|/\.vol)(?:/|\b)", re.IGNORECASE),
     # Private key / secret files
-    re.compile(r"(?:^|[/\s\"'=:,;(@])(?:id_ed25519|id_rsa|id_ecdsa|id_dsa)(?:\.pem|\.pub)?(?=$|[\s\"'/,;:])"),
-    re.compile(r"(?:^|[/\s\"'=:,;(@])\.env(?:\.[A-Za-z0-9._-]+)?(?=$|[\s\"'/,;:])"),
+    re.compile(
+        r"(?:^|[/\s\"'=:,;(@])(?:id_ed25519|id_rsa|id_ecdsa|id_dsa)(?:\.pem|\.pub)?(?=$|[\s\"'/,;:])",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(?:^|[/\s\"'=:,;(@])\.env(?:\.[A-Za-z0-9._-]+)?(?=$|[\s\"'/,;:])", re.IGNORECASE),
 )
 
 # Public system path prefixes approved for outbound structural config review (L6).
@@ -457,20 +473,29 @@ _APPROVED_PUBLIC_EXACT_DIRS: frozenset[str] = frozenset(p.rstrip("/") for p in _
 # Model family normalization tables (B8 sub 4 / docs/agents/review-rule-3.md).
 _NEUTRAL_GATEWAY_PREFIXES: frozenset[str] = frozenset(
     {
+        "aws",
         "azure",
         "bedrock",
         "cerebras",
         "cline",
+        "cloudflare",
+        "copilot",
         "fireworks",
+        "gcp",
+        "github",
         "groq",
+        "hf",
         "https",
         "https-ai",
+        "huggingface",
         "hyperbolic",
         "litellm",
         "ollama",
         "opencode",
         "openrouter",
         "paseo",
+        "portkey",
+        "replicate",
         "together",
         "venice",
         "vertex",
@@ -529,9 +554,17 @@ _FAMILY_EXACT_TOKENS: dict[str, str] = {
 
 _FAMILY_PREFIX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"^gpt[0-9]"), "openai"),
-    (re.compile(r"^o[134](?:mini|pro|high)?$"), "openai"),
-    (re.compile(r"^claude[0-9]"), "anthropic"),
-    (re.compile(r"^gemini[0-9]"), "google"),
+    (re.compile(r"^o[134](?:mini|pro|high|preview)?$"), "openai"),
+    (re.compile(r"^openai"), "openai"),
+    (re.compile(r"^chatgpt"), "openai"),
+    (re.compile(r"^codex"), "openai"),
+    (re.compile(r"^claude"), "anthropic"),
+    (re.compile(r"^anthropic"), "anthropic"),
+    (re.compile(r"^opus[0-9]"), "anthropic"),
+    (re.compile(r"^sonnet[0-9]"), "anthropic"),
+    (re.compile(r"^haiku[0-9]"), "anthropic"),
+    (re.compile(r"^gemini"), "google"),
+    (re.compile(r"^gemma[0-9]"), "google"),
     (re.compile(r"^grok[0-9]"), "xai"),
     (re.compile(r"^llama[0-9]"), "meta"),
     (re.compile(r"^qwen[0-9]"), "qwen"),
@@ -754,6 +787,66 @@ def _has_control_chars(text: str, *, allow_newlines: bool = False) -> bool:
     return False
 
 
+def _is_unsafe_unicode_char(ch: str, *, allow_newlines: bool = False) -> bool:
+    """Return True if `ch` is a control, BiDi, zero-width, line-sep, tag, variation, surrogate, or noncharacter."""
+    code = ord(ch)
+    if allow_newlines and ch in ("\n", "\r", "\t"):
+        return False
+    if code < 0x20 or code == 0x7F or 0x80 <= code <= 0x9F:
+        return True
+    if code in (0x00AD, 0x061C, 0xFEFF):
+        return True
+    if 0x200B <= code <= 0x200F or 0x2028 <= code <= 0x202E or 0x2060 <= code <= 0x206F:
+        return True
+    if 0xD800 <= code <= 0xDFFF:
+        return True
+    if 0xFDD0 <= code <= 0xFDEF or (code & 0xFFFF) in (0xFFFE, 0xFFFF):
+        return True
+    if 0xFE00 <= code <= 0xFE0F or 0xE0000 <= code <= 0xE007F or 0xE0100 <= code <= 0xE01EF:
+        return True
+    return False
+
+
+def _has_unsafe_unicode(text: str, *, allow_newlines: bool = False) -> bool:
+    return any(_is_unsafe_unicode_char(ch, allow_newlines=allow_newlines) for ch in text)
+
+
+def _strip_invisible_and_nfkc(value: str) -> str:
+    """Strip invisible/format/BiDi/tag characters and apply NFKC for obfuscated L6 secret/path matching."""
+    stripped = "".join(ch for ch in value if not _is_unsafe_unicode_char(ch, allow_newlines=True))
+    return unicodedata.normalize("NFKC", stripped)
+
+
+def _contains_unsafe_unicode_or_non_nfc(
+    value: Any,
+    *,
+    allow_newlines: bool = False,
+    require_nfc: bool = True,
+) -> bool:
+    """Iteratively detect unsafe Unicode smuggling or non-NFC strings in nested JSON data."""
+    stack: list[Any] = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            if _has_unsafe_unicode(current, allow_newlines=allow_newlines):
+                return True
+            if require_nfc and unicodedata.normalize("NFC", current) != current:
+                return True
+        elif isinstance(current, Mapping):
+            for k, v in current.items():
+                stack.append(k)
+                stack.append(v)
+        elif isinstance(current, (list, tuple)):
+            stack.extend(current)
+    return False
+
+
+def _is_author_prose_key(key: Any) -> bool:
+    if not isinstance(key, str):
+        return False
+    return key.lower().replace("-", "_") in _AUTHOR_PROSE_KEY_NAMES
+
+
 def _check_nesting_depth(
     value: Any,
     *,
@@ -806,12 +899,18 @@ def _strict_loads_object(raw_bytes: bytes, *, max_bytes: int, error_code_malform
 
 
 def _string_contains_secret_or_private_path(value: str) -> bool:
-    for pat in _SECRET_PATTERNS:
-        if pat.search(value):
-            return True
-    for pat in _PRIVATE_PATH_PATTERNS:
-        if pat.search(value):
-            return True
+    candidates = [value]
+    if not value.isascii():
+        normalized = _strip_invisible_and_nfkc(value)
+        if normalized != value:
+            candidates.append(normalized)
+    for candidate in candidates:
+        for pat in _SECRET_PATTERNS:
+            if pat.search(candidate):
+                return True
+        for pat in _PRIVATE_PATH_PATTERNS:
+            if pat.search(candidate):
+                return True
     return False
 
 
@@ -835,16 +934,19 @@ def _contains_secret_or_private_path(value: Any) -> bool:
 def normalize_model_family(model_id: str | None) -> str:
     """Normalize a provider/model identifier into its model family (`B8 sub 4`).
 
-    Returns `"unknown"` when empty, non-string, unrecognized, or ambiguous
-    (e.g., conflicting family tokens in the same identifier).
+    Returns `"unknown"` when empty, non-string, non-ASCII (blocking Unicode homoglyphs,
+    zero-width/BiDi smuggling, and fullwidth confusables), containing control characters,
+    unrecognized, or ambiguous (e.g., conflicting family tokens in the same identifier).
     """
     if not isinstance(model_id, str):
         return "unknown"
+    if _has_control_chars(model_id) or not model_id.isascii():
+        return "unknown"
     cleaned = model_id.strip().lower()
-    if not cleaned or len(cleaned) > 128 or _has_control_chars(cleaned):
+    if not cleaned or len(cleaned) > 128:
         return "unknown"
 
-    raw_tokens = [tok for tok in re.split(r"[/:\s._-]+", cleaned) if tok]
+    raw_tokens = [tok for tok in re.split(r"[^a-z0-9]+", cleaned) if tok]
     if not raw_tokens:
         return "unknown"
 
@@ -873,8 +975,8 @@ def assess_cross_family(
     """Check whether reviewer and author belong to distinct known model families (`B8 sub 4`)."""
     a_raw = author_model.strip() if isinstance(author_model, str) else ""
     r_raw = reviewer_model.strip() if isinstance(reviewer_model, str) else ""
-    a_fam = normalize_model_family(a_raw)
-    r_fam = normalize_model_family(r_raw)
+    a_fam = normalize_model_family(author_model)
+    r_fam = normalize_model_family(reviewer_model)
 
     if a_fam == "unknown" or r_fam == "unknown":
         return CrossFamilyAssessment(
@@ -937,10 +1039,10 @@ def load_intent_skill(path: Path) -> str:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise PrechangeReviewError("skill_invalid") from exc
-    if not text.strip() or _has_control_chars(text, allow_newlines=True):
-        raise PrechangeReviewError("skill_invalid")
     if _contains_secret_or_private_path(text):
         raise PrechangeReviewError("input_secret_or_private_path_detected")
+    if not text.strip() or _has_unsafe_unicode(text, allow_newlines=True):
+        raise PrechangeReviewError("skill_invalid")
     return text.strip()
 
 
@@ -969,7 +1071,7 @@ def _check_kind_structural_keys(obj: dict[str, Any], spec: dict[str, Any]) -> No
     allowed: frozenset[str] = spec["allowed"]
     extra = set(obj.keys()) - allowed
     if extra:
-        if any(isinstance(k, str) and k.lower() in _AUTHOR_PROSE_KEY_NAMES for k in extra):
+        if any(_is_author_prose_key(k) for k in extra):
             raise PrechangeReviewError("input_author_prose_rejected")
         raise PrechangeReviewError("input_diff_invalid")
     nested = spec.get("nested")
@@ -981,7 +1083,12 @@ def _check_kind_structural_keys(obj: dict[str, Any], spec: dict[str, Any]) -> No
 
 def _is_approved_public_path(path: str, *, allow_root: bool = False) -> bool:
     """Return True iff `path` is an approved public system path free of secrets/private segments."""
-    if not path or _has_control_chars(path) or _string_contains_secret_or_private_path(path):
+    if (
+        not path
+        or _has_unsafe_unicode(path)
+        or unicodedata.normalize("NFC", path) != path
+        or _string_contains_secret_or_private_path(path)
+    ):
         return False
     if "//" in path:
         return False
@@ -1167,7 +1274,7 @@ def validate_canonical_diff(
 
     extra_keys = set(diff_obj.keys()) - _ALLOWED_DIFF_TOP_KEYS
     if extra_keys:
-        if any(k.lower() in _AUTHOR_PROSE_KEY_NAMES for k in extra_keys if isinstance(k, str)):
+        if any(_is_author_prose_key(k) for k in extra_keys):
             raise PrechangeReviewError("input_author_prose_rejected")
         raise PrechangeReviewError("input_diff_invalid")
 
@@ -1258,18 +1365,14 @@ def validate_canonical_diff(
                     raise PrechangeReviewError("input_diff_invalid")
                 key_spec = _KIND_STRUCTURAL_KEY_SPECS[kind]
                 for entry_id, hunk in entries.items():
-                    if not isinstance(entry_id, str) or not entry_id or _has_control_chars(entry_id):
+                    if not isinstance(entry_id, str) or not entry_id or _has_unsafe_unicode(entry_id):
                         raise PrechangeReviewError("input_diff_invalid")
                     if not isinstance(hunk, dict):
                         raise PrechangeReviewError("input_diff_invalid")
                     hunk_keys = set(hunk.keys())
                     extra_hk = hunk_keys - {"old", "new"}
                     if extra_hk:
-                        if any(
-                            k.lower() in _AUTHOR_PROSE_KEY_NAMES
-                            for k in extra_hk
-                            if isinstance(k, str)
-                        ):
+                        if any(_is_author_prose_key(k) for k in extra_hk):
                             raise PrechangeReviewError("input_author_prose_rejected")
                         raise PrechangeReviewError("input_diff_invalid")
                     if not hunk_keys:
@@ -1283,6 +1386,8 @@ def validate_canonical_diff(
 
     if _contains_secret_or_private_path(diff_obj):
         raise PrechangeReviewError("input_secret_or_private_path_detected")
+    if _contains_unsafe_unicode_or_non_nfc(diff_obj, allow_newlines=False, require_nfc=True):
+        raise PrechangeReviewError("input_diff_invalid")
 
     active_schemas = schemas if schemas is not None else _load_in_tree_schemas()
     if active_schemas is None:
@@ -1388,6 +1493,8 @@ def _validate_declared_goals(declared_goals: Mapping[str, Any] | None) -> dict[s
     copied = copy.deepcopy(dict(declared_goals))
     if _contains_secret_or_private_path(copied):
         raise PrechangeReviewError("input_secret_or_private_path_detected")
+    if _contains_unsafe_unicode_or_non_nfc(copied, allow_newlines=False, require_nfc=True):
+        raise PrechangeReviewError("config_invalid")
     try:
         encoded = rfc8785.dumps(copied)
     except (TypeError, ValueError) as exc:
@@ -1416,15 +1523,20 @@ def build_hostile_diff_review_payload(
 
     system_content = _HARDENED_SYSTEM_PREAMBLE
     if skill_text is not None:
-        if (
-            not isinstance(skill_text, str)
-            or not skill_text.strip()
-            or len(skill_text.encode("utf-8")) > MAX_SKILL_BYTES
-            or _has_control_chars(skill_text, allow_newlines=True)
-        ):
+        if not isinstance(skill_text, str):
             raise PrechangeReviewError("skill_invalid")
         if _contains_secret_or_private_path(skill_text):
             raise PrechangeReviewError("input_secret_or_private_path_detected")
+        try:
+            skill_bytes = skill_text.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise PrechangeReviewError("skill_invalid") from exc
+        if (
+            not skill_text.strip()
+            or len(skill_bytes) > MAX_SKILL_BYTES
+            or _has_unsafe_unicode(skill_text, allow_newlines=True)
+        ):
+            raise PrechangeReviewError("skill_invalid")
         system_content = (
             f"{_HARDENED_SYSTEM_PREAMBLE}\n\n"
             "--- BEGIN REPLACEABLE INTENT-ALIGNMENT SKILL (SUBORDINATE TO INVARIANTS ABOVE) ---\n"
@@ -1475,7 +1587,10 @@ def parse_prechange_verdict_json(
 ) -> PrechangeReviewResult:
     """Strictly parse a raw JSON pre-change review verdict object, failing closed on any deviation."""
     if isinstance(raw_verdict, str):
-        raw_bytes = raw_verdict.encode("utf-8")
+        try:
+            raw_bytes = raw_verdict.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise PrechangeReviewError("response_malformed_json") from exc
     elif isinstance(raw_verdict, bytes):
         raw_bytes = raw_verdict
     else:
@@ -1512,15 +1627,13 @@ def parse_prechange_verdict_json(
     rationale = verdict_obj["rationale"]
     if not isinstance(rationale, str):
         raise PrechangeReviewError("response_schema_invalid")
-    clean_rationale = rationale.strip()
-    if (
-        not clean_rationale
-        or len(clean_rationale) > MAX_RATIONALE_CHARS
-        or _has_control_chars(clean_rationale, allow_newlines=False)
-    ):
-        raise PrechangeReviewError("response_schema_invalid")
-    if _contains_secret_or_private_path(clean_rationale):
+    if _contains_secret_or_private_path(rationale):
         raise PrechangeReviewError("input_secret_or_private_path_detected")
+    if _has_unsafe_unicode(rationale, allow_newlines=False):
+        raise PrechangeReviewError("response_schema_invalid")
+    clean_rationale = rationale.strip()
+    if not clean_rationale or len(clean_rationale) > MAX_RATIONALE_CHARS:
+        raise PrechangeReviewError("response_schema_invalid")
 
     raw_flags = verdict_obj["risk_flags"]
     if not isinstance(raw_flags, list) or len(raw_flags) > MAX_RISK_FLAGS:
@@ -1550,13 +1663,13 @@ def parse_prechange_verdict_json(
         reason = item["reason"]
         if not all(isinstance(x, str) for x in (kp, dom, kind, eid, reason)):
             raise PrechangeReviewError("response_citations_invalid")
-        if any(_has_control_chars(x, allow_newlines=False) for x in (kp, dom, kind, eid, reason)):
+        if any(_contains_secret_or_private_path(x) for x in (kp, dom, kind, eid, reason)):
+            raise PrechangeReviewError("input_secret_or_private_path_detected")
+        if any(_has_unsafe_unicode(x, allow_newlines=False) for x in (kp, dom, kind, eid, reason)):
             raise PrechangeReviewError("response_citations_invalid")
         clean_reason = reason.strip()
         if not clean_reason or len(clean_reason) > MAX_CITATION_REASON_CHARS:
             raise PrechangeReviewError("response_citations_invalid")
-        if _contains_secret_or_private_path(clean_reason):
-            raise PrechangeReviewError("input_secret_or_private_path_detected")
         if kp in seen_paths or kp not in valid_paths:
             raise PrechangeReviewError("response_citations_invalid")
         exp_dom, exp_kind, exp_eid = valid_paths[kp]
@@ -1799,6 +1912,13 @@ def review_goal_diff(
 
         if config.response_envelope not in ("openai_chat", "raw_verdict"):
             raise PrechangeReviewError("config_invalid")
+        if (
+            isinstance(config.max_response_bytes, bool)
+            or not isinstance(config.max_response_bytes, int)
+            or config.max_response_bytes <= 0
+            or config.max_response_bytes > MAX_PRECHANGE_RESPONSE_BYTES
+        ):
+            raise PrechangeReviewError("config_invalid")
 
         if config.strict_cross_family and not cross_family.verified:
             raise PrechangeReviewError(cross_family.warning_code or "cross_family_unknown_family")
@@ -1840,6 +1960,8 @@ def review_goal_diff(
 
         if not isinstance(raw_response, bytes):
             raise PrechangeReviewError("response_malformed_json")
+        if len(raw_response) > config.max_response_bytes:
+            raise PrechangeReviewError("response_oversized")
 
         if config.response_envelope == "raw_verdict":
             return parse_prechange_verdict_json(
