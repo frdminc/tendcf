@@ -29,12 +29,15 @@ import importlib.util
 import json
 import os
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 AUDIT_LOG_TOOL = REPO_ROOT / "tools" / "audit_log.py"
@@ -64,6 +67,7 @@ H_PROJ_2 = "sha256:" + "6" * 64
 H_REL_3 = "sha256:" + "7" * 64
 H_GOAL_3 = "sha256:" + "8" * 64
 H_PROJ_3 = "sha256:" + "9" * 64
+H_BRIEF_1 = "sha256:" + "e" * 64
 
 HOST_KEY_MAC = "ed25519:" + "a" * 64
 HOST_KEY_PHONE = "ed25519:" + "b" * 64
@@ -77,6 +81,7 @@ def _make_per_change_approval(
     signer: str = OWNER_KEY,
     proposed_sha256: str = H_GOAL_1,
     baseline_sha256: str | None = None,
+    briefing_sha256: str | None = None,
     verdict: str = "accept",
     ceremony_class: str = "privileged",
     approval_seq: int = 1,
@@ -97,8 +102,14 @@ def _make_per_change_approval(
     }
     if baseline_sha256 is not None:
         rec["baseline_sha256"] = baseline_sha256
+    if briefing_sha256 is not None:
+        rec["briefing_sha256"] = briefing_sha256
+    elif verdict == "accept" and ceremony_class in ("privileged", "baseline"):
+        rec["briefing_sha256"] = H_BRIEF_1
     if refused is not None:
         rec["refused"] = refused
+    elif verdict == "reject":
+        rec["refused"] = ["services/edge"]
     digest = "sha256:" + hashlib.sha256(audit_log.jcs_dumps(rec)).hexdigest()
     return rec, digest
 
@@ -350,10 +361,12 @@ class TestAuthenticatedReleaseIdentityJoins(unittest.TestCase):
                 unlinked_pre = idx.query_unlinked_events(host="mac")
                 self.assertEqual(len(unlinked_pre["unwitnessed_consent_decisions"]), 2)
 
-                # Ingest cryptographic approval-record witnesses and report rows.
-                w1 = idx.ingest_approval_record(approval1, host="mac")
-                w2 = idx.ingest_approval_record(standing2, host="mac")
+                # Ingest schema-validated approval-record digest witnesses and report rows.
+                w1 = idx.ingest_approval_record(approval1, host="mac", expected_target_key_id=HOST_KEY_MAC)
+                w2 = idx.ingest_approval_record(standing2, host="mac", expected_target_key_id=HOST_KEY_MAC)
                 self.assertEqual((w1.inserted, w2.inserted), (1, 1))
+                self.assertTrue(w1.target_key_bound)
+                self.assertFalse(w1.signature_verified)
                 rr = idx.ingest_report_rows_file(report_rows_path)
                 self.assertEqual((rr.inserted, rr.domain_coverage_count, rr.device_convergence_count), (2, 1, 1))
 
@@ -365,9 +378,15 @@ class TestAuthenticatedReleaseIdentityJoins(unittest.TestCase):
                 self.assertEqual(j1["goal_sha256"], H_GOAL_1)
                 self.assertFalse(j1["release_digest_conflict"])
                 self.assertEqual(j1["consent_status"], "accepted")
+                self.assertEqual(j1["consent_verification"], "digest_correlated_target_bound")
                 self.assertEqual(len(j1["consent_decisions"]), 1)
                 self.assertEqual(j1["consent_decisions"][0]["decision_sha256"], dec_sha1)
-                self.assertEqual(j1["consent_decisions"][0]["link_mode"], "cryptographic_witness")
+                self.assertEqual(j1["consent_decisions"][0]["link_mode"], "digest_witness")
+                self.assertTrue(j1["consent_decisions"][0]["digest_correlated"])
+                self.assertTrue(j1["consent_decisions"][0]["schema_validated"])
+                self.assertTrue(j1["consent_decisions"][0]["target_key_bound"])
+                self.assertFalse(j1["consent_decisions"][0]["signature_verified"])
+                self.assertEqual(j1["consent_decisions"][0]["briefing_sha256"], H_BRIEF_1)
                 self.assertEqual(j1["promise_summary"]["total"], 2)
                 self.assertEqual(j1["promise_summary"]["by_outcome"], {"n-a": 1, "repaired": 1})
                 self.assertEqual(j1["promise_summary"]["blocked_by_interlock_count"], 1)
@@ -1739,6 +1758,1173 @@ class TestIsolatedCLI(unittest.TestCase):
             )
             self.assertNotEqual(p_bad.returncode, 0)
             self.assertIn("audit-index: error:", p_bad.stderr)
+
+
+class TestR2ReviewRegressions(unittest.TestCase):
+    """Regression suite covering all 10 Codex Astra R1 findings on PR #223."""
+
+    def _sample_events(self) -> list[tuple[str, dict[str, Any], str, int]]:
+        return [
+            (
+                "release_decision",
+                {
+                    "release": "release-1.0.0",
+                    "release_sha256": H_REL_1,
+                    "goal_sha256": H_GOAL_1,
+                    "projection_sha256": H_PROJ_1,
+                    "verdict": "pass",
+                },
+                "2026-12-10T10:00:01Z",
+                100,
+            ),
+            (
+                "promise_outcome",
+                {
+                    "release": "release-1.0.0",
+                    "domain": "linux-systemd-services",
+                    "bundle": "edge",
+                    "entry": "caddy.service",
+                    "mode": "enforce",
+                    "outcome": "repaired",
+                },
+                "2026-12-10T10:00:02Z",
+                200,
+            ),
+        ]
+
+    # Finding #1 (P1): Rebuild refusing overlaps with authoritative archives and unrelated files.
+    def test_rebuild_refuses_destination_overlap_and_unrelated_files_preserving_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            jsonl = root / "mac.jsonl"
+            _write_chain(jsonl, host="mac", events=self._sample_events())
+            orig_jsonl_bytes = jsonl.read_bytes()
+
+            # 1a. Direct overlap: db_path == jsonl input.
+            with self.assertRaises(audit_index.IndexFileSecurityError):
+                audit_index.rebuild(jsonl, scope="fleet", jsonl_files=[jsonl])
+            self.assertEqual(jsonl.read_bytes(), orig_jsonl_bytes)
+            self.assertFalse((root / f".{jsonl.name}.lock").exists())
+
+            # 1b. Sidecar overlap: input file equals `<db>-wal`.
+            wal_input = root / "idx.sqlite3-wal"
+            _write_chain(wal_input, host="mac", events=self._sample_events())
+            orig_wal_bytes = wal_input.read_bytes()
+            with self.assertRaises(audit_index.IndexFileSecurityError):
+                audit_index.rebuild(root / "idx.sqlite3", scope="fleet", jsonl_files=[wal_input])
+            self.assertEqual(wal_input.read_bytes(), orig_wal_bytes)
+            self.assertFalse((root / "idx.sqlite3").exists())
+
+            # 1c. Indirect spool directory overlap (audit.jsonl and any file inside spool dir).
+            spool = audit_log.AuditSpool(root / "spool-mac", host="mac", src="tendcf", boot_id="boot-1")
+            spool.append(
+                "heartbeat",
+                {
+                    "running_release": "release-1.0.0",
+                    "goal_sha256": H_GOAL_1,
+                    "projection_sha256": H_PROJ_1,
+                    "converged": True,
+                },
+                ts="2026-12-10T10:00:01Z",
+                mono_ms=100,
+            )
+            orig_spool_log = spool.log_path.read_bytes()
+            orig_spool_cursor = spool.cursor_path.read_bytes()
+            with self.assertRaises(audit_index.IndexFileSecurityError):
+                audit_index.rebuild(spool.log_path, scope="device", host="mac", spool_dirs=[spool.spool_dir])
+            with self.assertRaises(audit_index.IndexFileSecurityError):
+                audit_index.rebuild(spool.spool_dir / "index.sqlite3", scope="device", host="mac", spool_dirs=[spool.spool_dir])
+            self.assertEqual(spool.log_path.read_bytes(), orig_spool_log)
+            self.assertEqual(spool.cursor_path.read_bytes(), orig_spool_cursor)
+            self.assertFalse((spool.spool_dir / "index.sqlite3").exists())
+
+            # 1d. Indirect sink_root / sink_stream_dir overlap (discovered day file & sibling inside sink).
+            sink_root = root / "sink"
+            sink = audit_log.AuditSink(sink_root, expected_host="mac", expected_src="tendcf")
+            sink.ingest_batch(orig_jsonl_bytes, receive_ts="2026-12-10T10:05:00Z")
+            day_file = sink.stream_dir / "2026-12-10.jsonl"
+            orig_day_bytes = day_file.read_bytes()
+            with self.assertRaises(audit_index.IndexFileSecurityError):
+                audit_index.rebuild(day_file, scope="fleet", sink_roots=[sink_root])
+            with self.assertRaises(audit_index.IndexFileSecurityError):
+                audit_index.rebuild(sink.stream_dir / "fleet.sqlite3", scope="fleet", sink_stream_dirs=[sink.stream_dir])
+            self.assertEqual(day_file.read_bytes(), orig_day_bytes)
+            self.assertFalse((sink.stream_dir / "fleet.sqlite3").exists())
+
+            # 1e. Unrelated non-SQLite regular file at destination must be preserved byte-for-byte.
+            unrelated_txt = root / "notes.txt"
+            unrelated_txt.write_bytes(b"precious unrelated data\n")
+            os.chmod(unrelated_txt, 0o600)
+            with self.assertRaises(audit_index.IndexFileSecurityError):
+                audit_index.rebuild(unrelated_txt, scope="fleet", jsonl_files=[jsonl])
+            self.assertEqual(unrelated_txt.read_bytes(), b"precious unrelated data\n")
+            self.assertFalse((root / ".notes.txt.lock").exists())
+
+            # 1f. Unrelated SQLite database lacking `index_meta` must be preserved byte-for-byte.
+            other_db = root / "other_app.sqlite3"
+            oc = sqlite3.connect(str(other_db))
+            oc.execute("CREATE TABLE notes (body TEXT)")
+            oc.execute("INSERT INTO notes VALUES ('keep me')")
+            oc.commit()
+            oc.close()
+            os.chmod(other_db, 0o600)
+            orig_other_db = other_db.read_bytes()
+            with self.assertRaises(audit_index.IndexFileSecurityError):
+                audit_index.rebuild(other_db, scope="fleet", jsonl_files=[jsonl])
+            self.assertEqual(other_db.read_bytes(), orig_other_db)
+
+            # 1g. Rebuild with zero input sources is refused.
+            with self.assertRaises(audit_index.IndexVerificationError):
+                audit_index.rebuild(root / "empty.sqlite3", scope="fleet")
+            self.assertFalse((root / "empty.sqlite3").exists())
+
+    # Finding #2 (P1): Strict v11 approval-record schema enforcement & honest digest vs signature/target binding.
+    def test_approval_witness_strict_v11_contract_and_negative_cases_both_orders(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            valid_priv, _ = _make_per_change_approval(
+                proposed_sha256=H_GOAL_1,
+                verdict="accept",
+                ceremony_class="privileged",
+                briefing_sha256=H_BRIEF_1,
+            )
+            valid_stand, _ = _make_standing_application(
+                baseline_sha256=H_GOAL_1,
+                proposed_sha256=H_GOAL_2,
+                ceremony_class="ordinary",
+                grant_id="auto-1",
+            )
+
+            invalid_cases: list[tuple[str, dict[str, Any], str, str, str | None]] = [
+                # Privileged accept missing mandatory O-2 briefing_sha256
+                (
+                    "priv_missing_briefing",
+                    {k: v for k, v in valid_priv.items() if k != "briefing_sha256"},
+                    "accept",
+                    "privileged",
+                    None,
+                ),
+                # Baseline accept missing mandatory O-2 briefing_sha256
+                (
+                    "baseline_missing_briefing",
+                    {k: v for k, v in dict(valid_priv, ceremony_class="baseline").items() if k != "briefing_sha256"},
+                    "accept",
+                    "baseline",
+                    None,
+                ),
+                # Missing schema_version
+                (
+                    "missing_schema_version",
+                    {k: v for k, v in valid_priv.items() if k != "schema_version"},
+                    "accept",
+                    "privileged",
+                    None,
+                ),
+                # Wrong schema_version
+                (
+                    "wrong_schema_version",
+                    dict(valid_priv, schema_version=9),
+                    "accept",
+                    "privileged",
+                    None,
+                ),
+                # Missing signature
+                (
+                    "missing_signature",
+                    {k: v for k, v in valid_priv.items() if k != "signature"},
+                    "accept",
+                    "privileged",
+                    None,
+                ),
+                # Wrong sig_alg
+                (
+                    "wrong_sig_alg",
+                    dict(valid_priv, sig_alg="rsa"),
+                    "accept",
+                    "privileged",
+                    None,
+                ),
+                # Disallowed extra property (additionalProperties: false)
+                (
+                    "extra_field",
+                    dict(valid_priv, extra_note="not-allowed"),
+                    "accept",
+                    "privileged",
+                    None,
+                ),
+                # Reject without mandatory `refused` array
+                (
+                    "reject_without_refused",
+                    {k: v for k, v in dict(valid_priv, verdict="reject", ceremony_class="ordinary").items() if k != "briefing_sha256"},
+                    "reject",
+                    "ordinary",
+                    None,
+                ),
+                # Accept with forbidden `refused` array
+                (
+                    "accept_with_refused",
+                    dict(valid_priv, refused=["services/edge"]),
+                    "accept",
+                    "privileged",
+                    None,
+                ),
+                # Device's own host key as signer
+                (
+                    "self_signed_by_host",
+                    dict(valid_priv, signer=HOST_KEY_MAC),
+                    "accept",
+                    "privileged",
+                    None,
+                ),
+                # Standing application missing baseline_sha256
+                (
+                    "standing_missing_baseline",
+                    {k: v for k, v in valid_stand.items() if k != "baseline_sha256"},
+                    "accept",
+                    "ordinary",
+                    "auto-1",
+                ),
+                # Standing application missing generation
+                (
+                    "standing_missing_generation",
+                    {k: v for k, v in valid_stand.items() if k != "generation"},
+                    "accept",
+                    "ordinary",
+                    "auto-1",
+                ),
+                # Standing application missing enrollment_nonce
+                (
+                    "standing_missing_enrollment_nonce",
+                    {k: v for k, v in valid_stand.items() if k != "enrollment_nonce"},
+                    "accept",
+                    "ordinary",
+                    "auto-1",
+                ),
+                # Standing application missing application_seq
+                (
+                    "standing_missing_application_seq",
+                    {k: v for k, v in valid_stand.items() if k != "application_seq"},
+                    "accept",
+                    "ordinary",
+                    "auto-1",
+                ),
+            ]
+
+            for label, bad_rec, cd_verdict, cd_class, cd_grant in invalid_cases:
+                with self.subTest(case=label):
+                    # Compute the REAL JCS SHA-256 of the invalid record so the envelope digest matches!
+                    bad_digest = "sha256:" + hashlib.sha256(audit_log.jcs_dumps(bad_rec)).hexdigest()
+                    signer_id = bad_rec.get("signer", OWNER_KEY)
+                    cd_data: dict[str, Any] = {
+                        "verdict": cd_verdict,
+                        "key_id": signer_id,
+                        "decided_at": "2026-12-10T10:00:01Z",
+                        "decision_sha256": bad_digest,
+                        "ceremony_class": cd_class,
+                    }
+                    if cd_grant is not None:
+                        cd_data["grant_id"] = cd_grant
+                    goal_hash = bad_rec["proposed_sha256"]
+                    jsonl = root / f"{label}.jsonl"
+                    _write_chain(
+                        jsonl,
+                        host="mac",
+                        events=[
+                            (
+                                "release_decision",
+                                {
+                                    "release": "release-1.0.0",
+                                    "release_sha256": H_REL_1,
+                                    "goal_sha256": goal_hash,
+                                    "projection_sha256": H_PROJ_1,
+                                    "verdict": "pass",
+                                },
+                                "2026-12-10T10:00:01Z",
+                                100,
+                            ),
+                            ("consent_decision", cd_data, "2026-12-10T10:00:02Z", 200),
+                        ],
+                    )
+
+                    # Arrival order 1: witness BEFORE JSONL.
+                    db_a = root / f"{label}_a.sqlite3"
+                    with audit_index.AuditIndex(db_a, scope="device", host="mac") as ia:
+                        with self.assertRaises(audit_index.IndexVerificationError):
+                            ia.ingest_approval_record(bad_rec, host="mac")
+                        ia.ingest_jsonl_file(jsonl)
+                        self.assertEqual(ia.query_release_joins()[0]["consent_status"], "unwitnessed")
+                        self.assertEqual(ia.query_release_joins()[0]["consent_verification"], "unwitnessed")
+
+                    # Arrival order 2: JSONL BEFORE witness.
+                    db_b = root / f"{label}_b.sqlite3"
+                    with audit_index.AuditIndex(db_b, scope="device", host="mac") as ib:
+                        ib.ingest_jsonl_file(jsonl)
+                        with self.assertRaises(audit_index.IndexVerificationError):
+                            ib.ingest_approval_record(bad_rec, host="mac")
+                        self.assertEqual(ib.query_release_joins()[0]["consent_status"], "unwitnessed")
+                        self.assertEqual(ib.query_release_joins()[0]["consent_verification"], "unwitnessed")
+
+            # Target key binding distinction: unbound vs bound (Python API, rebuild, and CLI --host-key-id).
+            valid_priv_sha = "sha256:" + hashlib.sha256(audit_log.jcs_dumps(valid_priv)).hexdigest()
+            good_jsonl = root / "good.jsonl"
+            _write_chain(
+                good_jsonl,
+                host="mac",
+                events=[
+                    (
+                        "release_decision",
+                        {
+                            "release": "release-1.0.0",
+                            "release_sha256": H_REL_1,
+                            "goal_sha256": H_GOAL_1,
+                            "projection_sha256": H_PROJ_1,
+                            "verdict": "pass",
+                        },
+                        "2026-12-10T10:00:01Z",
+                        100,
+                    ),
+                    (
+                        "consent_decision",
+                        {
+                            "verdict": "accept",
+                            "key_id": OWNER_KEY,
+                            "decided_at": "2026-12-10T10:00:01Z",
+                            "decision_sha256": valid_priv_sha,
+                            "ceremony_class": "privileged",
+                        },
+                        "2026-12-10T10:00:02Z",
+                        200,
+                    ),
+                ],
+            )
+            wit_file = root / "valid_priv.json"
+            wit_file.write_bytes(audit_log.jcs_dumps(valid_priv) + b"\n")
+
+            db_unbound = root / "unbound.sqlite3"
+            with audit_index.AuditIndex(db_unbound, scope="device", host="mac") as idx:
+                idx.ingest_jsonl_file(good_jsonl)
+                w_un = idx.ingest_approval_record(valid_priv, host="mac")
+                self.assertFalse(w_un.target_key_bound)
+                self.assertFalse(w_un.signature_verified)
+                j_un = idx.query_release_joins()[0]
+                self.assertEqual(j_un["consent_verification"], "digest_correlated_target_unbound")
+                self.assertFalse(j_un["consent_decisions"][0]["target_key_bound"])
+                self.assertFalse(j_un["consent_decisions"][0]["signature_verified"])
+                self.assertEqual(j_un["consent_decisions"][0]["link_mode"], "digest_witness")
+
+                # Wrong target key fails closed.
+                with self.assertRaises(audit_index.IndexVerificationError):
+                    idx.ingest_approval_record(valid_priv, host="mac", expected_target_key_id=HOST_KEY_PHONE)
+
+                # Matching target key upgrades target_key_bound idempotently.
+                w_b = idx.ingest_approval_record(valid_priv, host="mac", expected_target_key_id=HOST_KEY_MAC)
+                self.assertEqual((w_b.inserted, w_b.duplicates), (0, 1))
+                self.assertTrue(w_b.target_key_bound)
+                self.assertEqual(idx.query_release_joins()[0]["consent_verification"], "digest_correlated_target_bound")
+
+            # CLI rebuild with --host-key-id binds target key (and rejects wrong key).
+            cmd_base = [sys.executable, "-I", "-S", str(AUDIT_INDEX_TOOL)]
+            db_cli_bound = root / "cli_bound.sqlite3"
+            p_ok = subprocess.run(
+                [
+                    *cmd_base,
+                    "rebuild",
+                    "--db",
+                    str(db_cli_bound),
+                    "--scope",
+                    "device",
+                    "--host",
+                    "mac",
+                    "--jsonl",
+                    str(good_jsonl),
+                    "--approval-records",
+                    str(wit_file),
+                    "--host-key-id",
+                    f"mac={HOST_KEY_MAC}",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_ok.returncode, 0, msg=p_ok.stderr)
+            with audit_index.AuditIndex(db_cli_bound, scope="device", host="mac", create=False, read_only=True) as idx:
+                self.assertEqual(idx.query_release_joins()[0]["consent_verification"], "digest_correlated_target_bound")
+
+            p_wrong_key = subprocess.run(
+                [
+                    *cmd_base,
+                    "rebuild",
+                    "--db",
+                    str(root / "cli_wrong.sqlite3"),
+                    "--scope",
+                    "device",
+                    "--host",
+                    "mac",
+                    "--jsonl",
+                    str(good_jsonl),
+                    "--approval-records",
+                    str(wit_file),
+                    "--host-key-id",
+                    f"mac={HOST_KEY_PHONE}",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(p_wrong_key.returncode, 0)
+            self.assertIn("audit-index: error:", p_wrong_key.stderr)
+
+    # Finding #3 (P1): Rebuild serializes with writers from before source capture (no lost update).
+    def test_rebuild_serializes_with_concurrent_writer_and_concurrent_rebuild(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prefix_log = root / "prefix.jsonl"
+            ext_log = root / "extended.jsonl"
+            _write_chain(prefix_log, host="mac", events=self._sample_events()[:1])
+            _write_chain(ext_log, host="mac", events=self._sample_events())
+            db = root / "idx.sqlite3"
+            audit_index.rebuild(db, scope="device", host="mac", jsonl_files=[prefix_log])
+
+            entered_build = threading.Event()
+            release_rebuild = threading.Event()
+            writer_started = threading.Event()
+            writer_finished = threading.Event()
+            writer_error: list[BaseException] = []
+
+            def _writer_thread() -> None:
+                writer_started.set()
+                try:
+                    with audit_index.AuditIndex(db, scope="device", host="mac") as widx:
+                        widx.ingest_jsonl_file(ext_log)
+                except BaseException as exc:
+                    writer_error.append(exc)
+                finally:
+                    writer_finished.set()
+
+            def _hook(stage: str) -> None:
+                if stage == "after_build":
+                    entered_build.set()
+                    self.assertTrue(release_rebuild.wait(timeout=5.0))
+
+            t_reb_err: list[BaseException] = []
+
+            def _reb_thread() -> None:
+                try:
+                    audit_index.rebuild(
+                        db,
+                        scope="device",
+                        host="mac",
+                        jsonl_files=[prefix_log],
+                        _publication_hook=_hook,
+                    )
+                except BaseException as exc:
+                    t_reb_err.append(exc)
+
+            t_reb = threading.Thread(target=_reb_thread)
+            t_reb.start()
+            self.assertTrue(entered_build.wait(timeout=5.0))
+
+            # Concurrent second rebuild must fail immediately with IndexConflictError.
+            with self.assertRaises(audit_index.IndexConflictError):
+                audit_index.rebuild(db, scope="device", host="mac", jsonl_files=[ext_log])
+
+            # Concurrent normal writer must block on LOCK_SH (cannot sneak commit-and-close mid-rebuild).
+            t_writer = threading.Thread(target=_writer_thread)
+            t_writer.start()
+            self.assertTrue(writer_started.wait(timeout=5.0))
+            self.assertFalse(writer_finished.wait(timeout=0.15))
+
+            # Allow rebuild to publish and release LOCK_EX; writer then proceeds on the newly published DB!
+            release_rebuild.set()
+            t_reb.join(timeout=5.0)
+            t_writer.join(timeout=5.0)
+            self.assertEqual(t_reb_err, [])
+            self.assertEqual(writer_error, [])
+            self.assertTrue(writer_finished.is_set())
+
+            with audit_index.AuditIndex(db, scope="device", host="mac", create=False, read_only=True) as chk:
+                # Completed writer update was serialized AFTER rebuild publication and NOT discarded!
+                self.assertEqual(chk.query_fleet_status()[0]["last_seq"], 2)
+
+    # Finding #4 (P2): Atomic retirement of previous journal generation & interruption recovery.
+    def test_rebuild_retires_previous_journals_and_survives_interruption_at_each_step(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            p1 = root / "v1.jsonl"
+            p2 = root / "v2.jsonl"
+            _write_chain(p1, host="mac", events=self._sample_events()[:1])
+            _write_chain(p2, host="mac", events=self._sample_events())
+
+            def _make_wal_db_with_stale_sidecars(db_path: Path) -> None:
+                with audit_index.AuditIndex(db_path, scope="device", host="mac", journal_mode="WAL") as idx:
+                    idx.ingest_jsonl_file(p1)
+                # Leave a simulated stale private `-journal` and `-wal` sidecar beside the DB.
+                for suffix in ("-wal", "-shm", "-journal"):
+                    sc = Path(f"{db_path}{suffix}")
+                    if not sc.exists():
+                        sc.write_bytes(b"stale-sidecar-bytes")
+                        os.chmod(sc, 0o600)
+
+            # 4a. Interruption after temp build, before retiring old journals -> old DB untouched & readable.
+            db_a = root / "int_a.sqlite3"
+            _make_wal_db_with_stale_sidecars(db_a)
+            with self.assertRaises(RuntimeError):
+                audit_index.rebuild(
+                    db_a,
+                    scope="device",
+                    host="mac",
+                    jsonl_files=[p2],
+                    _publication_hook=lambda st: (_ for _ in ()).throw(RuntimeError("crash")) if st == "after_build" else None,
+                )
+            with audit_index.AuditIndex(db_a, scope="device", host="mac", create=False) as idx:
+                self.assertEqual(idx.query_fleet_status()[0]["last_seq"], 1)
+
+            # 4b. Interruption after retiring old journals, before os.replace -> old DB clean & zero sidecars.
+            db_b = root / "int_b.sqlite3"
+            _make_wal_db_with_stale_sidecars(db_b)
+            with self.assertRaises(RuntimeError):
+                audit_index.rebuild(
+                    db_b,
+                    scope="device",
+                    host="mac",
+                    jsonl_files=[p2],
+                    _publication_hook=lambda st: (_ for _ in ()).throw(RuntimeError("crash")) if st == "after_retire_journals" else None,
+                )
+            for suffix in ("-wal", "-shm", "-journal"):
+                self.assertFalse(Path(f"{db_b}{suffix}").exists())
+            with audit_index.AuditIndex(db_b, scope="device", host="mac", create=False, read_only=True) as idx:
+                self.assertEqual(idx.query_fleet_status()[0]["last_seq"], 1)
+
+            # 4c. Interruption after os.replace, before dir fsync -> new DB clean & zero stale sidecars!
+            db_c = root / "int_c.sqlite3"
+            _make_wal_db_with_stale_sidecars(db_c)
+            with self.assertRaises(RuntimeError):
+                audit_index.rebuild(
+                    db_c,
+                    scope="device",
+                    host="mac",
+                    jsonl_files=[p2],
+                    _publication_hook=lambda st: (_ for _ in ()).throw(RuntimeError("crash")) if st == "after_replace" else None,
+                )
+            for suffix in ("-wal", "-shm", "-journal"):
+                self.assertFalse(Path(f"{db_c}{suffix}").exists())
+            with audit_index.AuditIndex(db_c, scope="device", host="mac", create=False, read_only=True) as idx:
+                self.assertEqual(idx.query_fleet_status()[0]["last_seq"], 2)
+
+            # 4d. Normal rebuild without pre-deleting WAL/SHM/journal retires them cleanly.
+            db_d = root / "clean_d.sqlite3"
+            _make_wal_db_with_stale_sidecars(db_d)
+            audit_index.rebuild(db_d, scope="device", host="mac", jsonl_files=[p2])
+            for suffix in ("-wal", "-shm", "-journal"):
+                self.assertFalse(Path(f"{db_d}{suffix}").exists())
+            with audit_index.AuditIndex(db_d, scope="device", host="mac", create=False, read_only=True) as idx:
+                self.assertEqual(idx.query_fleet_status()[0]["last_seq"], 2)
+
+    # Finding #5 (P2): Private storage (0700 parent, 0600 files, st_nlink==1, no swallowed chmod, swap check).
+    def test_private_storage_permissions_hardlinks_and_path_swap_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            p = root / "mac.jsonl"
+            _write_chain(p, host="mac", events=self._sample_events()[:1])
+
+            # 5a. Permissive parent dir (0755) refused.
+            pub_dir = root / "public_dir"
+            pub_dir.mkdir(mode=0o755)
+            os.chmod(pub_dir, 0o755)
+            with self.assertRaises(audit_index.IndexFileSecurityError):
+                audit_index.AuditIndex(pub_dir / "idx.sqlite3", scope="fleet")
+
+            # 5b. Newly created DB, lock, and WAL/SHM sidecars are strictly 0600.
+            priv_dir = root / "priv_dir"
+            priv_dir.mkdir(mode=0o700)
+            os.chmod(priv_dir, 0o700)
+            db = priv_dir / "idx.sqlite3"
+            with audit_index.AuditIndex(db, scope="device", host="mac", journal_mode="WAL") as idx:
+                idx.ingest_jsonl_file(p)
+                self.assertEqual(stat.S_IMODE(os.lstat(db).st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(os.lstat(priv_dir / ".idx.sqlite3.lock").st_mode), 0o600)
+                for suffix in ("-wal", "-shm"):
+                    sc = Path(f"{db}{suffix}")
+                    if sc.exists():
+                        self.assertEqual(stat.S_IMODE(os.lstat(sc).st_mode), 0o600)
+
+            # 5c. Permissive existing DB (0644) refused.
+            os.chmod(db, 0o644)
+            with self.assertRaises(audit_index.IndexFileSecurityError):
+                audit_index.AuditIndex(db, scope="device", host="mac", create=False)
+            os.chmod(db, 0o600)
+
+            # 5d. Permissive existing lock file (0644) refused.
+            lock_f = priv_dir / ".idx.sqlite3.lock"
+            os.chmod(lock_f, 0o644)
+            with self.assertRaises(audit_index.IndexFileSecurityError):
+                audit_index.AuditIndex(db, scope="device", host="mac", create=False)
+            os.chmod(lock_f, 0o600)
+
+            # 5e. Permissive existing sidecar (0644) refused.
+            wal_sc = Path(f"{db}-wal")
+            wal_sc.write_bytes(b"")
+            os.chmod(wal_sc, 0o644)
+            with self.assertRaises(audit_index.IndexFileSecurityError):
+                audit_index.AuditIndex(db, scope="device", host="mac", create=False)
+            wal_sc.unlink()
+
+            # 5f. Hardlinked DB (st_nlink > 1) refused.
+            hardlink = priv_dir / "hardlink.sqlite3"
+            os.link(db, hardlink)
+            try:
+                with self.assertRaises(audit_index.IndexFileSecurityError):
+                    audit_index.AuditIndex(db, scope="device", host="mac", create=False)
+            finally:
+                hardlink.unlink()
+
+            # 5g. fchmod error is NOT swallowed when creating a new DB.
+            with mock.patch.object(os, "fchmod", side_effect=PermissionError("denied")):
+                with self.assertRaises(audit_index.IndexFileSecurityError):
+                    audit_index.AuditIndex(priv_dir / "chmod_fail.sqlite3", scope="fleet")
+            self.assertFalse((priv_dir / "chmod_fail.sqlite3").exists())
+
+            # 5h. Path swap between pre-open stat and sqlite3.connect is caught.
+            alt_db = priv_dir / "alt.sqlite3"
+            with audit_index.AuditIndex(alt_db, scope="device", host="mac") as idx:
+                idx.ingest_jsonl_file(p)
+            real_connect = sqlite3.connect
+
+            def _swapping_connect(database: str, *args: Any, **kwargs: Any) -> sqlite3.Connection:
+                if db.name in str(database):
+                    os.replace(alt_db, db)
+                return real_connect(database, *args, **kwargs)
+
+            with mock.patch.object(sqlite3, "connect", side_effect=_swapping_connect):
+                with self.assertRaises(audit_index.IndexFileSecurityError):
+                    audit_index.AuditIndex(db, scope="device", host="mac", create=False, read_only=True)
+
+    # Finding #6 (P2): Queries & status execute against one consistent SQLite read snapshot.
+    def test_queries_and_status_use_consistent_single_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ev1 = self._sample_events()
+            ev2 = [
+                *ev1,
+                (
+                    "release_decision",
+                    {
+                        "release": "release-1.0.0",
+                        "release_sha256": H_REL_2,
+                        "goal_sha256": H_GOAL_2,
+                        "projection_sha256": H_PROJ_2,
+                        "verdict": "pass",
+                    },
+                    "2026-12-10T10:01:01Z",
+                    300,
+                ),
+                (
+                    "promise_outcome",
+                    {
+                        "release": "release-1.0.0",
+                        "domain": "linux-systemd-services",
+                        "bundle": "edge",
+                        "entry": "nginx.service",
+                        "mode": "enforce",
+                        "outcome": "repaired",
+                    },
+                    "2026-12-10T10:01:02Z",
+                    400,
+                ),
+            ]
+            p1 = root / "p1.jsonl"
+            p2 = root / "p2.jsonl"
+            _write_chain(p1, host="mac", events=ev1)
+            _write_chain(p2, host="mac", events=ev2)
+
+            db = root / "wal.sqlite3"
+            with audit_index.AuditIndex(db, scope="device", host="mac", journal_mode="WAL") as writer:
+                writer.ingest_jsonl_file(p1)
+                with audit_index.AuditIndex(db, scope="device", host="mac", create=False, read_only=True) as reader:
+                    # Interleave writer commit right after reader executes its first SELECT inside query_release_joins!
+                    committed = False
+                    orig_conflicts = reader._conflicting_release_stamps
+
+                    def _interleaved_conflicts() -> set[tuple[str, str, str]]:
+                        nonlocal committed
+                        if not committed:
+                            writer.ingest_jsonl_file(p2)
+                            committed = True
+                        return orig_conflicts()
+
+                    with mock.patch.object(reader, "_conflicting_release_stamps", side_effect=_interleaved_conflicts):
+                        joins = reader.query_release_joins()
+                    # Reader MUST see the exact pre-commit snapshot (1 release with 1 promise, NOT mixed with seq 4)!
+                    self.assertTrue(committed)
+                    self.assertEqual(len(joins), 1)
+                    self.assertEqual(joins[0]["release_seq"], 1)
+                    self.assertEqual(len(joins[0]["promise_outcomes"]), 1)
+                    self.assertEqual(joins[0]["promise_outcomes"][0]["entry"], "caddy.service")
+                    self.assertFalse(joins[0]["release_digest_conflict"])
+
+                    # Subsequent fresh read transaction sees the committed update cleanly.
+                    joins_after = reader.query_release_joins()
+                    self.assertEqual(len(joins_after), 2)
+                    self.assertEqual(joins_after[0]["promise_summary"]["total"], 1)
+                    self.assertEqual(joins_after[1]["promise_summary"]["total"], 1)
+
+            # Same consistency check for query_fleet_status (last_seq vs latest_release_decision).
+            db2 = root / "wal2.sqlite3"
+            with audit_index.AuditIndex(db2, scope="device", host="mac", journal_mode="WAL") as writer:
+                writer.ingest_jsonl_file(p1)
+                with audit_index.AuditIndex(db2, scope="device", host="mac", create=False, read_only=True) as reader:
+                    # Trigger a commit right after the first SELECT (FROM streams) executes.
+                    did_commit = False
+                    orig_conn = reader._conn
+                    assert orig_conn is not None
+
+                    class _InterleavingConnProxy:
+                        def __init__(self, inner: sqlite3.Connection) -> None:
+                            self._inner = inner
+
+                        def execute(self, sql: str, *args: Any, **kwargs: Any) -> sqlite3.Cursor:
+                            nonlocal did_commit
+                            if not did_commit and "FROM release_decisions" in sql:
+                                writer.ingest_jsonl_file(p2)
+                                did_commit = True
+                            return self._inner.execute(sql, *args, **kwargs)
+
+                        def __getattr__(self, name: str) -> Any:
+                            return getattr(self._inner, name)
+
+                    reader._conn = _InterleavingConnProxy(orig_conn)  # type: ignore[assignment]
+                    try:
+                        st = reader.query_fleet_status()
+                    finally:
+                        reader._conn = orig_conn
+                    self.assertTrue(did_commit)
+                    self.assertEqual(st[0]["last_seq"], 2)
+                    self.assertEqual(st[0]["latest_release_decision"]["seq"], 1)
+                    self.assertLessEqual(st[0]["latest_release_decision"]["seq"], st[0]["last_seq"])
+
+    # Finding #7 (P2): Empty, truncated, damaged, or mismatched existing DBs refused without mutation.
+    def test_damaged_empty_or_mismatched_db_refused_preserving_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            p = root / "mac.jsonl"
+            _write_chain(p, host="mac", events=self._sample_events())
+
+            # 7a. Non-existent DB with create=False creates neither DB nor lock file.
+            missing = root / "does_not_exist.sqlite3"
+            with self.assertRaises(audit_index.IndexVerificationError):
+                audit_index.AuditIndex(missing, scope="fleet", create=False, read_only=True)
+            self.assertFalse(missing.exists())
+            self.assertFalse((root / f".{missing.name}.lock").exists())
+
+            # 7b. Existing 0-byte file refused on BOTH create=False and create=True, staying 0 bytes.
+            zero_db = root / "zero.sqlite3"
+            zero_db.write_bytes(b"")
+            os.chmod(zero_db, 0o600)
+            for create_flag in (False, True):
+                with self.assertRaises(audit_index.IndexVerificationError):
+                    audit_index.AuditIndex(zero_db, scope="fleet", create=create_flag)
+                self.assertEqual(zero_db.read_bytes(), b"")
+
+            def _make_base_db(name: str) -> Path:
+                path = root / name
+                with audit_index.AuditIndex(path, scope="device", host="mac", journal_mode="DELETE") as idx:
+                    idx.ingest_jsonl_file(p)
+                return path
+
+            # 7c. Truncated SQLite DB refused preserving bytes.
+            trunc_db = _make_base_db("trunc.sqlite3")
+            trunc_bytes = trunc_db.read_bytes()[:1024]
+            trunc_db.write_bytes(trunc_bytes)
+            with self.assertRaises(audit_index.IndexVerificationError):
+                audit_index.AuditIndex(trunc_db, scope="device", host="mac", create=False)
+            self.assertEqual(trunc_db.read_bytes(), trunc_bytes)
+
+            # 7d. Missing index_meta table refused preserving bytes.
+            no_meta_db = _make_base_db("no_meta.sqlite3")
+            c = sqlite3.connect(str(no_meta_db))
+            c.execute("DROP TABLE index_meta")
+            c.commit()
+            c.close()
+            before_no_meta = no_meta_db.read_bytes()
+            with self.assertRaises(audit_index.IndexVerificationError):
+                audit_index.AuditIndex(no_meta_db, scope="device", host="mac", create=True)
+            self.assertEqual(no_meta_db.read_bytes(), before_no_meta)
+
+            # 7e. Missing projection table (`promise_outcomes`) refused preserving bytes.
+            no_proj_db = _make_base_db("no_proj.sqlite3")
+            c = sqlite3.connect(str(no_proj_db))
+            c.execute("DROP TABLE promise_outcomes")
+            c.commit()
+            c.close()
+            before_no_proj = no_proj_db.read_bytes()
+            with self.assertRaises(audit_index.IndexVerificationError):
+                audit_index.AuditIndex(no_proj_db, scope="device", host="mac", create=True)
+            self.assertEqual(no_proj_db.read_bytes(), before_no_proj)
+
+            # 7f. Unsupported schema_version refused preserving bytes.
+            bad_ver_db = _make_base_db("bad_ver.sqlite3")
+            c = sqlite3.connect(str(bad_ver_db))
+            c.execute("UPDATE index_meta SET value = '999' WHERE key = 'schema_version'")
+            c.commit()
+            c.close()
+            before_bad_ver = bad_ver_db.read_bytes()
+            with self.assertRaises(audit_index.IndexScopeError):
+                audit_index.AuditIndex(bad_ver_db, scope="device", host="mac", create=False)
+            self.assertEqual(bad_ver_db.read_bytes(), before_bad_ver)
+
+            # 7g. Scope / pin mismatch refused preserving bytes.
+            mismatch_db = _make_base_db("mismatch.sqlite3")
+            before_mm = mismatch_db.read_bytes()
+            with self.assertRaises(audit_index.IndexScopeError):
+                audit_index.AuditIndex(mismatch_db, scope="device", host="phone", create=False)
+            self.assertEqual(mismatch_db.read_bytes(), before_mm)
+
+    # Finding #8 (P2): Complete spool/sink metadata checks (even at seq=0 / missing log) & quarantine-only streams.
+    def test_spool_cursor_and_sink_state_full_metadata_and_quarantine_only_streams(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db = root / "idx.sqlite3"
+
+            # 8a. Spool cursor with missing log + boolean local_seq or bad zero hash MUST fail.
+            bad_spools = [
+                (
+                    "bool_local_seq_no_log",
+                    {
+                        "host": "mac",
+                        "src": "tendcf",
+                        "local_seq": True,
+                        "local_h": audit_log.GENESIS_PREV,
+                        "acked_seq": 0,
+                        "acked_h": audit_log.GENESIS_PREV,
+                    },
+                ),
+                (
+                    "bad_zero_local_h_no_log",
+                    {
+                        "host": "mac",
+                        "src": "tendcf",
+                        "local_seq": 0,
+                        "local_h": H_REL_1,
+                        "acked_seq": 0,
+                        "acked_h": audit_log.GENESIS_PREV,
+                    },
+                ),
+                (
+                    "bad_zero_acked_h_no_log",
+                    {
+                        "host": "mac",
+                        "src": "tendcf",
+                        "local_seq": 0,
+                        "local_h": audit_log.GENESIS_PREV,
+                        "acked_seq": 0,
+                        "acked_h": H_REL_1,
+                    },
+                ),
+                (
+                    "nonzero_offset_at_zero_seq",
+                    {
+                        "host": "mac",
+                        "src": "tendcf",
+                        "local_seq": 0,
+                        "local_h": audit_log.GENESIS_PREV,
+                        "local_offset": 12,
+                        "acked_seq": 0,
+                        "acked_h": audit_log.GENESIS_PREV,
+                        "acked_offset": 0,
+                    },
+                ),
+            ]
+            with audit_index.AuditIndex(db, scope="fleet") as idx:
+                for name, cur_obj in bad_spools:
+                    sdir = root / name
+                    sdir.mkdir()
+                    (sdir / "cursor.json").write_bytes(audit_log.jcs_dumps(cur_obj) + b"\n")
+                    with self.assertRaises(audit_index.IndexVerificationError, msg=name):
+                        idx.ingest_spool(sdir)
+
+                # 8b. Sink state.json with last_seq=0 & non-genesis hash or boolean last_seq MUST fail.
+                for sname, st_obj in (
+                    (
+                        "sink_bad_zero_hash",
+                        {"host": "mac", "src": "tendcf", "last_seq": 0, "last_h": H_REL_1},
+                    ),
+                    (
+                        "sink_bool_seq",
+                        {"host": "mac", "src": "tendcf", "last_seq": False, "last_h": audit_log.GENESIS_PREV},
+                    ),
+                ):
+                    ssdir = root / sname
+                    ssdir.mkdir()
+                    (ssdir / "state.json").write_bytes(audit_log.jcs_dumps(st_obj) + b"\n")
+                    with self.assertRaises(audit_index.IndexVerificationError, msg=sname):
+                        idx.ingest_sink_stream(ssdir)
+
+                # 8c. All-quarantined sink batch (0 verified events, 2 quarantined) is persisted & surfaced!
+                sink_root = root / "sink_q"
+                sink = audit_log.AuditSink(sink_root, expected_host="qhost", expected_src="tendcf")
+                qres = sink.ingest_batch(
+                    b'{"bad":1}\n{"bad":2}\n',
+                    receive_ts="2026-12-10T10:05:00Z",
+                )
+                self.assertEqual((qres.accepted, qres.quarantined), (0, 2))
+
+                f_res = idx.ingest_sink_root(sink_root)
+                self.assertEqual(f_res.streams_processed, 1)
+                self.assertEqual(f_res.streams[0].quarantine_count, 2)
+                self.assertEqual(f_res.streams[0].total_verified, 0)
+
+                st = idx.query_fleet_status(host="qhost")
+                self.assertEqual(len(st), 1)
+                self.assertEqual(st[0]["quarantine_count"], 2)
+                self.assertEqual(st[0]["event_count"], 0)
+                self.assertEqual(st[0]["last_seq"], 0)
+                self.assertIsNone(st[0]["tip_h"])
+                inc_snap = idx.export_canonical_snapshot()
+
+            # Rebuild preserves quarantine-only stream identically!
+            db_reb = root / "idx_reb.sqlite3"
+            r_res = audit_index.rebuild(db_reb, scope="fleet", sink_roots=[sink_root])
+            self.assertEqual(r_res.streams_processed, 1)
+            with audit_index.AuditIndex(db_reb, scope="fleet", create=False, read_only=True) as ridx:
+                self.assertEqual(ridx.export_canonical_snapshot(), inc_snap)
+
+            # When valid events later arrive on that quarantine-only stream, first_seq updates 0 -> 1.
+            good_p = root / "qhost_good.jsonl"
+            _write_chain(good_p, host="qhost", events=self._sample_events()[:1])
+            sink.ingest_batch(good_p.read_bytes(), receive_ts="2026-12-10T10:06:00Z")
+            with audit_index.AuditIndex(db, scope="fleet") as idx:
+                idx.ingest_sink_root(sink_root)
+                st2 = idx.query_fleet_status(host="qhost")
+                self.assertEqual(st2[0]["first_seq"], 1)
+                self.assertEqual(st2[0]["last_seq"], 1)
+                self.assertEqual(st2[0]["quarantine_count"], 2)
+
+    # Finding #9 (P2): Multi-batch bounded streaming, SQL status counts, pagination, & concurrent spool append.
+    def test_streaming_multi_batch_pagination_sql_status_and_concurrent_spool_append(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Generate > STREAM_CHUNK_SIZE (320 events across 2 hosts) to exercise multi-chunk staging.
+            sink_root = root / "sink"
+            for h_name in ("host-a", "host-b"):
+                events: list[tuple[str, dict[str, Any], str, int]] = [
+                    (
+                        "release_decision",
+                        {
+                            "release": "release-1.0.0",
+                            "release_sha256": H_REL_1,
+                            "goal_sha256": H_GOAL_1,
+                            "projection_sha256": H_PROJ_1,
+                            "verdict": "pass",
+                        },
+                        "2026-12-10T10:00:01Z",
+                        10,
+                    ),
+                ]
+                for i in range(1, 305):
+                    events.append(
+                        (
+                            "promise_outcome",
+                            {
+                                "release": "release-1.0.0" if i <= 300 else "release-unlinked",
+                                "domain": "linux-systemd-services",
+                                "bundle": "edge",
+                                "entry": f"svc-{i:03d}.service",
+                                "mode": "enforce",
+                                "outcome": "success",
+                            },
+                            f"2026-12-10T10:{(i // 60):02d}:{(i % 60):02d}Z",
+                            10 + i,
+                        )
+                    )
+                p_h = root / f"{h_name}.jsonl"
+                _write_chain(p_h, host=h_name, events=events)
+                sink = audit_log.AuditSink(sink_root, expected_host=h_name, expected_src="tendcf")
+                res = sink.ingest_batch(p_h.read_bytes(), receive_ts="2026-12-10T11:00:00Z")
+                self.assertEqual(res.accepted, 305)
+
+            db = root / "fleet.sqlite3"
+            with audit_index.AuditIndex(db, scope="fleet") as idx:
+                fres = idx.ingest_sink_root(sink_root)
+                self.assertEqual((fres.streams_processed, fres.inserted), (2, 610))
+
+                # SQL-aggregated status counts match exact unlinked query results.
+                st_all = idx.query_fleet_status()
+                self.assertEqual(len(st_all), 2)
+                for row in st_all:
+                    self.assertEqual(row["event_count"], 305)
+                    self.assertEqual(row["unlinked_promise_count"], 4)
+
+                # Pagination across status, promise_joins, release_joins, and unlinked_events.
+                st_p1 = idx.query_fleet_status(limit=1, offset=0)
+                st_p2 = idx.query_fleet_status(limit=1, offset=1)
+                self.assertEqual([st_p1[0]["host"], st_p2[0]["host"]], ["host-a", "host-b"])
+
+                po_page = idx.query_promise_joins(host="host-a", limit=5, offset=10)
+                self.assertEqual(len(po_page), 5)
+                self.assertEqual(po_page[0]["entry"], "svc-011.service")
+                self.assertEqual(po_page[-1]["entry"], "svc-015.service")
+
+                unl_page = idx.query_unlinked_events(host="host-a", limit=2, offset=1)
+                self.assertEqual(len(unl_page["unlinked_promise_outcomes"]), 2)
+                self.assertEqual(unl_page["unlinked_promise_outcomes"][0]["entry"], "svc-302.service")
+
+            # CLI --limit / --offset pagination.
+            cmd_base = [sys.executable, "-I", "-S", str(AUDIT_INDEX_TOOL)]
+            p_cli = subprocess.run(
+                [*cmd_base, "status", "--db", str(db), "--limit", "1", "--offset", "1"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_cli.returncode, 0, msg=p_cli.stderr)
+            self.assertEqual([r["host"] for r in json.loads(p_cli.stdout)], ["host-b"])
+
+            # Short shared spool lock: concurrent AuditSpool.append succeeds IMMEDIATELY during verification!
+            spool = audit_log.AuditSpool(root / "spool-conc", host="mac", src="tendcf", boot_id="boot-1")
+            spool.append(
+                "heartbeat",
+                {
+                    "running_release": "release-1.0.0",
+                    "goal_sha256": H_GOAL_1,
+                    "projection_sha256": H_PROJ_1,
+                    "converged": True,
+                },
+                ts="2026-12-10T10:00:01Z",
+                mono_ms=100,
+            )
+            append_done = threading.Event()
+            append_err: list[BaseException] = []
+
+            def _concurrent_append_during_verify() -> None:
+                # Runs AFTER `.spool.lock` has been released and BEFORE streaming verification finishes.
+                def _do_append() -> None:
+                    try:
+                        spool.append(
+                            "heartbeat",
+                            {
+                                "running_release": "release-1.0.0",
+                                "goal_sha256": H_GOAL_1,
+                                "projection_sha256": H_PROJ_1,
+                                "converged": True,
+                            },
+                            ts="2026-12-10T10:00:02Z",
+                            mono_ms=200,
+                        )
+                    except BaseException as exc:
+                        append_err.append(exc)
+                    finally:
+                        append_done.set()
+
+                t = threading.Thread(target=_do_append)
+                t.start()
+                # Must finish immediately without blocking on `.spool.lock`!
+                self.assertTrue(append_done.wait(timeout=3.0))
+                t.join(timeout=3.0)
+
+            dev_db = root / "dev_conc.sqlite3"
+            with audit_index.AuditIndex(dev_db, scope="device", host="mac") as didx:
+                r1 = didx.ingest_spool(
+                    spool.spool_dir, _after_lock_release_hook=_concurrent_append_during_verify
+                )
+                self.assertEqual(append_err, [])
+                self.assertEqual(r1.inserted, 1)
+                # Next ingest picks up the concurrently appended seq 2 cleanly.
+                r2 = didx.ingest_spool(spool.spool_dir)
+                self.assertEqual((r2.inserted, r2.duplicates, r2.last_seq), (1, 1, 2))
+
+    # Finding #10 (P3): CLI filter validation & parser exception normalization (TypeError / OverflowError).
+    def test_cli_filter_validation_and_exception_normalization(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            p = root / "mac.jsonl"
+            _write_chain(p, host="mac", events=self._sample_events())
+            db = root / "idx.sqlite3"
+            audit_index.rebuild(db, scope="fleet", jsonl_files=[p])
+
+            cmd_base = [sys.executable, "-I", "-S", str(AUDIT_INDEX_TOOL)]
+
+            # Unsupported filter combinations MUST exit non-zero with concise stderr.
+            bad_cli_invocations = [
+                ["query-joins", "--db", str(db), "--mode", "unlinked", "--release", "release-1.0.0"],
+                ["query-joins", "--db", str(db), "--mode", "release", "--domain", "linux-systemd-services"],
+                ["query-joins", "--db", str(db), "--mode", "release", "--outcome", "repaired"],
+                ["query-joins", "--db", str(db), "--mode", "promise", "--verdict", "pass"],
+                ["query-joins", "--db", str(db), "--mode", "promise", "--goal-sha256", H_GOAL_1],
+                ["status", "--db", str(db), "--limit", "-1"],
+                ["status", "--db", str(db), "--offset", "-5"],
+                ["rebuild", "--db", str(root / "no_inputs.sqlite3")],
+            ]
+            for extra_args in bad_cli_invocations:
+                with self.subTest(args=extra_args):
+                    proc = subprocess.run(
+                        [*cmd_base, *extra_args],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn("audit-index: error:", proc.stderr)
+                    self.assertNotIn("Traceback", proc.stderr)
+
+            # Non-hashable record_kind -> IndexVerificationError (not TypeError), clean CLI exit.
+            bad_kind_file = root / "bad_kind.json"
+            bad_kind_file.write_text(
+                json.dumps({"schema_version": 11, "record_kind": ["not", "hashable"]}) + "\n",
+                encoding="utf-8",
+            )
+            with audit_index.AuditIndex(db, scope="fleet") as idx:
+                with self.assertRaises(audit_index.IndexVerificationError):
+                    idx.ingest_approval_records_file(bad_kind_file, host="mac")
+            p_kind = subprocess.run(
+                [
+                    *cmd_base,
+                    "ingest",
+                    "--db",
+                    str(db),
+                    "--host",
+                    "mac",
+                    "--approval-records",
+                    str(bad_kind_file),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(p_kind.returncode, 0)
+            self.assertIn("audit-index: error:", p_kind.stderr)
+            self.assertNotIn("Traceback", p_kind.stderr)
+
+            # Out-of-range offset timestamp -> IndexVerificationError (not OverflowError), clean CLI exit.
+            overflow_rr = root / "overflow_rr.jsonl"
+            overflow_rr.write_text(
+                json.dumps(
+                    {
+                        "row_type": "device_convergence",
+                        "device": "mac",
+                        "recorded_at": "0001-01-01T00:00:00+05:00",
+                        "release": "release-1.0.0",
+                        "converged_release": "release-1.0.0",
+                        "converged_at": "2026-12-10T10:00:00Z",
+                        "complete": True,
+                        "schema_ceiling": 11,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            with audit_index.AuditIndex(db, scope="fleet") as idx:
+                with self.assertRaises(audit_index.IndexVerificationError):
+                    idx.ingest_report_rows_file(overflow_rr)
+            p_ovf = subprocess.run(
+                [*cmd_base, "ingest", "--db", str(db), "--report-rows", str(overflow_rr)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(p_ovf.returncode, 0)
+            self.assertIn("audit-index: error:", p_ovf.stderr)
+            self.assertNotIn("Traceback", p_ovf.stderr)
 
 
 if __name__ == "__main__":

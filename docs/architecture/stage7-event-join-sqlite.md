@@ -2,24 +2,24 @@
 
 **Status:** Normative Stage 7 specification and reference pure-stdlib implementation ([`tools/audit_index.py`](../../tools/audit_index.py), [`tests/audit/test_audit_index.py`](../../tests/audit/test_audit_index.py)), landing ahead of live `cf-agent` / `tendcf-validate` JSONL emitter wiring per [`master-implementation-plan-2026-12-10.md`](master-implementation-plan-2026-12-10.md) (Phase 2.3) and [`architecture-DEFINITIVE-v3.md`](architecture-DEFINITIVE-v3.md) (map §8, map §12 item 7, map §13 Stage 7, D18, D45, Smaller 6 REVISED).
 
-**Zero `schema/` bump:** This specification operates strictly over the existing frozen v1 [`schema/audit-envelope.schema.json`](../../schema/audit-envelope.schema.json) (`append-ledger/v1`, vendored in [`schema/vendor/fiefd-schemas/append-ledger/v1/README.md`](../../schema/vendor/fiefd-schemas/append-ledger/v1/README.md)), [`schema/approval-record.schema.json`](../../schema/approval-record.schema.json), and [`schema/report-row.schema.json`](../../schema/report-row.schema.json).
+**Zero `schema/` bump:** This specification operates strictly over the existing frozen v1 [`schema/audit-envelope.schema.json`](../../schema/audit-envelope.schema.json) (`append-ledger/v1`, vendored in [`schema/vendor/fiefd-schemas/append-ledger/v1/README.md`](../../schema/vendor/fiefd-schemas/append-ledger/v1/README.md)), [`schema/approval-record.schema.json`](../../schema/approval-record.schema.json) (v11), and [`schema/report-row.schema.json`](../../schema/report-row.schema.json).
 
 ---
 
 ## 1. Authority, Scope, and Device Boundary (D18, D45, Smaller 6 REVISED)
 
-1. **JSONL is the sole durable authority.** A device's local hash-chained JSONL capture ([`tools/audit_log.py`](../../tools/audit_log.py)) and its authenticated off-device append-only sink witness (`<sink_root>/<host>/<src>/YYYY-MM-DD.jsonl`) are the only durable records. SQLite is strictly a **disposable, 100% rebuildable index** derived from verified JSONL streams (map §8, D18).
+1. **JSONL is the sole durable authority.** A device's local hash-chained JSONL capture ([`tools/audit_log.py`](../../tools/audit_log.py)) and its authenticated off-device append-only sink witness (`<sink_root>/<host>/<src>/YYYY-MM-DD.jsonl`) are the only durable records. SQLite is strictly a **disposable, 100% rebuildable index** derived from verified JSONL streams (map §8, D18). The index destination (and its `-wal`/`-shm`/`-journal`/`.lock` sidecars) MUST live at a separate path disjoint from every input file, spool directory, sink stream directory, and sink root; `rebuild(...)` refuses overlapping destinations and refuses overwriting unrelated non-SQLite or non-audit-index existing files before touching the filesystem.
 2. **Both per-device and fleet-wide indexes (Smaller 6 REVISED, 2026-11-14).** Per the operator ruling recorded in map §8 and map §12 item 7 ("make that both", option 3 "Both"), [`tools/audit_index.py`](../../tools/audit_index.py) supports:
    - **Per-device index (`scope = "device"`):** pinned to exactly one `(host, src)` stream; refuses records from any other host or stream fail-closed.
    - **Fleet-wide index (`scope = "fleet"`):** indexes many independent `(host, src)` streams on the `log-archive` role (each stream isolated by `(host, src)`), supporting out-of-order multi-host arrival while enforcing strict chain order within every stream.
-3. **Engine isolation.** CFEngine never opens SQLite (map §8). Index updates never sit on the `cf-agent` convergence path or block local JSONL spool append. On Android, `tendcf-agent` owns both JSONL and SQLite in app-private storage (D45, [`audit-android-push.md`](audit-android-push.md)).
+3. **Engine isolation & short spool locks.** CFEngine never opens SQLite (map §8). Index updates never sit on the `cf-agent` convergence path or hold spool/sink shared locks across full-file verification: `.spool.lock` / `.sink.lock` (`LOCK_SH`) is held only to read small cursor/state metadata and capture append-only file byte bounds, then released immediately before bounded-memory streaming verification runs. On Android, `tendcf-agent` owns both JSONL and SQLite in app-private storage (D45, [`audit-android-push.md`](audit-android-push.md)).
 4. **Bare-host stdlib boundary.** [`tools/audit_index.py`](../../tools/audit_index.py) depends solely on the Python standard library (`sqlite3`, `json`, `hashlib`, `pathlib`, etc.) and the sibling [`tools/audit_log.py`](../../tools/audit_log.py). It runs cleanly under `python3 -I -S` with zero third-party packages and passes [`tools/device_boundary_lint.py`](../../tools/device_boundary_lint.py).
 
 ---
 
-## 2. Fail-Closed Verification Boundary (Before Any SQLite Write)
+## 2. Fail-Closed Verification Boundary (Before Any Live SQLite Write)
 
-No unverified byte may enter SQLite. Every ingestion and rebuild path verifies the entire input stream via [`tools/audit_log.py`](../../tools/audit_log.py) **before** opening a SQLite write transaction, and commits each verified stream inside a single atomic `BEGIN IMMEDIATE` transaction (rolling back completely on any error so zero partial or tainted rows persist).
+No unverified byte may enter the live SQLite index. Every ingestion path stream-verifies its inputs line-by-line in bounded O(1) Python memory via [`tools/audit_log.py`](../../tools/audit_log.py) into an ephemeral private `0600` staging database (created via `dir_fd` + `O_CREAT | O_EXCL` in the private parent directory) **before** opening a write transaction on the live index, and then copies verified rows in bounded chunks inside a single atomic `BEGIN IMMEDIATE` transaction (rolling back completely on any conflict so zero partial or tainted rows persist).
 
 ### 2.1 Five-layer `append-ledger/v1` verification
 
@@ -31,12 +31,13 @@ Every JSONL line from a local spool (`audit.jsonl`), a single JSONL file, or a s
 4. **Hash:** constant-time match of `h == "sha256:" + SHA-256(ascii(prev) || jcs(entry_without_h))`.
 5. **Chain:** contiguous `seq` starting at `1` (`prev == sha256:0000...0000` iff `seq == 1`), `prev == prior.h` for every `seq > 1`, and immutable `(host, src)` across the entire stream.
 
-### 2.2 Source-specific integrity and filesystem checks
+### 2.2 Private storage, file identity, and source integrity checks
 
-- **Symlink & regular-file refusal:** Every read and write path is checked with `audit_log`'s ancestor non-symlink walk, `dir_fd`-pinned `O_NOFOLLOW`, and `fstat` regular-file checks. Symlinked JSONL files, FIFOs, and symlinked SQLite database targets are refused fail-closed.
-- **Local spool (`AuditSpool` directory):** When `cursor.json` is present beside `audit.jsonl`, the indexer validates `cursor.json` (`host`, `src`, `local_seq`, `local_h`, `acked_seq`, `acked_h`) and refuses if `audit.jsonl` is truncated below `cursor.local_seq` or disagrees with `cursor.local_h` / `cursor.acked_h`.
-- **Append-only sink stream (`<sink_root>/<host>/<src>/`):** Acquires shared advisory lock (`.sink.lock` if present), loads verified `recovered_partials/` pins, verifies all committed `YYYY-MM-DD.jsonl` files in sorted day order, cross-checks `state.json` (`host`, `src`, `last_seq`, `last_h`) against the committed chain, and counts `quarantine.jsonl`. Any `state.json` mismatch, truncation, or corrupt committed line fails closed. `quarantine_count` is always recorded on the stream metadata; callers needing strict forensic purity may pass `fail_on_quarantine=True` to refuse streams with non-zero quarantine entries.
-- **Fleet sink root (`<sink_root>/`):** Discovers `<host>/<src>` directories without following symlinks, validates directory names against `HOST_NAME_RE` and `SRC_RE`, verifies **all** discovered streams before committing, and commits atomically so a corrupt host stream cannot leave a partial fleet ingest behind.
+- **Trusted private storage & stable file identity:** The SQLite parent directory must have no symlinked ancestors, be owned by `euid`, and carry private `0700` permissions (no group/other/SUID/SGID bits). Existing DB, lock, and SQLite sidecar (`-wal`, `-shm`, `-journal`) files must be owned by `euid`, carry private non-executable permissions (`0600` / `0400` read-only), and have `st_nlink == 1`. New DB, staging, temp, and lock files are created exclusively (`O_CREAT | O_EXCL | O_NOFOLLOW`, `0600`) via pinned `dir_fd`, `fchmod` failures never silently pass, and `(st_dev, st_ino)` identity is verified before and after `sqlite3.connect` against `PRAGMA database_list`.
+- **Strict existing-DB validation (no silent initialization on reads):** `AuditIndex(..., create=False, read_only=True)` (used by CLI `query-joins` and `status`) refuses missing databases without creating files. Opening any existing file (even with `create=True`) validates the 16-byte SQLite header, `index_meta` keys (`schema_version`, `scope`, `pinned_host`, `pinned_src`), all required tables, and table readability BEFORE any `PRAGMA journal_mode` or schema DDL — refusing 0-byte, truncated, unrelated, or partially damaged databases with a rebuild-required error while preserving file bytes untouched.
+- **Local spool (`AuditSpool` directory):** Acquires `.spool.lock` (`LOCK_SH`) briefly to read and fully validate `cursor.json` (`host`, `src`, exact-int `local_seq`/`acked_seq` and optional offsets, genesis hashes when `seq == 0`, non-genesis hashes when `seq > 0`, `acked <= local`) and open `audit.jsonl` with its snapshot byte length, then releases `.spool.lock` immediately before streaming verification. Cursor metadata is validated even when `audit.jsonl` is absent or `local_seq == 0`.
+- **Append-only sink stream (`<sink_root>/<host>/<src>/`):** Acquires `.sink.lock` (`LOCK_SH`) briefly to validate `state.json` (including `last_seq == 0` genesis checks and non-bool exact integer checks), load verified `recovered_partials/` pins, and snapshot append-only daily `YYYY-MM-DD.jsonl` and `quarantine.jsonl` bounds, then releases `.sink.lock` before streaming verification. Any `state.json` mismatch, truncation, or corrupt committed line fails closed. Quarantine-only streams (`0` verified events, `quarantine_count > 0`) are persisted in `streams` so fleet status surfaces the quarantine diagnostics; callers needing strict forensic purity may pass `fail_on_quarantine=True`.
+- **Fleet sink root (`<sink_root>/`):** Discovers `<host>/<src>` directories without following symlinks, validates directory names against `HOST_NAME_RE` and `SRC_RE`, stream-verifies **all** discovered streams through private staging before touching the live DB, and commits atomically so a corrupt host stream cannot leave a partial fleet ingest behind.
 - **Incremental fork & truncation refusal:** When a stream `(host, src)` is already indexed through `(last_seq, tip_h)`:
   - Any incoming stream with `max_seq < last_seq` is refused as **truncation** (`IndexConflictError`).
   - Every overlapping record `seq <= last_seq` MUST match the indexed `(h, canonical_sha256)` in constant time; any discrepancy is refused as a **fork / equivocation** (`IndexConflictError`).
@@ -51,7 +52,7 @@ Stage 7 joins `release_decision`, `consent_decision`, and `promise_outcome` (plu
 ### 3.1 Non-authority of mutable prose
 
 - In `audit-envelope` v1, free-text fields (`message`, `reason`, `reason_text`, `typed_text`, `raw_input`, `prompt`, `content`, etc.) are structurally blocked by `tools/audit_log.py`'s redaction gate and cannot enter the verified ledger.
-- In [`schema/approval-record.schema.json`](../../schema/approval-record.schema.json), `refused` hunk annotations are non-authoritative prose/metadata; the indexer NEVER reads or joins on `refused`.
+- In [`schema/approval-record.schema.json`](../../schema/approval-record.schema.json), `refused` hunk annotations are validated for schema conformance (`required` iff `verdict == "reject"`) but remain non-authoritative prose/metadata; the indexer NEVER stores or joins on `refused`.
 - In [`schema/report-row.schema.json`](../../schema/report-row.schema.json), `promise_outcome.message` is free-text prose and report-row files are not hash-chained. Unchained `promise_outcome` rows from a `report-row` file are **refused** by the report-row ingestor and NEVER admitted into the authenticated `audit_events` / `promise_outcomes` tables.
 
 ### 3.2 Cryptographic release anchor (`release_decision`)
@@ -68,10 +69,12 @@ Every verified `release_decision` record on `(host, src)` anchors a release stam
 
 In frozen v1 `audit-envelope.schema.json` (`tools/audit_log.py`), `consent_decision.data` carries `(verdict, key_id, decided_at, decision_sha256, ceremony_class, [grant_id])` and intentionally omits `release` and `goal_sha256`. By construction (`approval-record` digest convention), `decision_sha256 == "sha256:" + SHA-256(JCS(approval_record))`.
 
-To provide **cryptographically authenticated linkage without bumping `schema/`**:
+To provide **schema-enforced digest linkage without bumping `schema/`** while honestly distinguishing digest correlation from upstream Ed25519 signature/trust-root verification:
 
-1. **Cryptographic witness join (`link_mode = "cryptographic_witness"`):**
-   - When the signed `approval_record` document (`per-change` or `standing-application`) is supplied to `ingest_approval_record(...)`, the indexer strictly parses the JSON, computes `computed_sha256 = "sha256:" + SHA-256(JCS(record))` using `audit_log.jcs_dumps`, validates required structured fields (`record_kind`, `host` key ID, `signer` key ID, `ceremony_class`, `proposed_sha256`, optional `baseline_sha256`, `verdict` / `grant_id`), ignores `refused` prose, and verifies exact equality against any indexed `consent_decision` sharing `(host, src, decision_sha256)` (`signer == key_id`, `ceremony_class`, `verdict`, and `grant_id`). Any mismatch fails closed.
+1. **Schema-validated digest witness join (`link_mode = "digest_witness"`):**
+   - When an `approval_record` document (`per-change` or `standing-application`) is supplied to `ingest_approval_record(...)` / `ingest_approval_records_file(...)` / `rebuild(...)`, the indexer strictly validates the full frozen v11 [`schema/approval-record.schema.json`](../../schema/approval-record.schema.json) contract: `schema_version == 11`, `record_kind`, `host`, `signer` (`!= host`, prefix matching `sig_alg`), `sig_alg == "ed25519"`, non-empty `signature`, `additionalProperties: false`, Unicode NFC strings, per-kind mandatory fields (`nonce`, `approval_seq`, `verdict`, `ceremony_class`, O-2 mandatory `briefing_sha256` on `per-change` `privileged`/`baseline` accepts, `refused` required iff `verdict == "reject"`; and all 13 mandatory fields including `baseline_sha256`, `generation >= 1`, `enrollment_nonce`, `application_seq >= 1` on `standing-application`). Invalid records are rejected fail-closed even if their JCS SHA-256 matches an envelope's `decision_sha256`.
+   - The indexer computes `decision_sha256 = "sha256:" + SHA-256(JCS(record))` using `audit_log.jcs_dumps`, ignores `refused` prose, and verifies exact equality against any indexed `consent_decision` sharing `(host, src, decision_sha256)` (`signer == key_id`, `ceremony_class`, `verdict`, and `grant_id`). Any mismatch fails closed.
+   - **Honest verification boundary:** Stage 7 does **not** hold the device baseline trust root or verify Ed25519 signatures; every linked witness explicitly records `signature_verified = false`, `digest_correlated = true`, `schema_validated = true`, `evidence_authority = "envelope_digest_correlation"`, and `target_key_bound = true|false` (true only when the caller explicitly bound `expected_target_key_id` / `--host-key-id` matching `approval.host`). Release and promise joins surface `consent_verification` (`"digest_correlated_target_bound"`, `"digest_correlated_target_unbound"`, or `"unwitnessed"`). Cryptographic authorization rests on the trusted upstream validator (`tendcf-validate` / `tools/approval_enforce.py`) that emitted the verified hash-chained `consent_decision` envelope.
    - `release_decision` then joins `consent_decision` **strictly on authenticated digests within the same `(host, src)` stream**:
      ```text
      consent_decisions.host            = release_decisions.host
@@ -83,7 +86,7 @@ To provide **cryptographically authenticated linkage without bumping `schema/`**
      ```
    - When multiple witnessed `consent_decision` rows bind the same `goal_sha256` on `(host, src)` (for example, an earlier `reject` followed by a later `accept`, or an `accept` followed by a `withdraw`), all rows are returned in strict chain `seq` order and the effective `consent_status` reflects the latest chain-ordered verdict (`"accepted"`, `"rejected"`, or `"withdrawn"`).
 2. **Honest unwitnessed state (`consent_status = "unwitnessed"`):**
-   - When no verified `approval_record` witness has been indexed for a `consent_decision.decision_sha256`, the index **never** guesses a join from timestamps, clock proximity, or prose. The `consent_decision` remains queryable by `(host, src, decision_sha256, key_id)` and surfaces in `query_unlinked_events()` under `unwitnessed_consent_decisions`, while the release join honestly reports `consent_status = "unwitnessed"`.
+   - When no verified `approval_record` witness has been indexed for a `consent_decision.decision_sha256`, the index **never** guesses a join from timestamps, clock proximity, or prose. The `consent_decision` remains queryable by `(host, src, decision_sha256, key_id)` and surfaces in `query_unlinked_events()` under `unwitnessed_consent_decisions`, while the release join honestly reports `consent_status = "unwitnessed"` and `consent_verification = "unwitnessed"`.
 3. **Future v2 envelope note (non-normative):** If a future coordinated schema bump adds optional `goal_sha256` / `release_sha256` fields directly to `consent_decision` and `promise_outcome`, the SQLite index can populate the exact same digest columns directly from the envelope while preserving identical join predicates.
 
 ### 3.4 Joining `release_decision` ↔ `promise_outcome` and `heartbeat`
@@ -105,13 +108,13 @@ When verified `domain_coverage` or `device_convergence` JSONL rows conforming st
 
 - `domain_coverage` enforces the exact `extra_scan` conditional contract (`complete` requires `extra_entries`, `two_writers`, `unmet_absence`; `incomplete` and `not-run` forbid all three) and preserves the mandatory separation between `not_yet_migrated` (backlog) and `deliberately_unmanaged` (permanent).
 - `device_convergence` enforces required `converged_release`, `converged_at`, boolean `complete`, and integer `schema_ceiling >= 1` (plus optional `validator_version`).
-- Rows are deduplicated by `(host, row_sha256)` where `row_sha256 = "sha256:" + SHA-256(JCS(row))`, stored in separate tables (`domain_coverage_rows`, `device_convergence_rows`), and joined to `release_decision` strictly on `(device == host, release == release)` as supplementary coverage/convergence context.
+- Rows are stream-verified through private staging, deduplicated by `(host, row_sha256)` where `row_sha256 = "sha256:" + SHA-256(JCS(row))`, stored in separate tables (`domain_coverage_rows`, `device_convergence_rows`), and joined to `release_decision` strictly on `(device == host, release == release)` as supplementary coverage/convergence context.
 
 ---
 
-## 4. SQLite Schema, Pragmas, and Dedup Keys
+## 4. SQLite Schema, Pragmas, Snapshot Consistency, and Pagination
 
-Both `scope = "device"` and `scope = "fleet"` use the same normalized SQLite schema (`INDEX_SCHEMA_VERSION = 1`), opened with:
+Both `scope = "device"` and `scope = "fleet"` use the same normalized SQLite schema (`INDEX_SCHEMA_VERSION = 1`). Writable connections run with:
 
 ```sql
 PRAGMA foreign_keys = ON;
@@ -120,19 +123,22 @@ PRAGMA journal_mode = WAL;
 PRAGMA synchronous = FULL;
 ```
 
-`synchronous = FULL` with `WAL` matches map §8's durability requirement against power loss and OEM/OS process kills.
+Read-only opens (`create=False, read_only=True`, used by CLI `query-joins` and `status`) connect via `?mode=ro` with `PRAGMA query_only = ON` and never mutate `journal_mode` or execute DDL.
+
+- **Single-snapshot read transactions:** Every outer query (`query_release_joins`, `query_promise_joins`, `query_unlinked_events`, `query_fleet_status`, `export_canonical_snapshot`) executes inside one shared `BEGIN DEFERRED` read transaction reused by all nested helpers so concurrent writers cannot produce mixed-commit results.
+- **SQL aggregates & bounded pagination:** `query_fleet_status` computes `unlinked_promise_count`, `unwitnessed_consent_count`, and `ambiguous_release_count` directly in SQL without materializing promise or consent histories in Python. All query methods and CLI read subcommands accept bounded `limit` and `offset` parameters (`--limit`, `--offset`), and reject unsupported mode/filter combinations fail-closed.
 
 | Table | Primary / Dedup Key | Role |
 | --- | --- | --- |
-| `index_meta` | `PRIMARY KEY (key)` | Stores `schema_version`, `scope` (`device`\|`fleet`), `pinned_host`, `pinned_src`. Checked on every open (fail closed on scope/host mismatch). |
-| `streams` | `PRIMARY KEY (host, src)` | Per-stream high-water mark (`first_seq`, `last_seq`, `tip_h`, `last_ts`, `boot_id`, `quarantine_count`, `event_count`). |
+| `index_meta` | `PRIMARY KEY (key)` | Stores `schema_version`, `scope` (`device`\|`fleet`), `pinned_host`, `pinned_src`. Validated before any write on every open (fail closed on missing/mismatched meta). |
+| `streams` | `PRIMARY KEY (host, src)` | Per-stream high-water mark (`first_seq`, `last_seq`, `tip_h`, `last_ts`, `boot_id`, `quarantine_count`, `event_count`), including zero-event quarantine-only streams (`last_seq = 0`, `quarantine_count > 0`). |
 | `audit_events` | `PRIMARY KEY (host, src, seq)`, `UNIQUE (host, src, h)` | Every verified `append-ledger/v1` envelope with `canonical_sha256 = sha256(raw_jcs_line)` and canonical `data_json`. |
 | `release_decisions` | `PRIMARY KEY (host, src, seq)` (FK → `audit_events`) | Typed projection of `release_decision` (`release`, `release_sha256`, `goal_sha256`, `projection_sha256`, `verdict`, `validator_version`). Indexed on `(host, src, release, seq)` and `(host, src, goal_sha256, seq)`. |
 | `consent_decisions` | `PRIMARY KEY (host, src, seq)` (FK → `audit_events`) | Typed projection of `consent_decision` (`verdict`, `key_id`, `decided_at`, `decision_sha256`, `ceremony_class`, `grant_id`). Indexed on `(host, src, decision_sha256)`. |
 | `promise_outcomes` | `PRIMARY KEY (host, src, seq)` (FK → `audit_events`) | Typed projection of `promise_outcome` (`release`, `domain`, `bundle`, `entry`, `mode`, `outcome`, `blocked_by_interlock`). Indexed on `(host, src, release, seq)`. |
 | `heartbeats` | `PRIMARY KEY (host, src, seq)` (FK → `audit_events`) | Typed projection of `heartbeat` (`running_release`, `goal_sha256`, `projection_sha256`, `converged`, `unshipped_count`). |
 | `lifecycle_events` | `PRIMARY KEY (host, src, seq)` (FK → `audit_events`) | Typed projection of `lifecycle` (`action`, `release`, `prefix_sha256`, `policy_sha256`, `projector_sha256`). |
-| `consent_witnesses` | `PRIMARY KEY (host, src, decision_sha256)` | Verified `approval-record` digest bindings (`proposed_sha256`, `baseline_sha256`, `signer_key_id`, `target_key_id`, `record_kind`, `verdict`, `ceremony_class`, `grant_id`). Never stores `refused` prose. |
+| `consent_witnesses` | `PRIMARY KEY (host, src, decision_sha256)` | Frozen v11 `approval-record` digest bindings (`schema_version`, `sig_alg`, `record_kind`, `target_key_id`, `signer_key_id`, `verdict`, `ceremony_class`, `grant_id`, `proposed_sha256`, `baseline_sha256`, `briefing_sha256`, `target_key_verified`, `signature_verified`). Never stores `refused` prose. |
 | `domain_coverage_rows` | `PRIMARY KEY (host, row_sha256)` | Verified `report-row.schema.json` `domain_coverage` rows, indexed chronologically on `(host, release, domain, recorded_at_utc)` (`YYYY-MM-DDTHH:MM:SS.NNNNNNNNNZ` UTC normalization while preserving original `recorded_at` and `row_sha256`). |
 | `device_convergence_rows` | `PRIMARY KEY (host, row_sha256)` | Verified `report-row.schema.json` `device_convergence` rows, indexed chronologically on `(host, release, recorded_at_utc)`. |
 
@@ -144,7 +150,9 @@ PRAGMA synchronous = FULL;
 2. **Out-of-order multi-device fleet arrival:** A fleet index (`scope = "fleet"`) accepts streams from devices in arbitrary order (`host-b` before `host-a`, interleaved updates as intermittent devices reconnect). Each `(host, src)` stream maintains an independent hash chain and watermark.
 3. **Full delete-and-rebuild guarantee (`rebuild(...)`):**
    - Deleting the SQLite file loses zero durable history because all inputs remain in the verified JSONL streams (and signed approval-record / report-row files).
-   - Every open `AuditIndex` connection holds a **shared lifetime advisory lock** (`flock(LOCK_SH)`) on `.<db_name>.lock`. `rebuild(...)` builds a fresh SQLite database in a private `0600` sibling temporary file, verifies and ingests all specified sources, switches the temporary database to `PRAGMA journal_mode = DELETE` and closes it cleanly (so no orphaned WAL frames exist), `fsync`s the file, acquires a **non-blocking exclusive advisory lock** (`flock(LOCK_EX | LOCK_NB)`) on `.<db_name>.lock` (refusing fail-closed with `IndexConflictError` if any `AuditIndex` connection is still open on `db_path`, so an open writer can never silently commit to an unlinked inode), atomically `os.replace`s the target database path, removes any stale `<db>-wal` / `<db>-shm` sidecars left by a prior database, and `fsync`s the parent directory.
+   - `rebuild(...)` requires at least one input source, refuses any destination/sidecar/lock overlapping an input file or directory, and refuses overwriting any unrelated existing file before creating any lock or temp file.
+   - Every open `AuditIndex` connection holds a **shared lifetime advisory lock** (`flock(LOCK_SH)`) on `.<db_name>.lock`. `rebuild(...)` acquires a **non-blocking exclusive advisory lock** (`flock(LOCK_EX | LOCK_NB)`) on `.<db_name>.lock` **before reading or capturing any source** (refusing fail-closed with `IndexConflictError` if any `AuditIndex` connection or sibling rebuild is active, and serializing any newly arriving writer until publication completes so no completed update can ever be silently discarded).
+   - Under that exclusive lock and pinned `dir_fd`, `rebuild(...)` streams verified inputs into a private `0600` sibling temporary file (`journal_mode=DELETE`), `fsync`s the temp file, **cleanly retires the previous database's journal generation first** (`PRAGMA wal_checkpoint(TRUNCATE)`, `PRAGMA journal_mode = DELETE`, close, `unlink` of any residual `-wal`/`-shm`/`-journal` via `dir_fd`, and directory `fsync`), atomically publishes via `os.replace(..., src_dir_fd=dfd, dst_dir_fd=dfd)` (so no stale journal generation can ever mix with the new DB even on crash right after replace), and `fsync`s the parent directory.
    - If any source fails verification during `rebuild(...)`, the temporary file is removed and any pre-existing SQLite database remains untouched.
    - **Query-equivalence invariant:** `export_canonical_snapshot()`, `query_release_joins()`, `query_promise_joins()`, `query_unlinked_events()`, and `query_fleet_status()` produce identical deterministic output whether the DB was built incrementally across offline reconnects and duplicate deliveries or deleted and rebuilt from scratch via `rebuild(...)`.
 
