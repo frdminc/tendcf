@@ -19,10 +19,12 @@ Implements Issue #167 Acceptance Criteria 2, 3, and 4 on target hosts:
        `locked = true` & `lockfile = true`, allowed backends (`core:`, `aqua:`,
        `github:`, `vfox:`), exact pinned versions (zero floating specs), canonical
        lock keys, HTTPS-only FQDN URLs, and lowercase `sha256:<64-hex>` checksums.
-     - Optionally inspects live installed tools via read-only `mise ls --local --json`
-       with a clean allowlisted environment and bounded timeout, detecting missing
-       tools, version drift, inactive tools, or unexpected extra tools, and failing
-       closed on malformed or non-zero `mise` output.
+     - Optionally inspects live installed tools via read-only `mise ls --json`
+       with a clean allowlisted environment, isolated temporary state/cache/data
+       directories (zero writes to `$HOME`, reading operator installs/plugins),
+       and bounded timeout, detecting missing tools, version drift, inactive
+       tools, or unexpected extra tools, and failing closed on malformed or
+       non-zero `mise` output.
      - Emits a structured report with `status` in `{"clean", "needs-reconverge", "integrity"}`
        and `halt_status` aligned with `schema/doctor-report.schema.json` (`None` iff
        clean; else `"needs-reconverge"` or `"integrity"`), leaking zero host secrets.
@@ -44,6 +46,7 @@ Implements Issue #167 Acceptance Criteria 2, 3, and 4 on target hosts:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import errno
 import hashlib
 import hmac
@@ -57,10 +60,11 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 import unicodedata
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -1704,7 +1708,10 @@ def build_clean_mise_env(
 ) -> dict[str, str]:
     """Construct a minimal allowlisted environment for `mise` (zero inherited host secrets)."""
     home_str = _validate_abs_path_arg(home_dir, label="home_dir", enforce_privileged_floor=False)
+    root_str = _validate_abs_path_arg(toolchain_root, label="toolchain_root", enforce_privileged_floor=False)
+    cfg_str = _validate_abs_path_arg(config_path, label="config_path", enforce_privileged_floor=False)
     clean_path = _validate_safe_path_env(safe_path)
+    parent_dir = os.path.dirname(root_str)
     env: dict[str, str] = {
         "HOME": home_str,
         "PATH": clean_path,
@@ -1713,8 +1720,10 @@ def build_clean_mise_env(
         "MISE_LOCKED": "1",
         "MISE_LOCKFILE": "1",
         "MISE_PARANOID": "1",
-        "MISE_CONFIG_FILE": config_path,
-        "MISE_TRUSTED_CONFIG_PATHS": toolchain_root,
+        "MISE_CONFIG_FILE": cfg_str,
+        "MISE_GLOBAL_CONFIG_FILE": cfg_str,
+        "MISE_TRUSTED_CONFIG_PATHS": root_str,
+        "MISE_CEILING_PATHS": parent_dir,
         "MISE_YES": "0",
         "MISE_AUTO_INSTALL": "0",
         "MISE_NOT_FOUND_AUTO_INSTALL": "0",
@@ -1730,6 +1739,80 @@ def build_clean_mise_env(
                 )
             env[key] = _validate_abs_path_arg(val, label=f"extra_xdg[{key!r}]", enforce_privileged_floor=False)
     return env
+
+
+@contextlib.contextmanager
+def _readonly_mise_inspect_env(base_env: Mapping[str, str]) -> Iterator[dict[str, str]]:
+    """Overlay a private temporary workspace onto `base_env` for strictly read-only `mise ls`.
+
+    Preserves read access to the operator's installed tools (`MISE_INSTALLS_DIR`) and plugins
+    (`MISE_PLUGINS_DIR`) while redirecting all writable `mise` data/cache/state/config/temp
+    directories (and XDG fallbacks) into a `0o700` temporary directory that is always removed
+    on exit. Pre-seeds `MISE_DATA_DIR/migrations/runtime-symlink-dirs-v2` inside the scratch
+    data dir so `mise` startup migrations neither write to `$HOME` nor mutate `MISE_INSTALLS_DIR`.
+    """
+    home_str = base_env["HOME"]
+    operator_xdg_data = base_env.get("XDG_DATA_HOME") or os.path.join(home_str, ".local", "share")
+    operator_data_dir = os.path.join(operator_xdg_data, "mise")
+
+    with tempfile.TemporaryDirectory(prefix="tendcf-mise-inspect-") as scratch_dir:
+        os.chmod(scratch_dir, 0o700)
+        scratch_data = os.path.join(scratch_dir, "data")
+        scratch_migrations = os.path.join(scratch_data, "migrations")
+        scratch_cache = os.path.join(scratch_dir, "cache")
+        scratch_state = os.path.join(scratch_dir, "state")
+        scratch_config = os.path.join(scratch_dir, "config")
+        scratch_sys_config = os.path.join(scratch_dir, "sys-config")
+        scratch_tmp = os.path.join(scratch_dir, "tmp")
+        scratch_xdg_data = os.path.join(scratch_dir, "xdg-data")
+        scratch_xdg_cache = os.path.join(scratch_dir, "xdg-cache")
+        scratch_xdg_state = os.path.join(scratch_dir, "xdg-state")
+        scratch_xdg_config = os.path.join(scratch_dir, "xdg-config")
+
+        for subdir in (
+            scratch_data,
+            scratch_migrations,
+            scratch_cache,
+            scratch_state,
+            scratch_config,
+            scratch_sys_config,
+            scratch_tmp,
+            scratch_xdg_data,
+            scratch_xdg_cache,
+            scratch_xdg_state,
+            scratch_xdg_config,
+        ):
+            os.mkdir(subdir, 0o700)
+
+        marker_path = os.path.join(scratch_migrations, "runtime-symlink-dirs-v2")
+        marker_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
+        marker_fd = os.open(marker_path, marker_flags, 0o600)
+        try:
+            os.write(marker_fd, b"ok\n")
+        finally:
+            os.close(marker_fd)
+
+        isolated = dict(base_env)
+        isolated.update(
+            {
+                "MISE_INSTALLS_DIR": os.path.join(operator_data_dir, "installs"),
+                "MISE_PLUGINS_DIR": os.path.join(operator_data_dir, "plugins"),
+                "MISE_DATA_DIR": scratch_data,
+                "MISE_DOWNLOADS_DIR": os.path.join(scratch_data, "downloads"),
+                "MISE_SHIMS_DIR": os.path.join(scratch_data, "shims"),
+                "MISE_CACHE_DIR": scratch_cache,
+                "MISE_STATE_DIR": scratch_state,
+                "MISE_CONFIG_DIR": scratch_config,
+                "MISE_SYSTEM_CONFIG_DIR": scratch_sys_config,
+                "MISE_TMP_DIR": scratch_tmp,
+                "XDG_DATA_HOME": scratch_xdg_data,
+                "XDG_CACHE_HOME": scratch_xdg_cache,
+                "XDG_STATE_HOME": scratch_xdg_state,
+                "XDG_CONFIG_HOME": scratch_xdg_config,
+                "TMPDIR": scratch_tmp,
+            }
+        )
+        yield isolated
 
 
 def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
@@ -1863,7 +1946,7 @@ def default_run_cmd(
 
 
 # ---------------------------------------------------------------------------
-# Live read-only `mise ls --local --json` parsing & drift comparison
+# Live read-only `mise ls --json` parsing & drift comparison
 # ---------------------------------------------------------------------------
 
 
@@ -1884,7 +1967,7 @@ def _parse_and_compare_mise_ls_json(
     lock_key_to_spec: Mapping[str, str],
     config_path: str,
 ) -> tuple[dict[str, tuple[str, ...]] | None, list[ToolchainFinding]]:
-    """Parse `mise ls --local --json` fail-closed and compare installed versions against signed lock."""
+    """Parse `mise ls --json` fail-closed and compare installed versions against signed lock."""
     if len(stdout_text.encode("utf-8")) > MAX_CMD_OUTPUT_BYTES:
         return None, [
             _finding(
@@ -2197,7 +2280,7 @@ def verify_toolchain_state(
                     else _finding("unsafe_mise_binary", "invalid mise binary", path=os.fspath(mise_bin))
                 )
             else:
-                env = build_clean_mise_env(
+                base_env = build_clean_mise_env(
                     home_dir=home_dir,
                     toolchain_root=root_str,
                     config_path=cfg_path,
@@ -2205,49 +2288,63 @@ def verify_toolchain_state(
                     extra_xdg=extra_xdg,
                 )
                 runner = run_cmd if run_cmd is not None else default_run_cmd
-                cmd_res = runner((valid_bin, "ls", "--local", "--json"), root_str, env, timeout)
-                if cmd_res.timed_out:
-                    live_inspection = "failed"
-                    findings.append(
-                        _finding(
-                            "mise_inspect_timeout",
-                            f"read-only 'mise ls --local --json' timed out after {timeout}s",
-                            path=cfg_path,
-                        )
-                    )
-                elif cmd_res.error is not None:
+                inspect_argv = (valid_bin, "ls", "--json")
+                cmd_res: CommandResult | None = None
+                try:
+                    with _readonly_mise_inspect_env(base_env) as inspect_env:
+                        cmd_res = runner(inspect_argv, root_str, inspect_env, timeout)
+                except OSError as exc:
                     live_inspection = "failed"
                     findings.append(
                         _finding(
                             "mise_inspect_failed",
-                            f"read-only 'mise ls --local --json' failed: {cmd_res.error}",
+                            f"read-only 'mise ls --json' scratch isolation failed: {exc}",
                             path=cfg_path,
                         )
                     )
-                elif cmd_res.returncode != 0:
-                    live_inspection = "failed"
-                    findings.append(
-                        _finding(
-                            "mise_inspect_failed",
-                            f"read-only 'mise ls --local --json' exited with code {cmd_res.returncode}",
-                            path=cfg_path,
-                        )
-                    )
-                else:
-                    parsed_obs, drift_findings = _parse_and_compare_mise_ls_json(
-                        cmd_res.stdout,
-                        expected_tools=expected_tools,
-                        lock_key_to_spec=lock_key_to_spec,
-                        config_path=cfg_path,
-                    )
-                    observed_tools = parsed_obs
-                    findings.extend(drift_findings)
-                    if not drift_findings:
-                        live_inspection = "verified"
-                    elif any(f.severity != "needs-reconverge" for f in drift_findings):
+                if cmd_res is not None:
+                    if cmd_res.timed_out:
                         live_inspection = "failed"
+                        findings.append(
+                            _finding(
+                                "mise_inspect_timeout",
+                                f"read-only 'mise ls --json' timed out after {timeout}s",
+                                path=cfg_path,
+                            )
+                        )
+                    elif cmd_res.error is not None:
+                        live_inspection = "failed"
+                        findings.append(
+                            _finding(
+                                "mise_inspect_failed",
+                                f"read-only 'mise ls --json' failed: {cmd_res.error}",
+                                path=cfg_path,
+                            )
+                        )
+                    elif cmd_res.returncode != 0:
+                        live_inspection = "failed"
+                        findings.append(
+                            _finding(
+                                "mise_inspect_failed",
+                                f"read-only 'mise ls --json' exited with code {cmd_res.returncode}",
+                                path=cfg_path,
+                            )
+                        )
                     else:
-                        live_inspection = "drifted"
+                        parsed_obs, drift_findings = _parse_and_compare_mise_ls_json(
+                            cmd_res.stdout,
+                            expected_tools=expected_tools,
+                            lock_key_to_spec=lock_key_to_spec,
+                            config_path=cfg_path,
+                        )
+                        observed_tools = parsed_obs
+                        findings.extend(drift_findings)
+                        if not drift_findings:
+                            live_inspection = "verified"
+                        elif any(f.severity != "needs-reconverge" for f in drift_findings):
+                            live_inspection = "failed"
+                        else:
+                            live_inspection = "drifted"
 
     status, halt_status, ok = _classify_findings(findings)
     return ToolchainDoctorReport(
@@ -2770,7 +2867,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--inspect-installed",
         dest="inspect_installed",
         action="store_true",
-        help="also run read-only 'mise ls --local --json' to detect installed-tool drift",
+        help="also run read-only 'mise ls --json' (in isolated temp state/cache) to detect installed-tool drift",
     )
     p_doctor.set_defaults(func=_cmd_doctor)
 
@@ -2786,7 +2883,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--post-inspect",
         dest="post_inspect",
         action="store_true",
-        help="after locked install and post-digest check, run read-only 'mise ls --local --json'",
+        help="after locked install and post-digest check, run read-only 'mise ls --json'",
     )
     p_converge.set_defaults(func=_cmd_converge)
 

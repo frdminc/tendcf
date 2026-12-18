@@ -16,7 +16,8 @@ Covers:
   - Strict `tomllib` structural validation (floating versions, disallowed backends,
     non-canonical aliases, missing `[settings] locked/lockfile`, forbidden D13/R5
     keys, tampered `mise.lock` URLs/checksums/platforms/extras).
-  - Live read-only `mise ls --local --json` drift detection and fail-closed refusal
+  - Live read-only `mise ls --json` (with global config included and writable
+    state/cache/data dirs isolated) drift detection and fail-closed refusal
     on non-zero exit, timeout, or malformed/duplicate-key JSON.
   - Locked convergence runner (`run_mise_install_locked`): zero subprocess calls on
     any pre-check failure, exact `[mise_bin, "install", "--locked"]` invocation with
@@ -319,7 +320,7 @@ class TestCanonicalFormatAndDoctorClean(_ToolchainFixtureBase):
             self.assertEqual(report.live_inspection, "verified")
             self.assertEqual(len(calls), 1)
             argv, cwd, env, _timeout = calls[0]
-            self.assertEqual(argv, (str(self.mise_bin), "ls", "--local", "--json"))
+            self.assertEqual(argv, (str(self.mise_bin), "ls", "--json"))
             self.assertEqual(cwd, str(self.root))
             self.assertEqual(env["MISE_LOCKED"], "1")
             self.assertEqual(env["MISE_LOCKFILE"], "1")
@@ -329,7 +330,33 @@ class TestCanonicalFormatAndDoctorClean(_ToolchainFixtureBase):
             self.assertEqual(env["MISE_YES"], "0")
             self.assertEqual(env["MISE_TRUSTED_CONFIG_PATHS"], str(self.root))
             self.assertEqual(env["MISE_CONFIG_FILE"], str(self.root / "config.toml"))
+            self.assertEqual(env["MISE_GLOBAL_CONFIG_FILE"], str(self.root / "config.toml"))
+            self.assertEqual(env["MISE_CEILING_PATHS"], str(self.root.parent))
             self.assertEqual(env["HOME"], str(self.home))
+            self.assertEqual(env["MISE_INSTALLS_DIR"], str(self.home / ".local" / "share" / "mise" / "installs"))
+            self.assertEqual(env["MISE_PLUGINS_DIR"], str(self.home / ".local" / "share" / "mise" / "plugins"))
+            # All writable state/cache/data/config/temp dirs must be isolated outside operator HOME and cleaned up.
+            for isolated_key in (
+                "MISE_DATA_DIR",
+                "MISE_DOWNLOADS_DIR",
+                "MISE_SHIMS_DIR",
+                "MISE_CACHE_DIR",
+                "MISE_STATE_DIR",
+                "MISE_CONFIG_DIR",
+                "MISE_SYSTEM_CONFIG_DIR",
+                "MISE_TMP_DIR",
+                "XDG_DATA_HOME",
+                "XDG_CACHE_HOME",
+                "XDG_STATE_HOME",
+                "XDG_CONFIG_HOME",
+                "TMPDIR",
+            ):
+                self.assertIn(isolated_key, env)
+                self.assertFalse(
+                    Path(env[isolated_key]).is_relative_to(self.home),
+                    f"{isolated_key}={env[isolated_key]!r} must not point inside operator HOME",
+                )
+            self.assertFalse(Path(env["MISE_STATE_DIR"]).exists(), "scratch dir must be deleted after inspection")
 
     def test_extract_expected_digests_from_v11_goal_file_and_negatives(self) -> None:
         exp_cfg, exp_lock = self._write_canonical_files()
@@ -902,6 +929,244 @@ class TestDoctorLiveInspectionDriftAndFailClosed(_ToolchainFixtureBase):
                 self.assertEqual(rep.halt_status, "integrity")
                 self.assertEqual(rep.live_inspection, "failed")
 
+    def test_live_inspection_includes_global_config_without_local_flag(self) -> None:
+        """Default ~/.config/mise/config.toml (global config) must be included in doctor and post-inspect."""
+        exp_cfg, exp_lock = self._write_canonical_files()
+        # Fake mise matching real mise 2026.4.28 semantics: `--local`/`--no-global` filters out
+        # global configs (`~/.config/mise/config.toml` and `MISE_GLOBAL_CONFIG_FILE`), returning `{}`.
+        global_aware_mise = self._write_fake_mise_bin(
+            self.bin_dir / "mise-global-aware",
+            (
+                "#!/bin/sh\n"
+                f'exec "{sys.executable}" -I -S - "$@" <<\'__PY__\'\n'
+                "import json, os, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args and args[0] == 'install':\n"
+                "    raise SystemExit(0 if args == ['install', '--locked'] else 2)\n"
+                "if not (args and args[0] == 'ls' and '--json' in args):\n"
+                "    raise SystemExit(3)\n"
+                "global_cfg = os.environ.get('MISE_GLOBAL_CONFIG_FILE') or os.environ.get('MISE_CONFIG_FILE')\n"
+                "if not global_cfg or not os.path.isfile(global_cfg):\n"
+                "    print('{}')\n"
+                "    raise SystemExit(0)\n"
+                "if '--local' in args or '-l' in args or '--no-global' in args:\n"
+                "    print('{}')\n"
+                "    raise SystemExit(0)\n"
+                f"print({json.dumps(_matching_mise_ls_json())})\n"
+                "raise SystemExit(0)\n"
+                "__PY__\n"
+            ),
+        )
+
+        # 1. Default global config (~/.config/mise/config.toml) passes doctor --inspect-installed.
+        rep = TMC.verify_toolchain_state(
+            self.root,
+            expected_config_sha256=exp_cfg,
+            expected_lock_sha256=exp_lock,
+            inspect_installed=True,
+            mise_bin=global_aware_mise,
+            home_dir=self.home,
+        )
+        self.assertTrue(rep.ok, rep.findings)
+        self.assertEqual(rep.status, "clean")
+        self.assertEqual(rep.live_inspection, "verified")
+
+        # 2. Converge with post_inspect_installed=True also passes against the same global-aware mise.
+        conv = TMC.run_mise_install_locked(
+            self.root,
+            expected_config_sha256=exp_cfg,
+            expected_lock_sha256=exp_lock,
+            mise_bin=global_aware_mise,
+            home_dir=self.home,
+            post_inspect_installed=True,
+        )
+        self.assertTrue(conv.ok, conv.findings)
+        self.assertEqual(conv.status, "converged")
+        assert conv.post_check is not None
+        self.assertTrue(conv.post_check.ok)
+        self.assertEqual(conv.post_check.live_inspection, "verified")
+
+        # 3. Non-default project root (`mise.toml`) also succeeds and sets MISE_CEILING_PATHS to root.parent.
+        proj_root = self.base / "project-root"
+        proj_root.mkdir(mode=0o755)
+        (proj_root / "mise.toml").write_bytes(CANONICAL_MISE_TOML)
+        (proj_root / "mise.lock").write_bytes(CANONICAL_MISE_LOCK)
+        os.chmod(proj_root / "mise.toml", 0o644)
+        os.chmod(proj_root / "mise.lock", 0o644)
+        rep_proj = TMC.verify_toolchain_state(
+            proj_root,
+            expected_config_sha256=exp_cfg,
+            expected_lock_sha256=exp_lock,
+            config_filename="mise.toml",
+            inspect_installed=True,
+            mise_bin=global_aware_mise,
+            home_dir=self.home,
+        )
+        self.assertTrue(rep_proj.ok, rep_proj.findings)
+        self.assertEqual(rep_proj.live_inspection, "verified")
+
+    def test_live_inspection_isolates_writable_mise_dirs_and_preserves_operator_installs(self) -> None:
+        """Real subprocess mise writing migrations/tracked-configs/cache must NOT mutate HOME or extra_xdg."""
+        exp_cfg, exp_lock = self._write_canonical_files()
+
+        # Pre-populate operator's actual installs and plugins under default ~/.local/share/mise.
+        op_install_marker = self.home / ".local" / "share" / "mise" / "installs" / "node" / "22.12.0" / "marker"
+        op_install_marker.parent.mkdir(parents=True, exist_ok=True)
+        op_install_marker.write_text("installed-default\n", encoding="utf-8")
+        op_plugin_marker = self.home / ".local" / "share" / "mise" / "plugins" / "demo" / "marker"
+        op_plugin_marker.parent.mkdir(parents=True, exist_ok=True)
+        op_plugin_marker.write_text("plugin-default\n", encoding="utf-8")
+
+        env_capture_path = self.base / "captured_inspect_env.json"
+        # Fake mise simulating real mise 2026.4.28 startup writes:
+        #   - verifies migrations/runtime-symlink-dirs-v2 already exists in MISE_DATA_DIR
+        #   - writes tracked-configs into MISE_STATE_DIR and XDG_STATE_HOME
+        #   - writes cache/data/config/tmp files into every writable MISE_* and XDG_* dir
+        #   - reads actual installed tools/plugins from MISE_INSTALLS_DIR / MISE_PLUGINS_DIR
+        chatty_mise = self._write_fake_mise_bin(
+            self.bin_dir / "mise-chatty",
+            (
+                "#!/bin/sh\n"
+                f'exec "{sys.executable}" -I -S - "$@" <<\'__PY__\'\n'
+                "import json, os, sys\n"
+                "e = os.environ\n"
+                "marker_file = os.path.join(e['MISE_DATA_DIR'], 'migrations', 'runtime-symlink-dirs-v2')\n"
+                "if not os.path.isfile(marker_file):\n"
+                "    raise SystemExit('missing pre-seeded migration marker')\n"
+                "for key, rel in [\n"
+                "    ('MISE_STATE_DIR', 'tracked-configs/config-hash'),\n"
+                "    ('XDG_STATE_HOME', 'mise/tracked-configs/xdg-hash'),\n"
+                "    ('MISE_CACHE_DIR', 'remote-versions.cache'),\n"
+                "    ('XDG_CACHE_HOME', 'mise/cache.bin'),\n"
+                "    ('MISE_DATA_DIR', 'migrations/extra-marker'),\n"
+                "    ('XDG_DATA_HOME', 'mise/xdg-data-write'),\n"
+                "    ('MISE_CONFIG_DIR', 'trusted-configs/stub'),\n"
+                "    ('XDG_CONFIG_HOME', 'mise/xdg-cfg-write'),\n"
+                "    ('MISE_TMP_DIR', 'tmp-write'),\n"
+                "    ('TMPDIR', 'tmpdir-write'),\n"
+                "]:\n"
+                "    dst = os.path.join(e[key], rel)\n"
+                "    os.makedirs(os.path.dirname(dst), exist_ok=True)\n"
+                "    with open(dst, 'w', encoding='utf-8') as fh:\n"
+                "        fh.write('wrote')\n"
+                "install_marker = os.path.join(e['MISE_INSTALLS_DIR'], 'node', '22.12.0', 'marker')\n"
+                "plugin_marker = os.path.join(e['MISE_PLUGINS_DIR'], 'demo', 'marker')\n"
+                "if not (os.path.isfile(install_marker) and os.path.isfile(plugin_marker)):\n"
+                "    raise SystemExit('cannot read operator installs/plugins')\n"
+                "captured = {k: e.get(k) for k in [\n"
+                "    'HOME', 'MISE_INSTALLS_DIR', 'MISE_PLUGINS_DIR', 'MISE_DATA_DIR',\n"
+                "    'MISE_DOWNLOADS_DIR', 'MISE_SHIMS_DIR', 'MISE_CACHE_DIR', 'MISE_STATE_DIR',\n"
+                "    'MISE_CONFIG_DIR', 'MISE_SYSTEM_CONFIG_DIR', 'MISE_TMP_DIR',\n"
+                "    'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME', 'XDG_CONFIG_HOME', 'TMPDIR',\n"
+                "]}\n"
+                f"with open({str(env_capture_path)!r}, 'w', encoding='utf-8') as fh:\n"
+                "    json.dump(captured, fh)\n"
+                f"print({json.dumps(_matching_mise_ls_json())})\n"
+                "raise SystemExit(0)\n"
+                "__PY__\n"
+            ),
+        )
+
+        # 1. Default HOME layout: zero mutations in self.home and scratch dir cleaned up afterward.
+        before_home = _snapshot_tree(self.home)
+        rep = TMC.verify_toolchain_state(
+            self.root,
+            expected_config_sha256=exp_cfg,
+            expected_lock_sha256=exp_lock,
+            inspect_installed=True,
+            mise_bin=chatty_mise,
+            home_dir=self.home,
+        )
+        after_home = _snapshot_tree(self.home)
+        self.assertTrue(rep.ok, rep.findings)
+        self.assertEqual(rep.status, "clean")
+        self.assertEqual(rep.live_inspection, "verified")
+        self.assertEqual(before_home, after_home, "live inspection must perform ZERO writes to operator HOME")
+
+        captured = json.loads(env_capture_path.read_text(encoding="utf-8"))
+        self.assertEqual(captured["MISE_INSTALLS_DIR"], str(self.home / ".local" / "share" / "mise" / "installs"))
+        self.assertEqual(captured["MISE_PLUGINS_DIR"], str(self.home / ".local" / "share" / "mise" / "plugins"))
+        scratch_root = Path(captured["MISE_STATE_DIR"]).parent
+        self.assertFalse(scratch_root.exists(), "temporary inspection scratch dir must be deleted after exit")
+
+        # 2. Custom extra_xdg: reads installs/plugins from extra_xdg['XDG_DATA_HOME'] while isolating
+        #    writable state/cache dirs so operator extra_xdg state/cache stay completely untouched.
+        custom_xdg = self.base / "custom-xdg"
+        custom_data = custom_xdg / "data"
+        custom_state = custom_xdg / "state"
+        custom_cache = custom_xdg / "cache"
+        (custom_data / "mise" / "installs" / "node" / "22.12.0").mkdir(parents=True, exist_ok=True)
+        (custom_data / "mise" / "installs" / "node" / "22.12.0" / "marker").write_text("custom\n", encoding="utf-8")
+        (custom_data / "mise" / "plugins" / "demo").mkdir(parents=True, exist_ok=True)
+        (custom_data / "mise" / "plugins" / "demo" / "marker").write_text("custom-p\n", encoding="utf-8")
+        custom_state.mkdir(parents=True, exist_ok=True)
+        custom_cache.mkdir(parents=True, exist_ok=True)
+
+        before_custom = _snapshot_tree(custom_xdg)
+        before_home_2 = _snapshot_tree(self.home)
+        rep_xdg = TMC.verify_toolchain_state(
+            self.root,
+            expected_config_sha256=exp_cfg,
+            expected_lock_sha256=exp_lock,
+            inspect_installed=True,
+            mise_bin=chatty_mise,
+            home_dir=self.home,
+            extra_xdg={
+                "XDG_DATA_HOME": str(custom_data),
+                "XDG_STATE_HOME": str(custom_state),
+                "XDG_CACHE_HOME": str(custom_cache),
+            },
+        )
+        self.assertTrue(rep_xdg.ok, rep_xdg.findings)
+        self.assertEqual(before_custom, _snapshot_tree(custom_xdg))
+        self.assertEqual(before_home_2, _snapshot_tree(self.home))
+        captured_xdg = json.loads(env_capture_path.read_text(encoding="utf-8"))
+        self.assertEqual(captured_xdg["MISE_INSTALLS_DIR"], str(custom_data / "mise" / "installs"))
+        self.assertEqual(captured_xdg["MISE_PLUGINS_DIR"], str(custom_data / "mise" / "plugins"))
+        self.assertFalse(Path(captured_xdg["MISE_STATE_DIR"]).parent.exists())
+
+    def test_live_inspection_scratch_cleanup_on_failure_and_tempdir_oserror(self) -> None:
+        """Temp scratch dir is cleaned even on runner exception, and TemporaryDirectory OSError fails closed."""
+        exp_cfg, exp_lock = self._write_canonical_files()
+
+        # 1. Scratch dir is cleaned up even if run_cmd raises a runtime exception.
+        seen_scratch: list[Path] = []
+
+        def boom_run(argv: Any, cwd: str, env: Any, timeout: float) -> Any:
+            seen_scratch.append(Path(env["MISE_STATE_DIR"]).parent)
+            self.assertTrue(seen_scratch[-1].is_dir())
+            raise RuntimeError("injected runner crash")
+
+        with self.assertRaisesRegex(RuntimeError, "injected runner crash"):
+            TMC.verify_toolchain_state(
+                self.root,
+                expected_config_sha256=exp_cfg,
+                expected_lock_sha256=exp_lock,
+                inspect_installed=True,
+                mise_bin=self.mise_bin,
+                home_dir=self.home,
+                run_cmd=boom_run,
+            )
+        self.assertEqual(len(seen_scratch), 1)
+        self.assertFalse(seen_scratch[0].exists(), "scratch dir must be removed even on exception")
+
+        # 2. If creating the scratch temp dir fails with OSError, doctor fails closed as integrity.
+        with mock.patch.object(TMC.tempfile, "TemporaryDirectory", side_effect=OSError("read-only /tmp")):
+            rep_err = TMC.verify_toolchain_state(
+                self.root,
+                expected_config_sha256=exp_cfg,
+                expected_lock_sha256=exp_lock,
+                inspect_installed=True,
+                mise_bin=self.mise_bin,
+                home_dir=self.home,
+                run_cmd=lambda *a: self.fail("runner must not be called when scratch isolation fails"),
+            )
+        self.assertFalse(rep_err.ok)
+        self.assertEqual(rep_err.status, "integrity")
+        self.assertEqual(rep_err.halt_status, "integrity")
+        self.assertEqual(rep_err.live_inspection, "failed")
+        self.assertEqual([f.code for f in rep_err.findings], ["mise_inspect_failed"])
+
 
 class TestRunMiseInstallLocked(_ToolchainFixtureBase):
     """Pre-verification, exact locked invocation, dry-run, timeout kill, and post-install checks."""
@@ -980,7 +1245,7 @@ class TestRunMiseInstallLocked(_ToolchainFixtureBase):
 
         def fake_run(argv: Any, cwd: str, env: Any, timeout: float) -> Any:
             calls.append((tuple(argv), cwd, dict(env), timeout))
-            if argv[1:] == ("ls", "--local", "--json"):
+            if argv[1:] == ("ls", "--json"):
                 return TMC.CommandResult(argv=tuple(argv), returncode=0, stdout=_matching_mise_ls_json(), stderr="")
             return TMC.CommandResult(argv=tuple(argv), returncode=0, stdout="installed ok\n", stderr="")
 
@@ -1016,7 +1281,13 @@ class TestRunMiseInstallLocked(_ToolchainFixtureBase):
         self.assertEqual(install_env["MISE_LOCKFILE"], "1")
         self.assertEqual(install_env["MISE_PARANOID"], "1")
         self.assertEqual(install_env["MISE_TRUSTED_CONFIG_PATHS"], str(self.root))
+        self.assertEqual(install_env["MISE_GLOBAL_CONFIG_FILE"], str(self.root / "config.toml"))
+        self.assertEqual(install_env["MISE_CEILING_PATHS"], str(self.root.parent))
         self.assertNotIn("AWS_SECRET_ACCESS_KEY", install_env)
+        inspect_argv, _inspect_cwd, inspect_env, _ = calls[1]
+        self.assertEqual(inspect_argv, (str(self.mise_bin), "ls", "--json"))
+        self.assertEqual(inspect_env["MISE_INSTALLS_DIR"], str(self.home / ".local" / "share" / "mise" / "installs"))
+        self.assertFalse(Path(inspect_env["MISE_STATE_DIR"]).exists())
 
     def test_dry_run_preverifies_with_zero_subprocess_calls_and_zero_mutations(self) -> None:
         exp_cfg, exp_lock = self._write_canonical_files()
@@ -1354,7 +1625,7 @@ class TestCliEndToEnd(_ToolchainFixtureBase):
                 f'exec "{sys.executable}" -I -S - "$@" <<\'__PY__\'\n'
                 "import json, os, sys\n"
                 "args = sys.argv[1:]\n"
-                "if args == ['ls', '--local', '--json']:\n"
+                "if args == ['ls', '--json']:\n"
                 f"    print({json.dumps(_matching_mise_ls_json())})\n"
                 "    raise SystemExit(0)\n"
                 f"open({str(marker)!r}, 'w').write(json.dumps({{'argv': args, 'locked': os.environ.get('MISE_LOCKED')}}))\n"
