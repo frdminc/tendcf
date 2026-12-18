@@ -109,3 +109,80 @@ Consequences:
    still renders in ordinary language. Candidates: the evaluated
    configuration's JSON, or the flake lock plus a Nix-side diff. The Nix
    frontend (path 2) is not built; until it is, the files are YAML.
+
+## 6. Arch Linux / Omarchy (prep slice, #166)
+
+Arch Linux and Omarchy (`aarch64` and `x86_64`) run stock `systemd` as PID 1
+with `pacman`/ALPM package management. This prep slice defines the read-only
+unit-classification contract and host boundaries without changing the goal-file
+schema (`schema_version` stays unchanged).
+
+### 6.1 `pacman` + `systemd` unit-classification contract
+
+1. **Vendor unit directory:** `/usr/lib/systemd/system`. Arch Linux is
+   usr-merged (`/lib` symlinks to `usr/lib`) and packages record unit paths
+   under `usr/lib/systemd/system/`.
+2. **Ownership backend (`tools/unit_classifier.py`):**
+   - Auto-selects `dpkg` when `dpkg-query` is in `PATH` and `pacman` when
+     `dpkg-query` is absent and `pacman` is in `PATH`, or accepts explicit
+     `--pkg-manager dpkg|pacman|auto` (plus `--pacman-dbpath` for synthetic
+     local ALPM databases in tests). If `dpkg-query` is present with a broken
+     database, `auto` fails closed rather than falling back to `pacman`.
+   - Enforces a read-only subprocess allowlist (`pacman -Qo -- <paths>`, with
+     optional leading `--dbpath <dir>`): `--` is required before path arguments
+     so mutating or query-mode flags cannot be smuggled.
+   - **K7 positive-control DB health check:** before classifying units, probes
+     `pacman -Qo -- /usr/bin/pacman` and requires a valid package owner. Missing
+     binaries, empty/unreadable ALPM databases, `error: failed to initialize
+     alpm library`, permission errors, timeouts, unexpected stderr lines,
+     malformed stdout lines, and duplicate/multi-owner lines all fail closed to
+     `extra_scan: "incomplete"` with counts omitted — a broken `pacman` is never
+     treated as "unowned".
+   - **Verdict parity:** vendor units owned by declared `unit-package` entries,
+     undeclared packages (`extra`), unowned `/etc/systemd/system/` units
+     (`extra` unless claimed), local drop-in overrides or masks over
+     `pacman`-owned vendor units (`two-writers` unless covered by an exact
+     non-`cfengine` `unit-writer` claim), and symlink/alias chains follow the
+     same verdict rules as [`schema-v5-dpkg-reconciliation-2026-11-02.md`](schema-v5-dpkg-reconciliation-2026-11-02.md)
+     §3.
+
+### 6.2 Omarchy host boundaries
+
+- **`omarchy update`:** Omarchy-shipped packages and system defaults remain
+  managed by `pacman` and `omarchy update`; `tendcf` must not compete with
+  package-owned vendor units or files.
+- **Limine UKI and Snapper Btrfs rollback boundaries:** bootloader/UKI
+  generation (Limine) and Btrfs snapshot/rollback metadata (Snapper) sit outside
+  `tendcf`'s service actuator. Policy and tests must not implicitly alter boot
+  entries, UKIs, or Snapper state.
+- **User-scope configuration:** Omarchy desktop files (`~/.config/*`, systemd
+  user units) stay isolated from system-scope unit reconciliation.
+
+### 6.3 Opportunistic `Try Omarchy` local testing (non-interference)
+
+When a developer already has a local `Try Omarchy` (`aarch64` Arch/Omarchy) VM
+running with loopback SSH reachable, read-only or dry-run checks
+(`tools/unit_classifier.py`, `cf-agent -n`) may opportunistically target it as
+an extra local check alongside GitHub CI and containers, under strict
+non-interference rules:
+
+1. **Never auto-launch:** never start or foreground `Try Omarchy` unasked.
+2. **Read-only / dry-run default:** never mutate operator desktop config or
+   installed `pacman` packages by default; confine scratch output to
+   unprivileged temporary directories.
+3. **CI stays primary:** an absent or stopped `Try Omarchy` VM is always a clean
+   skip or fallback, never a test failure.
+
+### 6.4 Deferred follow-ups under #166
+
+The following items remain deferred to subsequent slices under `#166`:
+
+- Arch Linux CFEngine fork builds and packaging (`aarch64` and `x86_64`),
+  including portable bundled-library handling (analogous to Step 7) and CI
+  smoke jobs.
+- Any goal-file schema extension (for example adding `"pacman"` to
+  `unit-package`'s `writer` enum or broadening the `unit-package` key pattern
+  for Arch package names containing `@`, `_`, or single-character names, which
+  requires a coordinated `schema_version` bump).
+- Live `Try Omarchy` VM test harness automation and opt-in Snapper-snapshotted
+  enforce runs.

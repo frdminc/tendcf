@@ -18,14 +18,16 @@ fragment: ``extra_scan`` plus the three counters, present only when
 
 READ-ONLY, enforced in code: every subprocess goes through ``Env.run``, which
 refuses any argv outside ALLOWED_COMMANDS (``systemctl show|cat|list-units|
-list-unit-files``, ``systemd-analyze unit-paths``, ``dpkg-query -S``). The
-filesystem is only ever ``lstat``ed, ``readlink``ed and listed for the
-drop-in directories of a unit's own names (a name lookup, never a walk of a
-unit directory). One caveat is inherent in enumerating through the manager:
-``systemctl show NAME`` makes the manager load NAME. That is a read for every
-purpose of this contract and never starts, stops, enables or reloads anything.
+list-unit-files``, ``systemd-analyze unit-paths``, ``dpkg-query -S``,
+``pacman -Qo --``). The filesystem is only ever ``lstat``ed, ``readlink``ed and
+listed for the drop-in directories of a unit's own names (a name lookup, never
+a walk of a unit directory). One caveat is inherent in enumerating through the
+manager: ``systemctl show NAME`` makes the manager load NAME. That is a read
+for every purpose of this contract and never starts, stops, enables or reloads
+anything.
 
-Run on a Debian host (python3 and systemd; no root needed, nothing is written):
+Run on a Debian/Ubuntu or Arch/Omarchy host (python3 and systemd; no root
+needed, nothing is written):
     tools/unit_classifier.py --claims CLAIMS.json
 or from a workstation with nothing copied to the host:
     ssh HOST python3 - --claims-json "'$(tr -d '\\n' < CLAIMS.json)'" < tools/unit_classifier.py
@@ -55,7 +57,9 @@ ALLOWED_COMMANDS = {
     "systemctl": (("show",), ("cat",), ("list-units",), ("list-unit-files",)),
     "systemd-analyze": (("unit-paths",),),
     "dpkg-query": (("-S",),),
+    "pacman": (("-Qo", "--"),),
 }
+PKG_MANAGERS = ("auto", "dpkg", "pacman")
 GENERATOR_DIR_RE = re.compile(r"^/run/systemd/generator(?:\.early|\.late)?\Z")
 DEV_NULL = "/dev/null"
 LINK_LIMIT = 10
@@ -71,8 +75,16 @@ RUN_TIMEOUT = 120
 class Env:
     """Real host access. Subclass or replace for canned tests."""
 
-    def __init__(self, dpkg_admindir=None, path=None, timeout=RUN_TIMEOUT):
+    dpkg_admindir = None
+    pacman_dbpath = None
+    # Preserves pre-pacman Env subclasses that override __init__ without calling super().
+    pkg_manager = "dpkg"
+
+    def __init__(self, dpkg_admindir=None, path=None, timeout=RUN_TIMEOUT,
+                 pkg_manager="auto", pacman_dbpath=None):
         self.dpkg_admindir = dpkg_admindir
+        self.pacman_dbpath = pacman_dbpath
+        self.pkg_manager = pkg_manager
         self.path = path if path is not None else os.environ.get("PATH", "")
         self.timeout = timeout
 
@@ -87,6 +99,10 @@ class Env:
             raise PermissionError("read-only classifier refuses to run %r" % (argv,))
         rest = tuple(argv[1:])
         if tool == "dpkg-query" and rest[:1] == ("--admindir",):
+            rest = rest[2:]
+        elif tool == "pacman" and rest[:1] == ("--dbpath",):
+            if len(rest) < 2 or not rest[1] or rest[1].startswith("-"):
+                raise PermissionError("read-only classifier refuses to run %r" % (argv,))
             rest = rest[2:]
         if not any(rest[:len(p)] == p for p in allowed):
             raise PermissionError("read-only classifier refuses to run %r" % (argv,))
@@ -324,7 +340,15 @@ def strip_arch(owner):
     return owner.split(":", 1)[0]
 
 
-class DpkgUnavailable(Exception):
+class PkgDbUnavailable(Exception):
+    pass
+
+
+class DpkgUnavailable(PkgDbUnavailable):
+    pass
+
+
+class PacmanUnavailable(PkgDbUnavailable):
     pass
 
 
@@ -409,8 +433,148 @@ def query_dpkg(env, paths, chunk=200):
     return result
 
 
-def resolve_ownership(env, artifacts):
+# Arch Linux PKGBUILD(5) / libalpm package name and version rules:
+# pkgname uses [a-z0-9@._+-] and cannot start with '-' or '.'.
+PACMAN_PKG_RE = re.compile(r"^[a-z0-9@_+][a-z0-9@._+-]*\Z")
+PACMAN_VER_RE = re.compile(r"^[A-Za-z0-9.+_:~-]+\Z")
+PACMAN_NO_OWNER_RE = re.compile(r"^error: No package owns (/.+)\Z")
+PACMAN_CONTROL_PATHS = ("/usr/bin/pacman",)
+
+
+def pacman_prefix(env):
+    argv = ["pacman"]
+    if getattr(env, "pacman_dbpath", None):
+        argv += ["--dbpath", env.pacman_dbpath]
+    return argv
+
+
+def parse_pacman_qo_line(line):
+    """Parse one stdout line of `pacman -Qo -- <path>`:
+    `<abs_path> is owned by <pkgname> <version>`.
+    Raises PacmanUnavailable on any malformed output."""
+    marker = " is owned by "
+    if marker not in line:
+        raise PacmanUnavailable("unparseable pacman -Qo line: %r" % line[:200])
+    path, rest = line.rsplit(marker, 1)
+    if not path.startswith("/"):
+        raise PacmanUnavailable("non-absolute path in pacman -Qo line: %r" % line[:200])
+    parts = rest.split(" ")
+    if len(parts) != 2:
+        raise PacmanUnavailable("malformed owner/version in pacman -Qo line: %r" % line[:200])
+    pkg, ver = parts
+    if not PACMAN_PKG_RE.match(pkg):
+        raise PacmanUnavailable("invalid pacman package name %r in line: %r" % (pkg[:80], line[:200]))
+    if not PACMAN_VER_RE.match(ver):
+        raise PacmanUnavailable("invalid pacman package version %r in line: %r" % (ver[:80], line[:200]))
+    return path, pkg, ver
+
+
+def query_pacman(env, paths, chunk=200):
+    """Return {literal_path: ("owners", [pkg]) | ("unknown", why)}.
+    Raises PacmanUnavailable when pacman cannot be queried or emits malformed/error output."""
+    result = {}
+    paths = list(dict.fromkeys(paths))
+    for i in range(0, len(paths), chunk):
+        batch = paths[i:i + chunk]
+        batch_set = set(batch)
+        rc, out, err = env.run(pacman_prefix(env) + ["-Qo", "--"] + batch)
+        if rc not in (0, 1):
+            raise PacmanUnavailable("pacman -Qo rc=%s: %s" % (rc, err.strip()[:200]))
+        owners = {}
+        nomatch = set()
+        for line in out.splitlines():
+            if not line.strip():
+                continue
+            path, pkg, _ver = parse_pacman_qo_line(line)
+            if path not in batch_set:
+                raise PacmanUnavailable("unexpected path in pacman -Qo output: %r" % path[:200])
+            if path in owners:
+                raise PacmanUnavailable("multiple pacman owners reported for %s" % path)
+            owners[path] = [pkg]
+        for line in err.splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            m = PACMAN_NO_OWNER_RE.match(s)
+            if not m:
+                raise PacmanUnavailable("pacman -Qo error: %s" % s[:200])
+            miss = m.group(1)
+            if miss not in batch_set:
+                raise PacmanUnavailable("unexpected unowned path in pacman -Qo stderr: %r" % miss[:200])
+            nomatch.add(miss)
+        if rc == 0 and nomatch:
+            raise PacmanUnavailable("pacman -Qo exited 0 despite unowned stderr diagnostics")
+        if rc == 1 and not nomatch:
+            raise PacmanUnavailable("pacman -Qo exited 1 without 'No package owns' diagnostic")
+        for p in batch:
+            if p in owners and p in nomatch:
+                raise PacmanUnavailable("contradictory pacman -Qo output for %s" % p)
+            if p in owners:
+                result[p] = ("owners", owners[p])
+            elif p in nomatch:
+                result[p] = ("owners", [])
+            else:
+                result[p] = ("unknown", "no answer from pacman -Qo")
+    return result
+
+
+def pacman_usable(env):
+    """K7 positive-control health check for the pacman/ALPM local database."""
+    if env.which("pacman") is None:
+        return False, "pacman not found in PATH"
+    try:
+        res = query_pacman(env, list(PACMAN_CONTROL_PATHS))
+    except PkgDbUnavailable as e:
+        return False, str(e)
+    if any(r[0] == "owners" and r[1] for r in res.values()):
+        return True, ""
+    return False, "pacman database answers no owner for pacman's own binary (empty or unreadable database)"
+
+
+def select_pkg_manager(env):
+    """Select the active package-ownership backend ('dpkg' | 'pacman').
+    Returns (backend, '') on success, or (None, reason) to fail closed."""
+    mode = getattr(env, "pkg_manager", "dpkg")
+    dpkg_admindir = getattr(env, "dpkg_admindir", None)
+    pacman_dbpath = getattr(env, "pacman_dbpath", None)
+    if mode not in PKG_MANAGERS:
+        return None, "unsupported package manager %r (expected one of: %s)" % (
+            mode, ", ".join(PKG_MANAGERS))
+    if dpkg_admindir and pacman_dbpath:
+        return None, "cannot specify both dpkg admindir and pacman dbpath"
+    if mode == "dpkg":
+        if pacman_dbpath:
+            return None, "pacman dbpath cannot be used with pkg_manager='dpkg'"
+        return "dpkg", ""
+    if mode == "pacman":
+        if dpkg_admindir:
+            return None, "dpkg admindir cannot be used with pkg_manager='pacman'"
+        return "pacman", ""
+    if dpkg_admindir:
+        return "dpkg", ""
+    if pacman_dbpath:
+        return "pacman", ""
+    if env.which("dpkg-query") is not None:
+        return "dpkg", ""
+    if env.which("pacman") is not None:
+        return "pacman", ""
+    return None, "neither dpkg-query nor pacman found in PATH"
+
+
+def resolve_ownership(env, artifacts, pkg_manager="dpkg"):
     """Fill owners/problem on each artifact (section 3.3)."""
+    if pkg_manager == "pacman":
+        res = query_pacman(env, [a.path for a in artifacts])
+        for a in artifacts:
+            r = res[a.path]
+            if r[0] == "unknown":
+                a.problem, a.owners = "%s: %s" % (a.path, r[1]), None
+            else:
+                a.owners_raw = sorted(set(r[1]))
+                a.owners = sorted(set(r[1]))
+        return
+    if pkg_manager != "dpkg":
+        raise PkgDbUnavailable("unsupported package manager: %r" % (pkg_manager,))
     canon_to_spell = {a.path: spellings(env, a.path) for a in artifacts}
     lits = [s for sp in canon_to_spell.values() for s in sp]
     res = query_dpkg(env, lits)
@@ -718,9 +882,16 @@ class Scan:
         if not env.manager_up():
             self.incomplete.append("manager unreachable (/run/systemd/system absent)")
             return
-        ok, why = dpkg_usable(env)
+        pkg_mgr, why = select_pkg_manager(env)
+        if pkg_mgr is None:
+            self.incomplete.append("package database cannot be queried: " + why)
+            return
+        if pkg_mgr == "dpkg":
+            ok, why = dpkg_usable(env)
+        else:
+            ok, why = pacman_usable(env)
         if not ok:
-            self.incomplete.append("dpkg database cannot be queried: " + why)
+            self.incomplete.append("%s database cannot be queried: %s" % (pkg_mgr, why))
             return
         self.read_load_path()
         if self.incomplete:
@@ -743,9 +914,9 @@ class Scan:
             u.artifacts = self.finish_artifacts(u, found)
         every = [a for u in units for a in u.artifacts]
         try:
-            resolve_ownership(env, every)
-        except DpkgUnavailable as e:
-            self.incomplete.append("dpkg database cannot be queried: %s" % e)
+            resolve_ownership(env, every, pkg_manager=pkg_mgr)
+        except PkgDbUnavailable as e:
+            self.incomplete.append("%s database cannot be queried: %s" % (pkg_mgr, e))
             return
         for u in units:
             for a in u.artifacts:
@@ -876,15 +1047,25 @@ def main(argv=None):
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--claims", help="goal-file-shaped JSON file with unit-writer/unit-package/service claims")
     g.add_argument("--claims-json", help="the same JSON inline, so the script can be piped over ssh with nothing written on the host")
+    ap.add_argument("--pkg-manager", choices=PKG_MANAGERS, default="auto",
+                    help="package ownership backend (default: auto; prefers dpkg-query, else pacman)")
     ap.add_argument("--dpkg-admindir", help="dpkg database directory (test databases; default: the host's)")
+    ap.add_argument("--pacman-dbpath", help="pacman database directory (test databases; default: the host's)")
     ap.add_argument("--quiet", action="store_true", help="print only the summary row")
     a = ap.parse_args(argv)
+    if a.dpkg_admindir and a.pacman_dbpath:
+        ap.error("--dpkg-admindir and --pacman-dbpath are mutually exclusive")
+    if a.pkg_manager == "dpkg" and a.pacman_dbpath:
+        ap.error("--pacman-dbpath cannot be used with --pkg-manager dpkg")
+    if a.pkg_manager == "pacman" and a.dpkg_admindir:
+        ap.error("--dpkg-admindir cannot be used with --pkg-manager pacman")
     if a.claims_json is not None:
         claims = load_claims(json.loads(a.claims_json))
     else:
         with open(a.claims) as f:
             claims = load_claims(json.load(f))
-    out = classify(Env(dpkg_admindir=a.dpkg_admindir), claims)
+    out = classify(Env(dpkg_admindir=a.dpkg_admindir, pkg_manager=a.pkg_manager,
+                       pacman_dbpath=a.pacman_dbpath), claims)
     json.dump(out["summary"] if a.quiet else out, sys.stdout, indent=1, sort_keys=True)
     sys.stdout.write("\n")
     for r in out["incomplete"]:
