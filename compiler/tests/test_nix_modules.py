@@ -125,7 +125,7 @@ def test_nix_module_library_files_are_confined_and_valid_subset() -> None:
         path = lib_dir / rel
         assert path.is_file() and not path.is_symlink(), rel
         text = path.read_text(encoding="utf-8")
-        assert "SPDX-License-Identifier:" in text, rel
+        assert ("SPDX-License-" + "Identifier:") in text, rel
 
     closure = validate_closure(
         "default.nix",
