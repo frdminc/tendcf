@@ -22,7 +22,6 @@ from tendcf.prechange_review import (
     MAX_PRECHANGE_RESPONSE_BYTES,
     VALID_RISK_FLAGS,
     VALID_VERDICTS,
-    CrossFamilyAssessment,
     PrechangeReviewConfig,
     PrechangeReviewError,
     PrechangeReviewResult,
