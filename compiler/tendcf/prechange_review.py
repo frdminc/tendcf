@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import copy
 import enum
+import functools
 import hmac
 import json
 import os
@@ -55,12 +56,14 @@ from .ai_reviewer import (
     validate_ai_model,
     validate_ai_timeout,
 )
+from .compile import GOAL_FILE_SCHEMA_VERSION
 from .lockfile import (
     LockfileError,
     _reject_duplicate_keys,
     open_trusted_dir_fd,
     read_regular_file_from_dir_fd,
 )
+from .sitemodel import Schemas, SiteModelError
 
 __all__ = [
     "DEFAULT_SKILL_RELPATH",
@@ -732,10 +735,23 @@ def load_intent_skill(path: Path) -> str:
     return text.strip()
 
 
-def validate_canonical_diff(diff_obj: Any) -> dict[str, Any]:
-    """Validate a canonical `goal-diff` object (`schema/goal-diff.schema.json`), refusing author prose & secrets.
+@functools.lru_cache(maxsize=1)
+def _load_in_tree_schemas() -> Schemas | None:
+    schema_dir = Path(__file__).resolve().parents[2] / "schema"
+    if not schema_dir.exists():
+        return None
+    return Schemas(schema_dir)
 
-    Returns a deep copy of the validated canonical diff object so caller data is never mutated.
+
+def validate_canonical_diff(
+    diff_obj: Any,
+    *,
+    schemas: Schemas | None = None,
+) -> dict[str, Any]:
+    """Validate a canonical `goal-diff` object against the supported schema version & in-tree schema.
+
+    Refuses author prose, unsupported `schema_version`, schema violations, and `L6`
+    secret/private-path leaks. Returns a deep copy so caller data is never mutated.
     """
     if not isinstance(diff_obj, dict):
         raise PrechangeReviewError("input_diff_invalid")
@@ -751,7 +767,7 @@ def validate_canonical_diff(diff_obj: Any) -> dict[str, Any]:
             raise PrechangeReviewError("input_diff_invalid")
 
     sv = diff_obj["schema_version"]
-    if isinstance(sv, bool) or not isinstance(sv, int) or sv < 1:
+    if isinstance(sv, bool) or not isinstance(sv, int) or sv != GOAL_FILE_SCHEMA_VERSION:
         raise PrechangeReviewError("input_diff_invalid")
 
     host = diff_obj["host"]
@@ -789,6 +805,7 @@ def validate_canonical_diff(diff_obj: Any) -> dict[str, Any]:
             or not isinstance(new_v, int)
             or old_v < 1
             or new_v <= old_v
+            or new_v != GOAL_FILE_SCHEMA_VERSION
         ):
             raise PrechangeReviewError("input_diff_invalid")
 
@@ -845,6 +862,13 @@ def validate_canonical_diff(diff_obj: Any) -> dict[str, Any]:
 
     if _contains_secret_or_private_path(diff_obj):
         raise PrechangeReviewError("input_secret_or_private_path_detected")
+
+    try:
+        active_schemas = schemas if schemas is not None else _load_in_tree_schemas()
+        if active_schemas is not None and active_schemas.opaque_errors("goal-diff.schema.json", diff_obj):
+            raise PrechangeReviewError("input_diff_invalid")
+    except SiteModelError as exc:
+        raise PrechangeReviewError("input_diff_invalid") from exc
 
     return copy.deepcopy(diff_obj)
 

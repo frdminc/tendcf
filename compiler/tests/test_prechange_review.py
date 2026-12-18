@@ -1060,3 +1060,34 @@ def test_module_cli_entrypoint_subprocess_dry_run() -> None:
     assert parsed["verdict"] is None
     assert parsed["advisory_only"] is True
     assert parsed["cross_family_verified"] is True
+
+
+@pytest.mark.parametrize("bad_version", [0, 1, 10, 12, 999, True, "11"])
+def test_unsupported_schema_version_fails_closed_before_transport(bad_version: Any) -> None:
+    diff_obj = _load_example_diff()
+    diff_obj["schema_version"] = bad_version
+
+    called = False
+
+    def _mock_transport(_payload: bytes) -> bytes:
+        nonlocal called
+        called = True
+        return _wrap_openai_content(json.dumps(_make_verdict_dict(diff_obj)))
+
+    cfg = PrechangeReviewConfig(
+        author_model="google-antigravity",
+        reviewer_model="openai/gpt-6.2-astra",
+    )
+    res = review_goal_diff(diff_obj, cfg, transport=_mock_transport)
+    assert called is False
+    assert res.verdict is PrechangeVerdict.PAUSE_ROLLOUT
+    assert res.error_code == "input_diff_invalid"
+    assert res.inconclusive is True
+
+
+def test_unsupported_migration_target_version_fails_closed() -> None:
+    mig = _make_migration_diff()
+    mig["version_bump"] = {"old": 10, "new": 999}
+    with pytest.raises(PrechangeReviewError) as exc_info:
+        validate_canonical_diff(mig)
+    assert exc_info.value.code == "input_diff_invalid"
