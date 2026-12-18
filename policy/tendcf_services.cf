@@ -2508,7 +2508,7 @@ bundle agent tendcf_services_apply(launchd_domain, launchd_dir, launchctl_bin, l
       "(tendcf_systemd_reload|tendcf_systemd_pending_reload).!tendcf_cmdb_refused.!tendcf_interlock_gate_refused.!tendcf_service_id_malformed.!tendcf_service_id_collision.!tendcf_systemd_reload_ok.!tendcf_systemd_reload_failed.!opt_dry_run"::
         "tendcf: systemd daemon-reload not confirmed (skipped or locked); service start/restart skipped";
 
-      "tendcf_svc_systemd_go__$(service_canon[$(service_ids)]).!tendcf_svc_active__$(service_canon[$(service_ids)]).tendcf_svc_failed__$(service_canon[$(service_ids)]).!tendcf_svc_unit_changed__$(service_canon[$(service_ids)]).!tendcf_systemd_reload_pending__$(service_id_hash[$(service_ids)]).!opt_dry_run"::
+      "tendcf_svc_systemd_go__$(service_canon[$(service_ids)]).!tendcf_svc_active__$(service_canon[$(service_ids)]).tendcf_svc_failed__$(service_canon[$(service_ids)]).!tendcf_svc_unit_changed__$(service_canon[$(service_ids)]).!tendcf_systemd_reload_pending__$(service_id_hash[$(service_ids)]).!tendcf_svc_systemd_started__$(service_canon[$(service_ids)]).!tendcf_svc_systemd_start_failed__$(service_canon[$(service_ids)]).!opt_dry_run"::
         "tendcf: service '$(service_id_clean[$(service_ids)])' is in failed state (unchanged); staying halted until unit changes or operator runs systemctl reset-failed";
 
       "tendcf_svc_systemd_reset_failed__$(service_canon[$(service_ids)]).!opt_dry_run"::

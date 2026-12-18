@@ -3523,7 +3523,34 @@ PYEOF
                 bash -c "! grep -qE 'Executing .*systemctl.*(reset-failed|start).*$n3b_unit' '$work/sysd-n3-fp-halted.out'"
             check "n3 failed-pending after retire: explicit unchanged-failed halt report emitted" \
                 grep -qF "tendcf: service '$n3b_unit' is in failed state (unchanged); staying halted until unit changes or operator runs systemctl reset-failed" "$work/sysd-n3-fp-halted.out"
-            # Bring unit B back to active via a real change (3603 -> 3608) for the seeded-marker timeout test.
+
+            # Astra R6 P2: lock-skip reload for a changed failed unit, then retry
+            # identical input AFTER systemd's 10s StartLimitIntervalSec expires.
+            # Start succeeds without reset-failed, unit becomes active on the new
+            # argv, and the halt report MUST NOT fire on the recovery run.
+            write_n3_pair_fixture "$work/n3-pair-a-fpd-lock.json" 3611 3603 omit
+            write_n3_pair_fixture "$work/n3-pair-b-fpd-chg.json" 3611 3612
+            as_root rm -f "$work/state/cf_lock.lmdb"* "$work/state/cf_lock.tcdb"* >/dev/null 2>&1 || true
+            sysd_run_locked_file "$work/n3-pair-a-fpd-lock.json" "$work/sysd-n3-fpd-r1.out"
+            check "n3 failed-pending delayed run 1: daemon-reload locked via unit A" \
+                grep -qE "Executing .*systemctl.*daemon-reload" "$work/sysd-n3-fpd-r1.out"
+            sysd_run_locked_file "$work/n3-pair-b-fpd-chg.json" "$work/sysd-n3-fpd-r2.out"
+            check "n3 failed-pending delayed run 2: reload lock-skipped, unit B still failed" \
+                bash -c "! grep -qE 'Executing .*systemctl.*daemon-reload' '$work/sysd-n3-fpd-r2.out' && systemctl is-failed --quiet '$n3b_unit' && ! systemctl is-active --quiet '$n3b_unit'"
+            sleep 11
+            sysd_run_file "$work/n3-pair-b-fpd-chg.json" "$work/sysd-n3-fpd-recover.out"
+            check "n3 failed-pending delayed recovery: cf-agent exited 0 and completed policy" \
+                bash -c "[ '$sysd_last_rc' = 0 ] && grep -q 'tendcf-test-done: the entry policy evaluated tendcf_interlocks and tendcf_services' '$work/sysd-n3-fpd-recover.out'"
+            check "n3 failed-pending delayed recovery: daemon-reload ran and reset-failed did NOT run" \
+                bash -c "grep -qE 'Executing .*systemctl.*daemon-reload' '$work/sysd-n3-fpd-recover.out' && ! grep -qE 'Executing .*systemctl.*reset-failed.*$n3b_unit' '$work/sysd-n3-fpd-recover.out'"
+            check "n3 failed-pending delayed recovery: unit B is active" \
+                bash -c "systemctl is-active --quiet '$n3b_unit'"
+            check "n3 failed-pending delayed recovery: live argv is 3612" \
+                unit_cmdline_has "$n3b_unit" 3612
+            check "n3 failed-pending delayed recovery: unchanged-failed halt report NOT emitted" \
+                bash -c "! grep -qF \"tendcf: service '$n3b_unit' is in failed state (unchanged); staying halted until unit changes or operator runs systemctl reset-failed\" '$work/sysd-n3-fpd-recover.out'"
+
+            # Bring unit B to 3608 for the seeded-marker timeout test.
             sysd_run_file "$work/n3-pair-b-rto-chg.json" "$work/sysd-n3-b-back-active.out"
             check "n3 seeded-timeout setup: unit B active on 3608" \
                 bash -c "systemctl is-active --quiet '$n3b_unit'"
