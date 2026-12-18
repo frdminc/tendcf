@@ -3684,6 +3684,68 @@ PYEOF
             check "n3 canon-collision test: colliding unit slots unused before test" false
         fi
 
+        # Astra R7 P2: outcome reports use action => tendcf_probe_always (ifelapsed=0)
+        # so priming ONLY the report with -D on a steady unit (without -K) cannot
+        # lock out a genuine start failure report or its persistent marker cleanup
+        # on an immediate subsequent run without -K.
+        sysd_run systemd-present.json "$work/sysd-n3-r7-steady.out"
+        check "n3 r7-p2 setup: unit active" unit_active
+        as_root rm -f "$work/state/cf_lock.lmdb"* "$work/state/cf_lock.tcdb"* >/dev/null 2>&1 || true
+        sysd_run_locked_file "$repo/tests/policy/fixtures/systemd-present.json" "$work/sysd-n3-r7-prime.out" \
+            -D tendcf_svc_systemd_start_failed__tendcf_test_demo_service
+        check "n3 r7-p2 prime (no -K): primed start failure report emitted" \
+            grep -qF "tendcf: service '$unit' failed: systemctl start $unit did not succeed" "$work/sysd-n3-r7-prime.out"
+        for _ in 1 2 3 4 5 6; do
+            as_root systemctl restart "$unit" >/dev/null 2>&1 || true
+        done
+        check "n3 r7-p2 setup: unit tripped start-limit-hit (failed)" \
+            bash -c "systemctl is-failed --quiet '$unit'"
+        unit_hash="$(printf '%s' "$unit" | sha256sum | awk '{print $1}')"
+        sysd_run_locked_file "$repo/tests/policy/fixtures/systemd-present.json" "$work/sysd-n3-r7-fail.out" \
+            -D "tendcf_systemd_reload_pending__$unit_hash"
+        check "n3 r7-p2 immediate failure (no -K): systemctl start executed" \
+            grep -qE "Executing .*systemctl.*start.*$unit" "$work/sysd-n3-r7-fail.out"
+        check "n3 r7-p2 immediate failure (no -K): start failure report NOT suppressed by ifelapsed=1" \
+            grep -qF "tendcf: service '$unit' failed: systemctl start $unit did not succeed" "$work/sysd-n3-r7-fail.out"
+
+        # Astra R7 P3: valid >64-char (<=128-char) sibling unit IDs sharing a
+        # 64-char prefix must be reported with their full untruncated names.
+        long_pfx="tendcf-test-longprefix-0123456789abcdef0123456789abcdef0123456789ab"
+        long_u1="${long_pfx}-alpha.service"
+        long_u2="${long_pfx}-bravo.service"
+        long_c1="$(printf '%s' "$long_u1" | tr '.-' '__')"
+        long_c2="$(printf '%s' "$long_u2" | tr '.-' '__')"
+        python3 - "$work/n3-long-siblings.json" "$long_u1" "$long_u2" <<'PYEOF'
+import json, pathlib, sys
+out_path, u1, u2 = sys.argv[1:4]
+doc = {
+    "vars": {
+        "tendcf_interlock": {
+            "demo-check": {
+                "blocks": "enclosing-bundle",
+                "bundle": "demo",
+                "defines_class": "demo_ok",
+                "pre_action": {"command": ["/usr/bin/true"], "expect_exit": 0, "timeout_seconds": 5},
+                "report": True,
+                "state": "present",
+            }
+        },
+        "tendcf_service": {
+            u1: {"bundle": "demo", "state": "absent"},
+            u2: {"bundle": "demo", "state": "absent"},
+        },
+    }
+}
+pathlib.Path(out_path).write_text(json.dumps(doc), encoding="utf-8")
+PYEOF
+        sysd_run_file "$work/n3-long-siblings.json" "$work/sysd-n3-r7-long.out" \
+            -D "tendcf_svc_systemd_restart_failed__$long_c1" \
+            -D "tendcf_svc_systemd_restart_failed__$long_c2"
+        check "n3 r7-p3 long sibling 1: full >64-char unit name reported without truncation" \
+            grep -qF "tendcf: service '$long_u1' failed: systemctl restart $long_u1 did not succeed" "$work/sysd-n3-r7-long.out"
+        check "n3 r7-p3 long sibling 2: full >64-char unit name reported without truncation" \
+            grep -qF "tendcf: service '$long_u2' failed: systemctl restart $long_u2 did not succeed" "$work/sysd-n3-r7-long.out"
+
         sysd_run systemd-absent.json "$work/sysd-n3-cleanup.out"
         as_root systemctl reset-failed "$unit" >/dev/null 2>&1 || true
         check "n3 cleanup: unit removed and inactive" \

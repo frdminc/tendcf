@@ -1241,6 +1241,9 @@ bundle agent tendcf_services_apply(launchd_domain, launchd_dir, launchctl_bin, l
       "service_id_clean[$(service_ids)]"
         string => string_head("$(service_id_san[$(service_ids)])", 64);
 
+      "service_id_systemd_clean[$(service_ids)]"
+        string => string_head("$(service_id_san[$(service_ids)])", 128);
+
       "service_lower[$(service_ids)]"
         string => string_downcase("$(service_ids)");
 
@@ -2503,39 +2506,50 @@ bundle agent tendcf_services_apply(launchd_domain, launchd_dir, launchctl_bin, l
         "tendcf: service '$(service_id_clean[$(service_ids)])' tombstone not actuated: /etc/systemd/system/$(service_id_clean[$(service_ids)]) is not a regular file (an alias, mask, dangling link or directory); this adapter removes only a file it could have rendered";
 
       "tendcf_systemd_reload_failed.!opt_dry_run"::
-        "tendcf: systemd daemon-reload failed: systemctl daemon-reload did not succeed; service start/restart skipped";
+        "tendcf: systemd daemon-reload failed: systemctl daemon-reload did not succeed; service start/restart skipped"
+        action => tendcf_probe_always;
 
       "(tendcf_systemd_reload|tendcf_systemd_pending_reload).!tendcf_cmdb_refused.!tendcf_interlock_gate_refused.!tendcf_service_id_malformed.!tendcf_service_id_collision.!tendcf_systemd_reload_ok.!tendcf_systemd_reload_failed.!opt_dry_run"::
-        "tendcf: systemd daemon-reload not confirmed (skipped or locked); service start/restart skipped";
+        "tendcf: systemd daemon-reload not confirmed (skipped or locked); service start/restart skipped"
+        action => tendcf_probe_always;
 
       "tendcf_svc_systemd_go__$(service_canon[$(service_ids)]).!tendcf_svc_active__$(service_canon[$(service_ids)]).tendcf_svc_failed__$(service_canon[$(service_ids)]).!tendcf_svc_unit_changed__$(service_canon[$(service_ids)]).!tendcf_systemd_reload_pending__$(service_id_hash[$(service_ids)]).!tendcf_svc_systemd_started__$(service_canon[$(service_ids)]).!tendcf_svc_systemd_start_failed__$(service_canon[$(service_ids)]).!opt_dry_run"::
-        "tendcf: service '$(service_id_clean[$(service_ids)])' is in failed state (unchanged); staying halted until unit changes or operator runs systemctl reset-failed";
+        "tendcf: service '$(service_id_systemd_clean[$(service_ids)])' is in failed state (unchanged); staying halted until unit changes or operator runs systemctl reset-failed"
+        action => tendcf_probe_always;
 
       "tendcf_svc_systemd_reset_failed__$(service_canon[$(service_ids)]).!opt_dry_run"::
-        "tendcf: service '$(service_id_clean[$(service_ids)])' failed: systemctl reset-failed $(service_id_clean[$(service_ids)]) did not succeed";
+        "tendcf: service '$(service_id_systemd_clean[$(service_ids)])' failed: systemctl reset-failed $(service_id_systemd_clean[$(service_ids)]) did not succeed"
+        action => tendcf_probe_always;
 
       "tendcf_svc_systemd_enable_failed__$(service_canon[$(service_ids)]).!opt_dry_run"::
-        "tendcf: service '$(service_id_clean[$(service_ids)])' failed: systemctl enable $(service_id_clean[$(service_ids)]) did not succeed";
+        "tendcf: service '$(service_id_systemd_clean[$(service_ids)])' failed: systemctl enable $(service_id_systemd_clean[$(service_ids)]) did not succeed"
+        action => tendcf_probe_always;
 
       "tendcf_svc_systemd_disable_failed__$(service_canon[$(service_ids)]).!opt_dry_run"::
-        "tendcf: service '$(service_id_clean[$(service_ids)])' failed: systemctl disable $(service_id_clean[$(service_ids)]) did not succeed";
+        "tendcf: service '$(service_id_systemd_clean[$(service_ids)])' failed: systemctl disable $(service_id_systemd_clean[$(service_ids)]) did not succeed"
+        action => tendcf_probe_always;
 
       "tendcf_svc_systemd_start_failed__$(service_canon[$(service_ids)]).!opt_dry_run"::
-        "tendcf: service '$(service_id_clean[$(service_ids)])' failed: systemctl start $(service_id_clean[$(service_ids)]) did not succeed"
+        "tendcf: service '$(service_id_systemd_clean[$(service_ids)])' failed: systemctl start $(service_id_systemd_clean[$(service_ids)]) did not succeed"
+        action => tendcf_probe_always,
         classes => tendcf_cancel_persistent("tendcf_systemd_reload_pending__$(service_id_hash[$(service_ids)])");
 
       "tendcf_svc_systemd_restart_failed__$(service_canon[$(service_ids)]).!tendcf_svc_systemd_restart_timeout__$(service_canon[$(service_ids)]).!opt_dry_run"::
-        "tendcf: service '$(service_id_clean[$(service_ids)])' failed: systemctl restart $(service_id_clean[$(service_ids)]) did not succeed";
+        "tendcf: service '$(service_id_systemd_clean[$(service_ids)])' failed: systemctl restart $(service_id_systemd_clean[$(service_ids)]) did not succeed"
+        action => tendcf_probe_always;
 
       "tendcf_svc_systemd_restart_timeout__$(service_canon[$(service_ids)]).!opt_dry_run"::
-        "tendcf: service '$(service_id_clean[$(service_ids)])' failed: systemctl restart $(service_id_clean[$(service_ids)]) did not succeed (timed out)"
+        "tendcf: service '$(service_id_systemd_clean[$(service_ids)])' failed: systemctl restart $(service_id_systemd_clean[$(service_ids)]) did not succeed (timed out)"
+        action => tendcf_probe_always,
         classes => tendcf_cancel_persistent("tendcf_systemd_reload_pending__$(service_id_hash[$(service_ids)])");
 
       "tendcf_svc_systemd_teardown_failed__$(service_canon[$(service_ids)]).!opt_dry_run"::
-        "tendcf: service '$(service_id_clean[$(service_ids)])' tombstone failed: systemctl disable --now $(service_id_clean[$(service_ids)]) did not succeed";
+        "tendcf: service '$(service_id_systemd_clean[$(service_ids)])' tombstone failed: systemctl disable --now $(service_id_systemd_clean[$(service_ids)]) did not succeed"
+        action => tendcf_probe_always;
 
       "tendcf_systemd_post_remove_reload_failed.!opt_dry_run"::
-        "tendcf: systemd post-removal daemon-reload failed: systemctl --quiet daemon-reload did not succeed";
+        "tendcf: systemd post-removal daemon-reload failed: systemctl --quiet daemon-reload did not succeed"
+        action => tendcf_probe_always;
 }
 
 body contain tendcf_noshell
