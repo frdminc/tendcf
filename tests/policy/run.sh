@@ -3742,19 +3742,18 @@ doc = {
 }
 pathlib.Path(out_path).write_text(json.dumps(doc), encoding="utf-8")
 PYEOF
-            # Astra R8 P2: verify that when a slot is occupied by a pre-existing sentinel,
-            # the guard refuses to invoke cf-agent and leaves the sentinel untouched.
-            as_root bash -c "printf 'preexisting-sentinel\n' > '$long_p1'"
-            if unit_slot_unused "$long_u1" "$long_p1" && unit_slot_unused "$long_u2" "$long_p2"; then
+            # Astra R8/R9 P2: prove the occupied-slot guard skips cf-agent and preserves exact
+            # sentinel bytes (including trailing newline) using an isolated private scratch path,
+            # without ever writing to /etc/systemd/system.
+            r8_sentinel="$work/r8-occupied-sentinel.service"
+            r8_expected="$work/r8-occupied-sentinel.expected"
+            printf 'preexisting-sentinel\n' > "$r8_expected"
+            cp "$r8_expected" "$r8_sentinel"
+            if unit_slot_unused "$long_u1" "$r8_sentinel" && unit_slot_unused "$long_u2" "$long_p2"; then
                 sysd_run_file "$work/n3-long-siblings.json" "$work/sysd-n3-r8-should-not-run.out"
             fi
-            r8_sentinel_ok=0
-            if [ ! -e "$work/sysd-n3-r8-should-not-run.out" ] && [ "$(cat "$long_p1")" = "preexisting-sentinel" ]; then
-                r8_sentinel_ok=1
-            fi
-            as_root rm -f "$long_p1"
-            check "n3 r8-p2 occupied-slot guard: pre-existing sentinel survives without cf-agent run" \
-                bash -c "[ '$r8_sentinel_ok' = 1 ]"
+            check "n3 r8-p2 occupied-slot guard: private scratch sentinel survives byte-for-byte without cf-agent run" \
+                bash -c "[ ! -e '$work/sysd-n3-r8-should-not-run.out' ] && cmp -s '$r8_expected' '$r8_sentinel'"
 
             if unit_slot_unused "$long_u1" "$long_p1" && unit_slot_unused "$long_u2" "$long_p2"; then
                 sysd_run_file "$work/n3-long-siblings.json" "$work/sysd-n3-r7-long.out" \
@@ -3765,7 +3764,7 @@ PYEOF
                 check "n3 r7-p3 long sibling 2: full >64-char unit name reported without truncation" \
                     grep -qF "tendcf: service '$long_u2' failed: systemctl restart $long_u2 did not succeed" "$work/sysd-n3-r7-long.out"
             else
-                check "n3 r7-p3 long sibling test: unit slots unused after sentinel cleanup" false
+                check "n3 r7-p3 long sibling test: unit slots still unused before apply" false
             fi
         else
             check "n3 r7-p3 long sibling test: unit slots unused before test" false
