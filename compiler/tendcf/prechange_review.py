@@ -995,40 +995,66 @@ def _is_approved_public_path(path: str, *, allow_root: bool = False) -> bool:
     return path in _APPROVED_PUBLIC_EXACT_DIRS or path.startswith(_APPROVED_PUBLIC_PATH_PREFIXES)
 
 
+_SAFE_PUBLIC_LONG_FLAG_RE = re.compile(r"^--[a-z][a-z0-9-]{0,62}$")
+_SAFE_PUBLIC_SHORT_FLAG_RE = re.compile(r"^-[A-Za-z]$")
+_SAFE_PUBLIC_SCALAR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_SAFE_PUBLIC_HOSTPORT_RE = re.compile(r"^(?:localhost|\d{1,3}(?:\.\d{1,3}){3}|\[::1\]|):[0-9]{1,5}$")
+_NON_PUBLIC_LONG_FLAG_RE = re.compile(
+    r"^--(?:user|username|login|netrc|cookie|header|env|cert|priv|dsn|uri|url|proxy|basic|digest|oauth|jwt|"
+    r"pass(?:word|wd)?|token|secret|key|auth|cred)(?:[-a-z0-9]*)?$",
+    re.IGNORECASE,
+)
+_SENSITIVE_SHORT_FLAGS: frozenset[str] = frozenset(
+    {"-u", "-U", "-p", "-P", "-k", "-K", "-H", "-b", "-e", "-E", "-A", "-T", "-I", "-L", "-F", "-d", "-D", "-x"}
+)
+
+
+def _is_safe_public_scalar_or_hostport(value: str) -> bool:
+    return bool(_SAFE_PUBLIC_SCALAR_RE.fullmatch(value) or _SAFE_PUBLIC_HOSTPORT_RE.fullmatch(value))
+
+
 def _validate_public_argv(argv: list[str]) -> None:
-    """Ensure every argv token can be safely classified as approved public structural config."""
-    for arg in argv:
+    """Positively classify every argv token as approved public structural config (fail closed)."""
+    if not argv:
+        raise PrechangeReviewError("input_diff_invalid")
+    for idx, arg in enumerate(argv):
         if not isinstance(arg, str) or not arg:
             raise PrechangeReviewError("input_diff_invalid")
         if _string_contains_secret_or_private_path(arg):
             raise PrechangeReviewError("input_secret_or_private_path_detected")
         if _SECRET_ARGV_FLAG_RE.match(arg):
             raise PrechangeReviewError("input_secret_or_private_path_detected")
-        for token in arg.split():
-            if token == "~" or token.startswith("~") or token in (".", "..") or "../" in token or "/.." in token:
+        if idx == 0:
+            if not _is_approved_public_path(arg, allow_root=False):
                 raise PrechangeReviewError("input_secret_or_private_path_detected")
-            if token.startswith("/"):
-                if not _is_approved_public_path(token, allow_root=True):
-                    raise PrechangeReviewError("input_secret_or_private_path_detected")
-            elif token.lower().startswith("file://"):
-                file_path = token[7:]
-                if file_path.startswith("localhost/"):
-                    file_path = file_path[len("localhost") :]
-                if not _is_approved_public_path(file_path, allow_root=True):
-                    raise PrechangeReviewError("input_secret_or_private_path_detected")
-            elif "=" in token:
-                _, rhs = token.split("=", 1)
-                if rhs == "~" or rhs.startswith("~") or "../" in rhs or "/.." in rhs:
-                    raise PrechangeReviewError("input_secret_or_private_path_detected")
-                if rhs.startswith("/"):
-                    if not _is_approved_public_path(rhs, allow_root=True):
-                        raise PrechangeReviewError("input_secret_or_private_path_detected")
-                elif rhs.lower().startswith("file://"):
-                    file_path = rhs[7:]
-                    if file_path.startswith("localhost/"):
-                        file_path = file_path[len("localhost") :]
-                    if not _is_approved_public_path(file_path, allow_root=True):
-                        raise PrechangeReviewError("input_secret_or_private_path_detected")
+            continue
+        if arg.startswith("/"):
+            if not _is_approved_public_path(arg, allow_root=True):
+                raise PrechangeReviewError("input_secret_or_private_path_detected")
+            continue
+        if _SAFE_PUBLIC_LONG_FLAG_RE.fullmatch(arg):
+            if _NON_PUBLIC_LONG_FLAG_RE.fullmatch(arg):
+                raise PrechangeReviewError("input_secret_or_private_path_detected")
+            continue
+        if _SAFE_PUBLIC_SHORT_FLAG_RE.fullmatch(arg):
+            if arg in _SENSITIVE_SHORT_FLAGS:
+                raise PrechangeReviewError("input_secret_or_private_path_detected")
+            continue
+        if arg.startswith("--") and "=" in arg:
+            lhs, rhs = arg.split("=", 1)
+            if (
+                _SAFE_PUBLIC_LONG_FLAG_RE.fullmatch(lhs)
+                and not _NON_PUBLIC_LONG_FLAG_RE.fullmatch(lhs)
+                and (
+                    (rhs.startswith("/") and _is_approved_public_path(rhs, allow_root=True))
+                    or _is_safe_public_scalar_or_hostport(rhs)
+                )
+            ):
+                continue
+            raise PrechangeReviewError("input_secret_or_private_path_detected")
+        if _is_safe_public_scalar_or_hostport(arg):
+            continue
+        raise PrechangeReviewError("input_secret_or_private_path_detected")
 
 
 def _validate_public_hunk_values(kind: str, entry_id: str, side_obj: dict[str, Any]) -> None:
@@ -1521,9 +1547,7 @@ def parse_prechange_verdict_json(
     if verdict is PrechangeVerdict.PROCEED_TO_OWNER_CONSENT:
         if citations:
             raise PrechangeReviewError("response_citations_invalid")
-        if any(fl in SUBSTANTIVE_RISK_FLAGS for fl in model_flags):
-            raise PrechangeReviewError("response_schema_invalid")
-        if "cross-family-warning" in seen_model_flags and cross_family.verified:
+        if model_flags:
             raise PrechangeReviewError("response_schema_invalid")
 
     # Keep locally generated non-blocking cross-family warning strictly separate from model risk flags.
@@ -1629,7 +1653,7 @@ def parse_openai_compatible_verdict(
     msg = choice.get("message")
     if not isinstance(msg, dict):
         raise PrechangeReviewError("response_schema_invalid")
-    if "role" in msg and msg["role"] != "assistant":
+    if msg.get("role") != "assistant":
         raise PrechangeReviewError("response_schema_invalid")
     if "refusal" in msg and msg["refusal"] is not None:
         raise PrechangeReviewError("response_schema_invalid")
