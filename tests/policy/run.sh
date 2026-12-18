@@ -3708,14 +3708,18 @@ PYEOF
         check "n3 r7-p2 immediate failure (no -K): start failure report NOT suppressed by ifelapsed=1" \
             grep -qF "tendcf: service '$unit' failed: systemctl start $unit did not succeed" "$work/sysd-n3-r7-fail.out"
 
-        # Astra R7 P3: valid >64-char (<=128-char) sibling unit IDs sharing a
-        # 64-char prefix must be reported with their full untruncated names.
+        # Astra R7 P3 + R8 P2: valid >64-char (<=128-char) sibling unit IDs sharing a
+        # 64-char prefix must be reported with their full untruncated names, and both
+        # fixed-name slots must be verified unused before invoking the absent fixture.
         long_pfx="tendcf-test-longprefix-0123456789abcdef0123456789abcdef0123456789ab"
         long_u1="${long_pfx}-alpha.service"
         long_u2="${long_pfx}-bravo.service"
+        long_p1="/etc/systemd/system/${long_u1}"
+        long_p2="/etc/systemd/system/${long_u2}"
         long_c1="$(printf '%s' "$long_u1" | tr '.-' '__')"
         long_c2="$(printf '%s' "$long_u2" | tr '.-' '__')"
-        python3 - "$work/n3-long-siblings.json" "$long_u1" "$long_u2" <<'PYEOF'
+        if unit_slot_unused "$long_u1" "$long_p1" && unit_slot_unused "$long_u2" "$long_p2"; then
+            python3 - "$work/n3-long-siblings.json" "$long_u1" "$long_u2" <<'PYEOF'
 import json, pathlib, sys
 out_path, u1, u2 = sys.argv[1:4]
 doc = {
@@ -3738,13 +3742,34 @@ doc = {
 }
 pathlib.Path(out_path).write_text(json.dumps(doc), encoding="utf-8")
 PYEOF
-        sysd_run_file "$work/n3-long-siblings.json" "$work/sysd-n3-r7-long.out" \
-            -D "tendcf_svc_systemd_restart_failed__$long_c1" \
-            -D "tendcf_svc_systemd_restart_failed__$long_c2"
-        check "n3 r7-p3 long sibling 1: full >64-char unit name reported without truncation" \
-            grep -qF "tendcf: service '$long_u1' failed: systemctl restart $long_u1 did not succeed" "$work/sysd-n3-r7-long.out"
-        check "n3 r7-p3 long sibling 2: full >64-char unit name reported without truncation" \
-            grep -qF "tendcf: service '$long_u2' failed: systemctl restart $long_u2 did not succeed" "$work/sysd-n3-r7-long.out"
+            # Astra R8 P2: verify that when a slot is occupied by a pre-existing sentinel,
+            # the guard refuses to invoke cf-agent and leaves the sentinel untouched.
+            as_root bash -c "printf 'preexisting-sentinel\n' > '$long_p1'"
+            if unit_slot_unused "$long_u1" "$long_p1" && unit_slot_unused "$long_u2" "$long_p2"; then
+                sysd_run_file "$work/n3-long-siblings.json" "$work/sysd-n3-r8-should-not-run.out"
+            fi
+            r8_sentinel_ok=0
+            if [ ! -e "$work/sysd-n3-r8-should-not-run.out" ] && [ "$(cat "$long_p1")" = "preexisting-sentinel" ]; then
+                r8_sentinel_ok=1
+            fi
+            as_root rm -f "$long_p1"
+            check "n3 r8-p2 occupied-slot guard: pre-existing sentinel survives without cf-agent run" \
+                bash -c "[ '$r8_sentinel_ok' = 1 ]"
+
+            if unit_slot_unused "$long_u1" "$long_p1" && unit_slot_unused "$long_u2" "$long_p2"; then
+                sysd_run_file "$work/n3-long-siblings.json" "$work/sysd-n3-r7-long.out" \
+                    -D "tendcf_svc_systemd_restart_failed__$long_c1" \
+                    -D "tendcf_svc_systemd_restart_failed__$long_c2"
+                check "n3 r7-p3 long sibling 1: full >64-char unit name reported without truncation" \
+                    grep -qF "tendcf: service '$long_u1' failed: systemctl restart $long_u1 did not succeed" "$work/sysd-n3-r7-long.out"
+                check "n3 r7-p3 long sibling 2: full >64-char unit name reported without truncation" \
+                    grep -qF "tendcf: service '$long_u2' failed: systemctl restart $long_u2 did not succeed" "$work/sysd-n3-r7-long.out"
+            else
+                check "n3 r7-p3 long sibling test: unit slots unused after sentinel cleanup" false
+            fi
+        else
+            check "n3 r7-p3 long sibling test: unit slots unused before test" false
+        fi
 
         sysd_run systemd-absent.json "$work/sysd-n3-cleanup.out"
         as_root systemctl reset-failed "$unit" >/dev/null 2>&1 || true
