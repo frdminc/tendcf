@@ -3226,24 +3226,27 @@ PYEOF
             bash -c "[ '$pid_n3_reset_err' != '$pid_n3_after' ] && systemctl is-active --quiet '$unit'"
         check "n3 reset-failed error: live argv updated to 3601" unit_cmdline_has "$unit" 3601
 
-        # Seat 2 P2-1 & P3-1: simulated restart timeout must report failure AND
-        # must NOT seed a 24 h reload-pending restart loop on the next unchanged run;
-        # simulated non-timeout restart failure MUST persist the marker and recover
-        # on the next unchanged run; simulated daemon-reload failure MUST report
-        # explicitly and suppress start/restart.
+        # Seat 2 P2-1, Astra R5 P2/P3 & Opus R2-3: simulated restart timeout must
+        # report failure AND must NOT seed a 24 h reload-pending restart loop on
+        # the next unchanged run; simulated non-timeout restart failure MUST
+        # persist the marker and recover with a new MainPID; simulated
+        # daemon-reload failure MUST report explicitly and suppress start/restart.
         pid_before_rto="$(main_pid)"
         sysd_run_file "$repo/tests/policy/fixtures/systemd-present.json" "$work/sysd-n3-restart-timeout.out" \
             -D tendcf_svc_systemd_restart_failed__tendcf_test_demo_service \
             -D tendcf_svc_systemd_restart_timeout__tendcf_test_demo_service
-        check "n3 restart-timeout: explicit restart failure reported" \
-            grep -qF "tendcf: service '$unit' failed: systemctl restart $unit did not succeed" "$work/sysd-n3-restart-timeout.out"
+        check "n3 restart-timeout: explicit restart timeout failure reported" \
+            grep -qF "tendcf: service '$unit' failed: systemctl restart $unit did not succeed (timed out)" "$work/sysd-n3-restart-timeout.out"
         sysd_run_file "$repo/tests/policy/fixtures/systemd-present.json" "$work/sysd-n3-restart-timeout-next.out"
+        check "n3 restart-timeout next run: cf-agent exited 0 and completed policy" \
+            bash -c "[ '$sysd_last_rc' = 0 ] && grep -q 'tendcf-test-done: the entry policy evaluated tendcf_interlocks and tendcf_services' '$work/sysd-n3-restart-timeout-next.out'"
         check "n3 restart-timeout next run: no 24h restart loop (no systemctl executed)" \
             no_systemctl "$work/sysd-n3-restart-timeout-next.out"
         check "n3 restart-timeout next run: MainPID unchanged" \
             bash -c "[ \"\$(systemctl show -p MainPID --value '$unit')\" = '$pid_before_rto' ]"
 
-        # Non-timeout restart failure persists marker and recovers on next unchanged run.
+        # Non-timeout restart failure persists marker and recovers with a new MainPID.
+        pid_before_rfail="$(main_pid)"
         sysd_run_file "$repo/tests/policy/fixtures/systemd-changed.json" "$work/sysd-n3-restart-fail.out" \
             -D tendcf_svc_systemd_restart_failed__tendcf_test_demo_service
         check "n3 restart-fail: explicit restart failure reported" \
@@ -3251,7 +3254,10 @@ PYEOF
         sysd_run_file "$repo/tests/policy/fixtures/systemd-changed.json" "$work/sysd-n3-restart-fail-recover.out"
         check "n3 restart-fail recover: daemon-reload and restart executed on next unchanged run" \
             bash -c "grep -qE 'Executing .*systemctl.*daemon-reload' '$work/sysd-n3-restart-fail-recover.out' && grep -qE 'Executing .*systemctl.*restart.*$unit' '$work/sysd-n3-restart-fail-recover.out'"
-        check "n3 restart-fail recover: live argv updated to 3601" unit_cmdline_has "$unit" 3601
+        pid_after_rfail="$(main_pid)"
+        check "n3 restart-fail recover: MainPID changed on recovery restart" \
+            test "$pid_after_rfail" != "$pid_before_rfail"
+        check "n3 restart-fail recover: live argv is 3601" unit_cmdline_has "$unit" 3601
 
         # Real daemon-reload failure class reports explicitly and suppresses start/restart.
         sysd_run_file "$repo/tests/policy/fixtures/systemd-present.json" "$work/sysd-n3-reload-fail.out" \
@@ -3475,14 +3481,19 @@ PYEOF
                 bash -c "systemctl is-active --quiet '$n3b_unit'"
             check "n3 unchanged inactive: live argv is 3602" unit_cmdline_has "$n3b_unit" 3602
 
-            # Seat 2 P3-3: pending-reload recovery on a FAILED unit must run
-            # daemon-reload, reset-failed, and start, recovering to active and
-            # clearing the persistent marker.
+            # Astra R5 P1: a failed unit with a pending reload marker must NOT run
+            # reset-failed without a current file change (Option 1). Inside the 10 s
+            # rate-limit window, recovery runs daemon-reload and attempts start once;
+            # on start failure the marker is retired so a subsequent identical-input
+            # run neither resets nor starts and emits the unchanged-failed halt report.
             write_n3_pair_fixture "$work/n3-pair-a-fp-lock.json" 3605 3602 omit
             write_n3_pair_fixture "$work/n3-pair-b-chg2.json" 3605 3603
-            write_n3_pair_fixture "$work/n3-pair-a-tomb-lock.json" 3606 3603 omit
+            write_n3_pair_fixture "$work/n3-pair-a-rto-lock.json" 3607 3603 omit
+            write_n3_pair_fixture "$work/n3-pair-b-rto-chg.json" 3607 3608
+            write_n3_pair_fixture "$work/n3-pair-a-tomb-lock.json" 3606 3608 omit
             write_n3_pair_fixture "$work/n3-pair-b-chg3.json" 3606 3604
             write_n3_pair_fixture "$work/n3-pair-b-tomb2.json" 3606 3604 absent
+            n3b_canon="$(printf '%s' "$n3b_unit" | tr '.-' '__')"
             for _ in 1 2 3 4 5 6; do
                 as_root systemctl restart "$n3b_unit" >/dev/null 2>&1 || true
             done
@@ -3495,15 +3506,63 @@ PYEOF
             sysd_run_locked_file "$work/n3-pair-b-chg2.json" "$work/sysd-n3-fp-r2.out"
             check "n3 failed-pending run 2: reload lock-skipped, unit B still failed" \
                 bash -c "! grep -qE 'Executing .*systemctl.*daemon-reload' '$work/sysd-n3-fp-r2.out' && systemctl is-failed --quiet '$n3b_unit' && ! systemctl is-active --quiet '$n3b_unit'"
-            sysd_run_file "$work/n3-pair-b-chg2.json" "$work/sysd-n3-fp-recover.out"
-            check "n3 failed-pending recover: daemon-reload, reset-failed, and start executed" \
-                bash -c "grep -qE 'Executing .*systemctl.*daemon-reload' '$work/sysd-n3-fp-recover.out' && grep -qE 'Executing .*systemctl.*reset-failed.*$n3b_unit' '$work/sysd-n3-fp-recover.out' && grep -qE 'Executing .*systemctl.*start.*$n3b_unit' '$work/sysd-n3-fp-recover.out'"
-            check "n3 failed-pending recover: unit B active" \
+            # Run 3 (identical input inside 10s window): daemon-reload runs, reset-failed
+            # MUST NOT run without a current file change, start fails on start-limit-hit,
+            # failure report fires and retires the pending marker.
+            sysd_run_file "$work/n3-pair-b-chg2.json" "$work/sysd-n3-fp-fail-retry.out"
+            check "n3 failed-pending retry: daemon-reload executed and reset-failed NOT executed" \
+                bash -c "grep -qE 'Executing .*systemctl.*daemon-reload' '$work/sysd-n3-fp-fail-retry.out' && ! grep -qE 'Executing .*systemctl.*reset-failed.*$n3b_unit' '$work/sysd-n3-fp-fail-retry.out'"
+            check "n3 failed-pending retry: explicit start failure reported" \
+                grep -qF "tendcf: service '$n3b_unit' failed: systemctl start $n3b_unit did not succeed" "$work/sysd-n3-fp-fail-retry.out"
+            # Run 4 (identical input again): marker was retired on start failure, so
+            # neither reset-failed nor start executes and unit stays halted.
+            sysd_run_file "$work/n3-pair-b-chg2.json" "$work/sysd-n3-fp-halted.out"
+            check "n3 failed-pending after retire: cf-agent exited 0 and completed policy" \
+                bash -c "[ '$sysd_last_rc' = 0 ] && grep -q 'tendcf-test-done: the entry policy evaluated tendcf_interlocks and tendcf_services' '$work/sysd-n3-fp-halted.out'"
+            check "n3 failed-pending after retire: no reset-failed or start executed" \
+                bash -c "! grep -qE 'Executing .*systemctl.*(reset-failed|start).*$n3b_unit' '$work/sysd-n3-fp-halted.out'"
+            check "n3 failed-pending after retire: explicit unchanged-failed halt report emitted" \
+                grep -qF "tendcf: service '$n3b_unit' is in failed state (unchanged); staying halted until unit changes or operator runs systemctl reset-failed" "$work/sysd-n3-fp-halted.out"
+            # Bring unit B back to active via a real change (3603 -> 3608) for the seeded-marker timeout test.
+            sysd_run_file "$work/n3-pair-b-rto-chg.json" "$work/sysd-n3-b-back-active.out"
+            check "n3 seeded-timeout setup: unit B active on 3608" \
                 bash -c "systemctl is-active --quiet '$n3b_unit'"
-            check "n3 failed-pending recover: live argv is 3603" unit_cmdline_has "$n3b_unit" 3603
 
-            # Seat 2 P3-1: tombstone must clear a LIVE pending marker (cancel_repaired
-            # on delete while marker is still present in cf_state.lmdb).
+            # Astra R5 P2 + Opus R2-1: a restart timeout on a recovery run with a
+            # pre-seeded LIVE marker must retire the marker so the next unchanged run
+            # does not enter a 24 h restart loop. Unit A is currently on 3607, so
+            # change unit A to 3605 to guarantee daemon-reload acquires the lock.
+            write_n3_pair_fixture "$work/n3-pair-a-rto-lock2.json" 3605 3608 omit
+            write_n3_pair_fixture "$work/n3-pair-b-rto-chg2.json" 3605 3609
+            as_root rm -f "$work/state/cf_lock.lmdb"* "$work/state/cf_lock.tcdb"* >/dev/null 2>&1 || true
+            sysd_run_locked_file "$work/n3-pair-a-rto-lock2.json" "$work/sysd-n3-seedrto-r1.out"
+            check "n3 seeded-timeout run 1: daemon-reload locked via unit A" \
+                grep -qE "Executing .*systemctl.*daemon-reload" "$work/sysd-n3-seedrto-r1.out"
+            sysd_run_locked_file "$work/n3-pair-b-rto-chg2.json" "$work/sysd-n3-seedrto-r2.out"
+            check "n3 seeded-timeout run 2: reload lock-skipped" \
+                bash -c "! grep -qE 'Executing .*systemctl.*daemon-reload' '$work/sysd-n3-seedrto-r2.out'"
+            sysd_run_file "$work/n3-pair-b-rto-chg2.json" "$work/sysd-n3-seedrto-live.out" -n -d
+            check "n3 seeded-timeout setup: persistent marker is live before recovery timeout" \
+                grep -qF "Persistent class '$n3b_marker'" "$work/sysd-n3-seedrto-live.out"
+            pid_n3b_rto="$(systemctl show -p MainPID --value "$n3b_unit")"
+            sysd_run_file "$work/n3-pair-b-rto-chg2.json" "$work/sysd-n3-seedrto-rec.out" \
+                -D "tendcf_svc_systemd_restart_failed__$n3b_canon" \
+                -D "tendcf_svc_systemd_restart_timeout__$n3b_canon"
+            check "n3 seeded-timeout recovery: timeout report emitted" \
+                grep -qF "tendcf: service '$n3b_unit' failed: systemctl restart $n3b_unit did not succeed (timed out)" "$work/sysd-n3-seedrto-rec.out"
+            sysd_run_file "$work/n3-pair-b-rto-chg2.json" "$work/sysd-n3-seedrto-cleared.out" -n -d
+            check "n3 seeded-timeout recovery: cf-agent -n exited 0 and completed policy" \
+                bash -c "[ '$sysd_last_rc' = 0 ] && grep -q 'tendcf-test-done: the entry policy evaluated tendcf_interlocks and tendcf_services' '$work/sysd-n3-seedrto-cleared.out'"
+            check "n3 seeded-timeout recovery: live marker retired from cf_state" \
+                bash -c "! grep -qF \"Persistent class '$n3b_marker'\" '$work/sysd-n3-seedrto-cleared.out'"
+            sysd_run_file "$work/n3-pair-b-rto-chg2.json" "$work/sysd-n3-seedrto-next.out"
+            check "n3 seeded-timeout next run: cf-agent exited 0 and no systemctl executed" \
+                bash -c "[ '$sysd_last_rc' = 0 ] && grep -q 'tendcf-test-done: the entry policy evaluated tendcf_interlocks and tendcf_services' '$work/sysd-n3-seedrto-next.out' && ! grep -qE 'Executing .*systemctl' '$work/sysd-n3-seedrto-next.out'"
+            check "n3 seeded-timeout next run: unit B MainPID unchanged" \
+                bash -c "[ \"\$(systemctl show -p MainPID --value '$n3b_unit')\" = '$pid_n3b_rto' ]"
+
+            # Seat 2 P3-1 + Astra R5 P3: tombstone must clear a LIVE pending marker
+            # (cancel_repaired on delete while marker is still present in cf_state.lmdb).
             as_root rm -f "$work/state/cf_lock.lmdb"* "$work/state/cf_lock.tcdb"* >/dev/null 2>&1 || true
             sysd_run_locked_file "$work/n3-pair-a-tomb-lock.json" "$work/sysd-n3-tomb-r1.out"
             check "n3 live-marker tombstone run 1: daemon-reload locked via unit A" \
@@ -3513,14 +3572,16 @@ PYEOF
                 bash -c "! grep -qE 'Executing .*systemctl.*daemon-reload' '$work/sysd-n3-tomb-r2.out'"
             sysd_run_file "$work/n3-pair-b-chg3.json" "$work/sysd-n3-tomb-check-live.out" -n -d
             check "n3 live-marker tombstone setup: marker is live before delete" \
-                grep -qF "$n3b_marker" "$work/sysd-n3-tomb-check-live.out"
+                grep -qF "Persistent class '$n3b_marker'" "$work/sysd-n3-tomb-check-live.out"
             sysd_run_file "$work/n3-pair-b-tomb2.json" "$work/sysd-n3-b-cleanup.out"
             as_root systemctl reset-failed "$n3b_unit" >/dev/null 2>&1 || true
             check "n3 unit B cleanup: removed and inactive" \
                 bash -c "[ ! -e '$n3b_unit_path' ] && ! systemctl is-active --quiet '$n3b_unit'"
             sysd_run_file "$work/n3-pair-b-tomb2.json" "$work/sysd-n3-tomb-check-cleared.out" -n -d
+            check "n3 live-marker tombstone: cf-agent -n exited 0 and completed policy" \
+                bash -c "[ '$sysd_last_rc' = 0 ] && grep -q 'tendcf-test-done: the entry policy evaluated tendcf_interlocks and tendcf_services' '$work/sysd-n3-tomb-check-cleared.out'"
             check "n3 live-marker tombstone: persistent marker cleared from cf_state" \
-                bash -c "! grep -qF '$n3b_marker' '$work/sysd-n3-tomb-check-cleared.out'"
+                bash -c "! grep -qF \"Persistent class '$n3b_marker'\" '$work/sysd-n3-tomb-check-cleared.out'"
             if unit_slot_unused "$n3b_unit" "$n3b_unit_path"; then
                 n3b_unit_acquired=0
             fi
