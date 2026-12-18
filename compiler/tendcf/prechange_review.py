@@ -44,6 +44,7 @@ from pathlib import Path
 from typing import Any
 
 import rfc8785
+from jsonschema import Draft202012Validator, FormatChecker
 
 from .ai_reviewer import (
     DEFAULT_AI_TIMEOUT,
@@ -74,9 +75,11 @@ __all__ = [
     "EXIT_USAGE_ERROR",
     "MAX_DIFF_BYTES",
     "MAX_FLAGGED_HUNKS",
+    "MAX_JSON_NESTING_DEPTH",
     "MAX_PRECHANGE_REQUEST_BYTES",
     "MAX_PRECHANGE_RESPONSE_BYTES",
     "MAX_SKILL_BYTES",
+    "SUBSTANTIVE_RISK_FLAGS",
     "VALID_RISK_FLAGS",
     "VALID_VERDICTS",
     "CrossFamilyAssessment",
@@ -116,6 +119,8 @@ MAX_CITATION_REASON_CHARS = 300
 MAX_FLAGGED_HUNKS = 256
 MAX_RISK_FLAGS = 32
 MAX_DECLARED_GOALS_BYTES = 32 * 1024
+MAX_JSON_NESTING_DEPTH = 32
+MAX_JSON_NODES = 50_000
 
 DEFAULT_SKILL_RELPATH = Path("docs") / "advisor" / "tendcf-change-review" / "SKILL.md"
 
@@ -147,6 +152,10 @@ VALID_RISK_FLAGS: frozenset[str] = frozenset(
         "other-intent-mismatch",
     }
 )
+
+# Risk flags that describe substantive security/intent risks (disallowed on proceed-to-owner-consent).
+# The locally generated non-blocking `cross-family-warning` is tracked separately.
+SUBSTANTIVE_RISK_FLAGS: frozenset[str] = VALID_RISK_FLAGS - {"cross-family-warning"}
 
 # Closed L6 error-code vocabulary (zero raw exception text, paths, or secrets).
 ERROR_CODES: frozenset[str] = frozenset(
@@ -232,6 +241,7 @@ _ALLOWED_DIFF_TOP_KEYS: frozenset[str] = frozenset(
 _AUTHOR_PROSE_KEY_NAMES: frozenset[str] = frozenset(
     {
         "author_comment",
+        "author_note",
         "author_notes",
         "author_prose",
         "change_description",
@@ -244,6 +254,7 @@ _AUTHOR_PROSE_KEY_NAMES: frozenset[str] = frozenset(
         "instructions",
         "justification",
         "message",
+        "note",
         "notes",
         "pr_body",
         "pr_description",
@@ -251,9 +262,83 @@ _AUTHOR_PROSE_KEY_NAMES: frozenset[str] = frozenset(
         "prompt",
         "prose",
         "rationale",
+        "reason",
+        "reasons",
+        "remark",
+        "remarks",
         "summary",
     }
 )
+
+# Closed per-domain kind maps from schema/goal-file.schema.json (Schema v11).
+_TRUST_DOMAIN_KIND_MAP_DEFS: dict[str, str] = {
+    "policy-tree": "policy_tree_map",
+    "trust-policy": "trust_policy_map",
+    "advisor-key": "advisor_key_map",
+    "agent": "agent_map",
+    "supervisor": "supervisor_map",
+}
+
+_STATE_DOMAIN_KIND_MAP_DEFS: dict[str, str] = {
+    "service": "service_map",
+    "interlock": "interlock_map",
+    "unit-writer": "unit_writer_map",
+    "unit-package": "unit_package_map",
+    "artifact-tree": "artifact_tree_map",
+    "file": "file_map",
+    "symlink": "symlink_map",
+    "link-writer": "link_writer_map",
+}
+
+# Structural property allowlists per v11 entry kind (matching schema/goal-file.schema.json)
+# used before schema validation to classify unexpected author-prose keys distinctly.
+_KIND_STRUCTURAL_KEY_SPECS: dict[str, dict[str, Any]] = {
+    "service": {
+        "allowed": frozenset({"state", "bundle", "run_as", "command", "env", "working_dir", "unit"}),
+        "nested": {
+            "unit": {
+                "allowed": frozenset({"launchd", "systemd", "runit"}),
+                "nested": {
+                    "launchd": {"allowed": frozenset({"domain", "run_at_load", "keep_alive"})},
+                    "systemd": {"allowed": frozenset({"enabled", "restart", "wanted_by"})},
+                    "runit": {"allowed": frozenset({"enabled"})},
+                },
+            },
+        },
+    },
+    "interlock": {
+        "allowed": frozenset({"state", "bundle", "pre_action", "defines_class", "blocks", "report"}),
+        "nested": {
+            "pre_action": {"allowed": frozenset({"command", "expect_exit", "timeout_seconds"})},
+        },
+    },
+    "unit-writer": {"allowed": frozenset({"state", "writer"})},
+    "unit-package": {"allowed": frozenset({"state", "writer"})},
+    "artifact-tree": {"allowed": frozenset({"state", "sha256", "file_count", "total_bytes"})},
+    "file": {
+        "allowed": frozenset({"state", "bundle", "owner", "group", "mode", "content", "conflict_policy"}),
+        "nested": {
+            "content": {
+                "allowed": frozenset({"blob"}),
+                "nested": {
+                    "blob": {"allowed": frozenset({"sha256", "size_bytes"})},
+                },
+            },
+        },
+    },
+    "symlink": {
+        "allowed": frozenset({"state", "bundle", "owner", "group", "target", "conflict_policy"}),
+        "nested": {
+            "target": {"allowed": frozenset({"tree", "relpath", "dev_path"})},
+        },
+    },
+    "link-writer": {"allowed": frozenset({"state", "writer"})},
+    "policy-tree": {"allowed": frozenset({"state", "sha256"})},
+    "trust-policy": {"allowed": frozenset({"state", "tier", "local_yes_required"})},
+    "advisor-key": {"allowed": frozenset({"state", "role"})},
+    "agent": {"allowed": frozenset({"state", "version", "sha256"})},
+    "supervisor": {"allowed": frozenset({"state", "name"})},
+}
 
 _COVERAGE_VALUES: frozenset[str] = frozenset(
     {
@@ -269,6 +354,29 @@ _HOST_RE = re.compile(r"^ed25519:[0-9a-f]{64}\Z")
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")
 
 # L6 secret and private-host-path detectors (fail closed before sending to any external AI).
+_SECRET_ASSIGNMENT_RE = re.compile(
+    r"(?:^|[\s,;?&\"'])(?:[A-Za-z0-9_.-]*[-_])?"
+    r"(?:password|passwd|passphrase|secret|token|api[-_]?key|apikey|"
+    r"access[-_]?key|secret[-_]?key|private[-_]?key|auth[-_]?key|auth[-_]?token|"
+    r"access[-_]?token|refresh[-_]?token|bearer|authorization|credential|credentials|"
+    r"basic[-_]?auth|client[-_]?secret|signing[-_]?key|master[-_]?key|session[-_]?key)"
+    r"\s*[:=]\s*\S+",
+    re.IGNORECASE,
+)
+
+_SECRET_ARGV_FLAG_RE = re.compile(
+    r"^--?(?:[A-Za-z0-9_.-]*[-_])?"
+    r"(?:password|passwd|passphrase|pass|secret|secrets|token|tokens|"
+    r"api[-_]?key|apikey|access[-_]?key|secret[-_]?key|private[-_]?key|"
+    r"auth|auth[-_]?key|auth[-_]?token|access[-_]?token|refresh[-_]?token|"
+    r"bearer|authorization|credential|credentials|basic[-_]?auth|"
+    r"client[-_]?secret|signing[-_]?key|master[-_]?key|session[-_]?key|"
+    r"jwt|cookie|dsn|connection[-_]?string)"
+    r"(?:[-_](?:file|path|value|str|string|hash|key|id|header))?"
+    r"(?:[:=].*)?\Z",
+    re.IGNORECASE,
+)
+
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
     re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"),
@@ -282,16 +390,69 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bBasic\s+[A-Za-z0-9+/=]{16,}\b"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
     re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:[^/\s@]+@"),
+    _SECRET_ASSIGNMENT_RE,
 )
 
 _PRIVATE_PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?:^|[\s\"'=])(?:/Users/[^/\s]+|/home/[^/\s]+|/root)/\.(?:ssh|gnupg|aws|kube|config/gh)\b"),
-    re.compile(r"(?:^|[\s\"'=])/etc/(?:shadow|gshadow|master\.passwd)\b"),
-    re.compile(r"(?:^|[\s\"'=])/var/db/sudo-ask(?:/|\b)"),
-    re.compile(r"(?:^|[\s\"'=])/private/var/db/dslocal(?:/|\b)"),
-    re.compile(r"(?:^|[/\s\"'=])(?:id_ed25519|id_rsa|id_ecdsa)(?:\.pem)?(?=$|[\s\"'/,;:])"),
-    re.compile(r"(?:^|[/\s\"'=])\.env(?:\.local|\.prod|\.production)?(?=$|[\s\"'/,;:])"),
+    # Any user home directory path (/Users/<user>, /home/<user>, /root, ~/..., $HOME/..., Windows Users)
+    re.compile(r"(?:^|[\s\"'=:,;(@])(?:/private)?/(?:Users|home)/[^/\s\"']+"),
+    re.compile(r"(?:^|[\s\"'=:,;(@])/root(?:/|$|[\s\"',;:])"),
+    re.compile(r"(?:^|[\s\"'=:,;(@])~(?:/|[A-Za-z0-9._-]+/)"),
+    re.compile(r"(?:^|[\s\"'=:,;(@])\$\{?HOME\}?(?:/|$|[\s\"',;:])"),
+    re.compile(r"(?:^|[\s\"'=:,;(@])[A-Za-z]:\\Users\\"),
+    # Private user-data directories (path-delimited so ordinary English prose is unaffected)
+    re.compile(
+        r"(?:^|[\s\"'=:,;(@])(?:\.{0,2}/|~/|[^/\s\"']+/)"
+        r"(?:Documents|Desktop|Downloads|Keychains|Mail|Messages)(?:/|$|[\s\"',;:])"
+    ),
+    re.compile(
+        r"(?:^|[/\s\"'=:,;(@])"
+        r"(?:Documents|Desktop|Downloads|Keychains|Mail|Messages)/"
+    ),
+    # User credential dotfiles/dirs
+    re.compile(
+        r"(?:^|[/\s\"'=:,;(@])\.(?:"
+        r"ssh|gnupg|aws|kube|password-store|netrc|pgpass|git-credentials|npmrc|pypirc"
+        r")(?:/|$|[\s\"',;:])"
+    ),
+    re.compile(r"(?:^|[/\s\"'=:,;(@])\.config/gh(?:/|$|[\s\"',;:])"),
+    re.compile(r"(?:^|[/\s\"'=:,;(@])\.docker/config\.json(?=$|[\s\"',;:])"),
+    # Sensitive OS/system credential & local-state paths
+    re.compile(r"(?:^|[\s\"'=:,;(@])(?:/private)?/etc/(?:shadow|gshadow|master\.passwd|sudoers|passwd)\b"),
+    re.compile(r"(?:^|[\s\"'=:,;(@])(?:/private)?/etc/(?:ssl/private|letsencrypt/live)(?:/|\b)"),
+    re.compile(r"(?:^|[\s\"'=:,;(@])(?:/private)?/var/db/(?:sudo-ask|dslocal)(?:/|\b)"),
+    re.compile(r"(?:^|[\s\"'=:,;(@])(?:/private)?/var/(?:folders|root|mail|spool/mail)(?:/|\b)"),
+    re.compile(r"(?:^|[\s\"'=:,;(@])(?:/Volumes|/System/Volumes/Data|/\.vol)(?:/|\b)"),
+    # Private key / secret files
+    re.compile(r"(?:^|[/\s\"'=:,;(@])(?:id_ed25519|id_rsa|id_ecdsa|id_dsa)(?:\.pem|\.pub)?(?=$|[\s\"'/,;:])"),
+    re.compile(r"(?:^|[/\s\"'=:,;(@])\.env(?:\.[A-Za-z0-9._-]+)?(?=$|[\s\"'/,;:])"),
 )
+
+# Public system path prefixes approved for outbound structural config review (L6).
+# Any absolute path outside these prefixes (or under sensitive subtrees) cannot be
+# classified as approved public structural config and fails closed before transport.
+_APPROVED_PUBLIC_PATH_PREFIXES: tuple[str, ...] = (
+    "/bin/",
+    "/sbin/",
+    "/usr/",
+    "/opt/",
+    "/etc/",
+    "/private/etc/",
+    "/var/",
+    "/private/var/",
+    "/run/",
+    "/srv/",
+    "/nix/",
+    "/lib/",
+    "/lib64/",
+    "/tmp/",
+    "/private/tmp/",
+    "/System/Library/",
+    "/Library/LaunchDaemons/",
+    "/Library/LaunchAgents/",
+)
+
+_APPROVED_PUBLIC_EXACT_DIRS: frozenset[str] = frozenset(p.rstrip("/") for p in _APPROVED_PUBLIC_PATH_PREFIXES)
 
 # Model family normalization tables (B8 sub 4 / docs/agents/review-rule-3.md).
 _NEUTRAL_GATEWAY_PREFIXES: frozenset[str] = frozenset(
@@ -427,7 +588,7 @@ _HARDENED_SYSTEM_PREAMBLE = (
     '"reason": "<single-line reason <= 300 chars>"}], '
     '"risk_flags": ["<subset of closed risk flag enum>"]}.\n'
     "Rules: `flag-hunks` MUST include at least one valid entry in `flagged_hunks`; "
-    "`proceed-to-owner-consent` MUST have `flagged_hunks: []`. "
+    "`proceed-to-owner-consent` MUST have `flagged_hunks: []` and `risk_flags: []` (no substantive risk flags). "
     "Allowed `risk_flags`: "
     + ", ".join(sorted(VALID_RISK_FLAGS))
     + "."
@@ -437,11 +598,18 @@ _HARDENED_SYSTEM_PREAMBLE = (
 class PrechangeReviewError(ValueError):
     """Typed internal error carrying a closed L6 error code."""
 
-    def __init__(self, code: str, detail: str = "") -> None:
+    def __init__(
+        self,
+        code: str,
+        detail: str = "",
+        *,
+        cross_family_override: CrossFamilyAssessment | None = None,
+    ) -> None:
         if code not in ERROR_CODES:
             raise ValueError(f"unknown L6 error code: {code!r}")
         self.code = code
         self.detail = detail
+        self.cross_family_override = cross_family_override
         super().__init__(detail or _L6_ERROR_RATIONALES[code])
 
 
@@ -530,6 +698,11 @@ class PrechangeReviewResult:
                 raise ValueError(f"error_code outside closed L6 set: {self.error_code!r}")
             if self.verdict is not PrechangeVerdict.PAUSE_ROLLOUT:
                 raise ValueError("fail-closed invariant: any error_code requires verdict=PAUSE_ROLLOUT")
+        if self.verdict is PrechangeVerdict.PROCEED_TO_OWNER_CONSENT:
+            if self.flagged_hunks:
+                raise ValueError("proceed-to-owner-consent must not carry flagged_hunks")
+            if any(fl in SUBSTANTIVE_RISK_FLAGS for fl in self.risk_flags):
+                raise ValueError("proceed-to-owner-consent must not carry substantive risk_flags")
 
     @property
     def pause_rollout(self) -> bool:
@@ -581,6 +754,34 @@ def _has_control_chars(text: str, *, allow_newlines: bool = False) -> bool:
     return False
 
 
+def _check_nesting_depth(
+    value: Any,
+    *,
+    max_depth: int = MAX_JSON_NESTING_DEPTH,
+    max_nodes: int = MAX_JSON_NODES,
+    error_code: str,
+) -> None:
+    """Iteratively enforce bounded nesting depth and node count before any traversal/copying."""
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    nodes = 0
+    while stack:
+        current, depth = stack.pop()
+        if depth > max_depth:
+            raise PrechangeReviewError(error_code)
+        nodes += 1
+        if nodes > max_nodes:
+            raise PrechangeReviewError(error_code)
+        if isinstance(current, Mapping):
+            next_depth = depth + 1
+            for k, v in current.items():
+                stack.append((k, next_depth))
+                stack.append((v, next_depth))
+        elif isinstance(current, (list, tuple)):
+            next_depth = depth + 1
+            for item in current:
+                stack.append((item, next_depth))
+
+
 def _strict_loads_object(raw_bytes: bytes, *, max_bytes: int, error_code_malformed: str) -> dict[str, Any]:
     if not raw_bytes:
         raise PrechangeReviewError("response_empty")
@@ -600,26 +801,34 @@ def _strict_loads_object(raw_bytes: bytes, *, max_bytes: int, error_code_malform
         raise PrechangeReviewError(error_code_malformed) from exc
     if not isinstance(parsed, dict):
         raise PrechangeReviewError(error_code_malformed)
+    _check_nesting_depth(parsed, error_code=error_code_malformed)
     return parsed
 
 
+def _string_contains_secret_or_private_path(value: str) -> bool:
+    for pat in _SECRET_PATTERNS:
+        if pat.search(value):
+            return True
+    for pat in _PRIVATE_PATH_PATTERNS:
+        if pat.search(value):
+            return True
+    return False
+
+
 def _contains_secret_or_private_path(value: Any) -> bool:
-    """Recursively inspect arbitrary JSON data/strings for secret material or private host paths (`L6`)."""
-    if isinstance(value, str):
-        for pat in _SECRET_PATTERNS:
-            if pat.search(value):
+    """Iteratively inspect JSON data/strings for secret material or private host paths (`L6`)."""
+    stack: list[Any] = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            if _string_contains_secret_or_private_path(current):
                 return True
-        for pat in _PRIVATE_PATH_PATTERNS:
-            if pat.search(value):
-                return True
-        return False
-    if isinstance(value, Mapping):
-        for k, v in value.items():
-            if _contains_secret_or_private_path(k) or _contains_secret_or_private_path(v):
-                return True
-        return False
-    if isinstance(value, (list, tuple)):
-        return any(_contains_secret_or_private_path(item) for item in value)
+        elif isinstance(current, Mapping):
+            for k, v in current.items():
+                stack.append(k)
+                stack.append(v)
+        elif isinstance(current, (list, tuple)):
+            stack.extend(current)
     return False
 
 
@@ -735,12 +944,151 @@ def load_intent_skill(path: Path) -> str:
     return text.strip()
 
 
-@functools.lru_cache(maxsize=1)
-def _load_in_tree_schemas() -> Schemas | None:
-    schema_dir = Path(__file__).resolve().parents[2] / "schema"
-    if not schema_dir.exists():
-        return None
+def _default_schema_dir() -> Path:
+    return Path(__file__).resolve().parents[2] / "schema"
+
+
+@functools.lru_cache(maxsize=4)
+def _load_schemas_from_dir(schema_dir: Path) -> Schemas:
     return Schemas(schema_dir)
+
+
+def _load_in_tree_schemas() -> Schemas:
+    """Load the required trusted schema registry; NEVER silently skip schema validation."""
+    schema_dir = _default_schema_dir()
+    try:
+        loaded = _load_schemas_from_dir(schema_dir)
+    except SiteModelError as exc:
+        raise PrechangeReviewError("config_invalid") from exc
+    if "goal-diff.schema.json" not in loaded.schemas or "goal-file.schema.json" not in loaded.schemas:
+        raise PrechangeReviewError("config_invalid")
+    return loaded
+
+
+def _check_kind_structural_keys(obj: dict[str, Any], spec: dict[str, Any]) -> None:
+    allowed: frozenset[str] = spec["allowed"]
+    extra = set(obj.keys()) - allowed
+    if extra:
+        if any(isinstance(k, str) and k.lower() in _AUTHOR_PROSE_KEY_NAMES for k in extra):
+            raise PrechangeReviewError("input_author_prose_rejected")
+        raise PrechangeReviewError("input_diff_invalid")
+    nested = spec.get("nested")
+    if nested:
+        for child_key, child_spec in nested.items():
+            if child_key in obj and isinstance(obj[child_key], dict):
+                _check_kind_structural_keys(obj[child_key], child_spec)
+
+
+def _is_approved_public_path(path: str, *, allow_root: bool = False) -> bool:
+    """Return True iff `path` is an approved public system path free of secrets/private segments."""
+    if not path or _has_control_chars(path) or _string_contains_secret_or_private_path(path):
+        return False
+    if "//" in path:
+        return False
+    if path == "/":
+        return allow_root
+    if not path.startswith("/"):
+        return False
+    segments = path.split("/")
+    if any(seg in (".", "..") for seg in segments[1:]):
+        return False
+    return path in _APPROVED_PUBLIC_EXACT_DIRS or path.startswith(_APPROVED_PUBLIC_PATH_PREFIXES)
+
+
+def _validate_public_argv(argv: list[str]) -> None:
+    """Ensure every argv token can be safely classified as approved public structural config."""
+    for arg in argv:
+        if not isinstance(arg, str) or not arg:
+            raise PrechangeReviewError("input_diff_invalid")
+        if _string_contains_secret_or_private_path(arg):
+            raise PrechangeReviewError("input_secret_or_private_path_detected")
+        if _SECRET_ARGV_FLAG_RE.match(arg):
+            raise PrechangeReviewError("input_secret_or_private_path_detected")
+        for token in arg.split():
+            if token == "~" or token.startswith("~") or token in (".", "..") or "../" in token or "/.." in token:
+                raise PrechangeReviewError("input_secret_or_private_path_detected")
+            if token.startswith("/"):
+                if not _is_approved_public_path(token, allow_root=True):
+                    raise PrechangeReviewError("input_secret_or_private_path_detected")
+            elif token.lower().startswith("file://"):
+                file_path = token[7:]
+                if file_path.startswith("localhost/"):
+                    file_path = file_path[len("localhost") :]
+                if not _is_approved_public_path(file_path, allow_root=True):
+                    raise PrechangeReviewError("input_secret_or_private_path_detected")
+            elif "=" in token:
+                _, rhs = token.split("=", 1)
+                if rhs == "~" or rhs.startswith("~") or "../" in rhs or "/.." in rhs:
+                    raise PrechangeReviewError("input_secret_or_private_path_detected")
+                if rhs.startswith("/"):
+                    if not _is_approved_public_path(rhs, allow_root=True):
+                        raise PrechangeReviewError("input_secret_or_private_path_detected")
+                elif rhs.lower().startswith("file://"):
+                    file_path = rhs[7:]
+                    if file_path.startswith("localhost/"):
+                        file_path = file_path[len("localhost") :]
+                    if not _is_approved_public_path(file_path, allow_root=True):
+                        raise PrechangeReviewError("input_secret_or_private_path_detected")
+
+
+def _validate_public_hunk_values(kind: str, entry_id: str, side_obj: dict[str, Any]) -> None:
+    """Enforce approved public path/argv classification per v11 kind (fail closed on L6 risk)."""
+    if kind in ("file", "symlink"):
+        if not _is_approved_public_path(entry_id, allow_root=False):
+            raise PrechangeReviewError("input_secret_or_private_path_detected")
+    elif kind == "link-writer":
+        check_path = entry_id[:-1] if entry_id.endswith("*") else entry_id
+        if not _is_approved_public_path(check_path, allow_root=False):
+            raise PrechangeReviewError("input_secret_or_private_path_detected")
+
+    if side_obj.get("state") == "absent":
+        return
+
+    if kind == "service":
+        working_dir = side_obj.get("working_dir")
+        if not isinstance(working_dir, str) or not _is_approved_public_path(working_dir, allow_root=True):
+            raise PrechangeReviewError("input_secret_or_private_path_detected")
+        command = side_obj.get("command")
+        if not isinstance(command, list):
+            raise PrechangeReviewError("input_diff_invalid")
+        _validate_public_argv(command)
+    elif kind == "interlock":
+        pre_action = side_obj.get("pre_action")
+        if not isinstance(pre_action, dict) or not isinstance(pre_action.get("command"), list):
+            raise PrechangeReviewError("input_diff_invalid")
+        _validate_public_argv(pre_action["command"])
+    elif kind == "symlink":
+        target = side_obj.get("target")
+        if isinstance(target, dict) and "dev_path" in target:
+            dev_path = target["dev_path"]
+            if not isinstance(dev_path, str) or not _is_approved_public_path(dev_path, allow_root=False):
+                raise PrechangeReviewError("input_secret_or_private_path_detected")
+
+
+def _validate_hunk_entry_schema(
+    active_schemas: Schemas,
+    *,
+    dom: str,
+    kind: str,
+    entry_id: str,
+    side_obj: dict[str, Any],
+) -> None:
+    """Validate one hunk's `old`/`new` object against `goal-file.schema.json#/$defs/<kind_map>`."""
+    kind_maps = _TRUST_DOMAIN_KIND_MAP_DEFS if dom == "device-trust" else _STATE_DOMAIN_KIND_MAP_DEFS
+    map_def = kind_maps.get(kind)
+    if map_def is None:
+        raise PrechangeReviewError("input_diff_invalid")
+    goal_file_schema = active_schemas.schemas.get("goal-file.schema.json")
+    if not isinstance(goal_file_schema, dict) or "$id" not in goal_file_schema:
+        raise PrechangeReviewError("config_invalid")
+    ref_schema = {"$ref": f"{goal_file_schema['$id']}#/$defs/{map_def}"}
+    validator = Draft202012Validator(
+        ref_schema,
+        registry=active_schemas.registry,
+        format_checker=FormatChecker(),
+    )
+    if any(True for _ in validator.iter_errors({entry_id: side_obj})):
+        raise PrechangeReviewError("input_diff_invalid")
 
 
 def validate_canonical_diff(
@@ -748,11 +1096,15 @@ def validate_canonical_diff(
     *,
     schemas: Schemas | None = None,
 ) -> dict[str, Any]:
-    """Validate a canonical `goal-diff` object against the supported schema version & in-tree schema.
+    """Validate a canonical `goal-diff` object against the supported schema version & in-tree schemas.
 
-    Refuses author prose, unsupported `schema_version`, schema violations, and `L6`
-    secret/private-path leaks. Returns a deep copy so caller data is never mutated.
+    Refuses deeply nested inputs, author prose (including inside per-kind `old`/`new` entries),
+    unsupported `schema_version`, schema violations (both `goal-diff.schema.json` and per-kind
+    `goal-file.schema.json` `$defs`), missing schema registries, and `L6` secret/private-path leaks.
+    Returns a deep copy so caller data is never mutated.
     """
+    _check_nesting_depth(diff_obj, error_code="input_diff_invalid")
+
     if not isinstance(diff_obj, dict):
         raise PrechangeReviewError("input_diff_invalid")
 
@@ -818,13 +1170,18 @@ def validate_canonical_diff(
                 raise PrechangeReviewError("input_diff_invalid")
             if not isinstance(trans, dict) or set(trans.keys()) != {"old", "new"}:
                 raise PrechangeReviewError("input_diff_invalid")
+            old_cov = trans["old"]
+            new_cov = trans["new"]
             if (
-                trans["old"] not in _COVERAGE_VALUES
-                or trans["new"] not in _COVERAGE_VALUES
-                or trans["old"] == trans["new"]
+                not isinstance(old_cov, str)
+                or not isinstance(new_cov, str)
+                or old_cov not in _COVERAGE_VALUES
+                or new_cov not in _COVERAGE_VALUES
+                or old_cov == new_cov
             ):
                 raise PrechangeReviewError("input_diff_invalid")
 
+    hunk_sides_to_check: list[tuple[str, str, str, dict[str, Any]]] = []
     if has_hunks:
         hunks = diff_obj["hunks"]
         if not isinstance(hunks, dict) or not hunks:
@@ -834,11 +1191,15 @@ def validate_canonical_diff(
                 raise PrechangeReviewError("input_diff_invalid")
             if not isinstance(kinds, dict) or not kinds:
                 raise PrechangeReviewError("input_diff_invalid")
+            allowed_kinds = (
+                _TRUST_DOMAIN_KIND_MAP_DEFS if dom == "device-trust" else _STATE_DOMAIN_KIND_MAP_DEFS
+            )
             for kind, entries in kinds.items():
-                if not isinstance(kind, str) or not kind or _has_control_chars(kind) or "/" in kind:
+                if not isinstance(kind, str) or kind not in allowed_kinds:
                     raise PrechangeReviewError("input_diff_invalid")
                 if not isinstance(entries, dict) or not entries:
                     raise PrechangeReviewError("input_diff_invalid")
+                key_spec = _KIND_STRUCTURAL_KEY_SPECS[kind]
                 for entry_id, hunk in entries.items():
                     if not isinstance(entry_id, str) or not entry_id or _has_control_chars(entry_id):
                         raise PrechangeReviewError("input_diff_invalid")
@@ -857,23 +1218,48 @@ def validate_canonical_diff(
                     if not hunk_keys:
                         raise PrechangeReviewError("input_diff_invalid")
                     for side in hunk_keys:
-                        if not isinstance(hunk[side], dict):
+                        side_obj = hunk[side]
+                        if not isinstance(side_obj, dict):
                             raise PrechangeReviewError("input_diff_invalid")
+                        _check_kind_structural_keys(side_obj, key_spec)
+                        hunk_sides_to_check.append((dom, kind, entry_id, side_obj))
 
     if _contains_secret_or_private_path(diff_obj):
         raise PrechangeReviewError("input_secret_or_private_path_detected")
 
+    active_schemas = schemas if schemas is not None else _load_in_tree_schemas()
+    if active_schemas is None:
+        raise PrechangeReviewError("config_invalid")
+    if (
+        "goal-diff.schema.json" not in active_schemas.schemas
+        or "goal-file.schema.json" not in active_schemas.schemas
+    ):
+        raise PrechangeReviewError("config_invalid")
     try:
-        active_schemas = schemas if schemas is not None else _load_in_tree_schemas()
-        if active_schemas is not None and active_schemas.opaque_errors("goal-diff.schema.json", diff_obj):
+        if active_schemas.opaque_errors("goal-diff.schema.json", diff_obj):
             raise PrechangeReviewError("input_diff_invalid")
+        for dom, kind, entry_id, side_obj in hunk_sides_to_check:
+            _validate_hunk_entry_schema(
+                active_schemas,
+                dom=dom,
+                kind=kind,
+                entry_id=entry_id,
+                side_obj=side_obj,
+            )
     except SiteModelError as exc:
-        raise PrechangeReviewError("input_diff_invalid") from exc
+        raise PrechangeReviewError("config_invalid") from exc
+
+    for _, kind, entry_id, side_obj in hunk_sides_to_check:
+        _validate_public_hunk_values(kind, entry_id, side_obj)
 
     return copy.deepcopy(diff_obj)
 
 
-def load_canonical_diff_file(path: Path) -> dict[str, Any]:
+def load_canonical_diff_file(
+    path: Path,
+    *,
+    schemas: Schemas | None = None,
+) -> dict[str, Any]:
     """Read and strictly validate a canonical `goal-diff.json` file (read-only, no symlinks)."""
     p = Path(path)
     if not str(p).strip() or "\x00" in str(p):
@@ -907,7 +1293,8 @@ def load_canonical_diff_file(path: Path) -> dict[str, Any]:
         )
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
         raise PrechangeReviewError("input_diff_invalid") from exc
-    return validate_canonical_diff(obj)
+    _check_nesting_depth(obj, error_code="input_diff_invalid")
+    return validate_canonical_diff(obj, schemas=schemas)
 
 
 def collect_valid_hunk_key_paths(diff_obj: Mapping[str, Any]) -> dict[str, tuple[str, str, str]]:
@@ -940,6 +1327,7 @@ def _validate_declared_goals(declared_goals: Mapping[str, Any] | None) -> dict[s
         return None
     if not isinstance(declared_goals, Mapping):
         raise PrechangeReviewError("config_invalid")
+    _check_nesting_depth(declared_goals, error_code="config_invalid")
     copied = copy.deepcopy(dict(declared_goals))
     if _contains_secret_or_private_path(copied):
         raise PrechangeReviewError("input_secret_or_private_path_detected")
@@ -958,6 +1346,7 @@ def build_hostile_diff_review_payload(
     reviewer_model: str,
     skill_text: str | None = None,
     declared_goals: Mapping[str, Any] | None = None,
+    schemas: Schemas | None = None,
 ) -> bytes:
     """Build bounded OpenAI-compatible chat payload with canonical diff quoted as hostile data (`X-safety-06`)."""
     try:
@@ -965,7 +1354,7 @@ def build_hostile_diff_review_payload(
     except AIReviewerError as exc:
         raise PrechangeReviewError("config_invalid") from exc
 
-    validated_diff = validate_canonical_diff(dict(diff_obj))
+    validated_diff = validate_canonical_diff(dict(diff_obj), schemas=schemas)
     validated_goals = _validate_declared_goals(declared_goals)
 
     system_content = _HARDENED_SYSTEM_PREAMBLE
@@ -1079,18 +1468,13 @@ def parse_prechange_verdict_json(
     raw_flags = verdict_obj["risk_flags"]
     if not isinstance(raw_flags, list) or len(raw_flags) > MAX_RISK_FLAGS:
         raise PrechangeReviewError("response_schema_invalid")
-    flags_out: list[str] = []
-    seen_flags: set[str] = set()
+    model_flags: list[str] = []
+    seen_model_flags: set[str] = set()
     for fl in raw_flags:
-        if not isinstance(fl, str) or fl not in VALID_RISK_FLAGS or fl in seen_flags:
+        if not isinstance(fl, str) or fl not in VALID_RISK_FLAGS or fl in seen_model_flags:
             raise PrechangeReviewError("response_schema_invalid")
-        seen_flags.add(fl)
-        flags_out.append(fl)
-
-    # Always propagate cross-family warning when running in non-strict mode without verified independence.
-    if not cross_family.verified and "cross-family-warning" not in seen_flags:
-        flags_out.append("cross-family-warning")
-        seen_flags.add("cross-family-warning")
+        seen_model_flags.add(fl)
+        model_flags.append(fl)
 
     valid_paths = collect_valid_hunk_key_paths(diff_obj)
     raw_hunks = verdict_obj["flagged_hunks"]
@@ -1137,8 +1521,15 @@ def parse_prechange_verdict_json(
     if verdict is PrechangeVerdict.PROCEED_TO_OWNER_CONSENT:
         if citations:
             raise PrechangeReviewError("response_citations_invalid")
-        if "prompt-injection-suspected" in seen_flags or "reviewer-inconclusive" in seen_flags:
+        if any(fl in SUBSTANTIVE_RISK_FLAGS for fl in model_flags):
             raise PrechangeReviewError("response_schema_invalid")
+        if "cross-family-warning" in seen_model_flags and cross_family.verified:
+            raise PrechangeReviewError("response_schema_invalid")
+
+    # Keep locally generated non-blocking cross-family warning strictly separate from model risk flags.
+    flags_out = list(model_flags)
+    if not cross_family.verified and "cross-family-warning" not in seen_model_flags:
+        flags_out.append("cross-family-warning")
 
     return PrechangeReviewResult(
         verdict=verdict,
@@ -1160,6 +1551,7 @@ def parse_openai_compatible_verdict(
     *,
     diff_obj: Mapping[str, Any],
     cross_family: CrossFamilyAssessment,
+    strict_cross_family: bool = True,
 ) -> PrechangeReviewResult:
     """Strictly parse an OpenAI-compatible `/v1/chat/completions` JSON response envelope."""
     outer = _strict_loads_object(
@@ -1167,16 +1559,91 @@ def parse_openai_compatible_verdict(
         max_bytes=MAX_PRECHANGE_RESPONSE_BYTES,
         error_code_malformed="response_malformed_json",
     )
+
+    if "error" in outer and outer["error"] is not None:
+        raise PrechangeReviewError("response_schema_invalid")
+    if "refusal" in outer and outer["refusal"] is not None:
+        raise PrechangeReviewError("response_schema_invalid")
+    if "status" in outer and outer["status"] is not None:
+        status_val = outer["status"]
+        if not isinstance(status_val, str) or status_val.strip().lower() not in (
+            "completed",
+            "ok",
+            "succeeded",
+        ):
+            raise PrechangeReviewError("response_schema_invalid")
+
+    effective_cross_family = cross_family
+    if "model" in outer and outer["model"] is not None:
+        resp_model = outer["model"]
+        if not isinstance(resp_model, str) or not resp_model.strip():
+            raise PrechangeReviewError("response_schema_invalid")
+        resp_family = normalize_model_family(resp_model)
+        if cross_family.author_family != "unknown" and resp_family == cross_family.author_family:
+            failed_cf = CrossFamilyAssessment(
+                author_model=cross_family.author_model,
+                reviewer_model=resp_model.strip(),
+                author_family=cross_family.author_family,
+                reviewer_family=resp_family,
+                verified=False,
+                warning_code="cross_family_same_family",
+            )
+            if strict_cross_family or cross_family.verified:
+                raise PrechangeReviewError("cross_family_same_family", cross_family_override=failed_cf)
+            effective_cross_family = failed_cf
+        elif resp_family == "unknown":
+            failed_cf = CrossFamilyAssessment(
+                author_model=cross_family.author_model,
+                reviewer_model=resp_model.strip(),
+                author_family=cross_family.author_family,
+                reviewer_family="unknown",
+                verified=False,
+                warning_code="cross_family_unknown_family",
+            )
+            if strict_cross_family or cross_family.verified:
+                raise PrechangeReviewError("cross_family_unknown_family", cross_family_override=failed_cf)
+            effective_cross_family = failed_cf
+        elif cross_family.reviewer_family != "unknown" and resp_family != cross_family.reviewer_family:
+            failed_cf = CrossFamilyAssessment(
+                author_model=cross_family.author_model,
+                reviewer_model=resp_model.strip(),
+                author_family=cross_family.author_family,
+                reviewer_family=resp_family,
+                verified=False,
+                warning_code="cross_family_unknown_family",
+            )
+            raise PrechangeReviewError("response_schema_invalid", cross_family_override=failed_cf)
+
     choices = outer.get("choices")
-    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+    if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
         raise PrechangeReviewError("response_schema_invalid")
-    msg = choices[0].get("message")
-    if not isinstance(msg, dict) or not isinstance(msg.get("content"), str):
+    choice = choices[0]
+    if "error" in choice and choice["error"] is not None:
         raise PrechangeReviewError("response_schema_invalid")
+    if "refusal" in choice and choice["refusal"] is not None:
+        raise PrechangeReviewError("response_schema_invalid")
+    finish_reason = choice.get("finish_reason")
+    if not isinstance(finish_reason, str) or finish_reason not in ("stop", "end_turn"):
+        raise PrechangeReviewError("response_schema_invalid")
+
+    msg = choice.get("message")
+    if not isinstance(msg, dict):
+        raise PrechangeReviewError("response_schema_invalid")
+    if "role" in msg and msg["role"] != "assistant":
+        raise PrechangeReviewError("response_schema_invalid")
+    if "refusal" in msg and msg["refusal"] is not None:
+        raise PrechangeReviewError("response_schema_invalid")
+    if "tool_calls" in msg and msg["tool_calls"] not in (None, []):
+        raise PrechangeReviewError("response_schema_invalid")
+    if "function_call" in msg and msg["function_call"] is not None:
+        raise PrechangeReviewError("response_schema_invalid")
+    if not isinstance(msg.get("content"), str):
+        raise PrechangeReviewError("response_schema_invalid")
+
     return parse_prechange_verdict_json(
         msg["content"],
         diff_obj=diff_obj,
-        cross_family=cross_family,
+        cross_family=effective_cross_family,
     )
 
 
@@ -1220,8 +1687,11 @@ def _fail_closed_result(
     cross_family: CrossFamilyAssessment,
     diff_obj: Mapping[str, Any] | None = None,
 ) -> PrechangeReviewResult:
+    verified = cross_family.verified
+    if error_code in ("cross_family_same_family", "cross_family_unknown_family"):
+        verified = False
     flags: list[str] = ["reviewer-inconclusive"]
-    if not cross_family.verified:
+    if not verified:
         flags.append("cross-family-warning")
     host = None
     base_sha = None
@@ -1241,7 +1711,7 @@ def _fail_closed_result(
         rationale=_L6_ERROR_RATIONALES[error_code],
         flagged_hunks=(),
         risk_flags=tuple(flags),
-        cross_family_verified=cross_family.verified,
+        cross_family_verified=verified,
         author_family=cross_family.author_family,
         reviewer_family=cross_family.reviewer_family,
         baseline_sha256=base_sha,
@@ -1258,6 +1728,7 @@ def review_goal_diff(
     transport: ReviewTransport | None = None,
     skill_text: str | None = None,
     declared_goals: Mapping[str, Any] | None = None,
+    schemas: Schemas | None = None,
 ) -> PrechangeReviewResult:
     """Run the optional advisory AI pre-change review gate on a canonical goal diff.
 
@@ -1269,7 +1740,7 @@ def review_goal_diff(
     cross_family = assess_cross_family(config.author_model, config.reviewer_model)
     validated_diff: dict[str, Any] | None = None
     try:
-        validated_diff = validate_canonical_diff(diff_obj)
+        validated_diff = validate_canonical_diff(diff_obj, schemas=schemas)
 
         if config.response_envelope not in ("openai_chat", "raw_verdict"):
             raise PrechangeReviewError("config_invalid")
@@ -1286,6 +1757,7 @@ def review_goal_diff(
             reviewer_model=config.reviewer_model,
             skill_text=loaded_skill,
             declared_goals=declared_goals,
+            schemas=schemas,
         )
 
         active_transport = transport
@@ -1324,9 +1796,11 @@ def review_goal_diff(
             raw_response,
             diff_obj=validated_diff,
             cross_family=cross_family,
+            strict_cross_family=config.strict_cross_family,
         )
     except PrechangeReviewError as exc:
-        return _fail_closed_result(exc.code, cross_family=cross_family, diff_obj=validated_diff)
+        effective_cf = exc.cross_family_override if exc.cross_family_override is not None else cross_family
+        return _fail_closed_result(exc.code, cross_family=effective_cf, diff_obj=validated_diff)
     except Exception:  # noqa: BLE001
         return _fail_closed_result(
             "inconclusive_internal_error",
@@ -1434,7 +1908,12 @@ def main(
     try:
         diff_obj = load_canonical_diff_file(args.diff_json)
     except PrechangeReviewError as exc:
-        res = _fail_closed_result(exc.code, cross_family=cross_family)
+        effective_cf = exc.cross_family_override if exc.cross_family_override is not None else cross_family
+        res = _fail_closed_result(exc.code, cross_family=effective_cf)
+        print(json.dumps(res.to_dict(), sort_keys=True, indent=2))
+        return res.exit_code
+    except Exception:  # noqa: BLE001
+        res = _fail_closed_result("inconclusive_internal_error", cross_family=cross_family)
         print(json.dumps(res.to_dict(), sort_keys=True, indent=2))
         return res.exit_code
 
@@ -1450,7 +1929,16 @@ def main(
             )
             payload_obj = json.loads(payload_bytes.decode("utf-8"))
         except PrechangeReviewError as exc:
-            res = _fail_closed_result(exc.code, cross_family=cross_family, diff_obj=diff_obj)
+            effective_cf = (
+                exc.cross_family_override if exc.cross_family_override is not None else cross_family
+            )
+            res = _fail_closed_result(exc.code, cross_family=effective_cf, diff_obj=diff_obj)
+            print(json.dumps(res.to_dict(), sort_keys=True, indent=2))
+            return res.exit_code
+        except Exception:  # noqa: BLE001
+            res = _fail_closed_result(
+                "inconclusive_internal_error", cross_family=cross_family, diff_obj=diff_obj
+            )
             print(json.dumps(res.to_dict(), sort_keys=True, indent=2))
             return res.exit_code
 
