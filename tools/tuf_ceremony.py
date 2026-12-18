@@ -11,13 +11,16 @@ Implements `docs/architecture/stage15-tuf-ceremony-runbook.md` and
     domain-separated 128-bit + 16-bit self-checksummed Short Authentication String (SAS).
   - First-run trust-root enrollment (`bootstrap_trust_root`, D41): forbids TOFU on `consented`
     devices (and by default on all tiers), verifies expected fingerprint in constant time
-    (`hmac.compare_digest`), verifies `root.roles.root.threshold` distinct Ed25519 signatures,
-    enforces `expires > now_utc`, and atomically writes `0o600` `root.json` and
+    (`hmac.compare_digest`) without echoing untrusted candidate identity on mismatch, enforces
+    the offline-root quorum floor (`roles.root.threshold >= min_root_threshold`, default `2`,
+    with `< 2` forbidden on `consented`), verifies `root.roles.root.threshold` distinct Ed25519
+    signatures, enforces `expires > now_utc`, and atomically writes `0o600` `root.json` and
     `ceremony-receipt.json` into a private `0o700` directory only after all checks pass.
-  - Chained root rotation verification (`verify_root_rotation`): enforces `next.version ==
-    current.version + 1` (rejecting rollbacks, equal versions, and gaps), `next.expires > now_utc`,
-    and threshold signatures from BOTH `current` and `next` root key sets with no duplicate
-    key IDs.
+  - Chained root rotation verification (`verify_root_rotation`): preserves the offline-root
+    quorum floor (`roles.root.threshold >= min_root_threshold`, default `2`) on BOTH `current`
+    and `next` roots, enforces `next.version == current.version + 1` (rejecting rollbacks,
+    equal versions, and gaps), `next.expires > now_utc`, and threshold signatures from BOTH
+    `current` and `next` root key sets with no duplicate key IDs.
   - D42 emergency restrictive metadata verification (`verify_emergency_restriction`): enforces
     full root rotation plus a structural proof that `next` adds ZERO new keys or roles, lowers
     ZERO thresholds, never extends expiry, and performs at least one strict tightening action
@@ -61,6 +64,7 @@ def _load_sibling_tool(module_name: str, filename: str) -> Any:
 _TUF = _load_sibling_tool("_tuf_ceremony_release", "tuf_release.py")
 
 CEREMONY_RECEIPT_SCHEMA_VERSION = 1
+DEFAULT_MIN_ROOT_THRESHOLD = 2
 TRUST_TIERS = frozenset({"consented", "managed", "operator"})
 SAS_DOMAIN_PREFIX = b"tendcf-tuf-root-sas-v1\x00"
 SAS_CHECK_DOMAIN_PREFIX = b"tendcf-tuf-root-sas-check-v1\x00"
@@ -132,6 +136,7 @@ class BootstrapReceipt:
     fingerprint_verified: bool
     fingerprint_mode: str
     verified_signers: tuple[str, ...]
+    min_root_threshold: int = DEFAULT_MIN_ROOT_THRESHOLD
 
     def to_receipt_dict(self) -> dict[str, Any]:
         return {
@@ -139,6 +144,7 @@ class BootstrapReceipt:
             "enrolled_at_utc": self.enrolled_at_utc,
             "fingerprint_mode": self.fingerprint_mode,
             "fingerprint_verified": self.fingerprint_verified,
+            "min_root_threshold": self.min_root_threshold,
             "root_expires_utc": self.fingerprint.expires_utc,
             "root_grouped_sha256": self.fingerprint.grouped_sha256,
             "root_keyids": list(self.fingerprint.root_keyids),
@@ -321,14 +327,61 @@ def _parse_expected_fingerprint(expected: str) -> tuple[str, str]:
     )
 
 
+def _validate_min_root_threshold(
+    min_root_threshold: Any,
+    *,
+    trust_tier: str | None = None,
+) -> int:
+    if (
+        isinstance(min_root_threshold, bool)
+        or not isinstance(min_root_threshold, int)
+        or min_root_threshold < 1
+    ):
+        raise TufCeremonyError(
+            f"min_root_threshold must be an integer >= 1 (got {min_root_threshold!r})",
+            code="root_quorum_floor_violated",
+        )
+    if trust_tier == "consented" and min_root_threshold < DEFAULT_MIN_ROOT_THRESHOLD:
+        raise TufCeremonyError(
+            f"min_root_threshold={min_root_threshold} is forbidden on consented devices: "
+            f"offline-root quorum floor requires threshold >= {DEFAULT_MIN_ROOT_THRESHOLD} (§9.11)",
+            code="root_quorum_floor_violated",
+        )
+    return min_root_threshold
+
+
+def _check_root_quorum_floor(
+    root_role: Any,
+    *,
+    min_root_threshold: int,
+    label: str,
+    version: int,
+) -> None:
+    if root_role.threshold < min_root_threshold:
+        raise TufCeremonyError(
+            f"{label} v{version} declares roles.root.threshold={root_role.threshold} "
+            f"(of {len(root_role.keyids)} key(s)), below required offline-root quorum floor "
+            f"{min_root_threshold} (§9.11)",
+            code="root_quorum_floor_violated",
+        )
+
+
 def compute_root_fingerprint(
     root_bytes: bytes,
     *,
     verify_signatures: bool = False,
+    min_root_threshold: int = DEFAULT_MIN_ROOT_THRESHOLD,
 ) -> RootFingerprint:
     """Compute exact SHA-256 + grouped SHA-256 + checksummed SAS from canonical RFC 8785 JCS root bytes."""
+    min_thresh = _validate_min_root_threshold(min_root_threshold)
     signed, sigs, verified = _parse_root_or_raise(root_bytes, label="root.json")
     if verify_signatures:
+        _check_root_quorum_floor(
+            verified.roles["root"],
+            min_root_threshold=min_thresh,
+            label="root.json",
+            version=verified.version,
+        )
         try:
             _TUF.verify_role_signatures(
                 "root",
@@ -482,15 +535,19 @@ def bootstrap_trust_root(
     out_dir: Path,
     allow_unverified_tofu: bool = False,
     overwrite: bool = False,
+    min_root_threshold: int = DEFAULT_MIN_ROOT_THRESHOLD,
 ) -> BootstrapReceipt:
     """Enroll a first-run TUF trust root with mandatory D41 out-of-band fingerprint confirmation.
 
     Fails closed BEFORE creating `out_dir` or writing any file if:
       - `trust_tier` is unknown or `allow_unverified_tofu=True` on `consented`,
+      - `min_root_threshold` is invalid (`< 1`) or `< 2` on `consented` devices (§9.11),
       - `expected_fingerprint` is missing/empty (TOFU forbidden on `consented` and strict default),
       - `expected_fingerprint` fails format or SAS checksum validation,
       - `root_bytes` is non-canonical RFC 8785 JCS or structurally invalid,
-      - `expected_fingerprint` fails constant-time comparison against computed root fingerprint,
+      - `expected_fingerprint` fails constant-time comparison against computed root fingerprint
+        (without echoing the untrusted candidate SHA-256 or SAS),
+      - `root.roles.root.threshold < min_root_threshold` (default `2`, refusing 1-of-1/1-of-n roots),
       - `root.json` self-signatures do not satisfy `root.roles.root.threshold` (rejecting duplicates),
       - `now_utc >= root.expires`.
     """
@@ -507,6 +564,7 @@ def bootstrap_trust_root(
     if not isinstance(overwrite, bool):
         raise TufCeremonyError("overwrite must be a boolean", code="filesystem_error")
 
+    min_thresh = _validate_min_root_threshold(min_root_threshold, trust_tier=trust_tier)
     now_dt = _coerce_now_utc(now_utc)
 
     # D41: TOFU is strictly forbidden on consented devices under ALL flags.
@@ -540,15 +598,25 @@ def bootstrap_trust_root(
     signed, sigs, verified_root = _parse_root_or_raise(root_bytes, label="bootstrap root.json")
     fp = compute_root_fingerprint(verified_root.raw_bytes, verify_signatures=False)
 
-    # Constant-time fingerprint verification BEFORE signature acceptance or any disk I/O.
+    # Constant-time fingerprint verification BEFORE quorum/signature acceptance or any disk I/O.
+    # Never echo the untrusted candidate SHA-256 or SAS on mismatch (D41 anti-TOFU-steering).
     if has_expected:
         actual = fp.sha256 if fp_mode == "sha256" else fp.sas
         if not hmac.compare_digest(fp_target, actual):
             raise TufCeremonyError(
-                f"root fingerprint mismatch ({fp_mode}): provided fingerprint does not match "
-                f"canonical root v{fp.version} (computed {fp.sha256_prefixed} / {fp.sas})",
+                f"root fingerprint mismatch ({fp_mode}): candidate root.json does not match "
+                "the expected out-of-band fingerprint; untrusted candidate fingerprint withheld "
+                "(D41: verify via an independent out-of-band channel)",
                 code="fingerprint_mismatch",
             )
+
+    # Enforce offline-root quorum floor BEFORE trusting self-signatures (§9.11).
+    _check_root_quorum_floor(
+        verified_root.roles["root"],
+        min_root_threshold=min_thresh,
+        label="bootstrap root.json",
+        version=verified_root.version,
+    )
 
     # Verify root self-signatures satisfy root.roles.root.threshold (distinct Ed25519 keys).
     try:
@@ -583,6 +651,7 @@ def bootstrap_trust_root(
         fingerprint_verified=has_expected,
         fingerprint_mode=fp_mode,
         verified_signers=tuple(sorted(verified_signers)),
+        min_root_threshold=min_thresh,
     )
     receipt_bytes = _TUF.jcs_bytes(receipt.to_receipt_dict())
 
@@ -635,21 +704,31 @@ def verify_root_rotation(
     next_root_bytes: bytes,
     *,
     now_utc: datetime.datetime | str | None = None,
+    min_root_threshold: int = DEFAULT_MIN_ROOT_THRESHOLD,
 ) -> RotationVerdict:
     """Verify a single TUF chained root rotation `vN -> vN+1` (TUF Spec §5.3).
 
     Enforces:
       - Canonical RFC 8785 JCS and strict root structure on BOTH `current` and `next`,
+      - Offline-root quorum floor (`roles.root.threshold >= min_root_threshold`, default `2`) on
+        BOTH `current` and `next` roots (§9.11),
       - `current` itself meets its own root threshold (valid trust anchor),
       - `next.version == current.version + 1` (rejects rollbacks, equal version, and gaps),
       - `next.expires > now_utc` (freeze/expiry protection),
       - `next` is signed by `>= current.roles['root'].threshold` distinct keys from `current`
         AND `>= next.roles['root'].threshold` distinct keys from `next` (no duplicate key IDs).
     """
+    min_thresh = _validate_min_root_threshold(min_root_threshold)
     now_dt = _coerce_now_utc(now_utc)
 
     cur_signed, cur_sigs, cur_root = _parse_root_or_raise(
         current_root_bytes, label="current root.json"
+    )
+    _check_root_quorum_floor(
+        cur_root.roles["root"],
+        min_root_threshold=min_thresh,
+        label="current root.json",
+        version=cur_root.version,
     )
     try:
         _TUF.verify_role_signatures(
@@ -681,6 +760,13 @@ def verify_root_rotation(
             f"{_TUF.format_utc_timestamp(nxt_root.expires)} (now={_TUF.format_utc_timestamp(now_dt)})",
             code="root_expired",
         )
+
+    _check_root_quorum_floor(
+        nxt_root.roles["root"],
+        min_root_threshold=min_thresh,
+        label="next root.json",
+        version=nxt_root.version,
+    )
 
     try:
         cur_signers = _TUF.verify_role_signatures(
@@ -729,12 +815,14 @@ def verify_emergency_restriction(
     next_root_bytes: bytes,
     *,
     now_utc: datetime.datetime | str | None = None,
+    min_root_threshold: int = DEFAULT_MIN_ROOT_THRESHOLD,
 ) -> RestrictionVerdict:
     """Verify D42 emergency restrictive metadata transition (`current -> next`).
 
     Proves structurally that `next` can NEVER authorize a new install, widen privileges,
     or add new signing authority without owner consent:
-      1. Passes full `verify_root_rotation(current_root_bytes, next_root_bytes, now_utc=now_utc)`.
+      1. Passes full `verify_root_rotation(current_root_bytes, next_root_bytes, now_utc=now_utc,
+         min_root_threshold=min_root_threshold)`.
       2. Adds ZERO new keys to `root.keys` and ZERO new roles to `root.roles`.
       3. For every role present in `next.roles`:
          - `set(next.roles[r].keyids) <= set(current.roles[r].keyids)` (no new or reassigned key),
@@ -747,6 +835,7 @@ def verify_emergency_restriction(
         current_root_bytes,
         next_root_bytes,
         now_utc=now_utc,
+        min_root_threshold=min_root_threshold,
     )
     cur = rotation.current_root
     nxt = rotation.next_root
@@ -890,7 +979,16 @@ def _build_parser() -> argparse.ArgumentParser:
     fp_p.add_argument(
         "--verify-signatures",
         action="store_true",
-        help="Also verify root self-signatures meet root.roles.root.threshold.",
+        help="Also verify offline-root quorum floor and root self-signatures.",
+    )
+    fp_p.add_argument(
+        "--min-root-threshold",
+        type=int,
+        default=DEFAULT_MIN_ROOT_THRESHOLD,
+        help=(
+            f"Minimum required roles.root.threshold when --verify-signatures is set "
+            f"(default: {DEFAULT_MIN_ROOT_THRESHOLD})."
+        ),
     )
     fp_p.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
 
@@ -922,6 +1020,15 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Explicit opt-in for non-consented lab bootstrap only (always refused for consented).",
     )
+    bs_p.add_argument(
+        "--min-root-threshold",
+        type=int,
+        default=DEFAULT_MIN_ROOT_THRESHOLD,
+        help=(
+            f"Minimum required roles.root.threshold (default: {DEFAULT_MIN_ROOT_THRESHOLD}; "
+            "values < 2 are forbidden on consented devices)."
+        ),
+    )
     bs_p.add_argument("--now", default=None, help="Override UTC RFC 3339 timestamp (testing).")
     bs_p.add_argument(
         "--out-dir",
@@ -942,6 +1049,15 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     rot_p.add_argument("--current-root", type=Path, required=True, help="Pinned current root.json (vN).")
     rot_p.add_argument("--next-root", type=Path, required=True, help="Candidate next root.json (vN+1).")
+    rot_p.add_argument(
+        "--min-root-threshold",
+        type=int,
+        default=DEFAULT_MIN_ROOT_THRESHOLD,
+        help=(
+            f"Minimum required roles.root.threshold on both current and next roots "
+            f"(default: {DEFAULT_MIN_ROOT_THRESHOLD})."
+        ),
+    )
     rot_p.add_argument("--now", default=None, help="Override UTC RFC 3339 timestamp (testing).")
     rot_p.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
 
@@ -951,6 +1067,15 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     em_p.add_argument("--current-root", type=Path, required=True, help="Pinned current root.json (vN).")
     em_p.add_argument("--next-root", type=Path, required=True, help="Candidate restrictive root.json (vN+1).")
+    em_p.add_argument(
+        "--min-root-threshold",
+        type=int,
+        default=DEFAULT_MIN_ROOT_THRESHOLD,
+        help=(
+            f"Minimum required roles.root.threshold on both current and next roots "
+            f"(default: {DEFAULT_MIN_ROOT_THRESHOLD})."
+        ),
+    )
     em_p.add_argument("--now", default=None, help="Override UTC RFC 3339 timestamp (testing).")
     em_p.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
 
@@ -963,7 +1088,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.cmd == "fingerprint":
             raw = _read_metadata_file(args.root, label="--root")
-            fp = compute_root_fingerprint(raw, verify_signatures=args.verify_signatures)
+            fp = compute_root_fingerprint(
+                raw,
+                verify_signatures=args.verify_signatures,
+                min_root_threshold=args.min_root_threshold,
+            )
             payload: dict[str, Any] = {"ok": True, **fp.to_dict()}
             if args.as_json:
                 sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
@@ -992,6 +1121,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 out_dir=args.out_dir,
                 allow_unverified_tofu=args.allow_unverified_tofu,
                 overwrite=args.overwrite,
+                min_root_threshold=args.min_root_threshold,
             )
             payload = {
                 "ok": True,
@@ -1012,7 +1142,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.cmd == "verify-rotation":
             cur_raw = _read_metadata_file(args.current_root, label="--current-root")
             nxt_raw = _read_metadata_file(args.next_root, label="--next-root")
-            verdict = verify_root_rotation(cur_raw, nxt_raw, now_utc=args.now)
+            verdict = verify_root_rotation(
+                cur_raw,
+                nxt_raw,
+                now_utc=args.now,
+                min_root_threshold=args.min_root_threshold,
+            )
             payload = {"ok": True, **verdict.to_dict()}
             if args.as_json:
                 sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
@@ -1026,7 +1161,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.cmd == "verify-emergency-restriction":
             cur_raw = _read_metadata_file(args.current_root, label="--current-root")
             nxt_raw = _read_metadata_file(args.next_root, label="--next-root")
-            verdict = verify_emergency_restriction(cur_raw, nxt_raw, now_utc=args.now)
+            verdict = verify_emergency_restriction(
+                cur_raw,
+                nxt_raw,
+                now_utc=args.now,
+                min_root_threshold=args.min_root_threshold,
+            )
             payload = {"ok": True, **verdict.to_dict()}
             if args.as_json:
                 sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")

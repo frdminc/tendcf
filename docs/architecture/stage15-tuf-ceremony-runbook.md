@@ -42,7 +42,9 @@ Under `D41` (map §9.11, map §15):
 
 - **TOFU is unconditionally forbidden on `consented` devices.** [`tools/tuf_ceremony.py`](../../tools/tuf_ceremony.py) refuses `bootstrap_trust_root(..., trust_tier="consented")` whenever `expected_fingerprint` is missing/empty OR whenever `allow_unverified_tofu=True` is passed (`code="tofu_forbidden"`).
 - **Strict default across all tiers:** Even for `managed` and `operator` tiers, `bootstrap_trust_root` requires `expected_fingerprint` by default unless a non-consented lab caller explicitly opts in with `allow_unverified_tofu=True`.
-- **Fail closed before touching disk:** All fingerprint, canonical-JSON, threshold-signature, and expiry checks execute in memory **before** `out_dir` is created or any byte is written to disk. On any refusal, zero files are created or modified.
+- **Offline-root quorum floor (`map §9.11`):** `bootstrap_trust_root` enforces `roles.root.threshold >= min_root_threshold` (default `2`) across all tiers, refusing self-signed `1-of-1` or `1-of-3` roots (`code="root_quorum_floor_violated"`). On `consented` devices, relaxing `min_root_threshold < 2` is unconditionally forbidden.
+- **No untrusted identity echo on mismatch:** On `fingerprint_mismatch`, the error intentionally withholds the untrusted candidate root's SHA-256 and SAS so an operator cannot be steered into copying an attacker-supplied fingerprint into a retry.
+- **Fail closed before touching disk:** All fingerprint, canonical-JSON, quorum-floor, threshold-signature, and expiry checks execute in memory **before** `out_dir` is created or any byte is written to disk. On any refusal, zero files are created or modified.
 
 ### 2.2 Deterministic root fingerprint and checksummed SAS format (`DC-20`)
 
@@ -70,6 +72,8 @@ python3 -I -S tools/tuf_ceremony.py fingerprint \
   --json
 ```
 
+With `--verify-signatures`, the harness also enforces the offline-root quorum floor (`--min-root-threshold`, default `2`) so an accidentally provisioned `1-of-n` root is caught before its fingerprint is ever published.
+
 Publish the resulting `sha256_prefixed` (for machine-assisted `--expected-fingerprint-file` / QR scan) and `sas` (for voice / printed card confirmation) over at least one channel the device owner already trusts independently of the release mirror (in-person QR/USB file, printed welcome card, signed site-shared README, or voice call).
 
 **Step 2 — Device owner enrolls the trust root (fail-closed):**
@@ -96,14 +100,14 @@ python3 -I -S tools/tuf_ceremony.py bootstrap \
 
 **Step 3 — What the device verifies before writing any file:**
 
-1. `trust_tier` is valid and `D41` policy is satisfied (`consented` never permits TOFU).
+1. `trust_tier` is valid, `D41` policy is satisfied (`consented` never permits TOFU), and `min_root_threshold` is valid (`< 2` is unconditionally refused on `consented`).
 2. `candidate-1.root.json` is valid canonical RFC 8785 JCS and structurally sound (valid Ed25519 keys, no small-order points, root keys disjoint from online roles, no duplicate signature key IDs).
-3. Computed fingerprint matches the out-of-band `expected_fingerprint` in constant time (`hmac.compare_digest`).
-4. Valid distinct Ed25519 signatures from authorized `roles.root.keyids` meet `roles.root.threshold` (e.g., `2-of-3`; a `1-of-3` or duplicate-key root is refused with `code="threshold_not_met"` or `code="duplicate_signature_keyid"`).
+3. Computed fingerprint matches the out-of-band `expected_fingerprint` in constant time (`hmac.compare_digest`). On mismatch (`code="fingerprint_mismatch"`), the harness withholds the untrusted candidate's SHA-256 and SAS so operators are never steered to retry with an attacker-supplied identity.
+4. `roles.root.threshold` meets the offline-root quorum floor (`>= min_root_threshold`, default `2`; a declared `1-of-1` or `1-of-3` root is refused with `code="root_quorum_floor_violated"` even if self-signed and fingerprint-matched), and valid distinct Ed25519 signatures from authorized `roles.root.keyids` meet `roles.root.threshold` (e.g., `2-of-3`; a single signature on a threshold-2 root or duplicate-key root is refused with `code="threshold_not_met"` or `code="duplicate_signature_keyid"`).
 5. `now_utc < root.expires` (expired root is refused with `code="root_expired"`).
 6. Only after checks 1–5 pass does the harness create/lock `out_dir` as owner-only `0o700` (refusing symlinks and group/world-writable directories) and atomically stage + fsync + replace `root.json` (`0o600`) and `ceremony-receipt.json` (`0o600`).
 
-**Failure handling:** If bootstrap exits non-zero (`fingerprint_mismatch`, `threshold_not_met`, `root_expired`, `invalid_fingerprint_format`), **stop immediately**. Do not retry with `--allow-unverified-tofu` (which is refused on `consented` anyway) and do not accept a different fingerprint sent over the same untrusted channel that delivered `candidate-1.root.json`. Contact the operator out of band to confirm whether a mirror attack or file corruption occurred.
+**Failure handling:** If bootstrap exits non-zero (`fingerprint_mismatch`, `root_quorum_floor_violated`, `threshold_not_met`, `root_expired`, `invalid_fingerprint_format`), **stop immediately**. Do not retry with `--allow-unverified-tofu` or `--min-root-threshold 1` (both are unconditionally refused on `consented` anyway), and do not accept a different fingerprint sent over the same untrusted channel that delivered `candidate-1.root.json` (`fingerprint_mismatch` intentionally withholds the candidate identity). Contact the operator out of band to confirm whether a mirror attack or file corruption occurred.
 
 ---
 
@@ -116,7 +120,7 @@ Once a device has enrolled `root.json` `vN` via §2, planned rotations and singl
 1. **Prepare `vN+1` unsigned payload offline:**
    - Set `signed.version = N + 1` (strict increment by exactly 1; equal versions, rollbacks, and version gaps fail closed with `code="invalid_version_transition"`).
    - Set `signed.expires` to the new UTC expiry (`expires > now_utc`).
-   - Update `signed.keys` and `signed.roles` (e.g., rotate online keys, replace one offline root key `R3 -> R4`, or raise a threshold), keeping root keys strictly disjoint from `targets`, `snapshot`, and `timestamp`.
+   - Update `signed.keys` and `signed.roles` (e.g., rotate online keys, replace one offline root key `R3 -> R4`, or raise a threshold), keeping root keys strictly disjoint from `targets`, `snapshot`, and `timestamp` and preserving the offline-root quorum floor (`roles.root.threshold >= min_root_threshold`, default `2`; dropping `roles.root.threshold` to `1` fails closed with `code="root_quorum_floor_violated"`).
 2. **Collect dual-quorum offline signatures:**
    - Obtain at least `current.roles.root.threshold` (e.g., 2) distinct valid Ed25519 signatures from keys in **`vN`** (`roles.root.keyids`).
    - Obtain at least `next.roles.root.threshold` (e.g., 2) distinct valid Ed25519 signatures from keys in **`vN+1`** (`roles.root.keyids`).
@@ -172,13 +176,13 @@ Therefore, a device MAY apply an emergency root update `vN -> vN+1` **without** 
 
 ### 4.2 Structural proof enforced by `verify_emergency_restriction`
 
-`verify_emergency_restriction(current_root_bytes, next_root_bytes, *, now_utc)` in [`tools/tuf_ceremony.py`](../../tools/tuf_ceremony.py) fails closed unless **all** of the following hold simultaneously:
+`verify_emergency_restriction(current_root_bytes, next_root_bytes, *, now_utc, min_root_threshold=2)` in [`tools/tuf_ceremony.py`](../../tools/tuf_ceremony.py) fails closed unless **all** of the following hold simultaneously:
 
-1. **Full chained rotation validity:** `verify_root_rotation(current, next, now_utc=now_utc)` succeeds (`next.version == current.version + 1`, `next.expires > now_utc`, valid dual-quorum root signatures, zero duplicate key IDs, canonical RFC 8785 JCS, root/online key disjointness).
+1. **Full chained rotation validity:** `verify_root_rotation(current, next, now_utc=now_utc, min_root_threshold=min_root_threshold)` succeeds (`next.version == current.version + 1`, `next.expires > now_utc`, offline-root quorum floor `roles.root.threshold >= min_root_threshold` on both `current` and `next`, valid dual-quorum root signatures, zero duplicate key IDs, canonical RFC 8785 JCS, root/online key disjointness).
 2. **Zero new keys anywhere:** `set(next.keys) <= set(current.keys)`. Adding *any* key to `signed.keys` — even a replacement key for a revoked key — fails closed with `code="non_restrictive_change_requires_consent"`.
 3. **Zero new roles:** `set(next.roles) <= set(current.roles)`. Introducing a new role (e.g., adding an `emergency` role that did not exist in `current`) fails closed with `code="non_restrictive_change_requires_consent"`.
 4. **Monotonic keyset shrinkage per role (no cross-role key promotion):** For every role `r` present in `next.roles`, `set(next.roles[r].keyids) <= set(current.roles[r].keyids)`. Reassigning an existing `timestamp` key into `targets` is rejected (`code="non_restrictive_change_requires_consent"`).
-5. **Monotonic threshold non-relaxation:** For every role `r` in `next.roles`, `next.roles[r].threshold >= current.roles[r].threshold`. Lowering *any* role threshold fails closed (`code="non_restrictive_change_requires_consent"`).
+5. **Monotonic threshold non-relaxation:** For every role `r` in `next.roles`, `next.roles[r].threshold >= current.roles[r].threshold`. Lowering *any* role threshold fails closed (`code="non_restrictive_change_requires_consent"`, or `code="root_quorum_floor_violated"` if `roles.root.threshold` falls below `min_root_threshold`).
 6. **Monotonic expiry non-extension:** `next.expires <= current.expires`. Extending root expiry fails closed (`code="non_restrictive_change_requires_consent"`).
 7. **Non-trivial strict tightening (no-op refused):** At least ONE of the following MUST occur:
    - at least one optional role (e.g., `emergency`) is removed, OR
@@ -215,10 +219,10 @@ Exit code `0` confirms `strictly_restrictive: true` and `requires_owner_consent:
 
 | Subcommand | Purpose | Key Invariants Enforced |
 | --- | --- | --- |
-| `fingerprint` | Print deterministic `sha256`, `grouped_sha256`, and checksummed `sas` for a canonical `root.json` | Canonical RFC 8785 JCS; optional `--verify-signatures` threshold check |
-| `bootstrap` | First-run `D41` trust-root enrollment into private `0o700` dir (`0o600` files) | Forbids TOFU on `consented` (and strict default); constant-time `hmac.compare_digest`; `root` threshold & expiry checks before any disk write |
-| `verify-rotation` | Verify chained `vN -> vN+1` root rotation | `next.version == current.version + 1`; `next.expires > now`; dual `current` + `next` threshold signatures; zero duplicate key IDs |
-| `verify-emergency-restriction` | Verify `D42` strictly restrictive emergency metadata | Full rotation check + zero new keys/roles + no cross-role key adds + no threshold drops + no expiry extension + non-trivial tightening |
+| `fingerprint` | Print deterministic `sha256`, `grouped_sha256`, and checksummed `sas` for a canonical `root.json` | Canonical RFC 8785 JCS; optional `--verify-signatures` offline-root quorum floor (`--min-root-threshold`, default `2`) and threshold signature check |
+| `bootstrap` | First-run `D41` trust-root enrollment into private `0o700` dir (`0o600` files) | Forbids TOFU on `consented` (and strict default); constant-time `hmac.compare_digest` withholding untrusted candidate identity on mismatch; offline-root quorum floor (`--min-root-threshold`, default `2`, `< 2` forbidden on `consented`), threshold signatures & expiry checks before any disk write |
+| `verify-rotation` | Verify chained `vN -> vN+1` root rotation | `next.version == current.version + 1`; `next.expires > now`; offline-root quorum floor (`--min-root-threshold`, default `2`) on both `current` and `next`; dual `current` + `next` threshold signatures; zero duplicate key IDs |
+| `verify-emergency-restriction` | Verify `D42` strictly restrictive emergency metadata | Full rotation & quorum-floor check + zero new keys/roles + no cross-role key adds + no threshold drops + no expiry extension + non-trivial tightening |
 
 ---
 

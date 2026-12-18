@@ -252,6 +252,7 @@ class TufCeremonyTests(unittest.TestCase):
                 self.assertFalse(nonexistent_dir.exists())
 
     def test_d41_wrong_fingerprint_refused_with_zero_files_written(self) -> None:
+        actual_fp = _CEREMONY.compute_root_fingerprint(self.root_v1)
         other_root = _TUF.build_root_metadata(
             version=1,
             expires=self.exp_v1,
@@ -259,6 +260,7 @@ class TufCeremonyTests(unittest.TestCase):
             signers=(self.r2_s, self.r3_s),
         )
         other_fp = _CEREMONY.compute_root_fingerprint(other_root)
+        actual_sas_body = actual_fp.sas.split(":")[1]
 
         with tempfile.TemporaryDirectory() as td:
             out_dir = Path(td) / "trust"
@@ -273,19 +275,160 @@ class TufCeremonyTests(unittest.TestCase):
                     )
                 self.assertEqual(ctx.exception.code, "fingerprint_mismatch")
                 self.assertFalse(out_dir.exists())
+                # D41 anti-TOFU-steering: error MUST NOT echo untrusted candidate SHA-256 or SAS.
+                err_text = str(ctx.exception)
+                self.assertNotIn(actual_fp.sha256, err_text.lower())
+                self.assertNotIn(actual_fp.sha256[:16], err_text.lower())
+                self.assertNotIn(actual_fp.sha256_prefixed, err_text.lower())
+                self.assertNotIn(actual_fp.grouped_sha256, err_text.upper())
+                self.assertNotIn(actual_fp.signed_sha256, err_text.lower())
+                self.assertNotIn(actual_fp.sas, err_text.upper())
+                self.assertNotIn(actual_sas_body, err_text.upper())
 
             # Weak truncated prefix is refused as invalid format.
-            fp = _CEREMONY.compute_root_fingerprint(self.root_v1)
             with self.assertRaises(_CEREMONY.TufCeremonyError) as ctx_short:
                 _CEREMONY.bootstrap_trust_root(
                     self.root_v1,
-                    expected_fingerprint=fp.sha256[:16],
+                    expected_fingerprint=actual_fp.sha256[:16],
                     trust_tier="consented",
                     now_utc=NOW,
                     out_dir=out_dir,
                 )
             self.assertEqual(ctx_short.exception.code, "invalid_fingerprint_format")
             self.assertFalse(out_dir.exists())
+
+    def test_d41_offline_root_quorum_floor_refuses_1of1_and_1of3_enrollment(self) -> None:
+        roles_1of1 = {
+            **self.roles_v1,
+            "root": _TUF.TufRoleSpec(keyids=(self.r1_k,), threshold=1),
+        }
+        roles_1of3 = {
+            **self.roles_v1,
+            "root": _TUF.TufRoleSpec(keyids=(self.r1_k, self.r2_k, self.r3_k), threshold=1),
+        }
+        root_1of1 = _TUF.build_root_metadata(
+            version=1,
+            expires=self.exp_v1,
+            roles=roles_1of1,
+            signers=(self.r1_s,),
+        )
+        root_1of3_declared = _TUF.build_root_metadata(
+            version=1,
+            expires=self.exp_v1,
+            roles=roles_1of3,
+            signers=(self.r1_s,),
+        )
+        fp_1of1 = _CEREMONY.compute_root_fingerprint(root_1of1, verify_signatures=False)
+        fp_1of3 = _CEREMONY.compute_root_fingerprint(root_1of3_declared, verify_signatures=False)
+
+        # compute_root_fingerprint(..., verify_signatures=True) also enforces default floor (2).
+        for weak_root in (root_1of1, root_1of3_declared):
+            with self.assertRaises(_CEREMONY.TufCeremonyError) as ctx_fp:
+                _CEREMONY.compute_root_fingerprint(weak_root, verify_signatures=True)
+            self.assertEqual(ctx_fp.exception.code, "root_quorum_floor_violated")
+            # Explicit relaxed min_root_threshold=1 allows lab fingerprint signature check.
+            fp_ok = _CEREMONY.compute_root_fingerprint(
+                weak_root, verify_signatures=True, min_root_threshold=1
+            )
+            self.assertEqual(fp_ok.root_threshold, 1)
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "refused-quorum"
+            # Default strict floor (>= 2) refuses self-signed 1-of-1 and 1-of-3 across ALL tiers.
+            for tier in ("consented", "managed", "operator"):
+                for weak_root, weak_fp in ((root_1of1, fp_1of1), (root_1of3_declared, fp_1of3)):
+                    with self.assertRaises(_CEREMONY.TufCeremonyError) as ctx:
+                        _CEREMONY.bootstrap_trust_root(
+                            weak_root,
+                            expected_fingerprint=weak_fp.sha256,
+                            trust_tier=tier,
+                            now_utc=NOW,
+                            out_dir=out_dir,
+                        )
+                    self.assertEqual(ctx.exception.code, "root_quorum_floor_violated")
+                    self.assertFalse(out_dir.exists())
+
+            # Consented tier unconditionally refuses min_root_threshold < 2 (even on valid 2-of-3 root).
+            valid_fp = _CEREMONY.compute_root_fingerprint(self.root_v1)
+            for candidate, cand_fp in ((root_1of1, fp_1of1), (self.root_v1, valid_fp)):
+                with self.assertRaises(_CEREMONY.TufCeremonyError) as ctx_cons:
+                    _CEREMONY.bootstrap_trust_root(
+                        candidate,
+                        expected_fingerprint=cand_fp.sha256,
+                        trust_tier="consented",
+                        now_utc=NOW,
+                        out_dir=out_dir,
+                        min_root_threshold=1,
+                    )
+                self.assertEqual(ctx_cons.exception.code, "root_quorum_floor_violated")
+                self.assertFalse(out_dir.exists())
+
+            # Invalid min_root_threshold values fail closed before touching disk.
+            for bad_floor in (0, -2, True, False):
+                with self.assertRaises(_CEREMONY.TufCeremonyError) as ctx_bad:
+                    _CEREMONY.bootstrap_trust_root(
+                        self.root_v1,
+                        expected_fingerprint=valid_fp.sha256,
+                        trust_tier="operator",
+                        now_utc=NOW,
+                        out_dir=out_dir,
+                        min_root_threshold=bad_floor,
+                    )
+                self.assertEqual(ctx_bad.exception.code, "root_quorum_floor_violated")
+                self.assertFalse(out_dir.exists())
+
+            # Non-consented explicit lab opt-in (min_root_threshold=1) permits 1-of-1 enrollment
+            # and records min_root_threshold=1 in ceremony-receipt.json.
+            lab_dir = Path(td) / "lab-1of1"
+            lab_receipt = _CEREMONY.bootstrap_trust_root(
+                root_1of1,
+                expected_fingerprint=fp_1of1.sas,
+                trust_tier="operator",
+                now_utc=NOW,
+                out_dir=lab_dir,
+                min_root_threshold=1,
+            )
+            self.assertEqual(lab_receipt.min_root_threshold, 1)
+            lab_doc = _TUF.parse_canonical_json_bytes(
+                lab_receipt.receipt_path.read_bytes(), label="lab ceremony-receipt.json"
+            )
+            self.assertEqual(lab_doc["min_root_threshold"], 1)
+            self.assertEqual(lab_doc["root_threshold"], 1)
+
+            # Stricter floor (min_root_threshold=3) is allowed on consented: rejects 2-of-3, accepts 3-of-3.
+            strict3_dir = Path(td) / "strict-3of3"
+            with self.assertRaises(_CEREMONY.TufCeremonyError) as ctx_s3:
+                _CEREMONY.bootstrap_trust_root(
+                    self.root_v1,
+                    expected_fingerprint=valid_fp.sha256,
+                    trust_tier="consented",
+                    now_utc=NOW,
+                    out_dir=strict3_dir,
+                    min_root_threshold=3,
+                )
+            self.assertEqual(ctx_s3.exception.code, "root_quorum_floor_violated")
+            self.assertFalse(strict3_dir.exists())
+
+            roles_3of3 = {
+                **self.roles_v1,
+                "root": _TUF.TufRoleSpec(keyids=(self.r1_k, self.r2_k, self.r3_k), threshold=3),
+            }
+            root_3of3 = _TUF.build_root_metadata(
+                version=1,
+                expires=self.exp_v1,
+                roles=roles_3of3,
+                signers=(self.r1_s, self.r2_s, self.r3_s),
+            )
+            fp_3of3 = _CEREMONY.compute_root_fingerprint(root_3of3)
+            rec_3of3 = _CEREMONY.bootstrap_trust_root(
+                root_3of3,
+                expected_fingerprint=fp_3of3.sha256,
+                trust_tier="consented",
+                now_utc=NOW,
+                out_dir=strict3_dir,
+                min_root_threshold=3,
+            )
+            self.assertEqual(rec_3of3.min_root_threshold, 3)
 
     def test_d41_one_of_three_and_duplicate_sig_refused_with_zero_files_written(self) -> None:
         root_1of3 = _TUF.build_root_metadata(
@@ -368,6 +511,7 @@ class TufCeremonyTests(unittest.TestCase):
                 self.assertEqual(receipt.trust_tier, "consented")
                 self.assertTrue(receipt.fingerprint_verified)
                 self.assertEqual(receipt.fingerprint_mode, expected_mode)
+                self.assertEqual(receipt.min_root_threshold, 2)
                 self.assertEqual(receipt.verified_signers, tuple(sorted((self.r1_k, self.r2_k))))
 
                 self.assertEqual(stat.S_IMODE(os.lstat(out_dir).st_mode), 0o700)
@@ -378,6 +522,7 @@ class TufCeremonyTests(unittest.TestCase):
                 receipt_raw = receipt.receipt_path.read_bytes()
                 receipt_doc = _TUF.parse_canonical_json_bytes(receipt_raw, label="ceremony-receipt.json")
                 self.assertEqual(receipt_doc["schema_version"], 1)
+                self.assertEqual(receipt_doc["min_root_threshold"], 2)
                 self.assertEqual(receipt_doc["root_sha256"], fp.sha256)
                 self.assertEqual(receipt_doc["root_sas"], fp.sas)
                 self.assertEqual(receipt_doc["trust_tier"], "consented")
@@ -579,6 +724,64 @@ class TufCeremonyTests(unittest.TestCase):
             _CEREMONY.verify_root_rotation(self.root_v1, root_v2_expired, now_utc=NOW)
         self.assertEqual(ctx_exp.exception.code, "root_expired")
 
+    def test_rotation_preserves_offline_root_quorum_floor(self) -> None:
+        # Dropping root threshold from 2-of-3 to 1-of-3 or 1-of-1 MUST fail closed by default.
+        for weak_keyids in ((self.r1_k,), (self.r1_k, self.r2_k, self.r3_k)):
+            roles_v2_weak = {
+                **self.roles_v1,
+                "root": _TUF.TufRoleSpec(keyids=weak_keyids, threshold=1),
+            }
+            root_v2_weak = _TUF.build_root_metadata(
+                version=2,
+                expires=self.exp_v1,
+                roles=roles_v2_weak,
+                signers=(self.r1_s, self.r2_s),
+            )
+            with self.assertRaises(_CEREMONY.TufCeremonyError) as ctx:
+                _CEREMONY.verify_root_rotation(self.root_v1, root_v2_weak, now_utc=NOW)
+            self.assertEqual(ctx.exception.code, "root_quorum_floor_violated")
+
+            # Explicit non-quorum opt-in (min_root_threshold=1) permits lab rotation.
+            verdict_relaxed = _CEREMONY.verify_root_rotation(
+                self.root_v1, root_v2_weak, now_utc=NOW, min_root_threshold=1
+            )
+            self.assertEqual(verdict_relaxed.next_version, 2)
+
+        # A weak 1-of-3 current root anchor is also refused under default floor (2),
+        # even when rotating upward to 2-of-3, unless min_root_threshold=1 is explicit.
+        roles_v1_weak = {
+            **self.roles_v1,
+            "root": _TUF.TufRoleSpec(keyids=(self.r1_k, self.r2_k, self.r3_k), threshold=1),
+        }
+        root_v1_weak = _TUF.build_root_metadata(
+            version=1,
+            expires=self.exp_v1,
+            roles=roles_v1_weak,
+            signers=(self.r1_s,),
+        )
+        root_v2_strong = _TUF.build_root_metadata(
+            version=2,
+            expires=self.exp_v1,
+            roles=self.roles_v1,
+            signers=(self.r1_s, self.r2_s),
+        )
+        with self.assertRaises(_CEREMONY.TufCeremonyError) as ctx_cur:
+            _CEREMONY.verify_root_rotation(root_v1_weak, root_v2_strong, now_utc=NOW)
+        self.assertEqual(ctx_cur.exception.code, "root_quorum_floor_violated")
+
+        verdict_up = _CEREMONY.verify_root_rotation(
+            root_v1_weak, root_v2_strong, now_utc=NOW, min_root_threshold=1
+        )
+        self.assertEqual(verdict_up.next_version, 2)
+
+        # Invalid min_root_threshold fails closed.
+        for bad_floor in (0, -1, True, False):
+            with self.assertRaises(_CEREMONY.TufCeremonyError) as ctx_bad:
+                _CEREMONY.verify_root_rotation(
+                    self.root_v1, root_v2_strong, now_utc=NOW, min_root_threshold=bad_floor
+                )
+            self.assertEqual(ctx_bad.exception.code, "root_quorum_floor_violated")
+
     # ------------------------------------------------------------------
     # 4. D42 Emergency Restrictive Metadata Tests
     # ------------------------------------------------------------------
@@ -710,7 +913,9 @@ class TufCeremonyTests(unittest.TestCase):
             _CEREMONY.verify_emergency_restriction(self.root_v1, root_v2_promote, now_utc=NOW)
         self.assertEqual(ctx_prom.exception.code, "non_restrictive_change_requires_consent")
 
-        # (d) Lowering root threshold (2-of-3 -> 1-of-2 while revoking r3) MUST fail closed.
+        # (d) Lowering root threshold (2-of-3 -> 1-of-2 while revoking r3) MUST fail closed:
+        #     under default floor (2) it trips root_quorum_floor_violated; even under relaxed
+        #     min_root_threshold=1 it still fails D42 non_restrictive_change_requires_consent.
         roles_drop_thresh = {
             **self.roles_v1,
             "root": _TUF.TufRoleSpec(keyids=(self.r1_k, self.r2_k), threshold=1),
@@ -721,9 +926,36 @@ class TufCeremonyTests(unittest.TestCase):
             roles=roles_drop_thresh,
             signers=(self.r1_s, self.r2_s),
         )
-        with self.assertRaises(_CEREMONY.TufCeremonyError) as ctx_drop:
+        with self.assertRaises(_CEREMONY.TufCeremonyError) as ctx_drop_floor:
             _CEREMONY.verify_emergency_restriction(self.root_v1, root_v2_drop, now_utc=NOW)
-        self.assertEqual(ctx_drop.exception.code, "non_restrictive_change_requires_consent")
+        self.assertEqual(ctx_drop_floor.exception.code, "root_quorum_floor_violated")
+
+        with self.assertRaises(_CEREMONY.TufCeremonyError) as ctx_drop_d42:
+            _CEREMONY.verify_emergency_restriction(
+                self.root_v1, root_v2_drop, now_utc=NOW, min_root_threshold=1
+            )
+        self.assertEqual(ctx_drop_d42.exception.code, "non_restrictive_change_requires_consent")
+
+        # (d2) Lowering targets threshold (2-of-2 -> 1-of-2) while keeping root 2-of-3 MUST fail D42.
+        roles_t2 = {
+            **self.roles_v1,
+            "targets": _TUF.TufRoleSpec(keyids=(self.t1_k, self.t2_k), threshold=2),
+        }
+        root_v1_t2 = _TUF.build_root_metadata(
+            version=1,
+            expires=self.exp_v1,
+            roles=roles_t2,
+            signers=(self.r1_s, self.r2_s),
+        )
+        root_v2_t1 = _TUF.build_root_metadata(
+            version=2,
+            expires=self.exp_v1 - datetime.timedelta(days=1),
+            roles=self.roles_v1,
+            signers=(self.r1_s, self.r2_s),
+        )
+        with self.assertRaises(_CEREMONY.TufCeremonyError) as ctx_drop_t:
+            _CEREMONY.verify_emergency_restriction(root_v1_t2, root_v2_t1, now_utc=NOW)
+        self.assertEqual(ctx_drop_t.exception.code, "non_restrictive_change_requires_consent")
 
         # (e) Extending expiry while revoking targets key MUST fail closed.
         roles_revoke_t = {
@@ -1011,6 +1243,123 @@ class TufCeremonyTests(unittest.TestCase):
             self.assertTrue(em_ok_json["ok"])
             self.assertTrue(em_ok_json["strictly_restrictive"])
             self.assertFalse(em_ok_json["requires_owner_consent"])
+
+            # 7. CLI fingerprint_mismatch must NEVER echo untrusted candidate SHA-256 or SAS
+            mismatch_dir = td_p / "refused-mismatch"
+            other_root = _TUF.build_root_metadata(
+                version=1,
+                expires=self.exp_v1,
+                roles=self.roles_v1,
+                signers=(self.r2_s, self.r3_s),
+            )
+            other_fp = _CEREMONY.compute_root_fingerprint(other_root)
+            res_mm = subprocess.run(
+                [
+                    sys.executable, "-I", "-S", "-W", "error", os.fspath(script),
+                    "bootstrap",
+                    "--root", os.fspath(r1_path),
+                    "--expected-fingerprint", other_fp.sas,
+                    "--trust-tier", "consented",
+                    "--now", NOW_STR,
+                    "--out-dir", os.fspath(mismatch_dir),
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_mm.returncode, 1)
+            self.assertEqual(json.loads(res_mm.stdout)["code"], "fingerprint_mismatch")
+            self.assertFalse(mismatch_dir.exists())
+            combined_mm = res_mm.stdout + "\n" + res_mm.stderr
+            self.assertNotIn(fp_json["sha256"], combined_mm.lower())
+            self.assertNotIn(fp_json["grouped_sha256"], combined_mm.upper())
+            self.assertNotIn(fp_json["sas"], combined_mm.upper())
+
+            # 8. CLI quorum floor refuses self-signed 1-of-1 root on bootstrap and 2->1 rotation
+            roles_1of1 = {
+                **self.roles_v1,
+                "root": _TUF.TufRoleSpec(keyids=(self.r1_k,), threshold=1),
+            }
+            r1_1of1_bytes = _TUF.build_root_metadata(
+                version=1,
+                expires=self.exp_v1,
+                roles=roles_1of1,
+                signers=(self.r1_s,),
+            )
+            r1_1of1_fp = _CEREMONY.compute_root_fingerprint(r1_1of1_bytes)
+            r1_1of1_path = td_p / "1.root.1of1.json"
+            r1_1of1_path.write_bytes(r1_1of1_bytes)
+            quorum_dir = td_p / "refused-quorum"
+            res_q = subprocess.run(
+                [
+                    sys.executable, "-I", "-S", "-W", "error", os.fspath(script),
+                    "bootstrap",
+                    "--root", os.fspath(r1_1of1_path),
+                    "--expected-fingerprint", r1_1of1_fp.sha256_prefixed,
+                    "--trust-tier", "consented",
+                    "--now", NOW_STR,
+                    "--out-dir", os.fspath(quorum_dir),
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_q.returncode, 1)
+            self.assertEqual(json.loads(res_q.stdout)["code"], "root_quorum_floor_violated")
+            self.assertFalse(quorum_dir.exists())
+
+            # Consented CLI also refuses --min-root-threshold 1
+            res_q_relax = subprocess.run(
+                [
+                    sys.executable, "-I", "-S", "-W", "error", os.fspath(script),
+                    "bootstrap",
+                    "--root", os.fspath(r1_1of1_path),
+                    "--expected-fingerprint", r1_1of1_fp.sha256_prefixed,
+                    "--trust-tier", "consented",
+                    "--min-root-threshold", "1",
+                    "--now", NOW_STR,
+                    "--out-dir", os.fspath(quorum_dir),
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_q_relax.returncode, 1)
+            self.assertEqual(json.loads(res_q_relax.stdout)["code"], "root_quorum_floor_violated")
+            self.assertFalse(quorum_dir.exists())
+
+            # verify-rotation CLI refuses dropping 2-of-3 -> 1-of-2
+            roles_v2_drop1 = {
+                **self.roles_v1,
+                "root": _TUF.TufRoleSpec(keyids=(self.r1_k, self.r2_k), threshold=1),
+            }
+            r2_drop1_path = td_p / "2.root.drop1.json"
+            r2_drop1_path.write_bytes(
+                _TUF.build_root_metadata(
+                    version=2,
+                    expires=self.exp_v1,
+                    roles=roles_v2_drop1,
+                    signers=(self.r1_s, self.r2_s),
+                )
+            )
+            res_rot_drop = subprocess.run(
+                [
+                    sys.executable, "-I", "-S", "-W", "error", os.fspath(script),
+                    "verify-rotation",
+                    "--current-root", os.fspath(r1_path),
+                    "--next-root", os.fspath(r2_drop1_path),
+                    "--now", NOW_STR,
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_rot_drop.returncode, 1)
+            self.assertEqual(json.loads(res_rot_drop.stdout)["code"], "root_quorum_floor_violated")
 
 
 if __name__ == "__main__":
