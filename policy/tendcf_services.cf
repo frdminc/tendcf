@@ -2271,16 +2271,19 @@ bundle agent tendcf_services_apply(launchd_domain, launchd_dir, launchctl_bin, l
         classes => tendcf_systemd_cmd(
           "tendcf_svc_systemd_started__$(service_canon[$(service_ids)])",
           "tendcf_svc_systemd_start_failed__$(service_canon[$(service_ids)])"),
-        ifvarclass => "tendcf_svc_systemd_go__$(service_canon[$(service_ids)]).!tendcf_svc_active__$(service_canon[$(service_ids)]).!tendcf_systemd_reload_failed.!tendcf_svc_systemd_reset_failed__$(service_canon[$(service_ids)]).!tendcf_svc_systemd_started__$(service_canon[$(service_ids)]).!tendcf_svc_systemd_start_failed__$(service_canon[$(service_ids)])";
+        ifvarclass => "tendcf_svc_systemd_go__$(service_canon[$(service_ids)]).!tendcf_svc_active__$(service_canon[$(service_ids)]).!tendcf_systemd_reload_failed.!tendcf_svc_systemd_started__$(service_canon[$(service_ids)]).!tendcf_svc_systemd_start_failed__$(service_canon[$(service_ids)])";
 
       # Changed unit, already running: restart so the new definition runs.
+      # Do not gate on !tendcf_svc_systemd_reset_failed: if reset-failed fails
+      # transiently after the unit file was updated, skipping restart would leave
+      # the stale unit running on subsequent unchanged runs.
       "/usr/bin/systemctl"
         arglist => { "restart", "$(service_ids)" },
         contain => tendcf_noshell,
         classes => tendcf_systemd_cmd(
           "tendcf_svc_systemd_restarted__$(service_canon[$(service_ids)])",
           "tendcf_svc_systemd_restart_failed__$(service_canon[$(service_ids)])"),
-        ifvarclass => "tendcf_svc_systemd_go__$(service_canon[$(service_ids)]).tendcf_svc_active__$(service_canon[$(service_ids)]).tendcf_svc_unit_changed__$(service_canon[$(service_ids)]).!tendcf_systemd_reload_failed.!tendcf_svc_systemd_reset_failed__$(service_canon[$(service_ids)]).!tendcf_svc_systemd_restarted__$(service_canon[$(service_ids)]).!tendcf_svc_systemd_restart_failed__$(service_canon[$(service_ids)])";
+        ifvarclass => "tendcf_svc_systemd_go__$(service_canon[$(service_ids)]).tendcf_svc_active__$(service_canon[$(service_ids)]).tendcf_svc_unit_changed__$(service_canon[$(service_ids)]).!tendcf_systemd_reload_failed.!tendcf_svc_systemd_restarted__$(service_canon[$(service_ids)]).!tendcf_svc_systemd_restart_failed__$(service_canon[$(service_ids)])";
 
       "/usr/bin/systemctl"
         arglist => { "disable", "--now", "$(service_ids)" },
@@ -2442,7 +2445,7 @@ bundle agent tendcf_services_apply(launchd_domain, launchd_dir, launchctl_bin, l
         "tendcf: systemd daemon-reload failed: systemctl daemon-reload exited non-zero; service start/restart skipped";
 
       "tendcf_svc_systemd_reset_failed__$(service_canon[$(service_ids)]).!opt_dry_run"::
-        "tendcf: service '$(service_id_clean[$(service_ids)])' failed: systemctl reset-failed $(service_id_clean[$(service_ids)]) exited non-zero; start/restart skipped";
+        "tendcf: service '$(service_id_clean[$(service_ids)])' failed: systemctl reset-failed $(service_id_clean[$(service_ids)]) exited non-zero";
 
       "tendcf_svc_systemd_start_failed__$(service_canon[$(service_ids)]).!opt_dry_run"::
         "tendcf: service '$(service_id_clean[$(service_ids)])' failed: systemctl start $(service_id_clean[$(service_ids)]) exited non-zero";
