@@ -55,7 +55,14 @@ class FakeLinuxSystemdGuest:
         preexisting_audit_log: bool = False,
         preexisting_inv_bytes: bytes | None = None,
         bad_workdir: str | None = None,
+        workdir_rc: int = 0,
+        workdir_stdout: str | None = None,
         unpinned_version: bool = False,
+        canary_failed: bool = False,
+        reset_failed_rc: int = 0,
+        suppress_execd_outputs: bool = False,
+        fail_enable_rc: int | None = None,
+        interrupt_on_enable: bool = False,
     ) -> None:
         self.golden_bytes = golden_bytes
         self.good_inv = good_inv
@@ -69,7 +76,14 @@ class FakeLinuxSystemdGuest:
         self.preexisting_audit_log = preexisting_audit_log
         self.preexisting_inv_bytes = preexisting_inv_bytes
         self.bad_workdir = bad_workdir
+        self.workdir_rc = workdir_rc
+        self.workdir_stdout = workdir_stdout
         self.unpinned_version = unpinned_version
+        self.canary_failed = canary_failed
+        self.reset_failed_rc = reset_failed_rc
+        self.suppress_execd_outputs = suppress_execd_outputs
+        self.fail_enable_rc = fail_enable_rc
+        self.interrupt_on_enable = interrupt_on_enable
 
         self.workdir = bad_workdir or "/opt/tendcf/var/libntech"
         self.unit_bytes: bytes | None = None
@@ -78,7 +92,7 @@ class FakeLinuxSystemdGuest:
         self.unit_mode = "0o644"
         self.inv_bytes: bytes | None = preexisting_inv_bytes
         self.inv_mode = "0o600"
-        self.canary_loaded = False
+        self.canary_loaded = canary_failed
         self.canary_active = False
         self.canary_enabled = False
         self.canary_pid: int | None = None
@@ -167,12 +181,25 @@ class FakeLinuxSystemdGuest:
                 "sha256": hashlib.sha256(self.inv_bytes).hexdigest(),
             }
 
+        if self.canary_active:
+            canary_active_state = "active"
+            canary_sub_state = "running"
+            canary_result = "success"
+        elif self.canary_failed:
+            canary_active_state = "failed"
+            canary_sub_state = "failed"
+            canary_result = "start-limit-hit"
+        else:
+            canary_active_state = "inactive"
+            canary_sub_state = "dead"
+            canary_result = "success"
+
         sd = {
             "rc": 0,
             "load_state": "loaded" if self.canary_loaded else "not-found",
-            "active_state": "active" if self.canary_active else "inactive",
-            "sub_state": "running" if self.canary_active else "dead",
-            "result": "success",
+            "active_state": canary_active_state,
+            "sub_state": canary_sub_state,
+            "result": canary_result,
             "unit_file_state": "enabled" if self.canary_enabled else None,
             "main_pid": self.canary_pid if self.canary_active else None,
             "exec_main_pid": self.canary_pid if self.canary_active else None,
@@ -249,9 +276,10 @@ class FakeLinuxSystemdGuest:
             self.execd_calls += 1
             if self.execd_calls == 2 and self.misbehave != "skip_ifelapsed_suppression":
                 return obs1_linux.CmdResult(0, "", "")
-            self.execd_outputs.append(
-                (f"cf_execd_{self.execd_calls}", ["info: Updated rendering of tendcf.canary.service"])
-            )
+            if not self.suppress_execd_outputs:
+                self.execd_outputs.append(
+                    (f"cf_execd_{self.execd_calls}", ["info: Updated rendering of tendcf.canary.service"])
+                )
         svc = doc.get("vars", {}).get("tendcf_service", {}).get(obs1_linux.CANARY_UNIT, {})
         if svc.get("state") == "absent":
             self.tombstone = True
@@ -351,7 +379,13 @@ class FakeLinuxSystemdGuest:
                     return obs1_linux.CmdResult(0, ("loaded\n" if self.execd_loaded else "not-found\n"), "")
                 return obs1_linux.CmdResult(0, "not-found\n", "")
             if "reset-failed" in argv:
-                return obs1_linux.CmdResult(0, "", "")
+                if not self.fail_cleanup:
+                    self.canary_failed = False
+                return obs1_linux.CmdResult(
+                    self.reset_failed_rc,
+                    "",
+                    "" if self.reset_failed_rc == 0 else "Unit tendcf.canary.service not loaded.\n",
+                )
             if "stop" in argv and obs1_linux.CANARY_UNIT in argv:
                 if not self.fail_cleanup:
                     self.canary_active = False
@@ -366,7 +400,12 @@ class FakeLinuxSystemdGuest:
                     self.canary_enabled = False
                 return obs1_linux.CmdResult(0, "", "")
             if "daemon-reload" in argv:
-                if not self.fail_cleanup and self.unit_bytes is None and not self.canary_active:
+                if (
+                    not self.fail_cleanup
+                    and self.unit_bytes is None
+                    and not self.canary_active
+                    and not self.canary_failed
+                ):
                     self.canary_loaded = False
                 return obs1_linux.CmdResult(0, "", "")
             if "--version" in argv:
@@ -404,7 +443,10 @@ class FakeLinuxSystemdGuest:
             idx = next(i for i, a in enumerate(argv) if a.endswith("tendcf-install.sh"))
             sub = argv[idx + 1]
             if sub == "workdir":
-                return obs1_linux.CmdResult(0, self.workdir + "\n", "")
+                if self.workdir_rc != 0:
+                    return obs1_linux.CmdResult(self.workdir_rc, "", "workdir probe failed\n")
+                out = self.workdir_stdout if self.workdir_stdout is not None else self.workdir + "\n"
+                return obs1_linux.CmdResult(0, out, "")
             if sub == "install":
                 self.inv_bytes = self.good_inv
                 self.inv_mode = "0o600"
@@ -412,6 +454,12 @@ class FakeLinuxSystemdGuest:
             if sub == "run-once":
                 return self._run_cf_agent(via_wrapper=True, is_execd=False)
             if sub == "enable":
+                if self.interrupt_on_enable:
+                    raise obs1_linux.Interrupted("received signal 15 during enable")
+                if self.fail_enable_rc is not None:
+                    self.execd_loaded = True
+                    self.execd_active = True
+                    return obs1_linux.CmdResult(self.fail_enable_rc, "", "enable failed mid-way\n")
                 self.execd_loaded = True
                 self.execd_active = True
                 self.execd_enabled = True
@@ -575,26 +623,110 @@ class TestLinuxVmObs1(unittest.TestCase):
         self.assertTrue(guest.uninstalled)
         self.assertFalse(guest.uninstall_purged_spool)
 
-    def test_list_execd_outputs_tolerates_malformed_guest_snapshots(self) -> None:
-        # Regression: a row that is a JSON object (`{"files":[{}]}`) made `row[0]` raise
-        # KeyError(0), which aborted the observation instead of yielding an empty list.
+    def test_execd_outputs_inspectors_fail_closed_on_error_or_malformed_json(self) -> None:
+        # Issue #153 item 6 (Opus L2): outputs inspectors must raise StepFail on non-zero exit,
+        # invalid JSON, or malformed schema instead of silently returning [] / None.
         host = obs1_linux.LinuxSystemdHost.__new__(obs1_linux.LinuxSystemdHost)
         host.python_bin = "/usr/bin/python3"
         host.outputs_dir = "/var/cfengine/outputs"
-        cases = [
-            ('{"files":[{}]}', []),
-            ('{"files":[{"a":1}]}', []),
-            ('{"files":[[]]}', []),
-            ('{"files":[5]}', []),
-            ('{"files":5}', []),
-            ("[]", []),
-            ("not json", []),
-            ('{"files":[["a.out",1,2],["b.out",2,3]]}', ["a.out", "b.out"]),
+
+        host.run_cmd = lambda *_a, **_k: obs1_linux.CmdResult(1, "", "permission denied")
+        with self.assertRaises(obs1_linux.StepFail):
+            host._list_execd_outputs()
+        with self.assertRaises(obs1_linux.StepFail):
+            host._read_new_execd_output([])
+
+        bad_list_outputs = [
+            '{"files":[{}]}',
+            '{"files":[{"a":1}]}',
+            '{"files":[[]]}',
+            '{"files":[5]}',
+            '{"files":[[5,1,2]]}',
+            '{"files":5}',
+            "{}",
+            "[]",
+            "not json",
         ]
-        for stdout, expected in cases:
-            with self.subTest(stdout=stdout):
+        for stdout in bad_list_outputs:
+            with self.subTest(list_stdout=stdout):
                 host.run_cmd = lambda *_a, _o=stdout, **_k: obs1_linux.CmdResult(0, _o, "")
-                self.assertEqual(host._list_execd_outputs(), expected)
+                with self.assertRaises(obs1_linux.StepFail):
+                    host._list_execd_outputs()
+
+        host.run_cmd = lambda *_a, **_k: obs1_linux.CmdResult(
+            0, '{"files":[["a.out",1,2],["b.out",2,3]]}', ""
+        )
+        self.assertEqual(host._list_execd_outputs(), ["a.out", "b.out"])
+
+        bad_read_outputs = [
+            "not json",
+            "[]",
+            "{}",
+            '{"newest":5}',
+            '{"newest":{}}',
+            '{"newest":{"file":123,"lines":[]}}',
+            '{"newest":{"file":"a.out","lines":"not-a-list"}}',
+            '{"newest":{"file":"a.out","lines":[1]}}',
+        ]
+        for stdout in bad_read_outputs:
+            with self.subTest(read_stdout=stdout):
+                host.run_cmd = lambda *_a, _o=stdout, **_k: obs1_linux.CmdResult(0, _o, "")
+                with self.assertRaises(obs1_linux.StepFail):
+                    host._read_new_execd_output([])
+
+        # Legitimate empty/no-new-output response returns None (real cf-execd unlinks empty outputs).
+        host.run_cmd = lambda *_a, **_k: obs1_linux.CmdResult(0, '{"newest":null}', "")
+        self.assertIsNone(host._read_new_execd_output([]))
+
+        host.run_cmd = lambda *_a, **_k: obs1_linux.CmdResult(
+            0, '{"newest":{"file":"cf_1","lines":["ok"],"total_lines":1}}', ""
+        )
+        self.assertEqual(
+            host._read_new_execd_output([]),
+            {"file": "cf_1", "lines": ["ok"], "total_lines": 1},
+        )
+
+    def test_execd_no_output_file_branch_records_execd_output_kept_false(self) -> None:
+        # Issue #153 item 6: real cf-execd unlinks empty output files when cf-agent emits zero
+        # output; verify the harness passes cleanly and records explicit execd_output_kept: False.
+        guest = FakeLinuxSystemdGuest(
+            self.golden, self.good_inv, self.pin, suppress_execd_outputs=True
+        )
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "obs1-no-execd-out.json"
+            rc, _ = self._run_fake(guest, out_path=out)
+            doc = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(rc, 0)
+        self.assertEqual(doc["summary"]["failed"], 0)
+        s9 = next(s for s in doc["scenarios"] if s["name"] == "scheduled-cf-execd-once-and-ifelapsed")
+        execd_reports = [
+            st["agent_report"]
+            for st in s9["steps"]
+            if "agent_report" in st and "execd_output_kept" in st["agent_report"]
+        ]
+        self.assertEqual(len(execd_reports), 3)
+        for rep in execd_reports:
+            self.assertIs(rep["execd_output_kept"], False)
+            self.assertIsNone(rep["execd_output_file"])
+            self.assertEqual(rep["execd_output_lines"], [])
+        ifelapsed_step = next(st for st in s9["steps"] if st["step"] == "ifelapsed observation")
+        self.assertIs(ifelapsed_step["execd_output_kept"], False)
+
+        # Contrast: when cf-execd keeps output files for repairing runs (1st and 3rd),
+        # execd_output_kept is True on those runs and False on the lock-suppressed 2nd run.
+        guest_with_out = FakeLinuxSystemdGuest(self.golden, self.good_inv, self.pin)
+        with tempfile.TemporaryDirectory() as td:
+            out2 = Path(td) / "obs1-with-execd-out.json"
+            rc2, _ = self._run_fake(guest_with_out, out_path=out2)
+            doc2 = json.loads(out2.read_text(encoding="utf-8"))
+        self.assertEqual(rc2, 0)
+        s9_2 = next(s for s in doc2["scenarios"] if s["name"] == "scheduled-cf-execd-once-and-ifelapsed")
+        kept_flags = [
+            st["agent_report"]["execd_output_kept"]
+            for st in s9_2["steps"]
+            if "agent_report" in st and "execd_output_kept" in st["agent_report"]
+        ]
+        self.assertEqual(kept_flags, [True, False, True])
 
     def test_detect_reload_variants(self) -> None:
         a = {"active_state": "active", "main_pid": 100, "invocation_id": "id1", "exec_main_start_monotonic": 500}
@@ -640,6 +772,167 @@ class TestLinuxVmObs1(unittest.TestCase):
         self.assertEqual(len(created), 1)
         self.assertFalse(created[0].wait_called)
         self.assertTrue(created[0].stdout.closed)
+
+    def test_default_runner_interrupt_permission_error_closes_pipes_and_bounds_wait(self) -> None:
+        # Issue #153 N2: when SIGINT/SIGTERM interrupts a root-wrapped child and proc.kill()
+        # raises PermissionError, close pipes first and wait boundedly before re-raising.
+        class FakeInterruptedRootPopen:
+            def __init__(
+                self,
+                *,
+                wait_times_out: bool,
+                pipes_closed_before_wait: list[bool],
+                wait_timeouts: list[Any],
+            ) -> None:
+                self.returncode = None
+                self.stdin = io.BytesIO()
+                self.stdout = io.BytesIO()
+                self.stderr = io.BytesIO()
+                self._wait_times_out = wait_times_out
+                self._pipes_closed_before_wait = pipes_closed_before_wait
+                self._wait_timeouts = wait_timeouts
+
+            def communicate(self, input: Any = None, timeout: Any = None) -> tuple[bytes, bytes]:
+                del input, timeout
+                raise obs1_linux.Interrupted("received signal 15")
+
+            def kill(self) -> None:
+                raise PermissionError(1, "Operation not permitted")
+
+            def wait(self, timeout: Any = None) -> int:
+                self._pipes_closed_before_wait.append(
+                    self.stdin.closed and self.stdout.closed and self.stderr.closed
+                )
+                self._wait_timeouts.append(timeout)
+                if self._wait_times_out:
+                    raise subprocess.TimeoutExpired(["sudo", "-n", "sleep", "999"], timeout or 0)
+                return 0
+
+        for wait_times_out in (False, True):
+            with self.subTest(wait_times_out=wait_times_out):
+                pipes_closed_before_wait: list[bool] = []
+                wait_timeouts: list[Any] = []
+
+                def _make_proc(
+                    *_a: Any,
+                    _wto: bool = wait_times_out,
+                    _closed: list[bool] = pipes_closed_before_wait,
+                    _timeouts: list[Any] = wait_timeouts,
+                    **_kw: Any,
+                ) -> FakeInterruptedRootPopen:
+                    return FakeInterruptedRootPopen(
+                        wait_times_out=_wto,
+                        pipes_closed_before_wait=_closed,
+                        wait_timeouts=_timeouts,
+                    )
+
+                with self.assertRaises(obs1_linux.Interrupted):
+                    obs1_linux.default_runner(
+                        ["sudo", "-n", "sleep", "999"],
+                        input_bytes=b"payload",
+                        timeout=30,
+                        popen_cls=_make_proc,
+                        interrupt_wait_s=0.25,
+                    )
+                self.assertEqual(pipes_closed_before_wait, [True])
+                self.assertEqual(wait_timeouts, [0.25])
+
+    def test_preflight_fails_closed_on_workdir_error_or_empty_output(self) -> None:
+        # Issue #153 N1: non-zero or empty `tendcf-install.sh workdir` must fail closed instead
+        # of silently skipping the non-canary host_specific.json preflight check.
+        for label, kw, expected_msg in (
+            ("nonzero_rc", {"workdir_rc": 1}, "preflight workdir query failed"),
+            ("empty_stdout", {"workdir_stdout": "   \n"}, "empty output"),
+        ):
+            with self.subTest(case=label):
+                guest = FakeLinuxSystemdGuest(self.golden, self.good_inv, self.pin, **kw)
+                with self.assertRaises(obs1_linux.StepFail) as cm:
+                    self._run_fake(guest)
+                self.assertIn(expected_msg, str(cm.exception))
+                # Zero mutating commands (install/data/rm/chmod) may have been invoked.
+                for cmd in guest.commands:
+                    self.assertNotIn("/bin/rm", cmd)
+                    self.assertNotIn("/bin/chmod", cmd)
+                    if any(a.endswith("tendcf-install.sh") for a in cmd):
+                        idx = next(i for i, a in enumerate(cmd) if a.endswith("tendcf-install.sh"))
+                        self.assertEqual(cmd[idx + 1], "workdir")
+
+    def test_cleanup_resets_failed_canary_unit_and_tolerates_nonzero_reset_failed(self) -> None:
+        # Issue #153 N4: a unit left in ActiveState=failed remains LoadState=loaded across
+        # unit removal and daemon-reload unless `systemctl reset-failed` runs after `stop`.
+        guest_failed = FakeLinuxSystemdGuest(
+            self.golden, self.good_inv, self.pin, canary_failed=True
+        )
+        guest_failed.unit_bytes = self.golden
+        res = obs1_linux._cleanup_system_state(
+            str(obs1_linux.LINUX_INSTALLER), guest_failed.run_cmd
+        )
+        self.assertTrue(res["canary_removed"])
+        self.assertTrue(res["execd_removed"])
+        self.assertIsNone(res["error"])
+
+        # Verify ordering: stop -> reset-failed -> daemon-reload
+        systemctl_ops = [
+            cmd[cmd.index("/usr/bin/systemctl") + 1]
+            for cmd in guest_failed.commands
+            if "/usr/bin/systemctl" in cmd
+        ]
+        self.assertIn("stop", systemctl_ops)
+        self.assertIn("reset-failed", systemctl_ops)
+        self.assertIn("daemon-reload", systemctl_ops)
+        self.assertLess(systemctl_ops.index("stop"), systemctl_ops.index("reset-failed"))
+        self.assertLess(systemctl_ops.index("reset-failed"), systemctl_ops.index("daemon-reload"))
+
+        # Best-effort: non-zero exit from reset-failed on an already-absent unit is not an error.
+        guest_absent = FakeLinuxSystemdGuest(
+            self.golden, self.good_inv, self.pin, canary_failed=False, reset_failed_rc=5
+        )
+        res_absent = obs1_linux._cleanup_system_state(
+            str(obs1_linux.LINUX_INSTALLER), guest_absent.run_cmd
+        )
+        self.assertTrue(res_absent["canary_removed"])
+        self.assertIsNone(res_absent["error"])
+
+    def test_interrupt_or_failure_during_enable_still_drains_execd_in_cleanup(self) -> None:
+        # Issue #153 item 5 (Codex P2): execd_enabled_during_run must be armed BEFORE calling
+        # `tendcf-install.sh enable` so interrupt or mid-enable failure still drains cf-agent.
+        guest_int = FakeLinuxSystemdGuest(
+            self.golden, self.good_inv, self.pin, interrupt_on_enable=True
+        )
+        with self.assertRaises(obs1_linux.Interrupted):
+            self._run_fake(guest_int)
+        self.assertTrue(guest_int.uninstalled)
+        uninstall_idx = next(
+            i for i, cmd in enumerate(guest_int.commands) if "uninstall" in cmd
+        )
+        post_uninstall_cmds = guest_int.commands[uninstall_idx + 1 :]
+        self.assertTrue(
+            any("/usr/bin/ps" in cmd for cmd in post_uninstall_cmds),
+            "expected cleanup to drain execd after interrupt during enable",
+        )
+
+        # Mid-enable non-zero exit followed by disable failure keeps drain armed for cleanup.
+        guest_fail = FakeLinuxSystemdGuest(
+            self.golden, self.good_inv, self.pin, fail_enable_rc=1
+        )
+        orig_run = guest_fail.run_cmd
+
+        def _fail_disable_too(argv: list[str], **kw: Any) -> obs1_linux.CmdResult:
+            if any(a.endswith("tendcf-install.sh") for a in argv) and "disable" in argv:
+                return obs1_linux.CmdResult(1, "", "disable failed\n")
+            return orig_run(argv, **kw)
+
+        guest_fail.run_cmd = _fail_disable_too  # type: ignore[method-assign]
+        rc, _ = self._run_fake(guest_fail)
+        self.assertEqual(rc, 1)
+        uninstall_idx2 = next(
+            i for i, cmd in enumerate(guest_fail.commands) if "uninstall" in cmd
+        )
+        post_uninstall_cmds2 = guest_fail.commands[uninstall_idx2 + 1 :]
+        self.assertTrue(
+            any("/usr/bin/ps" in cmd for cmd in post_uninstall_cmds2),
+            "expected cleanup to drain execd after failed enable/disable",
+        )
 
     def test_wait_execd_drained_cgroup_and_ps_fallback(self) -> None:
         clock = FakeClock()

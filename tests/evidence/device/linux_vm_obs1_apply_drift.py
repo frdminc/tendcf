@@ -464,14 +464,25 @@ def _close_proc_pipes(proc: Any) -> None:
                 pass
 
 
+PRIVILEGED_INTERRUPT_WAIT_S = 5.0
+
+
 def default_runner(
     argv: list[str],
     *,
     input_bytes: bytes | None = None,
     timeout: int = 120,
     popen_cls: Any = subprocess.Popen,
+    interrupt_wait_s: float = PRIVILEGED_INTERRUPT_WAIT_S,
 ) -> CmdResult:
-    """Run a command with bounded wait, handling PermissionError when signaling privileged children."""
+    """Run a command with bounded wait, handling PermissionError when signaling privileged children.
+
+    When an interrupt (`SIGINT`/`SIGTERM`) arrives during a root-wrapped child and
+    `proc.kill()` raises `PermissionError`, pipes are closed first and `proc.wait`
+    waits up to `interrupt_wait_s` seconds before re-raising. If the privileged child
+    outlives that window, it remains bounded by its root-side `/usr/bin/timeout`
+    wrapper, though cleanup may briefly race the in-flight child.
+    """
     # Privileged commands are wrapped in root-side `/usr/bin/timeout`; give Python a +15s backstop.
     outer_timeout = timeout + 15 if argv[:2] == ["sudo", "-n"] else timeout
     proc = popen_cls(
@@ -514,7 +525,13 @@ def default_runner(
         except PermissionError:
             kill_denied = True
         if kill_denied:
+            # Close pipes first so a child blocked on stdin/stdout can exit, then
+            # bound-wait briefly before cleanup runs.
             _close_proc_pipes(proc)
+            try:
+                proc.wait(timeout=interrupt_wait_s)
+            except (OSError, subprocess.SubprocessError):
+                pass
         else:
             try:
                 proc.wait(timeout=5)
@@ -743,11 +760,27 @@ class LinuxSystemdHost:
             timeout=30,
         )
         if r.rc != 0:
-            return []
+            raise StepFail(
+                f"cf-execd outputs list failed (rc {r.rc}): {clip(r.stderr or r.stdout, 200)}"
+            )
         try:
-            return [row[0] for row in json.loads(r.stdout).get("files", [])]
-        except (ValueError, TypeError, AttributeError, IndexError, KeyError, RecursionError):
-            return []
+            doc = json.loads(r.stdout)
+        except (ValueError, RecursionError) as exc:
+            raise StepFail(
+                f"cf-execd outputs list returned invalid JSON: {clip(r.stdout, 200)}"
+            ) from exc
+        if not isinstance(doc, dict) or not isinstance(doc.get("files"), list):
+            raise StepFail(
+                f"cf-execd outputs list returned malformed schema: {clip(r.stdout, 200)}"
+            )
+        names: list[str] = []
+        for row in doc["files"]:
+            if not isinstance(row, list) or not row or not isinstance(row[0], str):
+                raise StepFail(
+                    f"cf-execd outputs list returned malformed file row: {clip(repr(row), 200)}"
+                )
+            names.append(row[0])
+        return names
 
     def _read_new_execd_output(self, before_names: list[str]) -> dict[str, Any] | None:
         r = self.run_cmd(
@@ -759,11 +792,32 @@ class LinuxSystemdHost:
             timeout=30,
         )
         if r.rc != 0:
-            return None
+            raise StepFail(
+                f"cf-execd outputs read failed (rc {r.rc}): {clip(r.stderr or r.stdout, 200)}"
+            )
         try:
-            return json.loads(r.stdout).get("newest")
-        except (ValueError, AttributeError, RecursionError):
+            doc = json.loads(r.stdout)
+        except (ValueError, RecursionError) as exc:
+            raise StepFail(
+                f"cf-execd outputs read returned invalid JSON: {clip(r.stdout, 200)}"
+            ) from exc
+        if not isinstance(doc, dict) or "newest" not in doc:
+            raise StepFail(
+                f"cf-execd outputs read returned malformed schema: {clip(r.stdout, 200)}"
+            )
+        newest = doc["newest"]
+        if newest is None:
             return None
+        if (
+            not isinstance(newest, dict)
+            or not isinstance(newest.get("file"), str)
+            or not isinstance(newest.get("lines"), list)
+            or not all(isinstance(line, str) for line in newest["lines"])
+        ):
+            raise StepFail(
+                f"cf-execd outputs read returned malformed newest entry: {clip(repr(newest), 200)}"
+            )
+        return newest
 
     def _run_agent(
         self,
@@ -784,6 +838,7 @@ class LinuxSystemdHost:
         finished_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         output = (r.stdout + r.stderr).splitlines()
         execd_new_output = self._read_new_execd_output(before_outputs) if capture_execd_output else None
+        execd_output_kept = execd_new_output is not None if capture_execd_output else None
         scan_lines = list(output)
         if execd_new_output is not None:
             scan_lines.extend(execd_new_output.get("lines") or [])
@@ -797,6 +852,7 @@ class LinuxSystemdHost:
             "output_lines": len(output),
         }
         if capture_execd_output:
+            report["execd_output_kept"] = bool(execd_output_kept)
             report["execd_output_file"] = execd_new_output["file"] if execd_new_output else None
             report["execd_output_lines"] = execd_new_output["lines"] if execd_new_output else []
         self.rec.step(label, agent_report=report)
@@ -831,6 +887,7 @@ class LinuxSystemdHost:
             "refusal_reported": any(REFUSAL in line for line in scan_lines),
             "failures_reported": any(SERVICE_PROBLEM.search(line) for line in scan_lines),
             "output": output,
+            "execd_output_kept": execd_output_kept,
             "execd_output_file": execd_new_output["file"] if execd_new_output else None,
             "rc": r.rc,
             "finished_mono": finished_mono,
@@ -1250,7 +1307,7 @@ def scenarios(rec: lib.Recorder, host: LinuxSystemdHost) -> None:
         "first cf-execd --once repairs drift and restarts in systemd",
         sha=good,
         restarted=True,
-        check_output_signals=bool(ex1["execd_output_file"]),
+        check_output_signals=bool(ex1["execd_output_kept"]),
     )
 
     # Immediately drift again inside CFEngine's default 1-minute ifelapsed lock window.
@@ -1266,6 +1323,7 @@ def scenarios(rec: lib.Recorder, host: LinuxSystemdHost) -> None:
     rec.step(
         "ifelapsed observation",
         seconds_since_first_execd=gap_before_ex2,
+        execd_output_kept=ex2_imm["execd_output_kept"],
         execd_output_file=ex2_imm["execd_output_file"],
         note=(
             "expecting CFEngine 1-minute ifelapsed lock suppression on immediate second "
@@ -1290,13 +1348,14 @@ def scenarios(rec: lib.Recorder, host: LinuxSystemdHost) -> None:
         "third cf-execd --once repairs drift and restarts after wait",
         sha=good,
         restarted=True,
-        check_output_signals=bool(ex3_after["execd_output_file"]),
+        check_output_signals=bool(ex3_after["execd_output_kept"]),
     )
 
     # Enable tendcf-execd.service and verify active/enabled/root before disabling and draining it.
+    # Mark drain armed BEFORE calling enable so an interrupt or mid-enable failure after
+    # `systemctl enable --now` still drains in-flight cf-agent children during cleanup.
+    host.execd_enabled_during_run = True
     en = host.run_cmd(sudo_argv([host.installer, "enable"], timeout=120), timeout=120)
-    if en.rc == 0:
-        host.execd_enabled_during_run = True
     rec.step(
         "tendcf-install.sh enable",
         agent_report={"exit_status": en.rc, "output": (en.stdout + en.stderr).splitlines()[:40]},
@@ -1334,8 +1393,6 @@ def scenarios(rec: lib.Recorder, host: LinuxSystemdHost) -> None:
         ),
     )
     dis = host.run_cmd(sudo_argv([host.installer, "disable"], timeout=120), timeout=120)
-    if dis.rc == 0:
-        host.execd_enabled_during_run = False
     rec.step(
         "tendcf-install.sh disable",
         agent_report={"exit_status": dis.rc, "output": (dis.stdout + dis.stderr).splitlines()[:40]},
@@ -1350,6 +1407,8 @@ def scenarios(rec: lib.Recorder, host: LinuxSystemdHost) -> None:
         sleep_fn=host.sleep_fn,
         monotonic_fn=host.monotonic_fn,
     )
+    if dis.rc == 0 and drain.get("drained"):
+        host.execd_enabled_during_run = False
     rec.step("post-disable tendcf-execd.service drain", drain_observation=drain)
     after_dis = host.observe("observer after tendcf-install.sh disable")
     rec.check(
@@ -1431,14 +1490,17 @@ def _check_clean_starting_state(
 
     # Check root-only audit spool and any pre-existing CMDB host_specific.json.
     wd_r = run_cmd(sudo_argv([installer, "workdir"], timeout=60), timeout=60)
-    existing_inv_path: str | None = None
-    if wd_r.rc == 0 and wd_r.stdout.strip():
-        wd = _validate_workdir(wd_r.stdout.strip())
-        existing_inv_path = f"{wd}/data/host_specific.json"
+    if wd_r.rc != 0:
+        raise StepFail(
+            f"preflight workdir query failed (rc {wd_r.rc}): {clip(wd_r.stderr or wd_r.stdout, 200)}"
+        )
+    wd_str = wd_r.stdout.strip()
+    if not wd_str:
+        raise StepFail("preflight workdir query returned empty output")
+    wd = _validate_workdir(wd_str)
+    existing_inv_path = f"{wd}/data/host_specific.json"
 
-    inspect_paths = [AUDIT_SPOOL_DIR, AUDIT_SPOOL_LOG]
-    if existing_inv_path is not None:
-        inspect_paths.append(existing_inv_path)
+    inspect_paths = [AUDIT_SPOOL_DIR, AUDIT_SPOOL_LOG, existing_inv_path]
     pre_r = run_cmd(
         sudo_argv([python_bin, "-I", "-S", "-B", "-", *inspect_paths], timeout=30),
         input_bytes=LINUX_PREFLIGHT_PY.encode("utf-8"),
@@ -1453,13 +1515,12 @@ def _check_clean_starting_state(
         raise Refusal(
             f"{AUDIT_SPOOL_LOG} already exists; refusing to run on a host with existing audit spool records"
         )
-    if existing_inv_path is not None:
-        inv_info = pre_info.get(existing_inv_path, {})
-        if inv_info.get("exists"):
-            if not inv_info.get("is_file") or inv_info.get("sha256") not in allowed_inventory_hashes:
-                raise Refusal(
-                    f"{existing_inv_path} exists with non-canary data; refusing to overwrite a live host's CMDB"
-                )
+    inv_info = pre_info.get(existing_inv_path, {})
+    if inv_info.get("exists"):
+        if not inv_info.get("is_file") or inv_info.get("sha256") not in allowed_inventory_hashes:
+            raise Refusal(
+                f"{existing_inv_path} exists with non-canary data; refusing to overwrite a live host's CMDB"
+            )
     return bool(pre_info.get(AUDIT_SPOOL_DIR, {}).get("exists"))
 
 
@@ -1496,8 +1557,11 @@ def _cleanup_system_state(
         if not dr_ex.get("drained"):
             errors.append(f"execd drain failed: {dr_ex.get('error')}")
 
-    # Stop canary first (so an unlinked unit file still stops the live process; L2), then disable/remove.
+    # Stop canary first (so an unlinked unit file still stops the live process; L2),
+    # clear any failed state (best-effort; reset-failed may exit non-zero when the
+    # unit is absent or not failed), then disable/remove.
     run_cmd(sudo_argv(["/usr/bin/systemctl", "stop", CANARY_UNIT], timeout=60), timeout=60)
+    run_cmd(sudo_argv(["/usr/bin/systemctl", "reset-failed", CANARY_UNIT], timeout=60), timeout=60)
     run_cmd(sudo_argv(["/usr/bin/systemctl", "disable", "--now", CANARY_UNIT], timeout=60), timeout=60)
     rm = run_cmd(sudo_argv(["/bin/rm", "-f", CANARY_UNIT_PATH], timeout=60), timeout=60)
     if rm.rc != 0:
