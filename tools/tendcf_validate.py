@@ -2490,10 +2490,11 @@ def _bootstrap_device_config(
                 code="usage_error",
                 exit_code=EXIT_USAGE,
             )
-        if disallow_standing_grants and safeguard_policy.disabled_categories:
+        if safeguard_policy.disabled_categories:
             raise DeviceValidateError(
-                "REFUSED: safeguard_policy may not disable safeguard categories while disallow_standing_grants is true",
-                code="usage_error",
+                "REFUSED: disabling safeguard categories requires an owner-signed `update-safeguards` record "
+                "(unsigned initial opt-outs at `init` are refused)",
+                code="signed_opt_out_required",
                 exit_code=EXIT_USAGE,
             )
 
@@ -3144,6 +3145,7 @@ _REJECTION_LOG_EXEMPT_CODES = (
     "display_incomplete",
     "pilot_allowlist_violation",
     "safeguard_halt_needs_owner",
+    "safeguard_halt_needs_owner_expiry_recorded",
 )
 
 
@@ -13845,7 +13847,10 @@ def accept_release(
                         vc_box[0] = _materialize_v11_quarantine(abs_state, release_dir, vc_box[0])
                         vc = vc_box[0]
 
-                def _standing_pre_commit_gate() -> None:
+                decision_time_box: list[datetime.datetime] = [verify_time]
+
+                def _standing_pre_commit_gate(observed_expired: bool) -> datetime.datetime:
+                    nonlocal current_time
                     if eff_sg_accept is not None:
                         assert authoritative_diff is not None
                         try:
@@ -13865,11 +13870,19 @@ def accept_release(
                         standing_sg_eval_box[0] = sg_ev
                         if not sg_ev.delegated_auto_apply_allowed:
                             summary = _format_safeguard_halt_summary(sg_ev)
+                            halt_code = (
+                                "safeguard_halt_needs_owner_expiry_recorded"
+                                if observed_expired
+                                else "safeguard_halt_needs_owner"
+                            )
                             raise DeviceValidateError(
                                 "HALTED (needs-owner): delegated change triggered default-on safeguards and requires "
                                 f"direct owner approval: {summary}",
-                                code="safeguard_halt_needs_owner",
-                                details={"safeguard_evaluation": sg_ev.to_doc()},
+                                code=halt_code,
+                                details={
+                                    "safeguard_evaluation": sg_ev.to_doc(),
+                                    "observed_expiry_recorded": bool(observed_expired),
+                                },
                             )
                     # Only acquire output locks, reclaim abandoned staging, and materialize quarantine AFTER
                     # every canonical enforcer check AND SafeguardPolicy admission have passed.
@@ -13882,6 +13895,20 @@ def accept_release(
                         nonblocking=True,
                     )
                     vc_box[0] = _materialize_v11_quarantine(abs_state, release_dir, vc_box[0])
+                    # Astra R2 #3: Re-sample UTC AFTER blocking lock wait / quarantine verification and
+                    # re-check TUF freshness + return the post-wait clock so ApprovalEnforcer revalidates
+                    # grant & covering-grant expiry BEFORE committing Phase A.
+                    post_gate_time = _sample_utc(now, clock_fn)
+                    if post_gate_time < decision_time_box[0]:
+                        raise DeviceValidateError(
+                            "REFUSED: UTC clock moved backward during pre-commit wait",
+                            code="clock_rollback",
+                        )
+                    if post_gate_time > decision_time_box[0]:
+                        decision_time_box[0] = post_gate_time
+                        current_time = post_gate_time
+                        _recheck_release_freshness_at_decision(vc_box[0], post_gate_time)
+                    return post_gate_time
 
                 # R12 M2 + R6 M4 + R5 M5: Preflight serialized anchor witness size ONLY for file-backed anchor BEFORE reservation!
                 owners_for_budget = _extract_owners_for_authority_pin(vc.cfg, vc.goal_doc)
@@ -13913,6 +13940,7 @@ def accept_release(
 
                 # R4 M5: Re-sample decision-time UTC clock IMMEDIATELY before locked enforcement & re-check TUF freshness!
                 decision_time = _sample_utc(now, clock_fn)
+                decision_time_box[0] = decision_time
                 current_time = decision_time
                 if decision_time > verify_time:
                     _recheck_release_freshness_at_decision(vc, decision_time)
@@ -13930,7 +13958,7 @@ def accept_release(
                         _commit_verified_generation_locked(
                             abs_state,
                             vc_cur,
-                            current_time=decision_time,
+                            current_time=decision_time_box[0],
                             projection_out=abs_proj,
                             policy_symlink=abs_pol,
                             actuation_id=act_id,
@@ -14303,6 +14331,7 @@ def _load_safeguard_nonces_locked(abs_state: Path) -> list[dict[str, Any]]:
     if not isinstance(raw_list, list):
         raise DeviceValidateError(f"REFUSED: invalid {_SAFEGUARD_NONCES_FILENAME} nonces array", code="integrity_error")
     out: list[dict[str, Any]] = []
+    seen_nonces: set[str] = set()
     for entry in raw_list:
         if (
             not isinstance(entry, dict)
@@ -14315,6 +14344,9 @@ def _load_safeguard_nonces_locked(abs_state: Path) -> list[dict[str, Any]]:
             or not _AE.KEY_ID_RE.match(entry["host_key"])
         ):
             raise DeviceValidateError(f"REFUSED: malformed entry in {_SAFEGUARD_NONCES_FILENAME}", code="integrity_error")
+        if entry["nonce"] in seen_nonces:
+            raise DeviceValidateError(f"REFUSED: duplicate nonce in {_SAFEGUARD_NONCES_FILENAME}", code="integrity_error")
+        seen_nonces.add(entry["nonce"])
         try:
             _TUF.parse_utc_timestamp(entry["issued_at"], label="safeguard_nonce.issued_at")
             _TUF.parse_utc_timestamp(entry["expires_at"], label="safeguard_nonce.expires_at")
@@ -14338,6 +14370,31 @@ def _authoritative_owner_keys_for_governance_locked(
     allow_same_fs_anchor: bool = False,
 ) -> list[str]:
     """Return sorted authoritative `owner`-role Ed25519 keys for safeguard governance (never `covered-signer` or `host_key`)."""
+    # Astra R2 #4: Reconcile independent rollback-anchor enrollment and caller directory authority FIRST,
+    # before trusting local `hwm.json` / `bootstrap_owner_keys` or writing `safeguard-nonces.json` / `device-config.json`,
+    # while preserving legitimate first bootstrap when neither local enrollment nor independent witness enrollment exists.
+    gov_anchor = _resolve_rollback_anchor(
+        abs_state,
+        cfg,
+        rollback_anchor=rollback_anchor,
+        rollback_anchor_path=rollback_anchor_path,
+        allow_same_fs_anchor=allow_same_fs_anchor,
+        create_parent=False,
+    )
+    gov_witness: dict[str, Any] | None = None
+    try:
+        if isinstance(gov_anchor, _StrictFileRollbackAnchor):
+            gov_witness = gov_anchor.read_witness()
+        gov_anchor_state = gov_anchor.read()
+    except _AE.EnforcementError as exc:
+        raise _map_enforcement_error(exc) from exc
+    if isinstance(gov_anchor, _StrictFileRollbackAnchor) and isinstance(gov_witness, dict):
+        _verify_file_witness_caller_authority_readonly(gov_anchor, gov_witness)
+    independent_enrolled = gov_anchor_state is not None or (
+        isinstance(gov_witness, dict)
+        and (gov_witness.get("enrolled") is True or gov_witness.get("store_generation") is not None)
+    )
+
     hwm_path = abs_state / "hwm.json"
     prior_goal: dict[str, Any] | None = None
     hwm: Any | None = None
@@ -14364,7 +14421,7 @@ def _authoritative_owner_keys_for_governance_locked(
             )
         owners = sorted(k for k in set(cfg.bootstrap_owner_keys) if k != cfg.host_key)
 
-    if _is_approval_store_present(abs_state):
+    if _is_approval_store_present(abs_state) or independent_enrolled:
         store = _open_approval_store(
             abs_state,
             cfg,
@@ -15056,8 +15113,10 @@ def complete_hold_for_device(
                 if vc.cfg.require_complete_display:
                     vc = dataclasses.replace(vc, display_complete_briefing_sha256=matched_briefing_sha)
                 vc_box_hold: list[_VerifiedRelease] = [vc]
+                decision_time_hold_box: list[datetime.datetime] = [verify_time]
 
-                def _hold_pre_commit_gate() -> None:
+                def _hold_pre_commit_gate(observed_expired: bool) -> datetime.datetime:
+                    nonlocal current_time
                     if eff_sg_hold is not None:
                         try:
                             sg_ev = _get_v11_contract().evaluate_safeguards(
@@ -15076,17 +15135,39 @@ def complete_hold_for_device(
                         hold_sg_eval_box[0] = sg_ev
                         if not sg_ev.delegated_auto_apply_allowed:
                             summary = _format_safeguard_halt_summary(sg_ev)
+                            halt_code = (
+                                "safeguard_halt_needs_owner_expiry_recorded"
+                                if observed_expired
+                                else "safeguard_halt_needs_owner"
+                            )
                             raise DeviceValidateError(
                                 "HALTED (needs-owner): pending hold-window change now triggers current safeguards and "
                                 f"requires direct owner approval: {summary}",
-                                code="safeguard_halt_needs_owner",
-                                details={"safeguard_evaluation": sg_ev.to_doc()},
+                                code=halt_code,
+                                details={
+                                    "safeguard_evaluation": sg_ev.to_doc(),
+                                    "observed_expiry_recorded": bool(observed_expired),
+                                },
                             )
                     act_stack.enter_context(
                         _acquire_output_locks((abs_proj, abs_pol), nonblocking=False, timeout_seconds=lock_timeout)
                     )
                     _cleanup_abandoned_staging(abs_state / "staging", exclude_name=exclude_name, nonblocking=True)
                     vc_box_hold[0] = _materialize_v11_quarantine(abs_state, release_dir, vc_box_hold[0])
+                    # Astra R2 #3: Re-sample UTC AFTER blocking lock wait / quarantine verification and
+                    # re-check TUF freshness + return post-wait clock so ApprovalEnforcer revalidates
+                    # hold & grant expiry (including dead-hold pruning) BEFORE committing Phase A.
+                    post_gate_time = _sample_utc(now, clock_fn)
+                    if post_gate_time < decision_time_hold_box[0]:
+                        raise DeviceValidateError(
+                            "REFUSED: UTC clock moved backward during pre-commit wait",
+                            code="clock_rollback",
+                        )
+                    if post_gate_time > decision_time_hold_box[0]:
+                        decision_time_hold_box[0] = post_gate_time
+                        current_time = post_gate_time
+                        _recheck_release_freshness_at_decision(vc_box_hold[0], post_gate_time)
+                    return post_gate_time
                 # R12 M2 + R8 H2: Standing hold completion NEVER performs an owner transition; preserve independent witness `pinned_owners`!
                 hold_owners_budget = _extract_owners_for_authority_pin(vc.cfg, vc.goal_doc)
                 cur_w_hold = store.anchor.read_witness() if isinstance(store.anchor, _StrictFileRollbackAnchor) else None
@@ -15114,6 +15195,7 @@ def complete_hold_for_device(
 
                 # R4 M5: Re-sample UTC + monotonic clocks IMMEDIATELY before locked hold completion!
                 decision_time = _sample_utc(now, clock_fn)
+                decision_time_hold_box[0] = decision_time
                 current_time = decision_time
                 if decision_time > verify_time:
                     _recheck_release_freshness_at_decision(vc, decision_time)
@@ -15132,7 +15214,7 @@ def complete_hold_for_device(
                         _commit_verified_generation_locked(
                             abs_state,
                             vc_cur,
-                            current_time=decision_time,
+                            current_time=decision_time_hold_box[0],
                             projection_out=abs_proj,
                             policy_symlink=abs_pol,
                             actuation_id=act_id,
@@ -25795,11 +25877,14 @@ def _read_cli_safeguard_policy(path: Path | None, *, enable_defaults: bool = Fal
             code="usage_error",
             exit_code=EXIT_USAGE,
         )
+    # Astra R2 #5: return None BEFORE loading `v11_contract.py` so standalone 4-file v9 installations
+    # (which omit `v11_contract.py`) continue to run `init` and `preview` cleanly without v11 flags.
+    if path is None and not enable_defaults:
+        return None
     c = _get_v11_contract()
     if enable_defaults:
         return c.SafeguardPolicy()
-    if path is None:
-        return None
+    assert path is not None
     raw = _read_cli_input_file_nonblocking(path, max_bytes=c.SAFEGUARD_MAX_POLICY_BYTES, label="safeguard policy")
     try:
         return c.SafeguardPolicy.from_json_bytes(raw)

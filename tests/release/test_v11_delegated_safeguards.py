@@ -12,10 +12,12 @@ Covers the 2026-12-18 operator rulings (fiefd docs/06 §6 row 19 / PR #31):
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1299,18 +1301,31 @@ class TestDelegatedSafeguardsEndToEnd(unittest.TestCase):
             self.assertEqual(doc_opt["safeguard_policy"]["disabled_categories"], [_V11C.SAFEGUARD_DESTRUCTIVE])
             self.assertIn("SAFEGUARD OPT-OUT ACTIVE", doc_opt["safeguard_policy"]["indicator"])
 
-            # 7. Now verify on a virtual ordinary-home device that owner opt-out of destructive safeguards lets an AI
-            #    standing-application remove an ordinary file with the suppressed trigger recorded!
+            # 7. Now verify on a virtual ordinary-home device that owner-signed opt-out of destructive safeguards lets
+            #    an AI standing-application remove an ordinary file with the suppressed trigger recorded!
             with mock.patch.object(
                 _DV,
                 "_default_pw_dir_resolver",
                 side_effect=lambda u: f"/home/{u}" if u == "alice" else None,
             ):
-                vdev = self._make_dev(
-                    policy=_V11C.SafeguardPolicy.from_doc(opt_out_pol),
-                    virtual_home_dest=True,
-                )
+                vdev = self._make_dev(virtual_home_dest=True)
                 v_en_nonce = _enroll_ai_grant(vdev)
+                v_sg_nonce = _DV.issue_safeguard_update_nonce(vdev.state, now=NOW, **vdev._anc_kw())["nonce"]
+                v_opt_rec = _sign_safeguard_update(
+                    {
+                        "kind": _V11C.SAFEGUARD_UPDATE_KIND,
+                        "host_id": HOST_ID,
+                        "host": HOST_KEY,
+                        "nonce": v_sg_nonce,
+                        "signer": OWNER_KEY,
+                        "sig_alg": "ed25519",
+                        "issued_at": NOW.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "safeguard_policy": opt_out_pol,
+                        "r9_disclosure_sha256": _V11C.SAFEGUARD_R9_DISCLOSURE_SHA256,
+                    },
+                    SEED_OWNER,
+                )
+                _DV.apply_safeguard_policy_update(vdev.state, record_bytes=v_opt_rec, now=NOW, **vdev._anc_kw())
                 rel2_dir = vdev.build_rel(
                     self.root / "vrel2-delete-after-optout",
                     2,
@@ -1722,6 +1737,748 @@ class TestDelegatedSafeguardsEndToEnd(unittest.TestCase):
                 dev.state, _DV._load_device_config(dev.state), create_if_missing=False, **anchor_kw
             ).inspect_readonly(allow_voided=False, require_private=True)
             self.assertEqual(snap_exp["last_seen_utc"], past_expiry.strftime("%Y-%m-%dT%H:%M:%SZ"))
+
+    def test_r3_init_refuses_unsigned_opt_outs_api_and_cli_without_creating_state(self) -> None:
+        # Astra R2 #1: disabling any safeguard category requires an owner-signed `update-safeguards` record;
+        # unsigned initial opt-outs MUST be refused at `init` (API and CLI) before any state creation, while
+        # all-enabled policies (including custom limits) remain permitted.
+        kr = _H._make_tuf_keyring()
+        root_file = self.root / "r3-root.json"
+        root_file.write_bytes(kr["root_v1"])
+        api_state = self.root / "r3-api-optout-state"
+        opt_out_pol = _V11C.SafeguardPolicy(
+            disabled_categories=(_V11C.SAFEGUARD_DESTRUCTIVE,),
+            r9_disclosure_acknowledged=True,
+        )
+        with self.assertRaises(_DV.DeviceValidateError) as ctx_api:
+            _DV.init_device_state(
+                api_state,
+                bootstrap_root_bytes=kr["root_v1"],
+                host_id=HOST_ID,
+                host_key=HOST_KEY,
+                max_schema_version=11,
+                expected_supervisor="launchd",
+                bootstrap_owner_keys=(OWNER_KEY,),
+                safeguard_policy=opt_out_pol,
+                now=NOW,
+            )
+        self.assertEqual(ctx_api.exception.code, "signed_opt_out_required")
+        self.assertFalse(api_state.exists())
+
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "TENDCF_ALLOW_SIMULATED_ANCHOR": "1",
+            "TENDCF_ALLOW_TEST_CLOCK": "1",
+        }
+        opt_pol_path = self.root / "opt-out-init.json"
+        opt_pol_path.write_bytes(opt_out_pol.canonical_bytes())
+        cli_state_bad = self.root / "r3-cli-optout-state"
+        r_bad = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-S",
+                "-B",
+                os.fspath(VALIDATOR_PY),
+                "init",
+                "--state-dir",
+                os.fspath(cli_state_bad),
+                "--bootstrap-root",
+                os.fspath(root_file),
+                "--host-id",
+                HOST_ID,
+                "--host-key",
+                HOST_KEY,
+                "--max-schema-version",
+                "11",
+                "--expected-supervisor",
+                "launchd",
+                "--bootstrap-owner-key",
+                OWNER_KEY,
+                "--safeguard-policy",
+                os.fspath(opt_pol_path),
+                "--now",
+                NOW.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        self.assertNotEqual(r_bad.returncode, 0)
+        self.assertEqual(json.loads(r_bad.stderr)["code"], "signed_opt_out_required")
+        self.assertFalse(cli_state_bad.exists())
+
+        # All-enabled custom-limits policy at `init` succeeds.
+        custom_ok_path = self.root / "custom-enabled-init.json"
+        custom_ok_path.write_bytes(_V11C.SafeguardPolicy(max_changed_entries=24, max_changed_domains=3).canonical_bytes())
+        cli_state_ok = self.root / "r3-cli-enabled-state"
+        r_ok = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-S",
+                "-B",
+                os.fspath(VALIDATOR_PY),
+                "init",
+                "--state-dir",
+                os.fspath(cli_state_ok),
+                "--bootstrap-root",
+                os.fspath(root_file),
+                "--host-id",
+                HOST_ID,
+                "--host-key",
+                HOST_KEY,
+                "--max-schema-version",
+                "11",
+                "--expected-supervisor",
+                "launchd",
+                "--bootstrap-owner-key",
+                OWNER_KEY,
+                "--safeguard-policy",
+                os.fspath(custom_ok_path),
+                "--now",
+                NOW.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        self.assertEqual(json.loads(r_ok.stdout)["safeguard_policy"]["max_changed_entries"], 24)
+
+    def test_r3_observed_expiry_preserved_on_safeguard_halt_for_accept_and_hold(self) -> None:
+        # Astra R2 #2: when a second covering grant is observed expired during a safeguard halt,
+        # `last_seen_utc` is durably recorded under a distinct canonical halt code while keeping
+        # application_seq_mark, pending_holds, and pending_actuation untouched (blocking backward clock after restart).
+        with mock.patch.object(_DV, "_default_pw_dir_resolver", lambda u: "/home/alice" if u == "alice" else None):
+            # Part A: standing-application accept halt with second expired covering grant
+            dev = self._make_dev(virtual_home_dest=True)
+            anchor_kw = dev._anc_kw()
+            enonce_live = _enroll_ai_grant(dev, grant_id="ai-live-r3")
+            exp_na = (NOW + datetime.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            en_exp = _DV.issue_enrollment_nonce_for_device(
+                dev.state,
+                grant_id="ai-cover-exp",
+                mode="standing-refusal",
+                covered_signers=(DELEGATED_SIGNER,),
+                grant_class="ordinary",
+                developer_mode=False,
+                ceremony_level="privileged",
+                not_after=exp_na,
+                now=NOW,
+                **anchor_kw,
+            )
+            _DV.enroll_standing_grant(
+                dev.state,
+                record_bytes=_H._sign_approval_record(
+                    {
+                        "schema_version": 11,
+                        "record_kind": "standing-enrollment",
+                        "host": HOST_KEY,
+                        "signer": OWNER_KEY,
+                        "sig_alg": "ed25519",
+                        "nonce": en_exp["nonce"],
+                        "grant_id": "ai-cover-exp",
+                        "grant_state": "active",
+                        "generation": 1,
+                        "mode": "standing-refusal",
+                        "covered_signers": [DELEGATED_SIGNER],
+                        "class": "ordinary",
+                        "developer_mode": False,
+                        "not_after": exp_na,
+                    },
+                    SEED_OWNER,
+                ),
+                now=NOW,
+                **anchor_kw,
+            )
+            rel_del = dev.build_rel(self.root / "r3-del-obs", 2, {"/home/alice/app.conf": {"state": "absent"}}, {})
+            prev_del = _DV.preview_release(dev.state, release_source=rel_del, now=NOW, **anchor_kw)
+            app_live = _standing_app_record(
+                enrollment_nonce=enonce_live,
+                baseline_sha=prev_del["baseline_sha256"],
+                proposed_sha=prev_del["proposed_sha256"],
+                seq=1,
+                grant_id="ai-live-r3",
+            )
+            t_obs = NOW + datetime.timedelta(hours=2)
+            with self.assertRaises(_DV.DeviceValidateError) as ctx_obs:
+                _DV.accept_release(
+                    dev.state,
+                    release_source=rel_del,
+                    record_bytes=app_live,
+                    now=t_obs,
+                    **anchor_kw,
+                )
+            self.assertEqual(ctx_obs.exception.code, "safeguard_halt_needs_owner_expiry_recorded")
+            self.assertTrue(ctx_obs.exception.details["observed_expiry_recorded"])
+            snap_after = _DV._open_approval_store(
+                dev.state, _DV._load_device_config(dev.state), create_if_missing=False, **anchor_kw
+            ).inspect_readonly(allow_voided=False, require_private=True)
+            self.assertEqual(snap_after["last_seen_utc"], t_obs.strftime("%Y-%m-%dT%H:%M:%SZ"))
+            self.assertEqual(snap_after["grants"]["ai-live-r3"]["application_seq_mark"], 0)
+            self.assertEqual(snap_after["pending_holds"], {})
+            self.assertIsNone(snap_after["pending_actuation"])
+            # Simulated restart with backward UTC clock inside the observed-expiry window MUST be refused!
+            with self.assertRaises(_DV.DeviceValidateError) as ctx_rb:
+                _DV.accept_release(
+                    dev.state,
+                    release_source=rel_del,
+                    record_bytes=app_live,
+                    now=NOW + datetime.timedelta(minutes=90),
+                    **anchor_kw,
+                )
+            self.assertEqual(ctx_rb.exception.code, "utc_clock_rollback")
+
+            # Part B: confirmed hold-window completion halt with second expired covering grant
+            hold_sub = self.root / "r3-hold-obs"
+            hold_sub.mkdir(mode=0o700)
+            old_root = self.root
+            self.root = hold_sub
+            try:
+                hdev = self._make_dev(
+                    policy=_V11C.SafeguardPolicy(max_changed_entries=10),
+                    virtual_home_dest=True,
+                )
+            finally:
+                self.root = old_root
+            hak = hdev._anc_kw()
+            h_na = (NOW + datetime.timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            en_h = _DV.issue_enrollment_nonce_for_device(
+                hdev.state,
+                grant_id="ai-hold-live",
+                mode="hold-window",
+                hold_seconds=60,
+                covered_signers=(DELEGATED_SIGNER,),
+                grant_class="ordinary",
+                developer_mode=False,
+                ceremony_level="privileged",
+                not_after=h_na,
+                now=NOW,
+                **hak,
+            )
+            _DV.enroll_standing_grant(
+                hdev.state,
+                record_bytes=_H._sign_approval_record(
+                    {
+                        "schema_version": 11,
+                        "record_kind": "standing-enrollment",
+                        "host": HOST_KEY,
+                        "signer": OWNER_KEY,
+                        "sig_alg": "ed25519",
+                        "nonce": en_h["nonce"],
+                        "grant_id": "ai-hold-live",
+                        "grant_state": "active",
+                        "generation": 1,
+                        "mode": "hold-window",
+                        "hold_seconds": 60,
+                        "covered_signers": [DELEGATED_SIGNER],
+                        "class": "ordinary",
+                        "developer_mode": False,
+                        "not_after": h_na,
+                    },
+                    SEED_OWNER,
+                ),
+                now=NOW,
+                **hak,
+            )
+            # Build a 2-file ordinary change that passes initial max_changed_entries=10, open + confirm hold
+            c_a, c_b = b"a-new\n", b"b-new\n"
+            rel_h = hdev.build_rel(
+                hold_sub / "rel-hold-2",
+                2,
+                {
+                    "/home/alice/app.conf": {
+                        "state": "present",
+                        "bundle": "dotfiles",
+                        "owner": "alice",
+                        "group": "alice",
+                        "mode": "0644",
+                        "conflict_policy": "refuse",
+                        "content": {"blob": {"sha256": _H._sha256_pref(c_a), "size_bytes": len(c_a)}},
+                    },
+                    "/home/alice/extra.conf": {
+                        "state": "present",
+                        "bundle": "dotfiles",
+                        "owner": "alice",
+                        "group": "alice",
+                        "mode": "0644",
+                        "conflict_policy": "refuse",
+                        "content": {"blob": {"sha256": _H._sha256_pref(c_b), "size_bytes": len(c_b)}},
+                    },
+                },
+                {_H._sha256_pref(c_a): c_a, _H._sha256_pref(c_b): c_b},
+            )
+            prev_h = _DV.preview_release(hdev.state, release_source=rel_h, now=NOW, **hak)
+            app_h = _standing_app_record(
+                enrollment_nonce=str(en_h["nonce"]),
+                baseline_sha=prev_h["baseline_sha256"],
+                proposed_sha=prev_h["proposed_sha256"],
+                seq=1,
+                grant_id="ai-hold-live",
+            )
+            held_res = _DV.accept_release(
+                hdev.state,
+                release_source=rel_h,
+                record_bytes=app_h,
+                display_confirmed=True,
+                briefing_sha256=prev_h["briefing_sha256"],
+                now=NOW,
+                now_mono=100.0,
+                boot_epoch="boot-r3",
+                **hak,
+            )
+            self.assertEqual(held_res["decision"], "held")
+            # Enroll second covering wait-for-user grant expiring at NOW + 1h, and tighten safeguards to max_changed_entries=1
+            en_hc = _DV.issue_enrollment_nonce_for_device(
+                hdev.state,
+                grant_id="ai-hold-cover-exp",
+                mode="wait-for-user",
+                covered_signers=(DELEGATED_SIGNER,),
+                grant_class="ordinary",
+                developer_mode=False,
+                ceremony_level="privileged",
+                not_after=exp_na,
+                now=NOW,
+                **hak,
+            )
+            _DV.enroll_standing_grant(
+                hdev.state,
+                record_bytes=_H._sign_approval_record(
+                    {
+                        "schema_version": 11,
+                        "record_kind": "standing-enrollment",
+                        "host": HOST_KEY,
+                        "signer": OWNER_KEY,
+                        "sig_alg": "ed25519",
+                        "nonce": en_hc["nonce"],
+                        "grant_id": "ai-hold-cover-exp",
+                        "grant_state": "active",
+                        "generation": 1,
+                        "mode": "wait-for-user",
+                        "covered_signers": [DELEGATED_SIGNER],
+                        "class": "ordinary",
+                        "developer_mode": False,
+                        "not_after": exp_na,
+                    },
+                    SEED_OWNER,
+                ),
+                now=NOW,
+                **hak,
+            )
+            sg_n = _DV.issue_safeguard_update_nonce(hdev.state, now=NOW, **hak)["nonce"]
+            _DV.apply_safeguard_policy_update(
+                hdev.state,
+                record_bytes=_sign_safeguard_update(
+                    {
+                        "kind": _V11C.SAFEGUARD_UPDATE_KIND,
+                        "host_id": HOST_ID,
+                        "host": HOST_KEY,
+                        "nonce": sg_n,
+                        "signer": OWNER_KEY,
+                        "sig_alg": "ed25519",
+                        "issued_at": NOW.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "safeguard_policy": _V11C.SafeguardPolicy(max_changed_entries=1).to_dict(),
+                    },
+                    SEED_OWNER,
+                ),
+                now=NOW,
+                **hak,
+            )
+            with self.assertRaises(_DV.DeviceValidateError) as ctx_hobs:
+                _DV.complete_hold_for_device(
+                    hdev.state,
+                    release_source=rel_h,
+                    hold_id=held_res["hold_id"],
+                    now=t_obs,
+                    now_mono=500.0,
+                    boot_epoch="boot-r3",
+                    **hak,
+                )
+            self.assertEqual(ctx_hobs.exception.code, "safeguard_halt_needs_owner_expiry_recorded")
+            snap_h = _DV._open_approval_store(
+                hdev.state, _DV._load_device_config(hdev.state), create_if_missing=False, **hak
+            ).inspect_readonly(allow_voided=False, require_private=True)
+            self.assertEqual(snap_h["last_seen_utc"], t_obs.strftime("%Y-%m-%dT%H:%M:%SZ"))
+            self.assertIn(prev_h["proposed_sha256"], snap_h["pending_holds"])
+            self.assertIsNone(snap_h["pending_actuation"])
+            with self.assertRaises(_DV.DeviceValidateError) as ctx_hrb:
+                _DV.complete_hold_for_device(
+                    hdev.state,
+                    release_source=rel_h,
+                    hold_id=held_res["hold_id"],
+                    now=NOW + datetime.timedelta(minutes=90),
+                    now_mono=600.0,
+                    boot_epoch="boot-r3",
+                    **hak,
+                )
+            self.assertEqual(ctx_hrb.exception.code, "utc_clock_rollback")
+
+    def test_r3_clock_crossing_expiry_during_output_lock_wait_blocks_accept_and_hold(self) -> None:
+        # Astra R2 #3: if UTC crosses grant expiry while waiting on output locks inside pre_commit_gate,
+        # both `accept_release` and `complete_hold_for_device` MUST refuse BEFORE reservation/actuation
+        # (and hold completion MUST prune the expired hold).
+        with mock.patch.object(_DV, "_default_pw_dir_resolver", lambda u: "/home/alice" if u == "alice" else None):
+            # Part A: standing-application accept
+            dev = self._make_dev(virtual_home_dest=True)
+            ak = dev._anc_kw()
+            short_na = (NOW + datetime.timedelta(seconds=60)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            en_s = _DV.issue_enrollment_nonce_for_device(
+                dev.state,
+                grant_id="ai-wait-exp",
+                mode="standing-approval",
+                covered_signers=(DELEGATED_SIGNER,),
+                grant_class="ordinary",
+                developer_mode=False,
+                ceremony_level="privileged",
+                not_after=short_na,
+                now=NOW,
+                **ak,
+            )
+            _DV.enroll_standing_grant(
+                dev.state,
+                record_bytes=_H._sign_approval_record(
+                    {
+                        "schema_version": 11,
+                        "record_kind": "standing-enrollment",
+                        "host": HOST_KEY,
+                        "signer": OWNER_KEY,
+                        "sig_alg": "ed25519",
+                        "nonce": en_s["nonce"],
+                        "grant_id": "ai-wait-exp",
+                        "grant_state": "active",
+                        "generation": 1,
+                        "mode": "standing-approval",
+                        "covered_signers": [DELEGATED_SIGNER],
+                        "class": "ordinary",
+                        "developer_mode": False,
+                        "not_after": short_na,
+                    },
+                    SEED_OWNER,
+                ),
+                now=NOW,
+                **ak,
+            )
+            c_ok = b"updated-safe\n"
+            rel_safe = dev.build_rel(
+                self.root / "r3-wait-safe",
+                2,
+                {
+                    "/home/alice/app.conf": {
+                        "state": "present",
+                        "bundle": "dotfiles",
+                        "owner": "alice",
+                        "group": "alice",
+                        "mode": "0644",
+                        "conflict_policy": "refuse",
+                        "content": {"blob": {"sha256": _H._sha256_pref(c_ok), "size_bytes": len(c_ok)}},
+                    }
+                },
+                {_H._sha256_pref(c_ok): c_ok},
+            )
+            prev_s = _DV.preview_release(dev.state, release_source=rel_safe, now=NOW, **ak)
+            app_s = _standing_app_record(
+                enrollment_nonce=str(en_s["nonce"]),
+                baseline_sha=prev_s["baseline_sha256"],
+                proposed_sha=prev_s["proposed_sha256"],
+                seq=1,
+                grant_id="ai-wait-exp",
+            )
+            cur_clock = [NOW + datetime.timedelta(seconds=30)]
+            real_acquire = _DV._acquire_output_locks
+
+            @contextlib.contextmanager
+            def _advancing_output_locks(*args: Any, **kwargs: Any) -> Any:
+                cur_clock[0] = NOW + datetime.timedelta(seconds=120)
+                with real_acquire(*args, **kwargs) as val:
+                    yield val
+
+            with mock.patch.object(_DV, "_acquire_output_locks", side_effect=_advancing_output_locks):
+                with self.assertRaises(_DV.DeviceValidateError) as ctx_w:
+                    _DV.accept_release(
+                        dev.state,
+                        release_source=rel_safe,
+                        record_bytes=app_s,
+                        clock_fn=lambda: cur_clock[0],
+                        **ak,
+                    )
+            self.assertEqual(ctx_w.exception.code, "grant_expired")
+            snap_w = _DV._open_approval_store(
+                dev.state, _DV._load_device_config(dev.state), create_if_missing=False, **ak
+            ).inspect_readonly(allow_voided=False, require_private=True)
+            self.assertEqual(snap_w["grants"]["ai-wait-exp"]["application_seq_mark"], 0)
+            self.assertEqual(snap_w["last_seen_utc"], (NOW + datetime.timedelta(seconds=120)).strftime("%Y-%m-%dT%H:%M:%SZ"))
+
+            # Part B: confirmed hold-window completion crossing expiry during output-lock wait
+            hsub = self.root / "r3-hold-wait"
+            hsub.mkdir(mode=0o700)
+            old_root = self.root
+            self.root = hsub
+            try:
+                hdev = self._make_dev(virtual_home_dest=True)
+            finally:
+                self.root = old_root
+            hak = hdev._anc_kw()
+            en_hw = _DV.issue_enrollment_nonce_for_device(
+                hdev.state,
+                grant_id="ai-hold-wait-exp",
+                mode="hold-window",
+                hold_seconds=10,
+                covered_signers=(DELEGATED_SIGNER,),
+                grant_class="ordinary",
+                developer_mode=False,
+                ceremony_level="privileged",
+                not_after=short_na,
+                now=NOW,
+                **hak,
+            )
+            _DV.enroll_standing_grant(
+                hdev.state,
+                record_bytes=_H._sign_approval_record(
+                    {
+                        "schema_version": 11,
+                        "record_kind": "standing-enrollment",
+                        "host": HOST_KEY,
+                        "signer": OWNER_KEY,
+                        "sig_alg": "ed25519",
+                        "nonce": en_hw["nonce"],
+                        "grant_id": "ai-hold-wait-exp",
+                        "grant_state": "active",
+                        "generation": 1,
+                        "mode": "hold-window",
+                        "hold_seconds": 10,
+                        "covered_signers": [DELEGATED_SIGNER],
+                        "class": "ordinary",
+                        "developer_mode": False,
+                        "not_after": short_na,
+                    },
+                    SEED_OWNER,
+                ),
+                now=NOW,
+                **hak,
+            )
+            rel_hs = hdev.build_rel(
+                hsub / "rel-hw-safe",
+                2,
+                {
+                    "/home/alice/app.conf": {
+                        "state": "present",
+                        "bundle": "dotfiles",
+                        "owner": "alice",
+                        "group": "alice",
+                        "mode": "0644",
+                        "conflict_policy": "refuse",
+                        "content": {"blob": {"sha256": _H._sha256_pref(c_ok), "size_bytes": len(c_ok)}},
+                    }
+                },
+                {_H._sha256_pref(c_ok): c_ok},
+            )
+            prev_hs = _DV.preview_release(hdev.state, release_source=rel_hs, now=NOW, **hak)
+            app_hs = _standing_app_record(
+                enrollment_nonce=str(en_hw["nonce"]),
+                baseline_sha=prev_hs["baseline_sha256"],
+                proposed_sha=prev_hs["proposed_sha256"],
+                seq=1,
+                grant_id="ai-hold-wait-exp",
+            )
+            held_w = _DV.accept_release(
+                hdev.state,
+                release_source=rel_hs,
+                record_bytes=app_hs,
+                display_confirmed=True,
+                briefing_sha256=prev_hs["briefing_sha256"],
+                now=NOW,
+                now_mono=10.0,
+                boot_epoch="boot-hw",
+                **hak,
+            )
+            self.assertEqual(held_w["decision"], "held")
+            cur_clock[0] = NOW + datetime.timedelta(seconds=30)
+            with mock.patch.object(_DV, "_acquire_output_locks", side_effect=_advancing_output_locks):
+                with self.assertRaises(_DV.DeviceValidateError) as ctx_hw:
+                    _DV.complete_hold_for_device(
+                        hdev.state,
+                        release_source=rel_hs,
+                        hold_id=held_w["hold_id"],
+                        clock_fn=lambda: cur_clock[0],
+                        now_mono=50.0,
+                        boot_epoch="boot-hw",
+                        **hak,
+                    )
+            self.assertEqual(ctx_hw.exception.code, "grant_expired_at_hold_apply")
+            snap_hw = _DV._open_approval_store(
+                hdev.state, _DV._load_device_config(hdev.state), create_if_missing=False, **hak
+            ).inspect_readonly(allow_voided=False, require_private=True)
+            self.assertNotIn(prev_hs["proposed_sha256"], snap_hw["pending_holds"])
+            self.assertEqual(snap_hw["last_seen_utc"], (NOW + datetime.timedelta(seconds=120)).strftime("%Y-%m-%dT%H:%M:%SZ"))
+
+    def test_r3_governance_checks_enrolled_directory_authority_and_duplicate_nonces(self) -> None:
+        # Astra R2 #4 + §II.2: governance writes reconcile independent witness enrollment + caller directory
+        # authority pin AND reject duplicate nonces in safeguard-nonces.json.
+        dev = self._make_dev()
+        ak = dev._anc_kw()
+
+        # 1. Duplicate nonce values in safeguard-nonces.json are rejected with integrity_error.
+        dup_n = "ab" * 32
+        iso_now = NOW.strftime("%Y-%m-%dT%H:%M:%SZ")
+        iso_exp = (NOW + datetime.timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        (dev.state / "safeguard-nonces.json").write_bytes(
+            _TUF.jcs_bytes(
+                {
+                    "schema_version": 1,
+                    "nonces": [
+                        {"nonce": dup_n, "host_id": HOST_ID, "host_key": HOST_KEY, "issued_at": iso_now, "expires_at": iso_exp},
+                        {"nonce": dup_n, "host_id": HOST_ID, "host_key": HOST_KEY, "issued_at": iso_now, "expires_at": iso_exp},
+                    ],
+                }
+            )
+        )
+        os.chmod(dev.state / "safeguard-nonces.json", 0o600)
+        with self.assertRaises(_DV.DeviceValidateError) as ctx_dup:
+            _DV.issue_safeguard_update_nonce(dev.state, now=NOW, **ak)
+        self.assertEqual(ctx_dup.exception.code, "integrity_error")
+        (dev.state / "safeguard-nonces.json").unlink()
+
+        # 2. Cloned / mismatched state directory pointing at the original enrolled rollback anchor MUST be refused!
+        clone_state = self.root / "r3-clone-state"
+        shutil.copytree(dev.state, clone_state, symlinks=True)
+        os.chmod(clone_state, 0o700)
+        with self.assertRaises(_DV.DeviceValidateError) as ctx_mm:
+            _DV.issue_safeguard_update_nonce(clone_state, now=NOW, **ak)
+        self.assertEqual(ctx_mm.exception.code, "anchor_authority_mismatch")
+        self.assertFalse((clone_state / "safeguard-nonces.json").exists())
+
+        # 3. Enrolled device with deleted local approval/ and approval-enrolled marker MUST be refused (not treated as fresh bootstrap)!
+        shutil.rmtree(dev.state / "approval")
+        for marker_name in ("approval-enrolled", "consent-enrolled.json"):
+            mp = dev.state / marker_name
+            if mp.exists():
+                mp.unlink()
+        with self.assertRaises(_DV.DeviceValidateError) as ctx_lost:
+            _DV.issue_safeguard_update_nonce(dev.state, now=NOW, **ak)
+        self.assertEqual(ctx_lost.exception.code, "approval_store_lost")
+        self.assertFalse((dev.state / "safeguard-nonces.json").exists())
+
+    def test_r3_standalone_v9_four_file_cli_init_and_preview_without_v11_contract(self) -> None:
+        # Astra R2 #5: standalone 4-file v9 installation (omitting v11_contract.py) MUST run CLI `init` and
+        # `preview` cleanly without raising `missing_v11_contract` when no v11 safeguard flags are passed.
+        tools_dir = VALIDATOR_PY.parent
+        v9_dir = self.root / "standalone-v9-tools"
+        v9_dir.mkdir(mode=0o700)
+        for fname in ("tendcf_validate.py", "tuf_release.py", "approval_enforce.py", "projector.py"):
+            shutil.copy2(tools_dir / fname, v9_dir / fname)
+        self.assertFalse((v9_dir / "v11_contract.py").exists())
+
+        kr = _H._make_tuf_keyring()
+        root_file = self.root / "v9-root.json"
+        root_file.write_bytes(kr["root_v1"])
+        v9_state = self.root / "v9-state"
+        v9_anchor = self.root / "v9-anchor" / "witness.json"
+        v9_anchor.parent.mkdir(mode=0o700)
+        now_s = NOW.strftime("%Y-%m-%dT%H:%M:%SZ")
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "TENDCF_ALLOW_SIMULATED_ANCHOR": "1",
+            "TENDCF_ALLOW_TEST_CLOCK": "1",
+        }
+        r_init = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-S",
+                "-B",
+                os.fspath(v9_dir / "tendcf_validate.py"),
+                "init",
+                "--state-dir",
+                os.fspath(v9_state),
+                "--bootstrap-root",
+                os.fspath(root_file),
+                "--host-id",
+                HOST_ID,
+                "--host-key",
+                HOST_KEY,
+                "--max-schema-version",
+                "9",
+                "--expected-supervisor",
+                "launchd",
+                "--bootstrap-owner-key",
+                OWNER_KEY,
+                "--rollback-anchor",
+                os.fspath(v9_anchor),
+                "--now",
+                now_s,
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(r_init.returncode, 0, f"stdout={r_init.stdout}\nstderr={r_init.stderr}")
+        self.assertEqual(json.loads(r_init.stdout)["status"], "initialized")
+
+        # Also verify standalone v9 `preview` dispatches cleanly without touching `v11_contract.py`
+        # (even a minimal v9 release directory reaches TUF verification instead of failing `missing_v11_contract`).
+        rel_v9 = self.root / "v9-rel"
+        pol = _H._build_tar({"promises.cf": (0o644, b"# policy v1\n")}, prefix="policy/")
+        goal_v9 = {
+            "schema_version": 9,
+            "host": HOST_KEY,
+            "domains": {
+                "device-trust": {
+                    "coverage": "comprehensive",
+                    "entries": {
+                        "advisor-key": {OWNER_KEY: {"role": "owner", "state": "present"}},
+                        "agent": {
+                            "tendcf-agent": {
+                                "sha256": "sha256:" + "d" * 64,
+                                "state": "present",
+                                "version": "ops-v1.0.0",
+                            }
+                        },
+                        "policy-tree": {"tree": {"sha256": _H._sha256_pref(pol), "state": "present"}},
+                        "supervisor": {"host": {"name": "launchd", "state": "present"}},
+                        "trust-policy": {
+                            "consent": {"local_yes_required": False, "state": "present", "tier": "operator"}
+                        },
+                    },
+                }
+            },
+        }
+        _H._write_v11_release_dir(
+            rel_v9,
+            kr=kr,
+            version=1,
+            host_id=HOST_ID,
+            policy_tar_bytes=pol,
+            goal_doc=goal_v9,
+            blobs={},
+        )
+        r_prev = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-S",
+                "-B",
+                os.fspath(v9_dir / "tendcf_validate.py"),
+                "preview",
+                "--state-dir",
+                os.fspath(v9_state),
+                "--release-dir",
+                os.fspath(rel_v9),
+                "--rollback-anchor",
+                os.fspath(v9_anchor),
+                "--now",
+                now_s,
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(r_prev.returncode, 0, f"stdout={r_prev.stdout}\nstderr={r_prev.stderr}")
+        self.assertEqual(json.loads(r_prev.stdout)["status"], "previewed")
 
 
 if __name__ == "__main__":

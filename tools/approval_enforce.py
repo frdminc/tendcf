@@ -4284,7 +4284,7 @@ class ApprovalEnforcer:
         before_anchor_hook: Callable[[], None] | None = None,
         before_apply_hook: Callable[[], None] | None = None,
         before_publish_hook: Callable[[], None] | None = None,
-        pre_commit_gate: Callable[[], None] | None = None,
+        pre_commit_gate: Callable[[bool], datetime.datetime | str | None] | None = None,
     ) -> ApplicationResult:
         """Validate and execute/hold/park a `standing-application`.
 
@@ -4536,7 +4536,52 @@ class ApprovalEnforcer:
                 )
 
             if pre_commit_gate is not None:
-                pre_commit_gate()
+                if observed_expired:
+                    # Preserve observed expiry of any covering grant durably BEFORE the gate can halt,
+                    # without mutating application_seq_mark, pending_holds, or pending_actuation.
+                    self._record_observed_expiry_unlocked(state, now_dt)
+                resamp_post = pre_commit_gate(observed_expired)
+                if resamp_post is not None:
+                    resamp_dt = _coerce_utc(resamp_post)
+                    self._check_utc_clock_monotonic(state, resamp_dt)
+                    if resamp_dt > now_dt:
+                        now_dt = resamp_dt
+                        if self._is_expired(scope.get("not_after"), now_dt):
+                            self._record_observed_expiry_unlocked(state, now_dt)
+                            raise ScopeError("grant_expired", f"grant_id {grant_id!r} expired during pre-commit wait")
+                        effective_mode, effective_hold_seconds, obs_exp2 = self._resolve_covering_precedence(
+                            state,
+                            signer=signer,
+                            derived_class=derived_class,
+                            now_dt=now_dt,
+                            roles=roles,
+                        )
+                        if effective_mode == "standing-refusal":
+                            if obs_exp2:
+                                self._record_observed_expiry_unlocked(state, now_dt)
+                            raise ScopeError(
+                                "standing_refusal",
+                                "a covering active standing-refusal grant refuses this change",
+                            )
+                        if effective_mode == "hold-window" and actual_proposed_hash in state["pending_holds"]:
+                            if obs_exp2:
+                                self._record_observed_expiry_unlocked(state, now_dt)
+                            raise ReplayError(
+                                "duplicate_pending_hold",
+                                "a pending hold already exists for this proposed_sha256",
+                            )
+                        if effective_mode == "wait-for-user":
+                            if obs_exp2:
+                                self._record_observed_expiry_unlocked(state, now_dt)
+                            return ApplicationResult(
+                                decision="parked",
+                                host=self.host,
+                                grant_id=grant_id,
+                                generation=generation,
+                                application_seq=app_seq,
+                                proposed_sha256=actual_proposed_hash,
+                                effective_mode="wait-for-user",
+                            )
 
             # Persist application_seq durably BEFORE actuation or starting hold (Item 5).
             grant["application_seq_mark"] = app_seq
@@ -4682,7 +4727,7 @@ class ApprovalEnforcer:
         expected_display_binding: dict[str, Any] | None = None,
         before_apply_hook: Callable[[], None] | None = None,
         before_publish_hook: Callable[[], None] | None = None,
-        pre_commit_gate: Callable[[], None] | None = None,
+        pre_commit_gate: Callable[[bool], datetime.datetime | str | None] | None = None,
     ) -> ApplicationResult:
         """Complete a confirmed hold window after monotonic elapsed time, re-evaluating EVERY check."""
         proposed_goal = copy.deepcopy(proposed_goal)
@@ -4931,7 +4976,58 @@ class ApprovalEnforcer:
                 )
 
             if pre_commit_gate is not None:
-                pre_commit_gate()
+                if observed_expired:
+                    # Preserve observed expiry of any covering grant durably BEFORE the gate can halt,
+                    # without mutating pending_holds or pending_actuation.
+                    self._record_observed_expiry_unlocked(state, now_dt)
+                resamp_post = pre_commit_gate(observed_expired)
+                if resamp_post is not None:
+                    resamp_dt = _coerce_utc(resamp_post)
+                    self._check_utc_clock_monotonic(state, resamp_dt)
+                    if resamp_dt > now_dt:
+                        now_dt = resamp_dt
+                        if self._is_expired(scope.get("not_after"), now_dt):
+                            prune_dead_hold_and_commit()
+                            raise ScopeError(
+                                "grant_expired_at_hold_apply",
+                                f"grant {grant_id!r} expired during pre-commit wait (Item 17)",
+                            )
+                        effective_mode, effective_hold_seconds, obs_exp2 = self._resolve_covering_precedence(
+                            state,
+                            signer=signer,
+                            derived_class=hold["ceremony_class"],
+                            now_dt=now_dt,
+                            roles=roles,
+                        )
+                        if effective_mode == "standing-refusal":
+                            prune_dead_hold_and_commit()
+                            raise ScopeError(
+                                "standing_refusal_at_hold_apply",
+                                "a covering standing-refusal grant now refuses this held change",
+                            )
+                        if effective_mode == "wait-for-user":
+                            if obs_exp2:
+                                self._record_observed_expiry_unlocked(state, now_dt)
+                            return ApplicationResult(
+                                decision="parked",
+                                host=self.host,
+                                grant_id=grant_id,
+                                generation=hold["generation"],
+                                application_seq=hold["application_seq"],
+                                proposed_sha256=proposed_sha256,
+                                effective_mode="wait-for-user",
+                            )
+                        required_hold = max(
+                            int(hold["hold_seconds"]),
+                            int(effective_hold_seconds) if effective_hold_seconds is not None else 0,
+                        )
+                        if not (elapsed >= required_hold):
+                            if obs_exp2:
+                                self._record_observed_expiry_unlocked(state, now_dt)
+                            raise ScopeError(
+                                "hold_window_not_elapsed",
+                                f"hold window elapsed {elapsed:.3f}s < required {required_hold}s",
+                            )
 
             # Phase A: remove pending hold, record pending_actuation & UTC durably BEFORE actuating.
             del state["pending_holds"][proposed_sha256]
