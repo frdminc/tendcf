@@ -9,8 +9,9 @@ Implements the physical second-APFS-volume rollback-anchor verification required
 Subcommands:
   plan-volume       Print an operator-reviewable, fail-closed one-time admin
                     `diskutil apfs addVolume` + `tmutil addexclusion -v` +
-                    `.metadata_never_index` setup plan (read-only; zero mutations;
-                    zero embedded host UUIDs/serials).
+                    `.metadata_never_index` setup plan bound to the exact newly
+                    created APFS volume UUID (read-only; zero mutations; zero
+                    embedded host UUIDs/serials).
   run               Run the unprivileged N4 drills against an isolated drill
                     directory on a dedicated internal APFS volume and an isolated
                     state directory on the primary Data volume (zero daily-driver
@@ -20,9 +21,11 @@ Subcommands:
                     explicitly listed as manual physical checks.
   verify-post-reboot
                     Verify a preserved `--keep-for-reboot` drill manifest after a
-                    real reboot (boot-id change, distinct internal APFS volumes,
-                    rechecked Darwin volume hygiene, intact witness digest,
-                    read-only `doctor` clean, and complete `apply-user` reconvergence).
+                    real reboot (boot session UUID change, same verified Data and
+                    dedicated internal APFS volume identities, rechecked Darwin
+                    volume hygiene, exact Release 2 goal/config/ledger/claim
+                    confinement, intact witness digest, read-only `doctor` clean,
+                    and complete `apply-user` reconvergence).
 
 Pure Python stdlib (runs under `python3 -I -S`).
 """
@@ -57,10 +60,16 @@ _CONTAINER_RE = re.compile(r"^disk[0-9]+$")
 _VOLNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
 _SIZE_RE = re.compile(r"^([1-9][0-9]*)([kKmMgGtT])$")
-_SIZE_MULT = {"k": 1024, "m": 1024**2, "g": 1024**3, "t": 1024**4}
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+# diskutil(8) SIZES uses decimal (powers-of-1000) multipliers for K/M/G/T.
+_SIZE_MULT = {"k": 1000, "m": 1000**2, "g": 1000**3, "t": 1000**4}
 _MARKER_FILENAME = ".tendcf-n4-drill-marker.json"
 _MANIFEST_SCHEMA_VERSION = 2
 _MAX_JSON_FILE_BYTES = 1024 * 1024
+_REL1_BYTES = b"n4-release-1\n"
+_REL2_BYTES = b"n4-release-2\n"
+_REL3_BYTES = b"n4-release-3\n"
+_DRILL_HOST_ID = "n4-drill-host"
 _ROLLBACK_REFUSAL_CODES = frozenset(
     {
         "store_missing_rollback",
@@ -70,7 +79,14 @@ _ROLLBACK_REFUSAL_CODES = frozenset(
         "anchor_authority_mismatch",
     }
 )
-_EPHEMERAL_PREFIXES = ("/tmp", "/private/tmp", "/var/folders", "/private/var/folders")
+_EPHEMERAL_PREFIXES_LOWER = (
+    "/tmp",
+    "/private/tmp",
+    "/var/tmp",
+    "/private/var/tmp",
+    "/var/folders",
+    "/private/var/folders",
+)
 
 
 def _load_mod(name: str, path: Path) -> Any:
@@ -101,19 +117,24 @@ def _parse_size_bytes(raw: str, *, label: str) -> int:
     return int(m.group(1)) * _SIZE_MULT[m.group(2).lower()]
 
 
-def _get_boot_id() -> str:
+def _get_boot_session_id() -> str:
+    """Return an OS boot-session identifier immune to wall-clock / NTP adjustments."""
     if platform.system() == "Darwin":
-        res = subprocess.run(["/usr/sbin/sysctl", "-n", "kern.boottime"], capture_output=True, text=True, check=False)
+        res = subprocess.run(
+            ["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"], capture_output=True, text=True, check=False
+        )
         out = res.stdout.strip()
         if res.returncode != 0 or not out:
-            raise RuntimeError(f"REFUSED: cannot determine Darwin boot identity via sysctl kern.boottime: {res.stderr.strip()}")
-        return f"darwin:{out}"
+            raise RuntimeError(
+                f"REFUSED: cannot determine Darwin boot session UUID via sysctl kern.bootsessionuuid: {res.stderr.strip()}"
+            )
+        return f"darwin-boot:{out}"
     boot_path = Path("/proc/sys/kernel/random/boot_id")
     if boot_path.is_file():
         bid = boot_path.read_text(encoding="utf-8").strip()
         if bid:
-            return f"linux:{bid}"
-    raise RuntimeError("REFUSED: cannot determine OS boot identity")
+            return f"linux-boot:{bid}"
+    raise RuntimeError("REFUSED: cannot determine OS boot session identity")
 
 
 def _validate_path_no_symlinks(
@@ -125,7 +146,7 @@ def _validate_path_no_symlinks(
     require_owned: bool = True,
     require_private: bool = False,
 ) -> tuple[Path, os.stat_result | None]:
-    """Validate an absolute path rejecting symlink traversal at every component."""
+    """Validate an absolute path rejecting symlink traversal and group/world-writable ancestors."""
     raw = os.fspath(path)
     if not raw or "\x00" in raw or "\n" in raw or "\r" in raw:
         raise RuntimeError(f"REFUSED: {label} contains invalid characters")
@@ -152,18 +173,20 @@ def _validate_path_no_symlinks(
         if stat.S_ISLNK(st.st_mode):
             raise RuntimeError(f"REFUSED: {label} traverses a symlink at {cur}")
 
+        mode = stat.S_IMODE(st.st_mode)
         if not is_last:
             if not stat.S_ISDIR(st.st_mode):
                 raise RuntimeError(f"REFUSED: {label} parent component is not a directory: {cur}")
-            # Parent components must be owned by root or current user and not world-writable unless sticky (/tmp, /var/tmp)
             if st.st_uid not in (0, uid):
                 raise RuntimeError(f"REFUSED: {label} parent component owned by unexpected uid {st.st_uid}: {cur}")
-            mode = stat.S_IMODE(st.st_mode)
-            if (mode & 0o002) and not (mode & stat.S_ISVTX):
-                raise RuntimeError(f"REFUSED: {label} parent component is world-writable without sticky bit: {cur}")
+            # Reject group-writable or world-writable ancestors unless sticky root-owned shared dir (/tmp, /var/tmp, /dev/shm)
+            is_sticky_root = st.st_uid == 0 and bool(mode & stat.S_ISVTX)
+            if (mode & 0o022) and not is_sticky_root:
+                raise RuntimeError(
+                    f"REFUSED: {label} parent component {cur} is group/world-writable (mode 0o{mode:o})"
+                )
             continue
 
-        # Leaf checks
         if expect_kind == "dir" and not stat.S_ISDIR(st.st_mode):
             raise RuntimeError(f"REFUSED: {label} must be a directory: {cur}")
         if expect_kind == "file" and not stat.S_ISREG(st.st_mode):
@@ -172,23 +195,47 @@ def _validate_path_no_symlinks(
             raise RuntimeError(f"REFUSED: {label} already exists (refusing overwrite): {cur}")
         if require_owned and st.st_uid != uid:
             raise RuntimeError(f"REFUSED: {label} must be owned by current user (uid {uid}): {cur}")
-        if require_private and (stat.S_IMODE(st.st_mode) & 0o077):
+        if require_private and (mode & 0o077):
             raise RuntimeError(
-                f"REFUSED: {label} has unsafe permissions 0o{stat.S_IMODE(st.st_mode):o} (expected private 0700/0600): {cur}"
+                f"REFUSED: {label} has unsafe permissions 0o{mode:o} (expected private 0700/0600): {cur}"
             )
+        if not require_private and expect_kind == "dir" and (mode & 0o022):
+            raise RuntimeError(f"REFUSED: {label} directory {cur} is group/world-writable (mode 0o{mode:o})")
         return cur, st
     raise RuntimeError(f"REFUSED: {label} cannot be filesystem root")
 
 
+def _ensure_safe_default_state_parent() -> Path:
+    """Validate ~/.local/state ancestors strictly without following symlinks BEFORE creating missing leaves."""
+    home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
+    _validate_path_no_symlinks(home, label="home directory", must_exist=True, expect_kind="dir", require_owned=True)
+    local_dir = home / ".local"
+    state_dir = local_dir / "state"
+    for d, lbl in ((local_dir, "~/.local"), (state_dir, "~/.local/state")):
+        try:
+            os.lstat(d)
+        except FileNotFoundError:
+            os.mkdir(d, 0o700)
+        _validate_path_no_symlinks(d, label=lbl, must_exist=True, expect_kind="dir", require_owned=True)
+    return state_dir
+
+
 def _check_not_ephemeral_manifest_path(manifest_path: Path) -> None:
-    norm = os.path.normpath(os.fspath(manifest_path))
-    for pref in _EPHEMERAL_PREFIXES:
-        if norm == pref or norm.startswith(pref + "/"):
-            raise RuntimeError(
-                f"REFUSED: --keep-for-reboot manifest path {manifest_path} is inside an ephemeral directory "
-                f"({pref}) that macOS clears across reboot; choose a persistent private path such as "
-                f"$HOME/.local/state/tendcf-n4-reboot-manifest.json"
-            )
+    """Case-insensitive check rejecting ephemeral directories (and symlink aliases) for persistent manifests."""
+    candidates = [os.path.normpath(os.fspath(manifest_path))]
+    try:
+        candidates.append(os.path.normpath(os.fspath(manifest_path.parent.resolve() / manifest_path.name)))
+    except OSError:
+        pass
+    for cand in candidates:
+        low = cand.lower()
+        for pref in _EPHEMERAL_PREFIXES_LOWER:
+            if low == pref or low.startswith(pref + "/"):
+                raise RuntimeError(
+                    f"REFUSED: --keep-for-reboot manifest path {manifest_path} resolves into ephemeral directory "
+                    f"({pref}) that macOS may clear across reboot; choose a persistent private path such as "
+                    f"$HOME/.local/state/tendcf-n4-reboot-manifest.json"
+                )
 
 
 def _write_exclusive_private_json(path: Path, payload: bytes, *, label: str) -> None:
@@ -261,6 +308,8 @@ def _snapshot_tree(root: Path) -> dict[str, tuple[Any, ...]]:
     out: dict[str, tuple[Any, ...]] = {}
     if not os.path.lexists(root):
         return out
+    rst = os.lstat(root)
+    out["."] = ("dir" if stat.S_ISDIR(rst.st_mode) else "other", stat.S_IMODE(rst.st_mode))
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames.sort()
         for name in sorted(dirnames) + sorted(filenames):
@@ -347,33 +396,48 @@ def _find_mountpoint(path: Path) -> Path:
     return cur
 
 
+def _hash_volume_identity(*, vol_uuid: str, container: str) -> str:
+    """One-way opaque hash of (container, volume UUID) so raw host UUIDs never enter logs/manifests."""
+    return hashlib.sha256(f"tendcf-n4-vol-v1\x00{container}\x00{vol_uuid}".encode("utf-8")).hexdigest()
+
+
 def _inspect_darwin_apfs_volume(path: Path) -> dict[str, Any]:
-    """Inspect a path's backing APFS volume on Darwin via `diskutil info -plist` (no UUIDs emitted to reports)."""
+    """Inspect a path's backing mountpoint on Darwin via `diskutil info -plist <mountpoint>`."""
     if platform.system() != "Darwin":
-        return {"is_darwin": False, "is_apfs": False, "is_internal": False}
+        return {"is_darwin": False, "is_apfs": False, "is_internal": False, "identity_sha256": None, "is_data_role": False}
     diskutil_bin = shutil.which("diskutil") or "/usr/sbin/diskutil"
     if not os.path.isfile(diskutil_bin):
         raise RuntimeError("REFUSED: /usr/sbin/diskutil unavailable on Darwin")
-    res = subprocess.run([diskutil_bin, "info", "-plist", os.fspath(path)], capture_output=True, check=False)
+    mountpoint = _find_mountpoint(path)
+    res = subprocess.run([diskutil_bin, "info", "-plist", os.fspath(mountpoint)], capture_output=True, check=False)
     if res.returncode != 0 or not res.stdout:
-        raise RuntimeError(f"REFUSED: diskutil info -plist failed for {path}: {res.stderr.decode('utf-8', 'replace').strip()}")
+        raise RuntimeError(
+            f"REFUSED: diskutil info -plist failed for mountpoint {mountpoint}: {res.stderr.decode('utf-8', 'replace').strip()}"
+        )
     try:
         info = plistlib.loads(res.stdout)
     except Exception as exc:
-        raise RuntimeError(f"REFUSED: cannot parse diskutil plist for {path}: {exc}") from exc
+        raise RuntimeError(f"REFUSED: cannot parse diskutil plist for {mountpoint}: {exc}") from exc
     if not isinstance(info, dict):
-        raise RuntimeError(f"REFUSED: unexpected diskutil plist root for {path}")
+        raise RuntimeError(f"REFUSED: unexpected diskutil plist root for {mountpoint}")
     fs_type = str(info.get("FilesystemType") or info.get("FilesystemName") or "").lower()
     is_apfs = fs_type == "apfs" or "apfs" in fs_type
     is_internal = info.get("Internal") is True
     vol_uuid = str(info.get("VolumeUUID") or "")
     dev_id = str(info.get("DeviceIdentifier") or "")
     container = str(info.get("APFSContainerReference") or "")
+    roles_raw = info.get("APFSVolumeRoles") or info.get("APFSVolumeRole") or []
+    roles = [str(r) for r in roles_raw] if isinstance(roles_raw, (list, tuple)) else [str(roles_raw)]
+    actual_mount = os.path.normpath(str(info.get("MountPoint") or ""))
+    is_data_role = ("Data" in roles) or actual_mount in ("/", "/System/Volumes/Data")
+    id_hash = _hash_volume_identity(vol_uuid=vol_uuid, container=container) if (vol_uuid and container) else None
     return {
         "is_darwin": True,
         "is_apfs": is_apfs,
         "is_internal": is_internal,
-        "has_volume_identity": bool(vol_uuid and dev_id),
+        "is_data_role": is_data_role,
+        "has_volume_identity": bool(vol_uuid and dev_id and container),
+        "identity_sha256": id_hash,
         "_vol_uuid": vol_uuid,
         "_dev_id": dev_id,
         "_container": container,
@@ -434,7 +498,7 @@ def _check_darwin_volume_hygiene(anchor_dir: Path, *, require_pass: bool) -> dic
 
 
 def _verify_physical_apfs_pair(state_parent: Path, anchor_dir: Path, *, require_pass: bool) -> dict[str, Any]:
-    """Verify distinct internal APFS volumes on Darwin; returns sanitized summary without raw UUIDs."""
+    """Verify distinct internal APFS volumes (Data + dedicated anchor) on Darwin without emitting raw UUIDs."""
     state_dev = os.stat(state_parent).st_dev
     anchor_dev = os.stat(anchor_dir).st_dev
     distinct_dev = state_dev != anchor_dev
@@ -443,6 +507,8 @@ def _verify_physical_apfs_pair(state_parent: Path, anchor_dir: Path, *, require_
             "platform": platform.system(),
             "distinct_st_dev": distinct_dev,
             "physical_apfs_verified": False,
+            "state_volume_id_sha256": None,
+            "anchor_volume_id_sha256": None,
             "volume_hygiene": _check_darwin_volume_hygiene(anchor_dir, require_pass=False),
         }
 
@@ -455,11 +521,18 @@ def _verify_physical_apfs_pair(state_parent: Path, anchor_dir: Path, *, require_
         and st_info["_vol_uuid"] != an_info["_vol_uuid"]
         and st_info["_dev_id"] != an_info["_dev_id"]
     )
-    apfs_ok = st_info["is_apfs"] and an_info["is_apfs"] and st_info["is_internal"] and an_info["is_internal"] and distinct_vol
+    apfs_ok = (
+        st_info["is_apfs"]
+        and an_info["is_apfs"]
+        and st_info["is_internal"]
+        and an_info["is_internal"]
+        and st_info["is_data_role"]
+        and distinct_vol
+    )
     if require_pass and not apfs_ok:
         raise RuntimeError(
-            "REFUSED: physical N4 requires two distinct INTERNAL APFS volumes "
-            f"(state apfs={st_info['is_apfs']}/internal={st_info['is_internal']}, "
+            "REFUSED: physical N4 requires primary Data APFS volume + distinct dedicated INTERNAL APFS anchor volume "
+            f"(state apfs={st_info['is_apfs']}/internal={st_info['is_internal']}/data_role={st_info['is_data_role']}, "
             f"anchor apfs={an_info['is_apfs']}/internal={an_info['is_internal']}, distinct={distinct_vol})"
         )
     hygiene = _check_darwin_volume_hygiene(anchor_dir, require_pass=require_pass)
@@ -467,8 +540,54 @@ def _verify_physical_apfs_pair(state_parent: Path, anchor_dir: Path, *, require_
         "platform": "Darwin",
         "distinct_st_dev": distinct_dev,
         "physical_apfs_verified": bool(apfs_ok and hygiene["tmutil_excluded"] and hygiene["metadata_never_index_regular"]),
+        "state_volume_id_sha256": st_info["identity_sha256"],
+        "anchor_volume_id_sha256": an_info["identity_sha256"],
         "volume_hygiene": hygiene,
     }
+
+
+def select_new_apfs_volume(
+    before_list_plist: dict[str, Any],
+    after_list_plist: dict[str, Any],
+    *,
+    expected_container: str,
+    expected_name: str,
+    expected_mount: str,
+    info_by_uuid: dict[str, dict[str, Any]],
+) -> tuple[str, str]:
+    """Identify the single newly created APFS volume by before/after container UUID diff and verify its identity."""
+
+    def _extract_uuids(plist_doc: dict[str, Any]) -> set[str]:
+        found: set[str] = set()
+        for cont in plist_doc.get("Containers", []):
+            if cont.get("ContainerReference") == expected_container:
+                for vol in cont.get("Volumes", []):
+                    uid = vol.get("APFSVolumeUUID")
+                    if isinstance(uid, str) and uid:
+                        found.add(uid)
+        return found
+
+    added = _extract_uuids(after_list_plist) - _extract_uuids(before_list_plist)
+    if len(added) != 1:
+        raise RuntimeError(
+            f"REFUSED: expected exactly 1 new APFS volume in {expected_container}, found {len(added)}"
+        )
+    new_uuid = next(iter(added))
+    info = info_by_uuid.get(new_uuid)
+    if not isinstance(info, dict):
+        raise RuntimeError(f"REFUSED: missing diskutil info for newly created volume {new_uuid}")
+    if info.get("APFSContainerReference") != expected_container:
+        raise RuntimeError("REFUSED: newly created volume belongs to an unexpected APFS container")
+    if info.get("Internal") is not True:
+        raise RuntimeError("REFUSED: newly created volume is not an internal disk")
+    if "apfs" not in str(info.get("FilesystemType") or "").lower():
+        raise RuntimeError("REFUSED: newly created volume is not APFS")
+    if info.get("VolumeName") != expected_name:
+        raise RuntimeError(f"REFUSED: newly created volume name mismatch ({info.get('VolumeName')!r} != {expected_name!r})")
+    actual_mount = os.path.normpath(str(info.get("MountPoint") or ""))
+    if actual_mount != os.path.normpath(expected_mount):
+        raise RuntimeError(f"REFUSED: newly created volume mounted at {actual_mount!r}, expected {expected_mount!r}")
+    return new_uuid, actual_mount
 
 
 def build_volume_plan(
@@ -488,7 +607,7 @@ def build_volume_plan(
     quota_bytes = _parse_size_bytes(quota, label="--quota") if quota is not None else None
     reserve_bytes = _parse_size_bytes(reserve, label="--reserve") if reserve is not None else None
     if quota_bytes is not None and reserve_bytes is not None and reserve_bytes > quota_bytes:
-        raise ValueError(f"--reserve ({reserve}) must not exceed --quota ({quota}) per diskutil(8)")
+        raise ValueError(f"--reserve ({reserve}) must not exceed --quota ({quota}) per diskutil(8) decimal SIZES")
 
     mount = f"/Volumes/{volume_name}"
     anchor_dir = f"{mount}/tendcf-anchor"
@@ -501,20 +620,29 @@ def build_volume_plan(
     q_mount = shlex.quote(mount)
     q_anchor = shlex.quote(anchor_dir)
     q_container = shlex.quote(container)
+    q_name = shlex.quote(volume_name)
     q_owner = shlex.quote(f"{owner_user}:staff")
 
-    # Fail-closed shell snippet: refuse occupied mount path, create volume, bind subsequent
-    # admin actions strictly to the verified APFS device inside `container`, and use `tmutil -v`.
+    # Fail-closed shell snippet: refuse occupied mount path, snapshot container UUIDs before
+    # creation, add volume, verify the exact single newly added APFS volume UUID + container +
+    # Internal + VolumeName + MountPoint before any subsequent sudo action, and use `tmutil -v`.
     commands = [
         "set -euo pipefail",
         f"test ! -e {q_mount}",
+        f"BEFORE_PLIST=$(/usr/sbin/diskutil apfs list -plist {q_container})",
         shlex.join(add_cmd),
+        f"AFTER_PLIST=$(/usr/sbin/diskutil apfs list -plist {q_container})",
         (
-            f"ACTUAL_MOUNT=$(python3 -I -S -c 'import plistlib, subprocess, sys; "
-            f"d=plistlib.loads(subprocess.check_output([\"/usr/sbin/diskutil\",\"info\",\"-plist\",sys.argv[1]])); "
-            f"assert d.get(\"APFSContainerReference\")==sys.argv[2] and d.get(\"Internal\") is True and "
-            f"\"apfs\" in str(d.get(\"FilesystemType\",\"\")).lower(), d; "
-            f"print(d[\"MountPoint\"])' {q_mount} {q_container})"
+            "ACTUAL_MOUNT=$(python3 -I -S -c 'import os, plistlib, subprocess, sys; "
+            "b=plistlib.loads(os.environ[\"BEFORE_PLIST\"].encode()); "
+            "a=plistlib.loads(os.environ[\"AFTER_PLIST\"].encode()); "
+            "u=lambda p: {v[\"APFSVolumeUUID\"] for c in p.get(\"Containers\",[]) if c.get(\"ContainerReference\")==sys.argv[1] for v in c.get(\"Volumes\",[]) if v.get(\"APFSVolumeUUID\")}; "
+            "added=u(a)-u(b); assert len(added)==1, added; uid=next(iter(added)); "
+            "d=plistlib.loads(subprocess.check_output([\"/usr/sbin/diskutil\",\"info\",\"-plist\",uid])); "
+            "assert d.get(\"APFSContainerReference\")==sys.argv[1] and d.get(\"Internal\") is True and "
+            "\"apfs\" in str(d.get(\"FilesystemType\",\"\")).lower() and d.get(\"VolumeName\")==sys.argv[2] and "
+            "os.path.normpath(d.get(\"MountPoint\",\"\"))==os.path.normpath(sys.argv[3]), d; "
+            f"print(d[\"MountPoint\"])' {q_container} {q_name} {q_mount})"
         ),
         'sudo /usr/bin/tmutil addexclusion -v "$ACTUAL_MOUNT"',
         'sudo /usr/bin/touch "$ACTUAL_MOUNT/.metadata_never_index"',
@@ -695,6 +823,10 @@ def _sign_approval(signer: Any, ae: Any, seed: bytes, fields: dict[str, Any]) ->
     return ae.jcs_dumps({**body, "signature": f"ed25519-sig:{sig_hex}"})
 
 
+def _drill_policy_tar() -> bytes:
+    return _build_tar({"promises.cf": (0o644, b"# n4 drill policy\n")}, prefix="policy/")
+
+
 def _make_goal(
     *,
     host_key: str,
@@ -760,7 +892,10 @@ def _apply_and_verify_complete(
 ) -> dict[str, Any]:
     rep = dv.apply_v11_user_state(state_dir, now=now, **sim_kw)
     if not isinstance(rep, dict) or rep.get("status") != "applied":
-        raise RuntimeError(f"{label}: apply-user did not achieve complete reconvergence (status={rep.get('status') if isinstance(rep, dict) else rep!r})")
+        raise RuntimeError(
+            f"{label}: apply-user did not achieve complete reconvergence "
+            f"(status={rep.get('status') if isinstance(rep, dict) else rep!r})"
+        )
     dest_checked, _ = _validate_path_no_symlinks(dest_file, label=f"{label} dest_file", must_exist=True, expect_kind="file")
     actual = dest_checked.read_bytes()
     if actual != expected_bytes:
@@ -778,17 +913,15 @@ def run_n4_drills(
     if os.geteuid() == 0:
         raise RuntimeError("REFUSED: N4 drills must run as an unprivileged user (Ruling B runtime is 100% unprivileged)")
 
-    # Validate path arguments fail-closed (zero symlink traversal, private ownership/mode on anchor_dir)
     checked_anchor_dir, _ = _validate_path_no_symlinks(
         anchor_dir, label="--anchor-dir", must_exist=True, expect_kind="dir", require_owned=True, require_private=True
     )
     if state_parent is None:
-        default_parent = Path.home() / ".local" / "state"
-        default_parent.mkdir(parents=True, exist_ok=True)
-        state_parent = default_parent
-    checked_state_parent, _ = _validate_path_no_symlinks(
-        state_parent, label="--state-parent", must_exist=True, expect_kind="dir", require_owned=True, require_private=False
-    )
+        checked_state_parent = _ensure_safe_default_state_parent()
+    else:
+        checked_state_parent, _ = _validate_path_no_symlinks(
+            state_parent, label="--state-parent", must_exist=True, expect_kind="dir", require_owned=True, require_private=False
+        )
     if keep_for_reboot is not None:
         if not allow_same_fs_for_hermetic_test or platform.system() == "Darwin":
             _check_not_ephemeral_manifest_path(keep_for_reboot)
@@ -822,34 +955,34 @@ def run_n4_drills(
     vol_check = _verify_physical_apfs_pair(
         checked_state_parent, checked_anchor_dir, require_pass=(not allow_same_fs_for_hermetic_test)
     )
-    pre_boot_id = _get_boot_id()
+    pre_boot_id = _get_boot_session_id()
 
     run_id = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + f"-{os.getpid()}"
     work_state_root = Path(tempfile.mkdtemp(prefix=f"tendcf-n4-state-{run_id}-", dir=checked_state_parent))
     os.chmod(work_state_root, 0o700)
-    work_anchor_sub = Path(tempfile.mkdtemp(prefix=f"tendcf-n4-anchor-{run_id}-", dir=checked_anchor_dir))
-    os.chmod(work_anchor_sub, 0o700)
+    work_anchor_sub: Path | None = None
 
-    cleanup_needed = keep_for_reboot is None
+    manifest_published = False
     checks: list[dict[str, Any]] = []
     now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
     host_seed = bytes([0x61] * 32)
     owner_seed = bytes([0x62] * 32)
     host_key = "ed25519:" + signer.public_key_from_seed(host_seed).hex()
     owner_key = "ed25519:" + signer.public_key_from_seed(owner_seed).hex()
-    host_id = "n4-drill-host"
     confirmed_domains = ("device-trust", "dotfiles")
 
     try:
+        work_anchor_sub = Path(tempfile.mkdtemp(prefix=f"tendcf-n4-anchor-{run_id}-", dir=checked_anchor_dir))
+        os.chmod(work_anchor_sub, 0o700)
+
         state_dir = work_state_root / "state"
         home_dir = work_state_root / "home"
         home_dir.mkdir(mode=0o700)
         dest_file = home_dir / "n4-sample.txt"
         anchor_file = work_anchor_sub / "rollback-anchor.json"
         kr = _make_tuf_keyring(signer, tuf, now)
-        policy_tar = _build_tar({"promises.cf": (0o644, b"# n4 drill policy\n")}, prefix="policy/")
+        policy_tar = _drill_policy_tar()
 
-        # Write independent private markers binding both drill directories to this exact run
         for role, root_dir in (("state_root", work_state_root), ("anchor_sub", work_anchor_sub)):
             marker_doc = {
                 "schema_version": 1,
@@ -883,13 +1016,12 @@ def run_n4_drills(
             "require_complete_display": True,
         }
 
-        # Production drills run with ZERO TENDCF_ALLOW_SIMULATED_ANCHOR env opt-in!
         with _clean_anchor_env(dv, allow_sim_env=None):
             # Drill 2: N1 pinned bootstrap + Release 1 commit + complete reconvergence
             dv.init_device_state(
                 state_dir,
                 bootstrap_root_bytes=kr["root_v1"],
-                host_id=host_id,
+                host_id=_DRILL_HOST_ID,
                 host_key=host_key,
                 max_schema_version=11,
                 expected_supervisor="launchd",
@@ -904,12 +1036,12 @@ def run_n4_drills(
                 owner_key=owner_key,
                 policy_tar_bytes=policy_tar,
                 dest_path=dest_file,
-                content=b"n4-release-1\n",
+                content=_REL1_BYTES,
                 user=cur_user,
                 group=cur_group,
             )
             _write_v11_release(
-                rel1_dir, tuf=tuf, kr=kr, now=now, version=1, host_id=host_id,
+                rel1_dir, tuf=tuf, kr=kr, now=now, version=1, host_id=_DRILL_HOST_ID,
                 policy_tar_bytes=policy_tar, goal_doc=g1, blobs=b1,
             )
             prop1 = dv.propose_release(
@@ -938,7 +1070,7 @@ def run_n4_drills(
                 confirmed_domains=confirmed_domains, now=now, **sim_kw,
             )
             _apply_and_verify_complete(
-                dv, state_dir, dest_file, b"n4-release-1\n", now=now, sim_kw=sim_kw, label="Drill 2 rel1"
+                dv, state_dir, dest_file, _REL1_BYTES, now=now, sim_kw=sim_kw, label="Drill 2 rel1"
             )
             doc1 = dv.doctor_device_state(state_dir, now=now, **sim_kw)
             if (doc1["status"], doc1["halt_status"]) != ("ok", None):
@@ -947,19 +1079,18 @@ def run_n4_drills(
                 raise RuntimeError("Drill 2 rollback anchor witness not written on B1 volume")
             checks.append({"drill": "2_n1_pinned_bootstrap_and_commit", "status": "pass", "doctor": doc1["status"]})
 
-            # Prepare Release 2 and Release 3 (non-empty diff for real replay checks)
             rel2_dir = work_state_root / "rel2"
             g2, b2 = _make_goal(
                 host_key=host_key,
                 owner_key=owner_key,
                 policy_tar_bytes=policy_tar,
                 dest_path=dest_file,
-                content=b"n4-release-2\n",
+                content=_REL2_BYTES,
                 user=cur_user,
                 group=cur_group,
             )
             _write_v11_release(
-                rel2_dir, tuf=tuf, kr=kr, now=now, version=2, host_id=host_id,
+                rel2_dir, tuf=tuf, kr=kr, now=now, version=2, host_id=_DRILL_HOST_ID,
                 policy_tar_bytes=policy_tar, goal_doc=g2, blobs=b2,
             )
 
@@ -969,17 +1100,16 @@ def run_n4_drills(
                 owner_key=owner_key,
                 policy_tar_bytes=policy_tar,
                 dest_path=dest_file,
-                content=b"n4-release-3\n",
+                content=_REL3_BYTES,
                 user=cur_user,
                 group=cur_group,
             )
             _write_v11_release(
-                rel3_dir, tuf=tuf, kr=kr, now=now, version=3, host_id=host_id,
+                rel3_dir, tuf=tuf, kr=kr, now=now, version=3, host_id=_DRILL_HOST_ID,
                 policy_tar_bytes=policy_tar, goal_doc=g3, blobs=b3,
             )
 
             # Drill 3: Modeled disappeared/unmounted B1 volume -> integrity BEFORE state lock or ANY write
-            # (explicitly testing N1 refusal even when TENDCF_ALLOW_SIMULATED_ANCHOR=1 is injected).
             cfg_path = state_dir / "device-config.json"
             saved_cfg_bytes = cfg_path.read_bytes()
             if not allow_same_fs_for_hermetic_test:
@@ -1011,6 +1141,8 @@ def run_n4_drills(
                                     raise RuntimeError(f"Drill 3 {fn_name} unexpected error code: {exc.code}") from exc
                             else:
                                 raise RuntimeError(f"Drill 3 {fn_name} unexpectedly succeeded on vanished B1 volume")
+                            if {k: _snapshot_tree(v) for k, v in watched.items()} != before_snaps:
+                                raise RuntimeError(f"Drill 3 {fn_name} refusal mutated protected directories!")
                         doc_vanished = dv.doctor_device_state(state_dir, now=now)
                 finally:
                     dv._acquire_state_lock = orig_lock
@@ -1019,9 +1151,8 @@ def run_n4_drills(
                     raise RuntimeError(f"Drill 3 doctor did not report integrity: {doc_vanished}")
                 if "rollback_anchor_same_domain" not in [f["code"] for f in doc_vanished.get("findings", [])]:
                     raise RuntimeError(f"Drill 3 doctor missing rollback_anchor_same_domain finding: {doc_vanished}")
-                after_snaps = {k: _snapshot_tree(v) for k, v in watched.items()}
-                if after_snaps != before_snaps:
-                    raise RuntimeError("Drill 3 vanished-volume refusal mutated protected directories!")
+                if {k: _snapshot_tree(v) for k, v in watched.items()} != before_snaps:
+                    raise RuntimeError("Drill 3 doctor mutated protected directories!")
                 tuf.atomic_write_bytes(cfg_path, saved_cfg_bytes, mode=0o600)
                 checks.append(
                     {
@@ -1045,11 +1176,13 @@ def run_n4_drills(
                         raise RuntimeError(f"Drill 3 (hermetic) expected anchor_missing, got {exc.code}") from exc
                 else:
                     raise RuntimeError("Drill 3 (hermetic) unexpectedly succeeded on missing anchor")
+                if {k: _snapshot_tree(v) for k, v in watched.items()} != before_snaps:
+                    raise RuntimeError("Drill 3 (hermetic) apply-user mutated protected directories!")
                 doc_vanished = dv.doctor_device_state(state_dir, now=now, **sim_kw)
                 if (doc_vanished["status"], doc_vanished["halt_status"]) != ("findings", "integrity"):
                     raise RuntimeError(f"Drill 3 (hermetic) doctor did not report integrity: {doc_vanished}")
                 if {k: _snapshot_tree(v) for k, v in watched.items()} != before_snaps:
-                    raise RuntimeError("Drill 3 (hermetic) mutated protected directories!")
+                    raise RuntimeError("Drill 3 (hermetic) doctor mutated protected directories!")
                 tuf.atomic_write_bytes(cfg_path, saved_cfg_bytes, mode=0o600)
                 checks.append(
                     {
@@ -1087,14 +1220,13 @@ def run_n4_drills(
             )
             dv.accept_release(state_dir, release_source=rel2_dir, record_bytes=rec2, now=now, **sim_kw)
             _apply_and_verify_complete(
-                dv, state_dir, dest_file, b"n4-release-2\n", now=now, sim_kw=sim_kw, label="Drill 4 rel2"
+                dv, state_dir, dest_file, _REL2_BYTES, now=now, sim_kw=sim_kw, label="Drill 4 rel2"
             )
 
             rel2_backup = work_state_root / "state-backup-rel2"
             shutil.copytree(state_dir, rel2_backup, symlinks=True)
             os.chmod(rel2_backup, 0o700)
 
-            # Simulate Data-volume snapshot rollback: restore rel1 state while B1 anchor stays at rel2!
             shutil.rmtree(state_dir)
             shutil.copytree(rel1_backup, state_dir, symlinks=True)
             os.chmod(state_dir, 0o700)
@@ -1116,7 +1248,6 @@ def run_n4_drills(
             if _snapshot_tree(home_dir) != before_home_d4:
                 raise RuntimeError("Drill 4 refused stale apply mutated home_dir!")
 
-            # Restore genuine rel2 state_dir
             shutil.rmtree(state_dir)
             shutil.copytree(rel2_backup, state_dir, symlinks=True)
             os.chmod(state_dir, 0o700)
@@ -1132,11 +1263,9 @@ def run_n4_drills(
                 }
             )
 
-            # Drill 5: Real non-empty replay refusals (consumed nonce + stale approval_seq),
-            # orphaned temp tolerance, corrupt witness refusal, and owner re-establishment recovery.
+            # Drill 5: Non-empty replay refusals, orphaned temp tolerance, corrupt witness, owner recovery
             prop3 = dv.propose_release(state_dir, release_source=rel3_dir, now=now, **sim_kw)
 
-            # 5a: Re-submit consumed prop2 nonce against non-empty rel3 -> exact unknown_or_consumed_nonce
             rec_old_nonce = _sign_approval(
                 signer,
                 ae,
@@ -1166,7 +1295,6 @@ def run_n4_drills(
             else:
                 raise RuntimeError("Drill 5a consumed-nonce replay unexpectedly succeeded!")
 
-            # 5b: Submit valid prop3 nonce with stale approval_seq=2 -> exact stale_approval_seq
             rec_stale_seq = _sign_approval(
                 signer,
                 ae,
@@ -1197,7 +1325,6 @@ def run_n4_drills(
             if _snapshot_tree(home_dir) != before_home_d5:
                 raise RuntimeError("Drill 5 replay refusals mutated home_dir!")
 
-            # Orphaned partial temp file beside anchor must not corrupt witness
             stray_tmp = work_anchor_sub / ".rollback-anchor.json.tmp.interrupted"
             stray_tmp.write_bytes(b'{"partial":')
             os.chmod(stray_tmp, 0o600)
@@ -1206,7 +1333,6 @@ def run_n4_drills(
                 raise RuntimeError(f"Drill 5 stray temp file broke healthy anchor: {doc_tmp}")
             stray_tmp.unlink()
 
-            # Corrupt witness bytes (interrupted/torn write) -> integrity halt, refused without --reestablish-anchor
             anchor_file.write_bytes(b"{corrupt-interrupted-write")
             doc_corrupt = dv.doctor_device_state(state_dir, now=now, **sim_kw)
             if (doc_corrupt["status"], doc_corrupt["halt_status"]) != ("findings", "integrity"):
@@ -1219,7 +1345,6 @@ def run_n4_drills(
             else:
                 raise RuntimeError("Drill 5 recover-nonce succeeded without --reestablish-anchor on corrupt anchor")
 
-            # Owner-authenticated anchor re-establishment recovery
             rn = dv.issue_recovery_nonce_for_device(
                 state_dir, reestablish_anchor=True, recovery_owner_keys=(owner_key,), now=now, **sim_kw
             )
@@ -1252,7 +1377,7 @@ def run_n4_drills(
             if recov_out["status"] != "recovered" or not recov_out.get("preserved_corrupt_anchor"):
                 raise RuntimeError(f"Drill 5 recovery did not preserve corrupt anchor: {recov_out}")
             _apply_and_verify_complete(
-                dv, state_dir, dest_file, b"n4-release-2\n", now=now, sim_kw=sim_kw, label="Drill 5 post-recovery"
+                dv, state_dir, dest_file, _REL2_BYTES, now=now, sim_kw=sim_kw, label="Drill 5 post-recovery"
             )
             doc_post_recov = dv.doctor_device_state(state_dir, now=now, **sim_kw)
             if (doc_post_recov["status"], doc_post_recov["halt_status"]) != ("ok", None):
@@ -1269,7 +1394,7 @@ def run_n4_drills(
 
         manifest_written: str | None = None
         if keep_for_reboot is not None:
-            manifest = {
+            manifest: dict[str, Any] = {
                 "schema_version": _MANIFEST_SCHEMA_VERSION,
                 "run_id": run_id,
                 "created_at": tuf.format_utc_timestamp(now),
@@ -1277,16 +1402,17 @@ def run_n4_drills(
                 "platform": platform.system(),
                 "simulated_same_fs": allow_same_fs_for_hermetic_test,
                 "physical_apfs_verified": vol_check["physical_apfs_verified"],
+                "state_volume_id_sha256": vol_check["state_volume_id_sha256"],
+                "anchor_volume_id_sha256": vol_check["anchor_volume_id_sha256"],
                 "host_key": host_key,
                 "owner_key": owner_key,
                 "work_state_root": os.fspath(work_state_root),
                 "work_anchor_sub": os.fspath(work_anchor_sub),
-                "expected_dest_sha256": hashlib.sha256(b"n4-release-2\n").hexdigest(),
                 "witness_sha256": hashlib.sha256(anchor_file.read_bytes()).hexdigest(),
             }
             _write_exclusive_private_json(keep_for_reboot, tuf.jcs_bytes(manifest), label="--keep-for-reboot manifest")
             manifest_written = os.fspath(keep_for_reboot)
-            cleanup_needed = False
+            manifest_published = True
 
         return {
             "status": "pass",
@@ -1305,9 +1431,10 @@ def run_n4_drills(
             "reboot_manifest": manifest_written,
         }
     finally:
-        if cleanup_needed:
+        if not manifest_published:
             shutil.rmtree(work_state_root, ignore_errors=False)
-            shutil.rmtree(work_anchor_sub, ignore_errors=False)
+            if work_anchor_sub is not None:
+                shutil.rmtree(work_anchor_sub, ignore_errors=False)
 
 
 def _validate_manifest_schema(manifest: dict[str, Any]) -> None:
@@ -1319,20 +1446,21 @@ def _validate_manifest_schema(manifest: dict[str, Any]) -> None:
         "platform",
         "simulated_same_fs",
         "physical_apfs_verified",
+        "state_volume_id_sha256",
+        "anchor_volume_id_sha256",
         "host_key",
         "owner_key",
         "work_state_root",
         "work_anchor_sub",
-        "expected_dest_sha256",
         "witness_sha256",
     }
     if set(manifest.keys()) != expected_keys:
         raise RuntimeError("REFUSED: manifest keys do not match schema_version 2")
     sv = manifest["schema_version"]
-    if isinstance(sv, bool) or sv != _MANIFEST_SCHEMA_VERSION:
+    if type(sv) is not int or sv != _MANIFEST_SCHEMA_VERSION:
         raise RuntimeError(f"REFUSED: unsupported manifest schema_version {sv!r}")
     for bk in ("simulated_same_fs", "physical_apfs_verified"):
-        if not isinstance(manifest[bk], bool):
+        if type(manifest[bk]) is not bool:
             raise RuntimeError(f"REFUSED: manifest.{bk} must be boolean")
     for sk in (
         "run_id",
@@ -1343,12 +1471,16 @@ def _validate_manifest_schema(manifest: dict[str, Any]) -> None:
         "owner_key",
         "work_state_root",
         "work_anchor_sub",
-        "expected_dest_sha256",
-        "witness_sha256",
     ):
         v = manifest[sk]
         if not isinstance(v, str) or not v:
             raise RuntimeError(f"REFUSED: manifest.{sk} must be a non-empty string")
+    if not isinstance(manifest["witness_sha256"], str) or not _SHA256_HEX_RE.fullmatch(manifest["witness_sha256"]):
+        raise RuntimeError("REFUSED: manifest.witness_sha256 must be 64 lowercase hex chars")
+    for vk in ("state_volume_id_sha256", "anchor_volume_id_sha256"):
+        vv = manifest[vk]
+        if vv is not None and (not isinstance(vv, str) or not _SHA256_HEX_RE.fullmatch(vv)):
+            raise RuntimeError(f"REFUSED: manifest.{vk} must be null or 64 lowercase hex chars")
 
 
 def _verify_drill_marker(root_dir: Path, *, expected_role: str, manifest: dict[str, Any]) -> os.stat_result:
@@ -1371,19 +1503,88 @@ def _verify_drill_marker(root_dir: Path, *, expected_role: str, manifest: dict[s
         ("boot_id", manifest["pre_boot_id"]),
     ):
         val = marker.get(field)
-        if isinstance(val, bool) != isinstance(exp, bool) or val != exp:
+        if type(val) is not type(exp) or val != exp:
             raise RuntimeError(f"REFUSED: {expected_role} marker mismatch on '{field}' (refusing unrelated directory)")
     return dir_st
+
+
+def _verify_drill_state_confinement(
+    *,
+    tuf: Any,
+    dv: Any,
+    state_dir: Path,
+    dest_file: Path,
+    anchor_file: Path,
+    manifest: dict[str, Any],
+    sim: bool,
+) -> None:
+    """Prove state_dir holds ONLY the exact Release 2 drill goal, config, and zero ledger/claim rows."""
+    cfg_doc = _read_private_json_file(state_dir / "device-config.json", label="drill device-config.json")
+    if cfg_doc.get("host_id") != _DRILL_HOST_ID:
+        raise RuntimeError("REFUSED: device-config.json host_id does not match drill")
+    if cfg_doc.get("host_key") != manifest["host_key"]:
+        raise RuntimeError("REFUSED: device-config.json host_key does not match drill manifest")
+    if cfg_doc.get("rollback_anchor_path") != os.fspath(anchor_file):
+        raise RuntimeError("REFUSED: device-config.json rollback_anchor_path does not match drill anchor")
+    if cfg_doc.get("bootstrap_owner_keys") != [manifest["owner_key"]]:
+        raise RuntimeError("REFUSED: device-config.json bootstrap_owner_keys does not match drill owner")
+    if not sim and cfg_doc.get("disallow_simulated_anchor") is not True:
+        raise RuntimeError("REFUSED: production N4 device-config.json missing disallow_simulated_anchor=true")
+    for req_pin in ("disallow_standing_grants", "require_briefing_sha256", "require_complete_display"):
+        if cfg_doc.get(req_pin) is not True:
+            raise RuntimeError(f"REFUSED: drill device-config.json missing {req_pin}=true")
+
+    # Recompute exact Release 2 goal independently and compare canonical JCS bytes
+    cur_user = pwd.getpwuid(os.geteuid()).pw_name
+    cur_group = grp.getgrgid(os.getegid()).gr_name
+    expected_goal, _ = _make_goal(
+        host_key=manifest["host_key"],
+        owner_key=manifest["owner_key"],
+        policy_tar_bytes=_drill_policy_tar(),
+        dest_path=dest_file,
+        content=_REL2_BYTES,
+        user=cur_user,
+        group=cur_group,
+    )
+    cur_goal_path = state_dir / "current" / "goal.json"
+    if not cur_goal_path.is_file() or cur_goal_path.is_symlink():
+        raise RuntimeError("REFUSED: committed current/goal.json missing or symlink in drill state_dir")
+    actual_goal = json.loads(cur_goal_path.read_bytes().decode("utf-8"))
+    if tuf.jcs_bytes(actual_goal) != tuf.jcs_bytes(expected_goal):
+        raise RuntimeError("REFUSED: committed current/goal.json does not match exact Release 2 drill goal")
+
+    # Refuse any managed-links ledger rows or pending claims (or unreadable ledger/claims) via Stage 4 dirfd parser
+    s4 = dv._get_v11_stage4()
+    try:
+        ledger_rows = s4.read_managed_links_ledger(state_dir)
+    except (s4.V11Stage4Error, OSError) as exc:
+        raise RuntimeError(f"REFUSED: unreadable managed-links ledger in drill state_dir: {exc}") from exc
+    if ledger_rows:
+        raise RuntimeError(
+            f"REFUSED: unexpected managed-links ledger rows in drill state_dir: {[r.dest_path for r in ledger_rows]}"
+        )
+    try:
+        claims, unreadable_claims = s4.inspect_pending_claims_readonly(state_dir)
+    except (s4.V11Stage4Error, OSError, RecursionError) as exc:
+        raise RuntimeError(f"REFUSED: unreadable pending claims in drill state_dir: {exc}") from exc
+    if unreadable_claims or claims:
+        raise RuntimeError(
+            f"REFUSED: unexpected pending claims in drill state_dir (claims={len(claims)}, unreadable={len(unreadable_claims)})"
+        )
 
 
 def verify_post_reboot(manifest_path: Path, *, cleanup: bool = False) -> dict[str, Any]:
     if os.geteuid() == 0:
         raise RuntimeError("REFUSED: verify-post-reboot must run unprivileged")
-    _signer, _tuf, _ae, dv = _load_validator_stack()
+    _signer, tuf, _ae, dv = _load_validator_stack()
 
     # 1. Strictly validate manifest file (private owned regular file, zero symlink traversal, exact schema)
     manifest = _read_private_json_file(manifest_path, label="--manifest")
     _validate_manifest_schema(manifest)
+    if manifest["platform"] != platform.system():
+        raise RuntimeError(
+            f"REFUSED: manifest platform {manifest['platform']!r} does not match current OS {platform.system()!r}"
+        )
     sim = bool(manifest["simulated_same_fs"])
     sim_kw = {"allow_same_fs_anchor": True} if sim else {}
 
@@ -1400,36 +1601,44 @@ def verify_post_reboot(manifest_path: Path, *, cleanup: bool = False) -> dict[st
     _validate_path_no_symlinks(state_dir, label="derived state_dir", must_exist=True, expect_kind="dir", require_owned=True, require_private=True)
     _validate_path_no_symlinks(anchor_file, label="derived anchor_file", must_exist=True, expect_kind="file", require_owned=True, require_private=True)
 
-    # 3. Verify device-config.json binds to this exact drill BEFORE running doctor or apply-user
-    cfg_doc = _read_private_json_file(state_dir / "device-config.json", label="drill device-config.json")
-    if cfg_doc.get("host_key") != manifest["host_key"]:
-        raise RuntimeError("REFUSED: state_dir device-config.json host_key does not match drill manifest")
-    if cfg_doc.get("rollback_anchor_path") != os.fspath(anchor_file):
-        raise RuntimeError("REFUSED: state_dir device-config.json rollback_anchor_path does not match drill anchor")
-    if not sim and cfg_doc.get("disallow_simulated_anchor") is not True:
-        raise RuntimeError("REFUSED: production N4 device-config.json missing disallow_simulated_anchor=true")
+    # 3. Verify EXACT drill config, Release 2 goal, and empty ledger/claims BEFORE calling doctor or apply-user
+    _verify_drill_state_confinement(
+        tuf=tuf,
+        dv=dv,
+        state_dir=state_dir,
+        dest_file=dest_file,
+        anchor_file=anchor_file,
+        manifest=manifest,
+        sim=sim,
+    )
 
-    # Verify committed goal targets ONLY the drill's own dest_file
-    cur_goal_path = state_dir / "current" / "goal.json"
-    if not cur_goal_path.is_file():
-        raise RuntimeError("REFUSED: committed current/goal.json missing in drill state_dir")
-    cur_goal = json.loads(cur_goal_path.read_bytes().decode("utf-8"))
-    file_entries = ((cur_goal.get("domains") or {}).get("dotfiles") or {}).get("entries", {}).get("file", {})
-    if list(file_entries.keys()) != [os.fspath(dest_file)]:
-        raise RuntimeError("REFUSED: committed goal targets unexpected paths outside drill home")
-
-    # 4. Verify distinct device/APFS, Darwin hygiene, witness digest, and boot-id transition
+    # 4. Verify distinct device/APFS, identical volume identities across boot, Darwin hygiene, witness digest, boot session
     cur_state_dev = os.stat(state_dir).st_dev
     cur_anchor_dev = os.stat(anchor_file).st_dev
     if not sim and cur_state_dev == cur_anchor_dev:
         raise RuntimeError("REFUSED: state_dir and anchor_file share st_dev after reboot!")
     vol_check = _verify_physical_apfs_pair(work_state_root, work_anchor_sub, require_pass=(not sim))
+    if manifest["physical_apfs_verified"]:
+        if not vol_check["physical_apfs_verified"]:
+            raise RuntimeError("REFUSED: post-reboot APFS/hygiene check failed after pre-reboot APFS pass")
+        if vol_check["state_volume_id_sha256"] != manifest["state_volume_id_sha256"]:
+            raise RuntimeError("REFUSED: state volume identity changed across reboot")
+        if vol_check["anchor_volume_id_sha256"] != manifest["anchor_volume_id_sha256"]:
+            raise RuntimeError("REFUSED: anchor volume identity changed across reboot (different volume at same mount)")
+
     cur_sha = hashlib.sha256(anchor_file.read_bytes()).hexdigest()
     if cur_sha != manifest["witness_sha256"]:
         raise RuntimeError("REFUSED: anchor witness digest changed across reboot!")
 
-    post_boot_id = _get_boot_id()
+    post_boot_id = _get_boot_session_id()
     reboot_verified = post_boot_id != manifest["pre_boot_id"]
+
+    # Refuse destructive cleanup on a premature same-session check so the preserved fixture survives for a real reboot!
+    if cleanup and (not sim) and (not reboot_verified):
+        raise RuntimeError(
+            "REFUSED: --cleanup declined because OS boot session UUID has not changed yet; "
+            "fixture preserved so you can reboot and re-run verify-post-reboot"
+        )
 
     # 5. Re-verify doctor clean and complete apply-user reconvergence (NO TENDCF_ALLOW_SIMULATED_ANCHOR opt-in!)
     now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
@@ -1437,12 +1646,9 @@ def verify_post_reboot(manifest_path: Path, *, cleanup: bool = False) -> dict[st
         doc = dv.doctor_device_state(state_dir, now=now, **sim_kw)
         if (doc["status"], doc["halt_status"]) != ("ok", None):
             raise RuntimeError(f"REFUSED: post-reboot doctor not clean: {doc}")
-        rep = dv.apply_v11_user_state(state_dir, now=now, **sim_kw)
-        if not isinstance(rep, dict) or rep.get("status") != "applied":
-            raise RuntimeError(f"REFUSED: post-reboot apply-user incomplete: {rep!r}")
-        dest_checked, _ = _validate_path_no_symlinks(dest_file, label="derived dest_file", must_exist=True, expect_kind="file")
-        if hashlib.sha256(dest_checked.read_bytes()).hexdigest() != manifest["expected_dest_sha256"]:
-            raise RuntimeError("REFUSED: post-reboot dest_file digest mismatch")
+        _apply_and_verify_complete(
+            dv, state_dir, dest_file, _REL2_BYTES, now=now, sim_kw=sim_kw, label="post-reboot"
+        )
         doc2 = dv.doctor_device_state(state_dir, now=now, **sim_kw)
         if (doc2["status"], doc2["halt_status"]) != ("ok", None):
             raise RuntimeError(f"REFUSED: post-reboot doctor not clean after apply-user: {doc2}")
@@ -1464,6 +1670,7 @@ def verify_post_reboot(manifest_path: Path, *, cleanup: bool = False) -> dict[st
     partial_physical = bool(
         (not sim)
         and (cur_state_dev != cur_anchor_dev)
+        and manifest["physical_apfs_verified"]
         and vol_check["physical_apfs_verified"]
         and reboot_verified
     )
