@@ -24,6 +24,11 @@ Enforces the release-time CI import boundary for external executable Nix recipes
     - Hard-refuses `--human-ack`, `without_ai_mode`, `local_override`,
       unverified `ceremony_override`, and unattested verdicts in strict release
       mode (`db_human_ack_forbidden_in_release`).
+    - Cryptographically authenticates `ci-attested` verdicts using strict
+      RFC 8032 Ed25519 verification (`ed25519_verify.py`) against CI-enrolled
+      trusted attestation public keys (or protected-base `site-trust-root.json`)
+      over domain-separated RFC 8785 JCS bytes covering the entire verdict
+      payload (`db_attestation_unauthenticated`).
     - Verifies verdict freshness (`issued_utc` / `expires_utc` against explicit
       `now_utc`), rejecting missing, malformed, expired, over-TTL, or
       future-skewed timestamps.
@@ -36,7 +41,8 @@ Enforces the release-time CI import boundary for external executable Nix recipes
 
 Standalone CLI entrypoint:
     python -m tendcf.db_import_gate --recipe-dir <dir> --verdict-json <file> \\
-        --allowed-reviewer-family <family> --author-model <model> [--now-utc <ts>]
+        --allowed-reviewer-family <family> --trusted-attestation-key ed25519:<hex> \\
+        --author-model <model> [--now-utc <ts>]
 """
 
 from __future__ import annotations
@@ -44,18 +50,18 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime
+import errno
 import hashlib
 import hmac
 import json
 import math
 import os
 import re
-import shutil
 import stat
 import sys
 import tempfile
 import unicodedata
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -64,6 +70,12 @@ from typing import Any, Literal
 import rfc8785
 
 from . import _nix_static_scan as _NIX_SCAN
+from .ed25519_verify import (
+    Ed25519VerificationError,
+    parse_ed25519_public_key,
+    parse_ed25519_signature,
+    verify_ed25519_signature,
+)
 from .lockfile import (
     GIT_HASH_RE,
     INPUT_SLUG_RE,
@@ -73,6 +85,7 @@ from .lockfile import (
     open_trusted_dir_fd,
     read_regular_file_from_dir_fd,
 )
+from .trust_root import MAX_TRUST_ROOT_KEYS, TrustRootError, load_site_trust_root
 
 __all__ = [
     "DEFAULT_MAX_FUTURE_SKEW_SECONDS",
@@ -93,6 +106,8 @@ __all__ = [
     "MAX_VERDICT_BYTES",
     "REASON_CODES",
     "REFUSAL_REASON_CODES",
+    "VERDICT_ATTESTATION_KIND",
+    "VERDICT_SIGNING_DOMAIN",
     "CiReviewerPolicy",
     "DbGateDecision",
     "DbImportGateError",
@@ -100,6 +115,7 @@ __all__ = [
     "RecipeSnapshot",
     "VerdictAIReview",
     "VerdictAttestation",
+    "canonical_verdict_signing_bytes",
     "compute_recipe_tree_sha256",
     "evaluate_db_import_gate",
     "immutable_recipe_snapshot",
@@ -110,6 +126,7 @@ __all__ = [
     "parse_verdict_record",
     "snapshot_recipe_dir",
     "validate_ci_reviewer_policy",
+    "verify_verdict_attestation",
     "verify_verdict_freshness",
 ]
 
@@ -120,6 +137,8 @@ EXIT_USAGE_ERROR = 2
 
 GATE_SCHEMA_VERSION = 1
 STATIC_SCANNER_VERSION = _NIX_SCAN.STATIC_SCANNER_VERSION
+VERDICT_ATTESTATION_KIND = "db-import-verdict"
+VERDICT_SIGNING_DOMAIN = b"tendcf-db-import-verdict-v1\x00"
 
 # Bounded resource limits (aligned with release_job_a.py & import_verdict.py).
 MAX_VERDICT_BYTES = 1 * 1024 * 1024  # 1 MiB
@@ -162,6 +181,9 @@ _FILE_FLAGS = (
 # Closed L6 reason-code vocabulary and fixed diagnostics (zero raw paths or secrets).
 _L6_DIAGNOSTICS: dict[str, str] = {
     "allow": "ALLOW: immutable recipe snapshot, fresh CI-attested cross-family verdict, and static scan verified.",
+    "db_attestation_unauthenticated": (
+        "REFUSED: CI attestation signature is missing, malformed, unverified, or from an unenrolled signer."
+    ),
     "db_ci_policy_invalid": (
         "REFUSED: CI reviewer policy configuration is empty, malformed, or attempts to disable strict release mode."
     ),
@@ -367,7 +389,9 @@ _ALLOWED_FINDING_KEYS: frozenset[str] = frozenset({"rule", "file", "line", "deta
 _ALLOWED_AI_REVIEW_KEYS: frozenset[str] = frozenset(
     {"status", "reviewer", "summary", "without_ai_mode", "human_ack"}
 )
-_ALLOWED_ATTESTATION_KEYS: frozenset[str] = frozenset({"mode", "issuer", "run_id"})
+_ALLOWED_ATTESTATION_KEYS: frozenset[str] = frozenset(
+    {"mode", "issuer", "run_id", "attestation_kind", "signer", "sig_alg", "signature"}
+)
 _ALLOWED_CEREMONY_KEYS: frozenset[str] = frozenset({"marker_id", "bound_tree", "reason"})
 
 
@@ -383,13 +407,15 @@ class DbImportGateError(ValueError):
 
 @dataclass(frozen=True)
 class CiReviewerPolicy:
-    """CI-fixed reviewer family policy (never author-controlled)."""
+    """CI-fixed reviewer family and attestation trust policy (never author-controlled)."""
 
     allowed_reviewer_families: frozenset[str]
+    trusted_attestation_keys: frozenset[str] = frozenset()
     require_cross_family: bool = True
     strict_release: bool = True
     max_future_skew_seconds: int = DEFAULT_MAX_FUTURE_SKEW_SECONDS
     max_verdict_ttl_seconds: int = DEFAULT_MAX_VERDICT_TTL_SECONDS
+    allowed_attestation_issuers: frozenset[str] | None = None
 
 
 @dataclass(frozen=True)
@@ -405,11 +431,15 @@ class VerdictAIReview:
 
 @dataclass(frozen=True)
 class VerdictAttestation:
-    """CI attestation metadata for a strict D-b import verdict."""
+    """CI attestation metadata and Ed25519 signature fields for a strict D-b import verdict."""
 
     mode: str  # "ci-attested" | "local-override" | "unattested"
     issuer: str | None = None
     run_id: str | None = None
+    attestation_kind: str | None = None
+    signer: str | None = None
+    sig_alg: str | None = None
+    signature: str | None = None
 
 
 @dataclass(frozen=True)
@@ -454,14 +484,18 @@ class RecipeSnapshot:
         return len(self.file_digests)
 
     def verify_snapshot(self) -> None:
-        """Re-walk and re-hash the sealed snapshot; raise on any mid-flight mutation."""
+        """Re-walk, verify read-only (`0500`/`0400`) modes, and re-hash the sealed snapshot."""
         try:
             root_fd = os.open(os.fspath(self.root), _DIR_FLAGS)
         except OSError:
             raise DbImportGateError("db_midflight_tree_mutation") from None
         try:
             re_files, re_dirs, _, _, _, _ = _walk_tree_fd(
-                root_fd, copy_fd=None, skip_git=False, collect_bytes=False
+                root_fd,
+                copy_fd=None,
+                skip_git=False,
+                collect_bytes=False,
+                verify_readonly_modes=True,
             )
         except DbImportGateError:
             raise DbImportGateError("db_midflight_tree_mutation") from None
@@ -476,15 +510,25 @@ class RecipeSnapshot:
         ):
             raise DbImportGateError("db_midflight_tree_mutation")
 
-    def verify_source_matches(self, recipe_dir: Path, *, skip_git: bool = True) -> None:
-        """Re-walk and re-hash `recipe_dir`; raise if source mutated mid-flight."""
+    def verify_source_matches(
+        self,
+        recipe_dir: Path,
+        *,
+        skip_git: bool = True,
+        expected_git_tree: str | None = None,
+    ) -> None:
+        """Re-walk and re-hash `recipe_dir` (content + Git tree digest); raise on mid-flight mutation."""
         try:
             src_fd = _open_recipe_root_fd(recipe_dir)
         except DbImportGateError:
             raise DbImportGateError("db_midflight_tree_mutation") from None
         try:
-            re_files, re_dirs, _, _, _, _ = _walk_tree_fd(
-                src_fd, copy_fd=None, skip_git=skip_git, collect_bytes=False
+            re_files, re_dirs, _, _, re_git_sha1, re_git_sha256 = _walk_tree_fd(
+                src_fd,
+                copy_fd=None,
+                skip_git=skip_git,
+                collect_bytes=False,
+                verify_readonly_modes=False,
             )
         except DbImportGateError:
             raise DbImportGateError("db_midflight_tree_mutation") from None
@@ -496,12 +540,19 @@ class RecipeSnapshot:
             not hmac.compare_digest(re_digest, self.tree_sha256)
             or dict(re_files) != dict(self.file_digests)
             or tuple(sorted(re_dirs)) != self.dirs
+            or not hmac.compare_digest(re_git_sha1, self.git_tree_sha1)
+            or not hmac.compare_digest(re_git_sha256, self.git_tree_sha256)
         ):
             raise DbImportGateError("db_midflight_tree_mutation")
 
-    def cleanup(self) -> None:
-        """Restore write permissions on sealed dirs and remove private temp snapshot."""
-        _cleanup_snapshot_dir(self._parent_tmp, self.root, self.dirs)
+        if expected_git_tree is not None:
+            actual_re_git = re_git_sha1 if len(expected_git_tree) == 40 else re_git_sha256
+            if not hmac.compare_digest(actual_re_git, expected_git_tree):
+                raise DbImportGateError("db_midflight_tree_mutation")
+
+    def cleanup(self, *, strict: bool = True) -> None:
+        """Symlink-safe, descriptor-relative removal of the private temp snapshot."""
+        _cleanup_snapshot_dir(self._parent_tmp, strict=strict)
 
 
 @dataclass(frozen=True)
@@ -516,6 +567,7 @@ class DbGateDecision:
     diagnostic: str
     author_family: str | None = None
     strict_release: bool = True
+    attestation_verified: bool = False
     static_scan_passed: bool = False
     post_check_verified: bool = False
     findings_count: int = 0
@@ -528,10 +580,16 @@ class DbGateDecision:
         if self.verdict == "allow":
             if self.reason_code != "allow":
                 raise ValueError("allow verdict requires reason_code == 'allow'")
+            if not self.strict_release:
+                raise ValueError("allow verdict requires strict_release=True")
             if self.tree_sha256 is None or not SHA256_PIN_RE.match(self.tree_sha256):
                 raise ValueError("allow verdict requires valid sha256:<64-hex> tree_sha256")
             if self.reviewer_family not in KNOWN_MODEL_FAMILIES:
                 raise ValueError("allow verdict requires known canonical reviewer_family")
+            if not self.attestation_verified:
+                raise ValueError("allow verdict requires attestation_verified=True")
+            if not self.static_scan_passed:
+                raise ValueError("allow verdict requires static_scan_passed=True")
             if not self.post_check_verified:
                 raise ValueError("allow verdict requires post_check_verified=True")
         else:
@@ -562,6 +620,7 @@ class DbGateDecision:
             "snapshot_files_count": self.snapshot_files_count,
             "findings_count": self.findings_count,
             "strict_release": self.strict_release,
+            "attestation_verified": self.attestation_verified,
             "static_scan_passed": self.static_scan_passed,
             "post_check_verified": self.post_check_verified,
             "diagnostic": self.diagnostic,
@@ -622,12 +681,12 @@ def normalize_model_family_strict(model_id: Any) -> str:
 
 
 def validate_ci_reviewer_policy(policy: Any) -> CiReviewerPolicy:
-    """Validate CI-fixed reviewer policy fail-closed."""
+    """Validate CI-fixed reviewer and attestation trust policy fail-closed."""
     if not isinstance(policy, CiReviewerPolicy):
         raise DbImportGateError("db_ci_policy_invalid")
     if not isinstance(policy.strict_release, bool) or not policy.strict_release:
         raise DbImportGateError("db_ci_policy_invalid")
-    if not isinstance(policy.require_cross_family, bool):
+    if not isinstance(policy.require_cross_family, bool) or not policy.require_cross_family:
         raise DbImportGateError("db_ci_policy_invalid")
     if (
         isinstance(policy.max_future_skew_seconds, bool)
@@ -656,12 +715,42 @@ def validate_ci_reviewer_policy(policy: Any) -> CiReviewerPolicy:
             raise DbImportGateError("db_ci_policy_invalid")
         normalized_allowed.add(fam)
 
+    raw_keys = policy.trusted_attestation_keys
+    if (
+        not isinstance(raw_keys, (frozenset, set, tuple, list))
+        or not raw_keys
+        or len(raw_keys) > MAX_TRUST_ROOT_KEYS
+    ):
+        raise DbImportGateError("db_ci_policy_invalid")
+    normalized_keys: set[str] = set()
+    for key_id in raw_keys:
+        try:
+            parse_ed25519_public_key(key_id, label="trusted_attestation_key")
+        except Ed25519VerificationError:
+            raise DbImportGateError("db_ci_policy_invalid") from None
+        assert isinstance(key_id, str)
+        normalized_keys.add(key_id)
+
+    normalized_issuers: frozenset[str] | None = None
+    raw_issuers = policy.allowed_attestation_issuers
+    if raw_issuers is not None:
+        if not isinstance(raw_issuers, (frozenset, set, tuple, list)) or not raw_issuers:
+            raise DbImportGateError("db_ci_policy_invalid")
+        issuer_set: set[str] = set()
+        for issuer in raw_issuers:
+            if not isinstance(issuer, str) or not ISSUER_RE.match(issuer):
+                raise DbImportGateError("db_ci_policy_invalid")
+            issuer_set.add(issuer)
+        normalized_issuers = frozenset(issuer_set)
+
     return CiReviewerPolicy(
         allowed_reviewer_families=frozenset(normalized_allowed),
-        require_cross_family=policy.require_cross_family,
+        trusted_attestation_keys=frozenset(normalized_keys),
+        require_cross_family=True,
         strict_release=True,
         max_future_skew_seconds=policy.max_future_skew_seconds,
         max_verdict_ttl_seconds=policy.max_verdict_ttl_seconds,
+        allowed_attestation_issuers=normalized_issuers,
     )
 
 
@@ -732,8 +821,15 @@ def _walk_tree_fd(
     copy_fd: int | None,
     skip_git: bool,
     collect_bytes: bool,
+    verify_readonly_modes: bool = False,
 ) -> tuple[dict[str, str], set[str], int, dict[str, bytes], str, str]:
     """Walk `root_fd` via pinned `O_NOFOLLOW | O_NONBLOCK` descriptors.
+
+    When `copy_fd` is provided, creates snapshot files with mode `0400` and
+    seals each subdirectory via `os.fchmod(sub_out, 0o500)` directly on its
+    open descriptor after processing its children (never rebuilding long paths).
+    When `verify_readonly_modes` is True, enforces exact `0500` directory modes
+    (including `root_fd`) and `0400` file modes on the open descriptors.
 
     Returns `(file_sha256s, dirs, total_bytes, raw_files, git_tree_sha1, git_tree_sha256)`.
     """
@@ -741,6 +837,14 @@ def _walk_tree_fd(
     dirs: set[str] = set()
     raw_files: dict[str, bytes] = {}
     counters = {"entries": 0, "bytes": 0}
+
+    if verify_readonly_modes:
+        try:
+            root_st = os.fstat(root_fd)
+        except OSError:
+            raise DbImportGateError("db_midflight_tree_mutation") from None
+        if not stat.S_ISDIR(root_st.st_mode) or stat.S_IMODE(root_st.st_mode) != 0o500:
+            raise DbImportGateError("db_midflight_tree_mutation")
 
     def walk(dir_fd: int, out_fd: int | None, prefix: str, depth: int) -> tuple[bytes, bytes]:
         if depth > MAX_SNAPSHOT_DEPTH:
@@ -789,11 +893,21 @@ def _walk_tree_fd(
                             raise DbImportGateError("db_snapshot_io_error") from None
                         sub_out: int | None = None
                         try:
+                            if verify_readonly_modes:
+                                sub_st = os.fstat(sub_fd)
+                                if (
+                                    not stat.S_ISDIR(sub_st.st_mode)
+                                    or stat.S_IMODE(sub_st.st_mode) != 0o500
+                                ):
+                                    raise DbImportGateError("db_midflight_tree_mutation")
                             if out_fd is not None:
                                 os.mkdir(name, 0o700, dir_fd=out_fd)
                                 sub_out = os.open(name, _DIR_FLAGS, dir_fd=out_fd)
+                                os.fchmod(sub_out, 0o700)
                             dirs.add(rel)
                             sub_sha1, sub_sha256 = walk(sub_fd, sub_out, rel, depth + 1)
+                            if sub_out is not None:
+                                os.fchmod(sub_out, 0o500)
                             git_entries_sha1.append((b"40000", name_b, sub_sha1))
                             git_entries_sha256.append((b"40000", name_b, sub_sha256))
                         finally:
@@ -816,6 +930,8 @@ def _walk_tree_fd(
                         fst = os.fstat(fd)
                         if not stat.S_ISREG(fst.st_mode):
                             raise DbImportGateError("db_snapshot_special_file_refused")
+                        if verify_readonly_modes and stat.S_IMODE(fst.st_mode) != 0o400:
+                            raise DbImportGateError("db_midflight_tree_mutation")
                         if fst.st_size > MAX_SNAPSHOT_FILE_BYTES:
                             raise DbImportGateError("db_snapshot_budget_exceeded")
 
@@ -853,6 +969,8 @@ def _walk_tree_fd(
                                     view = memoryview(chunk)
                                     while view:
                                         view = view[os.write(out_file, view) :]
+                            if out_file >= 0:
+                                os.fchmod(out_file, 0o400)
                         finally:
                             if out_file >= 0:
                                 os.close(out_file)
@@ -885,19 +1003,73 @@ def _walk_tree_fd(
     return file_digests, dirs, counters["bytes"], raw_files, tree_sha1_b.hex(), tree_sha256_b.hex()
 
 
-def _seal_snapshot_dirs(root_fd: int, dirs: set[str]) -> None:
-    for rel in sorted(dirs, key=lambda r: (-r.count("/"), r)):
-        os.chmod(rel, 0o500, dir_fd=root_fd)
-    os.fchmod(root_fd, 0o500)
+def _safe_clear_dir_fd(dir_fd: int) -> None:
+    """Recursively empty a verified directory fd without following symlinks or building long paths."""
+    st = os.fstat(dir_fd)
+    if not stat.S_ISDIR(st.st_mode):
+        raise OSError(errno.ENOTDIR, "not a directory")
+    os.fchmod(dir_fd, 0o700)
+
+    entries: list[tuple[str, bool]] = []
+    dup_fd = os.dup(dir_fd)
+    try:
+        with os.scandir(dup_fd) as it:
+            for entry in it:
+                try:
+                    est = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                entries.append((entry.name, stat.S_ISDIR(est.st_mode)))
+    finally:
+        os.close(dup_fd)
+
+    for name, is_dir in entries:
+        if is_dir:
+            try:
+                child_fd = os.open(name, _DIR_FLAGS, dir_fd=dir_fd)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    # Entry became a symlink or non-directory; unlink entry without touching target.
+                    with suppress(FileNotFoundError):
+                        os.unlink(name, dir_fd=dir_fd)
+                    continue
+                raise
+            try:
+                _safe_clear_dir_fd(child_fd)
+            finally:
+                os.close(child_fd)
+            with suppress(FileNotFoundError):
+                os.rmdir(name, dir_fd=dir_fd)
+        else:
+            with suppress(FileNotFoundError):
+                os.unlink(name, dir_fd=dir_fd)
 
 
-def _cleanup_snapshot_dir(parent_tmp: Path, snap_root: Path, dirs: Sequence[str]) -> None:
-    with suppress(OSError):
-        os.chmod(snap_root, 0o700)
-    for rel in sorted(dirs, key=lambda r: r.count("/")):
-        with suppress(OSError):
-            os.chmod(snap_root / rel, 0o700)
-    shutil.rmtree(parent_tmp, ignore_errors=True)
+def _cleanup_snapshot_dir(parent_tmp: Path, *, strict: bool = True) -> None:
+    """Symlink-safe, descriptor-relative removal of a private temp snapshot directory."""
+    try:
+        raw_parent = os.fspath(parent_tmp)
+        try:
+            pfd = os.open(raw_parent, _DIR_FLAGS)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                with suppress(FileNotFoundError):
+                    os.unlink(raw_parent)
+                return
+            raise
+        try:
+            _safe_clear_dir_fd(pfd)
+        finally:
+            os.close(pfd)
+        with suppress(FileNotFoundError):
+            os.rmdir(raw_parent)
+    except OSError:
+        if strict:
+            raise DbImportGateError("db_snapshot_io_error") from None
 
 
 def compute_recipe_tree_sha256(recipe_dir: Path, *, skip_git: bool = True) -> str:
@@ -927,22 +1099,22 @@ def snapshot_recipe_dir(
         norm_entry = _validate_confined_relpath(entry_relpath)
 
     src_fd = _open_recipe_root_fd(recipe_dir)
-    parent_tmp = Path(tempfile.mkdtemp(prefix="tendcf-db-snap-"))
-    os.chmod(parent_tmp, 0o700)
-    snap_root = parent_tmp / "tree"
-    snap_root.mkdir(mode=0o700)
+    parent_tmp: Path | None = None
     snap_fd = -1
-    created_dirs: set[str] = set()
     ok = False
     try:
+        parent_tmp = Path(tempfile.mkdtemp(prefix="tendcf-db-snap-"))
+        os.chmod(parent_tmp, 0o700)
+        snap_root = parent_tmp / "tree"
+        snap_root.mkdir(mode=0o700)
         snap_fd = os.open(os.fspath(snap_root), _DIR_FLAGS)
+        os.fchmod(snap_fd, 0o700)
         files, dirs, total_bytes, raw_files, git_sha1, git_sha256 = _walk_tree_fd(
             src_fd, copy_fd=snap_fd, skip_git=skip_git, collect_bytes=True
         )
-        created_dirs = dirs
         if norm_entry is not None and norm_entry not in files:
             raise DbImportGateError("db_snapshot_entry_missing")
-        _seal_snapshot_dirs(snap_fd, dirs)
+        os.fchmod(snap_fd, 0o500)
         snap = RecipeSnapshot(
             root=snap_root,
             tree_sha256=_canonical_tree_sha256(files, dirs),
@@ -966,8 +1138,8 @@ def snapshot_recipe_dir(
         if snap_fd >= 0:
             os.close(snap_fd)
         os.close(src_fd)
-        if not ok:
-            _cleanup_snapshot_dir(parent_tmp, snap_root, sorted(created_dirs))
+        if not ok and parent_tmp is not None:
+            _cleanup_snapshot_dir(parent_tmp, strict=False)
 
 
 @contextlib.contextmanager
@@ -979,10 +1151,14 @@ def immutable_recipe_snapshot(
 ) -> Iterator[RecipeSnapshot]:
     """Context manager yielding a sealed read-only `RecipeSnapshot` and cleaning it up."""
     snap = snapshot_recipe_dir(recipe_dir, entry_relpath=entry_relpath, skip_git=skip_git)
+    exc_raised = False
     try:
         yield snap
+    except BaseException:
+        exc_raised = True
+        raise
     finally:
-        snap.cleanup()
+        snap.cleanup(strict=not exc_raised)
 
 
 # ---------------------------------------------------------------------------
@@ -1111,12 +1287,140 @@ def verify_verdict_freshness(
     if ttl_seconds <= 0 or ttl_seconds > max_verdict_ttl_seconds:
         raise DbImportGateError("db_verdict_timestamp_invalid")
 
-    max_allowed_issued = now_dt + datetime.timedelta(seconds=max_future_skew_seconds)
-    if issued_dt > max_allowed_issued:
+    if (issued_dt - now_dt) > datetime.timedelta(seconds=max_future_skew_seconds):
         raise DbImportGateError("db_verdict_future_skewed")
 
     if now_dt >= expires_dt:
         raise DbImportGateError("db_verdict_expired")
+
+
+def canonical_verdict_signing_bytes(data: Mapping[str, Any]) -> bytes:
+    """Return domain-separated RFC 8785 JCS bytes covered by the CI Ed25519 signature.
+
+    Covers the entire verdict object with ONLY `attestation.signature` removed,
+    prefixed by `VERDICT_SIGNING_DOMAIN` (`b"tendcf-db-import-verdict-v1\\x00"`)
+    to prevent cross-protocol signature replay.
+    """
+    if not isinstance(data, Mapping):
+        raise DbImportGateError("db_verdict_schema_invalid")
+    raw_att = data.get("attestation")
+    if not isinstance(raw_att, Mapping):
+        raise DbImportGateError("db_attestation_unauthenticated")
+    unsigned_doc: dict[str, Any] = dict(data)
+    unsigned_att: dict[str, Any] = {k: v for k, v in raw_att.items() if k != "signature"}
+    unsigned_doc["attestation"] = unsigned_att
+    try:
+        jcs_bytes = rfc8785.dumps(unsigned_doc)
+    except Exception:  # noqa: BLE001
+        raise DbImportGateError("db_attestation_unauthenticated") from None
+    return VERDICT_SIGNING_DOMAIN + jcs_bytes
+
+
+def verify_verdict_attestation(
+    data: Mapping[str, Any],
+    *,
+    trusted_attestation_keys: Collection[str],
+    expected_run_id: str | None = None,
+    allowed_issuers: Collection[str] | None = None,
+) -> str:
+    """Cryptographically authenticate a `ci-attested` verdict via strict RFC 8032 Ed25519.
+
+    Verifies:
+      - `trusted_attestation_keys` is non-empty and contains only valid canonical Ed25519 keys.
+      - `attestation.mode == "ci-attested"`, `attestation_kind == "db-import-verdict"`,
+        and `sig_alg == "ed25519"`.
+      - `attestation.signer` is a valid non-small-order Ed25519 public key enrolled in
+        `trusted_attestation_keys` (constant-time comparison).
+      - Optional `expected_run_id` matches `attestation.run_id` (constant-time).
+      - Optional `allowed_issuers` contains `attestation.issuer` (constant-time).
+      - `attestation.signature` verifies under strict cofactorless Ed25519 over
+        `canonical_verdict_signing_bytes(data)`.
+
+    Returns the verified enrolled `signer` key_id. Fails closed with `DbImportGateError`.
+    """
+    if (
+        not isinstance(trusted_attestation_keys, (frozenset, set, tuple, list))
+        or not trusted_attestation_keys
+        or len(trusted_attestation_keys) > MAX_TRUST_ROOT_KEYS
+    ):
+        raise DbImportGateError("db_ci_policy_invalid")
+    validated_keys: list[str] = []
+    for key_id in trusted_attestation_keys:
+        try:
+            parse_ed25519_public_key(key_id, label="trusted_attestation_key")
+        except Ed25519VerificationError:
+            raise DbImportGateError("db_ci_policy_invalid") from None
+        assert isinstance(key_id, str)
+        validated_keys.append(key_id)
+
+    if expected_run_id is not None and (
+        not isinstance(expected_run_id, str) or not RUN_ID_RE.match(expected_run_id)
+    ):
+        raise DbImportGateError("db_ci_policy_invalid")
+
+    validated_issuers: list[str] | None = None
+    if allowed_issuers is not None:
+        if not isinstance(allowed_issuers, (frozenset, set, tuple, list)) or not allowed_issuers:
+            raise DbImportGateError("db_ci_policy_invalid")
+        validated_issuers = []
+        for iss in allowed_issuers:
+            if not isinstance(iss, str) or not ISSUER_RE.match(iss):
+                raise DbImportGateError("db_ci_policy_invalid")
+            validated_issuers.append(iss)
+
+    if not isinstance(data, Mapping):
+        raise DbImportGateError("db_attestation_unauthenticated")
+    raw_att = data.get("attestation")
+    if not isinstance(raw_att, Mapping):
+        raise DbImportGateError("db_attestation_unauthenticated")
+
+    if raw_att.get("mode") != "ci-attested":
+        raise DbImportGateError("db_attestation_unauthenticated")
+    att_kind = raw_att.get("attestation_kind")
+    if not isinstance(att_kind, str) or not hmac.compare_digest(
+        att_kind.encode("utf-8"), VERDICT_ATTESTATION_KIND.encode("utf-8")
+    ):
+        raise DbImportGateError("db_attestation_unauthenticated")
+    if raw_att.get("sig_alg") != "ed25519":
+        raise DbImportGateError("db_attestation_unauthenticated")
+
+    att_issuer = raw_att.get("issuer")
+    att_run_id = raw_att.get("run_id")
+    if not isinstance(att_issuer, str) or not ISSUER_RE.match(att_issuer):
+        raise DbImportGateError("db_attestation_unauthenticated")
+    if not isinstance(att_run_id, str) or not RUN_ID_RE.match(att_run_id):
+        raise DbImportGateError("db_attestation_unauthenticated")
+
+    if expected_run_id is not None and not hmac.compare_digest(
+        att_run_id.encode("ascii"), expected_run_id.encode("ascii")
+    ):
+        raise DbImportGateError("db_attestation_unauthenticated")
+
+    if validated_issuers is not None:
+        issuer_b = att_issuer.encode("ascii")
+        if not any(hmac.compare_digest(issuer_b, cand.encode("ascii")) for cand in validated_issuers):
+            raise DbImportGateError("db_attestation_unauthenticated")
+
+    signer = raw_att.get("signer")
+    signature = raw_att.get("signature")
+    try:
+        parse_ed25519_public_key(signer, label="verdict attestation signer")
+        parse_ed25519_signature(signature, label="verdict attestation signature")
+    except Ed25519VerificationError:
+        raise DbImportGateError("db_attestation_unauthenticated") from None
+    assert isinstance(signer, str)
+    assert isinstance(signature, str)
+
+    signer_b = signer.encode("ascii")
+    if not any(hmac.compare_digest(signer_b, cand.encode("ascii")) for cand in validated_keys):
+        raise DbImportGateError("db_attestation_unauthenticated")
+
+    signing_bytes = canonical_verdict_signing_bytes(data)
+    try:
+        verify_ed25519_signature(signer, signing_bytes, signature, label="db-import-verdict")
+    except Ed25519VerificationError:
+        raise DbImportGateError("db_attestation_unauthenticated") from None
+    return signer
 
 
 def _validate_nonempty_line(value: Any, *, max_len: int = MAX_SUMMARY_CHARS) -> str:
@@ -1162,7 +1466,7 @@ def parse_verdict_record(
 
     # 4. Schema version pin.
     sv = data.get("schema_version")
-    if isinstance(sv, bool) or sv != GATE_SCHEMA_VERSION:
+    if isinstance(sv, bool) or not isinstance(sv, int) or sv != GATE_SCHEMA_VERSION:
         raise DbImportGateError("db_verdict_schema_invalid")
 
     # 5. Validate ai_review and detect --human-ack / without_ai_mode / local_override / unattested
@@ -1211,6 +1515,7 @@ def parse_verdict_record(
         _validate_nonempty_line(raw_ceremony["reason"])
 
     raw_att = data.get("attestation")
+    att_crypto_valid = False
     if raw_att is None:
         attestation = VerdictAttestation(mode="unattested")
     else:
@@ -1224,11 +1529,29 @@ def parse_verdict_record(
             raise DbImportGateError("db_verdict_schema_invalid")
         att_issuer = raw_att.get("issuer")
         att_run_id = raw_att.get("run_id")
+        att_kind = raw_att.get("attestation_kind")
+        att_signer = raw_att.get("signer")
+        att_sig_alg = raw_att.get("sig_alg")
+        att_signature = raw_att.get("signature")
         if att_mode == "ci-attested":
             if not isinstance(att_issuer, str) or not ISSUER_RE.match(att_issuer):
                 raise DbImportGateError("db_verdict_schema_invalid")
             if not isinstance(att_run_id, str) or not RUN_ID_RE.match(att_run_id):
                 raise DbImportGateError("db_verdict_schema_invalid")
+            if (
+                isinstance(att_kind, str)
+                and att_kind == VERDICT_ATTESTATION_KIND
+                and att_sig_alg == "ed25519"
+                and isinstance(att_signer, str)
+                and isinstance(att_signature, str)
+            ):
+                try:
+                    parse_ed25519_public_key(att_signer, label="verdict attestation signer")
+                    parse_ed25519_signature(att_signature, label="verdict attestation signature")
+                except Ed25519VerificationError:
+                    att_crypto_valid = False
+                else:
+                    att_crypto_valid = True
         else:
             if att_issuer is not None and (
                 not isinstance(att_issuer, str) or not ISSUER_RE.match(att_issuer)
@@ -1238,7 +1561,31 @@ def parse_verdict_record(
                 not isinstance(att_run_id, str) or not RUN_ID_RE.match(att_run_id)
             ):
                 raise DbImportGateError("db_verdict_schema_invalid")
-        attestation = VerdictAttestation(mode=att_mode, issuer=att_issuer, run_id=att_run_id)
+            if att_kind is not None and (
+                not isinstance(att_kind, str) or att_kind != VERDICT_ATTESTATION_KIND
+            ):
+                raise DbImportGateError("db_verdict_schema_invalid")
+            if att_sig_alg is not None and att_sig_alg != "ed25519":
+                raise DbImportGateError("db_verdict_schema_invalid")
+            if att_signer is not None:
+                try:
+                    parse_ed25519_public_key(att_signer, label="verdict attestation signer")
+                except Ed25519VerificationError:
+                    raise DbImportGateError("db_verdict_schema_invalid") from None
+            if att_signature is not None:
+                try:
+                    parse_ed25519_signature(att_signature, label="verdict attestation signature")
+                except Ed25519VerificationError:
+                    raise DbImportGateError("db_verdict_schema_invalid") from None
+        attestation = VerdictAttestation(
+            mode=att_mode,
+            issuer=att_issuer,
+            run_id=att_run_id,
+            attestation_kind=att_kind,
+            signer=att_signer,
+            sig_alg=att_sig_alg,
+            signature=att_signature,
+        )
 
     # Hard-refuse --human-ack / local-override / without_ai_mode / unattested / ceremony_override
     # in strict release mode (E7/E8).
@@ -1250,6 +1597,10 @@ def parse_verdict_record(
         or attestation.mode != "ci-attested"
     ):
         raise DbImportGateError("db_human_ack_forbidden_in_release")
+
+    # Refuse self-asserted `ci-attested` lacking required Ed25519 signature fields.
+    if attestation.mode == "ci-attested" and not att_crypto_valid:
+        raise DbImportGateError("db_attestation_unauthenticated")
 
     # Enforce consistency rules from import-verdicts.schema.json for ai_review.
     if ai_status == "unavailable":
@@ -1284,7 +1635,7 @@ def parse_verdict_record(
     if scan_status not in ("pass", "fail"):
         raise DbImportGateError("db_verdict_schema_invalid")
     scanner_ver = raw_scan["scanner_version"]
-    if isinstance(scanner_ver, bool) or scanner_ver != STATIC_SCANNER_VERSION:
+    if isinstance(scanner_ver, bool) or not isinstance(scanner_ver, int) or scanner_ver != STATIC_SCANNER_VERSION:
         raise DbImportGateError("db_verdict_schema_invalid")
     raw_findings = raw_scan["findings"]
     if not isinstance(raw_findings, list) or len(raw_findings) > _NIX_SCAN.MAX_FINDINGS_PER_SCAN:
@@ -1375,6 +1726,7 @@ def _refuse(
     reviewer_family: str | None = None,
     author_family: str | None = None,
     snapshot_files_count: int = 0,
+    attestation_verified: bool = False,
     static_scan_passed: bool = False,
     post_check_verified: bool = False,
     findings_count: int = 0,
@@ -1388,6 +1740,7 @@ def _refuse(
         snapshot_files_count=snapshot_files_count,
         diagnostic=_L6_DIAGNOSTICS[reason_code],
         strict_release=True,
+        attestation_verified=attestation_verified,
         static_scan_passed=static_scan_passed,
         post_check_verified=post_check_verified,
         findings_count=findings_count,
@@ -1408,6 +1761,7 @@ def evaluate_db_import_gate(
     local_override: bool = False,
     entry_relpath: str | None = None,
     expected_tree_sha256: str | None = None,
+    expected_run_id: str | None = None,
     locked_input: LockedInput | None = None,
     run_static_scan: bool = True,
     evaluator: Callable[[RecipeSnapshot], bool | None] | None = None,
@@ -1424,24 +1778,33 @@ def evaluate_db_import_gate(
     snapshot_files_count = 0
     reviewer_family: str | None = None
     author_family: str | None = None
+    attestation_verified = False
     static_scan_passed = False
     findings_count = 0
 
     try:
-        # 1. Validate CI-fixed policy first (cannot disable strict_release).
+        # 1. Validate CI-fixed policy first (strict_release, cross-family, enrolled Ed25519 keys).
         validated_policy = validate_ci_reviewer_policy(policy)
 
-        # 2. Hard-refuse explicit caller-side author overrides or --human-ack bypasses.
+        # 2. Hard-refuse caller-side overrides, --human-ack bypasses, or disabled live static scan.
         if author_reviewer_override is not None:
             raise DbImportGateError("db_reviewer_override_forbidden")
         if human_ack or local_override:
             raise DbImportGateError("db_human_ack_forbidden_in_release")
+        if not isinstance(run_static_scan, bool) or not run_static_scan:
+            raise DbImportGateError("db_ci_policy_invalid")
+        if not isinstance(verify_source_unchanged, bool):
+            raise DbImportGateError("db_ci_policy_invalid")
 
-        # 3. Validate explicit now_utc and optional expected_tree_sha256 pin.
+        # 3. Validate explicit now_utc and optional expected_tree_sha256 / expected_run_id pins.
         parse_rfc3339_utc(now_utc)
         if expected_tree_sha256 is not None and (
             not isinstance(expected_tree_sha256, str)
             or not SHA256_PIN_RE.match(expected_tree_sha256)
+        ):
+            raise DbImportGateError("db_ci_policy_invalid")
+        if expected_run_id is not None and (
+            not isinstance(expected_run_id, str) or not RUN_ID_RE.match(expected_run_id)
         ):
             raise DbImportGateError("db_ci_policy_invalid")
 
@@ -1470,6 +1833,16 @@ def evaluate_db_import_gate(
                 verdict_dict = dict(verdict_data)
 
             verdict = parse_verdict_record(verdict_dict, strict_release=True)
+
+            # 6b. Cryptographic CI attestation verification (Ed25519 over domain-separated JCS)
+            #     BEFORE trusting any verdict field (timestamps, reviewer, author, static scan).
+            verify_verdict_attestation(
+                verdict_dict,
+                trusted_attestation_keys=validated_policy.trusted_attestation_keys,
+                expected_run_id=expected_run_id,
+                allowed_issuers=validated_policy.allowed_attestation_issuers,
+            )
+            attestation_verified = True
 
             # 7. Freshness verification against explicit now_utc.
             verify_verdict_freshness(
@@ -1519,11 +1892,10 @@ def evaluate_db_import_gate(
                 resolved_author_fam = v_fam
 
             author_family = resolved_author_fam
-            if validated_policy.require_cross_family:
-                if resolved_author_fam is None or resolved_author_fam == "unknown":
-                    raise DbImportGateError("db_reviewer_family_unknown")
-                if resolved_author_fam == rev_fam:
-                    raise DbImportGateError("db_reviewer_same_family_refused")
+            if resolved_author_fam is None or resolved_author_fam == "unknown":
+                raise DbImportGateError("db_reviewer_family_unknown")
+            if resolved_author_fam == rev_fam:
+                raise DbImportGateError("db_reviewer_same_family_refused")
 
             # 9. Verdict must record both passing static scan and accepting AI review.
             if verdict.static_scan_status != "pass" or verdict.ai_review.status != "accept":
@@ -1551,31 +1923,26 @@ def evaluate_db_import_gate(
                     raise DbImportGateError("db_lockfile_pin_mismatch")
                 if verdict.input_name is not None and verdict.input_name != locked_input.name:
                     raise DbImportGateError("db_lockfile_pin_mismatch")
-                if (
-                    verdict.namespace is not None
-                    and locked_input.namespace is not None
-                    and verdict.namespace != locked_input.namespace
-                ):
+                if verdict.namespace is not None and verdict.namespace != locked_input.namespace:
                     raise DbImportGateError("db_lockfile_pin_mismatch")
                 if verdict.lock_tree_rev is not None and not hmac.compare_digest(
                     verdict.lock_tree_rev, locked_input.rev
                 ):
                     raise DbImportGateError("db_lockfile_pin_mismatch")
 
-            # 11. Live deterministic D-b static scan on exact verified snapshot bytes.
-            if run_static_scan:
-                try:
-                    _, scan_findings = _NIX_SCAN.scan_nix_files_map(
-                        dict(snapshot._raw_files),
-                        set(snapshot.dirs),
-                        entry_relpath=entry_relpath,
-                    )
-                except ValueError:
-                    raise DbImportGateError("db_snapshot_entry_missing") from None
-                findings_count = len(scan_findings)
-                if scan_findings:
-                    raise DbImportGateError("db_static_scan_failed")
-                static_scan_passed = True
+            # 11. Live deterministic D-b static scan on exact verified snapshot bytes (mandatory).
+            try:
+                _, scan_findings = _NIX_SCAN.scan_nix_files_map(
+                    dict(snapshot._raw_files),
+                    set(snapshot.dirs),
+                    entry_relpath=entry_relpath,
+                )
+            except ValueError:
+                raise DbImportGateError("db_snapshot_entry_missing") from None
+            findings_count = len(scan_findings)
+            if scan_findings:
+                raise DbImportGateError("db_static_scan_failed")
+            static_scan_passed = True
 
             # 12. Optional evaluation / review callback executed strictly against snapshot.
             if evaluator is not None:
@@ -1588,12 +1955,17 @@ def evaluate_db_import_gate(
                 if eval_res is False:
                     raise DbImportGateError("db_evaluator_failed")
 
-            # 13. Post-check: verify deterministic SHA-256 tree digest after evaluation/review!
+            # 13. Post-check: verify deterministic SHA-256 tree digest, read-only snapshot modes,
+            #     and source Git tree pin after evaluation/review!
             snapshot.verify_snapshot()
             if verify_source_unchanged:
-                snapshot.verify_source_matches(recipe_dir, skip_git=skip_git)
+                snapshot.verify_source_matches(
+                    recipe_dir,
+                    skip_git=skip_git,
+                    expected_git_tree=locked_input.tree if locked_input is not None else None,
+                )
 
-            return DbGateDecision(
+            decision = DbGateDecision(
                 verdict="allow",
                 reason_code="allow",
                 tree_sha256=snapshot.tree_sha256,
@@ -1602,10 +1974,12 @@ def evaluate_db_import_gate(
                 snapshot_files_count=snapshot.snapshot_files_count,
                 diagnostic=_L6_DIAGNOSTICS["allow"],
                 strict_release=True,
-                static_scan_passed=static_scan_passed,
+                attestation_verified=True,
+                static_scan_passed=True,
                 post_check_verified=True,
                 findings_count=findings_count,
             )
+        return decision
     except DbImportGateError as exc:
         return _refuse(
             exc.reason_code,
@@ -1613,6 +1987,7 @@ def evaluate_db_import_gate(
             reviewer_family=reviewer_family,
             author_family=author_family,
             snapshot_files_count=snapshot_files_count,
+            attestation_verified=attestation_verified,
             static_scan_passed=static_scan_passed,
             post_check_verified=False,
             findings_count=findings_count,
@@ -1624,6 +1999,7 @@ def evaluate_db_import_gate(
             reviewer_family=reviewer_family,
             author_family=author_family,
             snapshot_files_count=snapshot_files_count,
+            attestation_verified=attestation_verified,
             static_scan_passed=static_scan_passed,
             post_check_verified=False,
             findings_count=findings_count,
@@ -1640,8 +2016,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         prog="python -m tendcf.db_import_gate",
         description=(
             "Strict D-b CI import-boundary gate (E7/E8): immutable recipe snapshot, "
-            "CI-fixed cross-family reviewer policy, fresh tree digest binding, and "
-            "zero --human-ack bypass in release mode."
+            "cryptographic Ed25519 CI attestation verification, CI-fixed cross-family "
+            "reviewer policy, fresh tree digest binding, and zero --human-ack bypass."
         ),
     )
     parser.add_argument(
@@ -1665,6 +2041,37 @@ def _build_arg_parser() -> argparse.ArgumentParser:
             "CI-fixed allowed canonical reviewer model family (repeatable, e.g. "
             "--allowed-reviewer-family openai --allowed-reviewer-family google)."
         ),
+    )
+    parser.add_argument(
+        "--trusted-attestation-key",
+        dest="trusted_attestation_keys",
+        action="append",
+        default=None,
+        help=(
+            "CI-enrolled canonical Ed25519 public key (ed25519:<64 lowercase hex>, repeatable) "
+            "authorized to sign CI import verdicts. Required unless --trust-root is supplied."
+        ),
+    )
+    parser.add_argument(
+        "--trust-root",
+        type=Path,
+        default=None,
+        help=(
+            "Optional protected-base site-trust-root.json path supplying enrolled Ed25519 "
+            "attestation_keys."
+        ),
+    )
+    parser.add_argument(
+        "--allowed-attestation-issuer",
+        dest="allowed_attestation_issuers",
+        action="append",
+        default=None,
+        help="Optional CI-fixed allowed attestation.issuer value (repeatable).",
+    )
+    parser.add_argument(
+        "--expected-run-id",
+        default=None,
+        help="Optional exact ASCII CI run_id required to bind attestation.run_id.",
     )
     parser.add_argument(
         "--author-model",
@@ -1734,10 +2141,39 @@ def main(argv: list[str] | None = None) -> int:
         code = exc.code if isinstance(exc.code, int) else EXIT_USAGE_ERROR
         return EXIT_USAGE_ERROR if code != 0 else 0
 
+    if not args.trusted_attestation_keys and args.trust_root is None:
+        parser.print_usage(sys.stderr)
+        sys.stderr.write(
+            "error: at least one of --trusted-attestation-key or --trust-root is required\n"
+        )
+        return EXIT_USAGE_ERROR
+
     if (args.site_lock is None) != (args.input_name is None):
         parser.print_usage(sys.stderr)
         sys.stderr.write("error: --site-lock and --input-name must be supplied together\n")
         return EXIT_USAGE_ERROR
+
+    enrolled_keys: list[str] = []
+    if args.trust_root is not None:
+        try:
+            trust_root = load_site_trust_root(args.trust_root)
+        except TrustRootError:
+            decision = _refuse("db_ci_policy_invalid")
+            print(json.dumps(decision.to_dict(), sort_keys=True, indent=2))
+            return decision.exit_code
+        enrolled_keys.extend(trust_root.attestation_keys)
+    if args.trusted_attestation_keys:
+        for item in args.trusted_attestation_keys:
+            for part in item.split(","):
+                enrolled_keys.append(part)
+
+    allowed_issuers: frozenset[str] | None = None
+    if args.allowed_attestation_issuers:
+        raw_issuers: list[str] = []
+        for item in args.allowed_attestation_issuers:
+            for part in item.split(","):
+                raw_issuers.append(part)
+        allowed_issuers = frozenset(raw_issuers)
 
     locked_input: LockedInput | None = None
     if args.site_lock is not None:
@@ -1760,10 +2196,12 @@ def main(argv: list[str] | None = None) -> int:
 
     policy = CiReviewerPolicy(
         allowed_reviewer_families=frozenset(raw_families),
+        trusted_attestation_keys=frozenset(enrolled_keys),
         require_cross_family=True,
         strict_release=True,
         max_future_skew_seconds=args.max_future_skew_seconds,
         max_verdict_ttl_seconds=args.max_verdict_ttl_seconds,
+        allowed_attestation_issuers=allowed_issuers,
     )
 
     now_utc: str = (
@@ -1782,6 +2220,7 @@ def main(argv: list[str] | None = None) -> int:
         human_ack=bool(args.human_ack),
         entry_relpath=args.entry_relpath,
         expected_tree_sha256=args.expected_tree_sha256,
+        expected_run_id=args.expected_run_id,
         locked_input=locked_input,
     )
     print(json.dumps(decision.to_dict(), sort_keys=True, indent=2))
