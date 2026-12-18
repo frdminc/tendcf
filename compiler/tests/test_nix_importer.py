@@ -1,0 +1,1305 @@
+# SPDX-FileCopyrightText: 2026 Freedom Included / Daniel Joseph Barnhart Clark
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Tests for D49 & B7 one-shot pure-data NixOS / nix-darwin option importer."""
+
+from __future__ import annotations
+
+import ast
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import sys
+from typing import Any
+
+import pytest
+import yaml
+
+from tendcf import nix_importer
+from tendcf.nix_importer import (
+    HOME_PRIVILEGED_RELPATHS_FOLDED,
+    MAX_JSON_DEPTH,
+    NOT_CARRIED_REASONS,
+    ImportOptions,
+    NixImportError,
+    PrivilegedPathError,
+    SecretFieldRefusedError,
+    SnapshotParseError,
+    UnsafePathError,
+    import_nix_file,
+    import_nix_json,
+    import_nix_snapshot,
+    main as cli_main,
+    parse_snapshot_json,
+    write_import_output,
+)
+from tendcf.nix_subset import validate_closure
+from tendcf.sitemodel import Document, Schemas, SiteModel, validate_site_model
+
+COMPILER = Path(__file__).resolve().parent.parent
+REPO_ROOT = COMPILER.parent
+
+
+@pytest.fixture(scope="module")
+def schemas() -> Schemas:
+    return Schemas(REPO_ROOT / "schema")
+
+
+def _validate_result_against_schemas(result: nix_importer.NixImportResult, schemas: Schemas) -> None:
+    model = SiteModel(
+        services=Document(path=Path("imported#services"), data=result.services_doc),
+        roles=Document(path=Path("imported#roles"), data=result.roles_doc),
+        launchd_writers=Document(path=Path("imported#launchd_writers"), data=result.launchd_writers_doc),
+        user_scope=(
+            Document(path=Path("imported#user_scope"), data=result.user_scope_doc)
+            if result.user_scope_doc is not None
+            else None
+        ),
+    )
+    findings = validate_site_model(model, schemas)
+    assert findings == [], f"schema validation failed: {findings}"
+
+
+def _validate_nix_subset(nix_text: str) -> None:
+    closure = validate_closure(
+        "site.nix",
+        lambda rel: nix_text.encode("utf-8") if rel == "site.nix" else b"",
+        lambda _rel: False,
+    )
+    assert set(closure) == {"site.nix"}
+
+
+def _load_v11_contract() -> Any:
+    script = REPO_ROOT / "tools" / "v11_contract.py"
+    spec = importlib.util.spec_from_file_location("tendcf_test_v11_contract", script)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# ---------------------------------------------------------------------------
+# Architectural invariants & parity
+# ---------------------------------------------------------------------------
+
+
+def test_nix_importer_has_zero_subprocess_usage() -> None:
+    src_path = COMPILER / "tendcf" / "nix_importer.py"
+    tree = ast.parse(src_path.read_text(encoding="utf-8"))
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    assert "subprocess" not in imported
+
+
+def test_e9_privileged_home_paths_exact_parity_with_v11_contract() -> None:
+    v11 = _load_v11_contract()
+    assert HOME_PRIVILEGED_RELPATHS_FOLDED == v11.HOME_PRIVILEGED_RELPATHS_FOLDED
+
+
+# ---------------------------------------------------------------------------
+# Positive tests: nix-darwin (`launchd.user.agents` + `home.file`)
+# ---------------------------------------------------------------------------
+
+
+def test_darwin_user_agents_and_home_files_positive_import(schemas: Schemas) -> None:
+    snapshot = {
+        "launchd": {
+            "user": {
+                "agents": {
+                    "sync_agent": {
+                        "description": "Synthetic periodic workspace sync agent",
+                        "serviceConfig": {
+                            "Label": "com.example.synthetic.sync-agent",
+                            "ProgramArguments": [
+                                "/usr/local/bin/synthetic-sync",
+                                "--host",
+                                "node.example.invalid",
+                            ],
+                            "RunAtLoad": True,
+                            "KeepAlive": False,
+                            "StartInterval": 300,
+                            "StartCalendarInterval": {"Hour": 3, "Minute": 15},
+                            "WorkingDirectory": "/Users/alice/work",
+                            "EnvironmentVariables": {
+                                "LOG_LEVEL": "info",
+                                "SYNC_ENDPOINT_KEY": "SYNC_ENDPOINT_KEY",
+                            },
+                        },
+                    },
+                    "calendar_batch": {
+                        "serviceConfig": {
+                            "Label": "com.example.synthetic.calendar-batch",
+                            "ProgramArguments": ["/usr/local/bin/synthetic-batch"],
+                            "StartCalendarInterval": [
+                                {"Weekday": 1, "Hour": 9, "Minute": 0},
+                                {"Weekday": 5, "Hour": 17, "Minute": 30},
+                            ],
+                        },
+                    },
+                }
+            }
+        },
+        "home": {
+            "file": {
+                ".config/synthetic-app/settings.toml": {
+                    "text": "[app]\nmode = \"quiet\"\nendpoint = \"https://api.example.invalid\"\n",
+                    "mode": "0644",
+                },
+                ".config/synthetic-app/run-helper.sh": {
+                    "text": "#!/bin/sh\necho synthetic-ok\n",
+                    "executable": True,
+                },
+            }
+        },
+    }
+
+    result = import_nix_snapshot(
+        snapshot,
+        platform="darwin",
+        scope="user",
+        host="mac-alice.example.invalid",
+        user="alice",
+        launchd_domain="user-background",
+    )
+
+    _validate_result_against_schemas(result, schemas)
+    assert result.not_carried == ()
+    assert result.nix_module is not None
+    _validate_nix_subset(result.nix_module)
+
+    services = {s["name"]: s for s in result.services_doc["services"]}
+    assert sorted(services.keys()) == ["calendar-batch", "sync-agent"]
+
+    sync = services["sync-agent"]
+    assert sync["platform"] == "macos"
+    assert sync["runs_as"] == "alice"
+    assert sync["command"] == ["/usr/local/bin/synthetic-sync", "--host", "node.example.invalid"]
+    assert sync["working_dir"] == "/Users/alice/work"
+    assert sync["launchd"] == {
+        "label": "com.example.synthetic.sync-agent",
+        "domain": "user-background",
+        "run_at_load": True,
+        "keep_alive": False,
+    }
+    # EnvironmentVariables are scrubbed to names-only secretspec keys (literal "info" not copied).
+    assert sync["env"] == {"LOG_LEVEL": "LOG_LEVEL", "SYNC_ENDPOINT_KEY": "SYNC_ENDPOINT_KEY"}
+    assert "info" not in json.dumps(sync["env"])
+    assert sync["requires"] == ["secret:LOG_LEVEL", "secret:SYNC_ENDPOINT_KEY"]
+    assert "start_interval=300" in sync["platform_notes"]
+    assert result.schedules["sync-agent"] == {
+        "start_interval": 300,
+        "start_calendar_interval": [{"Hour": 3, "Minute": 15}],
+    }
+    assert result.schedules["calendar-batch"]["start_calendar_interval"] == [
+        {"Hour": 9, "Minute": 0, "Weekday": 1},
+        {"Hour": 17, "Minute": 30, "Weekday": 5},
+    ]
+
+    # launchd_writers claims both exact labels under cfengine.
+    writer_labels = [w["label"] for w in result.launchd_writers_doc["writers"]]
+    assert writer_labels == [
+        "com.example.synthetic.calendar-batch",
+        "com.example.synthetic.sync-agent",
+    ]
+
+    # user_scope carries both home.file entries safely with conflict_policy="refuse".
+    assert result.user_scope_doc is not None
+    files = {f["home_path"]: f for f in result.user_scope_doc["files"]}
+    assert sorted(files.keys()) == [
+        ".config/synthetic-app/run-helper.sh",
+        ".config/synthetic-app/settings.toml",
+    ]
+    assert files[".config/synthetic-app/settings.toml"]["mode"] == "0644"
+    assert files[".config/synthetic-app/settings.toml"]["conflict_policy"] == "refuse"
+    assert files[".config/synthetic-app/run-helper.sh"]["mode"] == "0755"
+    assert "files/home/.config/synthetic-app/settings.toml" in result.staged_files
+
+    # Nix module snippet uses nix-darwin aligned `launchd.user.agents`.
+    assert "launchd.user.agents = {" in result.nix_module
+    assert 'Label = "com.example.synthetic.sync-agent";' in result.nix_module
+    assert 'launchdDomain = "user-background";' in result.nix_module
+    assert "RunAtLoad = true;" in result.nix_module
+    assert "KeepAlive = false;" in result.nix_module
+
+
+def test_darwin_host_scope_allows_launchd_daemons(schemas: Schemas) -> None:
+    snapshot = {
+        "launchd": {
+            "daemons": {
+                "edge-proxy": {
+                    "description": "Synthetic host LaunchDaemon",
+                    "serviceConfig": {
+                        "Label": "com.example.synthetic.edge-proxy",
+                        "ProgramArguments": ["/opt/homebrew/bin/caddy", "run"],
+                        "UserName": "bob",
+                        "RunAtLoad": True,
+                        "KeepAlive": True,
+                    },
+                }
+            }
+        }
+    }
+    result = import_nix_snapshot(snapshot, platform="darwin", scope="host", host="mac-host.example.invalid")
+    _validate_result_against_schemas(result, schemas)
+    assert result.not_carried == ()
+    svc = result.services_doc["services"][0]
+    assert svc["launchd"]["domain"] == "system"
+    assert svc["runs_as"] == "bob"
+    assert result.nix_module is not None
+    assert "launchd.daemons = {" in result.nix_module
+    _validate_nix_subset(result.nix_module)
+
+
+# ---------------------------------------------------------------------------
+# Positive tests: NixOS (`systemd.user.services`, `systemd.services`, `environment.etc`)
+# ---------------------------------------------------------------------------
+
+
+def test_nixos_systemd_host_scope_and_etc_files_positive_import(schemas: Schemas) -> None:
+    snapshot = {
+        "systemd": {
+            "services": {
+                "metrics-collector": {
+                    "description": "Synthetic metrics collector",
+                    "enable": True,
+                    "after": ["network-online.target"],
+                    "wants": ["network-online.target"],
+                    "serviceConfig": {
+                        "ExecStart": "/usr/local/bin/metrics-collector --port 9400",
+                        "WorkingDirectory": "/var/lib/metrics",
+                        "Restart": "on-failure",
+                        "User": "alice",
+                        "Environment": [
+                            "LOG_FORMAT=json",
+                            "METRICS_INGEST_KEY=METRICS_INGEST_KEY",
+                        ],
+                    },
+                },
+                "metrics-forwarder": {
+                    "description": "Synthetic metrics forwarder",
+                    "enable": True,
+                    "after": ["metrics-collector.service", "network-online.target"],
+                    "wants": ["metrics-collector.service"],
+                    "serviceConfig": {
+                        "ExecStart": [
+                            "/usr/local/bin/metrics-forwarder",
+                            "--upstream",
+                            "https://sink.example.invalid",
+                        ],
+                        "Restart": "always",
+                        "User": "alice",
+                    },
+                },
+                "disabled-unit": {
+                    "description": "Synthetic disabled unit",
+                    "enable": False,
+                },
+            },
+            "user": {
+                "services": {
+                    "user-watcher": {
+                        "description": "Synthetic user systemd watcher",
+                        "enable": True,
+                        "serviceConfig": {
+                            "ExecStart": "/usr/local/bin/user-watcher --quiet",
+                            "Restart": "no",
+                        },
+                    }
+                }
+            },
+        },
+        "environment": {
+            "etc": {
+                "synthetic/collector.toml": {
+                    "text": "listen = \"127.0.0.1:9400\"\n",
+                    "mode": "0644",
+                }
+            }
+        },
+    }
+
+    result = import_nix_snapshot(
+        snapshot,
+        platform="linux",
+        scope="host",
+        host="vps-01.example.invalid",
+        user="alice",
+    )
+    _validate_result_against_schemas(result, schemas)
+    assert result.nix_module is not None
+    _validate_nix_subset(result.nix_module)
+
+    services = {s["name"]: s for s in result.services_doc["services"]}
+    assert sorted(services.keys()) == ["metrics-collector", "metrics-forwarder", "user-watcher"]
+
+    collector = services["metrics-collector"]
+    assert collector["platform"] == "linux"
+    assert collector["systemd"] == {"unit": "metrics-collector.service"}
+    assert collector["command"] == ["/usr/local/bin/metrics-collector", "--port", "9400"]
+    assert collector["working_dir"] == "/var/lib/metrics"
+    assert collector["env"] == {
+        "LOG_FORMAT": "LOG_FORMAT",
+        "METRICS_INGEST_KEY": "METRICS_INGEST_KEY",
+    }
+    assert "network:network-online.target" in collector["requires"]
+    assert "secret:METRICS_INGEST_KEY" in collector["requires"]
+    assert result.systemd_metadata["metrics-collector"]["restart"] == "on-failure"
+
+    forwarder = services["metrics-forwarder"]
+    assert forwarder["depends_on"] == ["metrics-collector"]
+    assert "service:metrics-collector" in forwarder["requires"]
+
+    # Disabled service is explicitly recorded in not_carried, never silently dropped.
+    nc_map = {e.option_path: e.reason for e in result.not_carried}
+    assert nc_map == {"systemd.services.disabled-unit": "unsupported_family"}
+
+    # environment.etc file emitted into user_scope_doc with /etc/ path.
+    assert result.user_scope_doc is not None
+    etc_entry = result.user_scope_doc["files"][0]
+    assert etc_entry["path"] == "/etc/synthetic/collector.toml"
+    assert etc_entry["owner"] == "root"
+    assert etc_entry["group"] == "root"
+    assert etc_entry["mode"] == "0644"
+    assert etc_entry["conflict_policy"] == "refuse"
+
+    # Emitted Nix module snippet aligns with `plugins/frontends/nix/modules/services.nix`.
+    assert "services = {" in result.nix_module
+    assert 'unit = "metrics-collector.service";' in result.nix_module
+    assert 'workingDirectory = "/var/lib/metrics";' in result.nix_module
+    assert 'dependsOn = [ "metrics-collector" ];' in result.nix_module
+
+
+def test_nixos_user_scope_carries_user_services_and_refuses_root_units(schemas: Schemas) -> None:
+    snapshot = {
+        "systemd": {
+            "user": {
+                "services": {
+                    "desktop-sync": {
+                        "description": "Synthetic desktop user sync",
+                        "enable": True,
+                        "serviceConfig": {
+                            "ExecStart": "/usr/local/bin/desktop-sync",
+                            "Restart": "on-failure",
+                        },
+                    }
+                }
+            },
+            "services": {
+                "sshd": {
+                    "after": ["network.target"],
+                    "serviceConfig": {"Restart": "always"},
+                }
+            },
+        },
+        "environment": {
+            "etc": {
+                "synthetic/system.conf": {"text": "mode = host\n"},
+            }
+        },
+    }
+
+    result = import_nix_snapshot(snapshot, platform="linux", scope="user", user="alice")
+    _validate_result_against_schemas(result, schemas)
+    assert [s["name"] for s in result.services_doc["services"]] == ["desktop-sync"]
+    nc = {e.option_path: e.reason for e in result.not_carried}
+    assert nc["systemd.services.sshd"] == "privileged_scope_refused"
+    assert nc["environment.etc.synthetic/system.conf"] == "privileged_scope_refused"
+
+
+# ---------------------------------------------------------------------------
+# Explicit `not_carried` ledger tests (zero silent drops)
+# ---------------------------------------------------------------------------
+
+
+def test_not_carried_ledger_covers_all_five_typed_reasons_with_zero_silent_drops(
+    schemas: Schemas,
+) -> None:
+    secret_hash_sentinel = "synthetic-password-hash-sentinel-8812"
+    snapshot = {
+        "launchd": {
+            "user": {
+                "agents": {
+                    "good-agent": {
+                        "serviceConfig": {
+                            "Label": "com.example.synthetic.good",
+                            "ProgramArguments": ["/usr/local/bin/synthetic-good"],
+                            "StandardOutPath": "/tmp/synthetic.log",
+                            "KeepAlive": {"SuccessfulExit": False},
+                            "MysteryServiceKey": "ignored-but-recorded",
+                        },
+                        "extraUnknownFlag": True,
+                    },
+                    "impure-script-agent": {
+                        "script": "echo impure",
+                        "serviceConfig": {
+                            "Label": "com.example.synthetic.impure-script",
+                            "ProgramArguments": [
+                                "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-pkg/bin/tool"
+                            ],
+                        },
+                    },
+                    "inline-shell-agent": {
+                        "serviceConfig": {
+                            "Label": "com.example.synthetic.shell",
+                            "ProgramArguments": ["/bin/sh", "-c", "echo hi"],
+                        }
+                    },
+                }
+            },
+            "daemons": {
+                "root-daemon": {
+                    "serviceConfig": {
+                        "Label": "com.example.synthetic.root-daemon",
+                        "ProgramArguments": ["/usr/local/bin/root-daemon"],
+                    }
+                }
+            },
+            "unknownLaunchdSection": {"foo": 1},
+        },
+        "homebrew": {
+            "casks": ["synthetic-browser"],
+            "brews": ["synthetic-cli"],
+            "mysteryBrewKey": True,
+        },
+        "boot": {
+            "loader": {"systemd-boot": {"enable": True}},
+            "postBootCommands": "echo boot",
+        },
+        "system": {
+            "activationScripts": {"postActivation": "echo activate"},
+            "stateVersion": 5,
+        },
+        "networking": {
+            "firewall": {
+                "enable": True,
+                "extraCommands": "iptables -L",
+            }
+        },
+        "users": {
+            "users": {
+                "alice": {
+                    "hashedPassword": secret_hash_sentinel,
+                    "hashedPasswordFile": "/run/secrets/alice-pw",
+                    "description": "Alice",
+                }
+            }
+        },
+        "nixpkgs": {
+            "overlays": ["«lambda»"],
+        },
+        "sops": {
+            "secrets": {"api_key": {"path": "/run/secrets/api_key"}},
+        },
+        "unrecognizedTopLevel": {"nested": "value"},
+    }
+
+    result = import_nix_snapshot(snapshot, platform="darwin", scope="user", user="alice")
+    _validate_result_against_schemas(result, schemas)
+
+    # Only `good-agent` is carried; every other option MUST appear in `not_carried`.
+    assert [s["name"] for s in result.services_doc["services"]] == ["good-agent"]
+
+    nc_by_path = {e.option_path: e.reason for e in result.not_carried}
+    assert all(e.reason in NOT_CARRIED_REASONS for e in result.not_carried)
+    # Deterministic sort order check.
+    assert list(result.not_carried) == sorted(
+        result.not_carried, key=lambda e: (e.option_path, e.reason, e.detail)
+    )
+
+    assert nc_by_path["homebrew.casks"] == "unsupported_family"
+    assert nc_by_path["homebrew.brews"] == "unsupported_family"
+    assert nc_by_path["homebrew.mysteryBrewKey"] == "unknown_option"
+    assert nc_by_path["boot.loader.systemd-boot.enable"] == "unsupported_family"
+    assert nc_by_path["boot.postBootCommands"] == "impure_or_script_option"
+    assert nc_by_path["system.activationScripts.postActivation"] == "impure_or_script_option"
+    assert nc_by_path["system.stateVersion"] == "unsupported_family"
+    assert nc_by_path["networking.firewall.extraCommands"] == "impure_or_script_option"
+    assert nc_by_path["networking.firewall.enable"] == "privileged_scope_refused"
+    assert nc_by_path["launchd.daemons.root-daemon"] == "privileged_scope_refused"
+    assert nc_by_path["launchd.unknownLaunchdSection.foo"] == "unknown_option"
+    assert nc_by_path["launchd.user.agents.good-agent.extraUnknownFlag"] == "unknown_option"
+    assert (
+        nc_by_path["launchd.user.agents.good-agent.serviceConfig.StandardOutPath"]
+        == "unsupported_family"
+    )
+    assert nc_by_path["launchd.user.agents.good-agent.serviceConfig.KeepAlive"] == "unsupported_family"
+    assert (
+        nc_by_path["launchd.user.agents.good-agent.serviceConfig.MysteryServiceKey"]
+        == "unknown_option"
+    )
+    assert nc_by_path["launchd.user.agents.impure-script-agent.script"] == "impure_or_script_option"
+    assert (
+        nc_by_path["launchd.user.agents.impure-script-agent.serviceConfig.ProgramArguments"]
+        == "impure_or_script_option"
+    )
+    assert (
+        nc_by_path["launchd.user.agents.inline-shell-agent.serviceConfig.ProgramArguments"]
+        == "impure_or_script_option"
+    )
+    assert nc_by_path["users.users.alice.hashedPassword"] == "secret_field_refused"
+    assert nc_by_path["users.users.alice.hashedPasswordFile"] == "secret_field_refused"
+    assert nc_by_path["users.users.alice.description"] == "privileged_scope_refused"
+    assert nc_by_path["nixpkgs.overlays"] == "impure_or_script_option"
+    assert nc_by_path["sops"] == "secret_field_refused"
+    assert nc_by_path["unrecognizedTopLevel.nested"] == "unknown_option"
+
+    # L6 opacity: secret password hash never leaks into JSON, YAML, or Nix outputs.
+    assert secret_hash_sentinel not in result.to_json()
+    assert secret_hash_sentinel not in result.to_yaml()
+    assert result.nix_module is not None
+    assert secret_hash_sentinel not in result.nix_module
+
+
+def test_impure_derivation_objects_and_nix_store_sources_are_recorded_not_carried() -> None:
+    snapshot = {
+        "systemd": {
+            "user": {
+                "services": {
+                    "scripted": {
+                        "script": "echo run",
+                        "serviceConfig": {
+                            "ExecStartPre": "/usr/bin/true",
+                        },
+                    },
+                    "shell-exec": {
+                        "serviceConfig": {
+                            "ExecStart": "/usr/local/bin/worker && echo done",
+                        }
+                    },
+                    "drv-exec": {
+                        "serviceConfig": {
+                            "ExecStart": {"type": "derivation", "drvPath": "/nix/store/x.drv", "outPath": "/nix/store/x"},
+                        }
+                    },
+                }
+            }
+        },
+        "home": {
+            "file": {
+                ".config/synthetic/from-store.conf": {
+                    "source": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-cfg/app.conf",
+                }
+            }
+        },
+    }
+    result = import_nix_snapshot(snapshot, platform="linux", scope="user")
+    assert result.services_doc["services"] == []
+    assert result.user_scope_doc is None
+    nc = {e.option_path: e.reason for e in result.not_carried}
+    assert nc["systemd.user.services.scripted.script"] == "impure_or_script_option"
+    assert nc["systemd.user.services.scripted.serviceConfig.ExecStartPre"] == "impure_or_script_option"
+    assert nc["systemd.user.services.shell-exec.serviceConfig.ExecStart"] == "impure_or_script_option"
+    assert nc["systemd.user.services.drv-exec.serviceConfig.ExecStart"] == "impure_or_script_option"
+    assert nc["home.file..config/synthetic/from-store.conf.source"] == "impure_or_script_option"
+
+
+# ---------------------------------------------------------------------------
+# Security negative tests: strict JSON parsing, floats, depth
+# ---------------------------------------------------------------------------
+
+
+def test_reject_duplicate_json_keys_top_level_and_nested() -> None:
+    dup_top = '{"launchd": {}, "launchd": {}}'
+    with pytest.raises(SnapshotParseError) as exc_top:
+        parse_snapshot_json(dup_top)
+    assert exc_top.value.code == "duplicate_json_key"
+
+    dup_nested = '{"launchd": {"user": {"agents": {"a": {}, "a": {}}}}}'
+    with pytest.raises(SnapshotParseError) as exc_nested:
+        import_nix_json(dup_nested, platform="darwin")
+    assert exc_nested.value.code == "duplicate_json_key"
+
+
+@pytest.mark.parametrize("bad_const", ["NaN", "Infinity", "-Infinity"])
+def test_reject_non_standard_json_constants(bad_const: str) -> None:
+    raw = (
+        '{"launchd": {"user": {"agents": {"a": {"serviceConfig": '
+        f'{{"Label": "com.example.a", "ProgramArguments": ["/usr/bin/true"], "StartInterval": {bad_const}}}}}}}}}'
+    )
+    with pytest.raises(SnapshotParseError) as exc:
+        import_nix_json(raw, platform="darwin")
+    assert exc.value.code == "non_standard_json_constant"
+
+
+@pytest.mark.parametrize(
+    "bad_interval",
+    [60.0, 60.5, True, False, 0, -5, "60"],
+)
+def test_reject_floats_bools_and_invalid_ints_for_start_interval(bad_interval: Any) -> None:
+    snapshot = {
+        "launchd": {
+            "user": {
+                "agents": {
+                    "agent": {
+                        "serviceConfig": {
+                            "Label": "com.example.synthetic.agent",
+                            "ProgramArguments": ["/usr/local/bin/agent"],
+                            "StartInterval": bad_interval,
+                        }
+                    }
+                }
+            }
+        }
+    }
+    with pytest.raises(SnapshotParseError) as exc:
+        import_nix_snapshot(snapshot, platform="darwin", scope="user")
+    assert exc.value.code == "invalid_integer_field"
+
+
+@pytest.mark.parametrize(
+    "bad_cal",
+    [
+        {"Hour": 12.0},
+        {"Minute": True},
+        {"Minute": 60},
+        {"Hour": 24},
+        {"Month": 0},
+        {"BogusField": 1},
+    ],
+)
+def test_reject_invalid_start_calendar_interval_values(bad_cal: dict[str, Any]) -> None:
+    snapshot = {
+        "launchd": {
+            "user": {
+                "agents": {
+                    "agent": {
+                        "serviceConfig": {
+                            "Label": "com.example.synthetic.agent",
+                            "ProgramArguments": ["/usr/local/bin/agent"],
+                            "StartCalendarInterval": bad_cal,
+                        }
+                    }
+                }
+            }
+        }
+    }
+    with pytest.raises(SnapshotParseError):
+        import_nix_snapshot(snapshot, platform="darwin", scope="user")
+
+
+def test_reject_excessive_nesting_depth_and_recursion_error() -> None:
+    # Above MAX_JSON_DEPTH (64), below Python's recursion limit.
+    depth_over = MAX_JSON_DEPTH + 10
+    nested_json = '{"a":' * depth_over + "1" + "}" * depth_over
+    with pytest.raises(SnapshotParseError) as exc1:
+        parse_snapshot_json(nested_json)
+    assert exc1.value.code == "excessive_nesting_depth"
+
+    # Deep enough to trigger C/Python RecursionError during json.loads.
+    deep_depth = 2000
+    deep_json = "[" * deep_depth + "0" + "]" * deep_depth
+    with pytest.raises(SnapshotParseError) as exc2:
+        parse_snapshot_json(deep_json)
+    assert exc2.value.code == "excessive_nesting_depth"
+
+
+# ---------------------------------------------------------------------------
+# Security negative tests: E9 privileged home paths, traversals, symlinks
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "priv_relpath",
+    [
+        ".ssh/authorized_keys",
+        ".SSH/config",
+        ".zshrc",
+        ".ZSHRC",
+        ".bashrc",
+        ".claude/settings.json",
+        ".claude/hooks/pre-tool.py",
+        ".claude/skills/custom/SKILL.md",
+        "Library/LaunchAgents/com.example.evil.plist",
+        ".config/systemd/user/evil.service",
+        ".config/git/config",
+        ".config/gh/hosts.yml",
+        ".aws/credentials",
+        ".gnupg/gpg.conf",
+        ".local/bin/helper",
+        ".local",  # proper ancestor of .local/bin and .local/state/tendcf
+        ".config",  # proper ancestor of .config/fish, .config/git, etc.
+        ".local/state/tendcf/goal.json",
+        "CLAUDE.md",
+        "AGENTS.md",
+    ],
+)
+def test_e9_privileged_home_paths_refused_fail_closed(priv_relpath: str) -> None:
+    snapshot = {
+        "home": {
+            "file": {
+                priv_relpath: {"text": "synthetic content\n"},
+            }
+        }
+    }
+    with pytest.raises(PrivilegedPathError) as exc:
+        import_nix_snapshot(snapshot, platform="darwin", scope="user")
+    assert exc.value.code == "privileged_home_path_refused"
+
+
+def test_e9_privileged_home_path_via_target_override_refused() -> None:
+    snapshot = {
+        "home": {
+            "file": {
+                ".config/synthetic-safe/alias": {
+                    "target": ".zshrc",
+                    "text": "export FOO=bar\n",
+                }
+            }
+        }
+    }
+    with pytest.raises(PrivilegedPathError) as exc:
+        import_nix_snapshot(snapshot, platform="darwin", scope="user")
+    assert exc.value.code == "privileged_home_path_refused"
+
+
+def test_validator_etc_state_path_refused_in_host_scope() -> None:
+    snapshot = {
+        "environment": {
+            "etc": {
+                "tendcf/state.json": {"text": "{}\n"},
+            }
+        }
+    }
+    with pytest.raises(PrivilegedPathError) as exc:
+        import_nix_snapshot(snapshot, platform="linux", scope="host")
+    assert exc.value.code == "validator_state_path_refused"
+
+
+@pytest.mark.parametrize(
+    "bad_relpath",
+    [
+        "../escape.txt",
+        "a/../../escape.txt",
+        "/etc/shadow",
+        "~/dotfile",
+        "dir/./file.txt",
+        "dir//file.txt",
+        "dir\\file.txt",
+        "bad\x00name.txt",
+        "trailing/",
+    ],
+)
+def test_path_traversal_and_unsafe_relpaths_refused(bad_relpath: str) -> None:
+    snapshot = {"home": {"file": {bad_relpath: {"text": "ok\n"}}}}
+    with pytest.raises(UnsafePathError) as exc:
+        import_nix_snapshot(snapshot, platform="darwin", scope="user")
+    assert exc.value.code == "unsafe_path"
+
+
+@pytest.mark.parametrize(
+    "bad_workdir",
+    [
+        "relative/dir",
+        "/var/../etc",
+        "/tmp/foo\x00bar",
+        "/System/Volumes/Data/Users/alice",
+        "/Volumes/External/work",
+        "/.vol/123/456",
+    ],
+)
+def test_unsafe_working_directory_refused(bad_workdir: str) -> None:
+    snapshot = {
+        "launchd": {
+            "user": {
+                "agents": {
+                    "worker": {
+                        "serviceConfig": {
+                            "Label": "com.example.synthetic.worker",
+                            "ProgramArguments": ["/usr/local/bin/worker"],
+                            "WorkingDirectory": bad_workdir,
+                        }
+                    }
+                }
+            }
+        }
+    }
+    with pytest.raises(UnsafePathError) as exc:
+        import_nix_snapshot(snapshot, platform="darwin", scope="user")
+    assert exc.value.code == "unsafe_path"
+
+
+@pytest.mark.parametrize(
+    "symlink_entry",
+    [
+        {"symlink": "/etc/hosts"},
+        {"type": "symlink", "text": "ignored"},
+        {"mode": "symlink", "text": "ignored"},
+        {"source": "/etc/hosts"},
+        {"source": "./local-file.conf"},
+    ],
+)
+def test_symlink_file_entries_refused(symlink_entry: dict[str, Any]) -> None:
+    snapshot = {"home": {"file": {".config/synthetic-app/cfg": symlink_entry}}}
+    with pytest.raises(UnsafePathError) as exc:
+        import_nix_snapshot(snapshot, platform="darwin", scope="user")
+    assert exc.value.code == "symlink_refused"
+
+
+def test_symlink_input_file_refused(tmp_path: Path) -> None:
+    real_file = tmp_path / "real.json"
+    real_file.write_text("{}\n", encoding="utf-8")
+    link_file = tmp_path / "link.json"
+    link_file.symlink_to(real_file)
+
+    with pytest.raises(UnsafePathError) as exc:
+        import_nix_file(link_file, platform="darwin", scope="user")
+    assert exc.value.code == "symlink_refused"
+
+
+# ---------------------------------------------------------------------------
+# Security negative tests: L6 secret refusal with ZERO raw-value echo
+# ---------------------------------------------------------------------------
+
+
+def test_l6_secret_env_value_refused_without_raw_echo() -> None:
+    sentinel = "synthetic-secret-sentinel-9911-never-echo"
+    snapshot = {
+        "launchd": {
+            "user": {
+                "agents": {
+                    "api-worker": {
+                        "serviceConfig": {
+                            "Label": "com.example.synthetic.api-worker",
+                            "ProgramArguments": ["/usr/local/bin/api-worker"],
+                            "EnvironmentVariables": {
+                                "UPSTREAM_API_TOKEN": sentinel,
+                            },
+                        }
+                    }
+                }
+            }
+        }
+    }
+    with pytest.raises(SecretFieldRefusedError) as exc:
+        import_nix_snapshot(snapshot, platform="darwin", scope="user")
+    assert exc.value.code == "secret_field_refused"
+    assert sentinel not in str(exc.value)
+    assert "UPSTREAM_API_TOKEN" in str(exc.value)
+
+
+def test_l6_secret_shaped_value_under_benign_key_refused_without_echo() -> None:
+    bearer_sentinel = "synthetic-bearer-sentinel-7744-never-echo"
+    cred_url_sentinel = "synthetic-db-pass-5566-never-echo"
+
+    snap_bearer = {
+        "systemd": {
+            "user": {
+                "services": {
+                    "fetcher": {
+                        "serviceConfig": {
+                            "ExecStart": "/usr/local/bin/fetcher",
+                            "Environment": [f"CUSTOM_HEADER=Bearer {bearer_sentinel}"],
+                        }
+                    }
+                }
+            }
+        }
+    }
+    with pytest.raises(SecretFieldRefusedError) as exc1:
+        import_nix_snapshot(snap_bearer, platform="linux", scope="user")
+    assert bearer_sentinel not in str(exc1.value)
+
+    snap_url = {
+        "systemd": {
+            "user": {
+                "services": {
+                    "fetcher": {
+                        "serviceConfig": {
+                            "ExecStart": "/usr/local/bin/fetcher",
+                            "Environment": [
+                                f"TARGET_URI=https://alice:{cred_url_sentinel}@db.example.invalid/app"
+                            ],
+                        }
+                    }
+                }
+            }
+        }
+    }
+    with pytest.raises(SecretFieldRefusedError) as exc2:
+        import_nix_snapshot(snap_url, platform="linux", scope="user")
+    assert cred_url_sentinel not in str(exc2.value)
+
+
+def test_l6_secret_in_home_file_text_refused_without_raw_echo() -> None:
+    sentinel = "synthetic-file-password-sentinel-3311-never-echo"
+    snapshot = {
+        "home": {
+            "file": {
+                ".config/synthetic-app/app.conf": {
+                    "text": f"host = app.example.invalid\npassword = {sentinel}\n",
+                }
+            }
+        }
+    }
+    with pytest.raises(SecretFieldRefusedError) as exc:
+        import_nix_snapshot(snapshot, platform="darwin", scope="user")
+    assert exc.value.code == "secret_field_refused"
+    assert sentinel not in str(exc.value)
+
+
+def test_l6_secret_policy_not_carried_excludes_without_raw_echo(schemas: Schemas) -> None:
+    sentinel = "synthetic-dropped-secret-sentinel-6622-never-echo"
+    snapshot = {
+        "launchd": {
+            "user": {
+                "agents": {
+                    "worker": {
+                        "serviceConfig": {
+                            "Label": "com.example.synthetic.worker",
+                            "ProgramArguments": ["/usr/local/bin/worker"],
+                            "EnvironmentVariables": {
+                                "LOG_LEVEL": "debug",
+                                "SERVICE_SECRET_KEY": sentinel,
+                            },
+                        }
+                    }
+                }
+            }
+        }
+    }
+    result = import_nix_snapshot(
+        snapshot,
+        options=ImportOptions(platform="darwin", scope="user", secret_policy="not_carried"),
+    )
+    _validate_result_against_schemas(result, schemas)
+    svc = result.services_doc["services"][0]
+    assert svc["env"] == {"LOG_LEVEL": "LOG_LEVEL"}
+    nc = {e.option_path: e.reason for e in result.not_carried}
+    assert (
+        nc["launchd.user.agents.worker.serviceConfig.EnvironmentVariables.SERVICE_SECRET_KEY"]
+        == "secret_field_refused"
+    )
+    assert sentinel not in result.to_json()
+    assert sentinel not in result.to_yaml()
+    assert result.nix_module is not None
+    assert sentinel not in result.nix_module
+
+
+# ---------------------------------------------------------------------------
+# Determinism across key orderings & Nix escaping
+# ---------------------------------------------------------------------------
+
+
+def test_determinism_across_shuffled_json_key_orderings() -> None:
+    json_a = """
+    {
+      "homebrew": {"casks": ["z-app", "a-app"], "brews": ["tool"]},
+      "home": {
+        "file": {
+          ".config/synthetic/b.toml": {"text": "b = 2\\n", "mode": "0644"},
+          ".config/synthetic/a.toml": {"text": "a = 1\\n", "mode": "0600"}
+        }
+      },
+      "launchd": {
+        "daemons": {"sys-b": {}, "sys-a": {}},
+        "user": {
+          "agents": {
+            "beta": {
+              "serviceConfig": {
+                "Label": "com.example.synthetic.beta",
+                "ProgramArguments": ["/usr/local/bin/beta"],
+                "EnvironmentVariables": {"Z_VAR": "1", "A_VAR": "2"},
+                "StartCalendarInterval": [{"Hour": 18, "Minute": 0}, {"Minute": 30, "Hour": 6}]
+              }
+            },
+            "alpha": {
+              "serviceConfig": {
+                "KeepAlive": true,
+                "RunAtLoad": false,
+                "ProgramArguments": ["/usr/local/bin/alpha"],
+                "Label": "com.example.synthetic.alpha",
+                "StartInterval": 60
+              }
+            }
+          }
+        }
+      }
+    }
+    """
+
+    json_b = """
+    {
+      "launchd": {
+        "user": {
+          "agents": {
+            "alpha": {
+              "serviceConfig": {
+                "StartInterval": 60,
+                "Label": "com.example.synthetic.alpha",
+                "ProgramArguments": ["/usr/local/bin/alpha"],
+                "RunAtLoad": false,
+                "KeepAlive": true
+              }
+            },
+            "beta": {
+              "serviceConfig": {
+                "StartCalendarInterval": [{"Hour": 6, "Minute": 30}, {"Minute": 0, "Hour": 18}],
+                "EnvironmentVariables": {"A_VAR": "2", "Z_VAR": "1"},
+                "ProgramArguments": ["/usr/local/bin/beta"],
+                "Label": "com.example.synthetic.beta"
+              }
+            }
+          }
+        },
+        "daemons": {"sys-a": {}, "sys-b": {}}
+      },
+      "home": {
+        "file": {
+          ".config/synthetic/a.toml": {"mode": "0600", "text": "a = 1\\n"},
+          ".config/synthetic/b.toml": {"mode": "0644", "text": "b = 2\\n"}
+        }
+      },
+      "homebrew": {"brews": ["tool"], "casks": ["z-app", "a-app"]}
+    }
+    """
+
+    res_a = import_nix_json(json_a, platform="darwin", scope="user")
+    res_b = import_nix_json(json_b, platform="darwin", scope="user")
+
+    assert res_a.to_json() == res_b.to_json()
+    assert res_a.to_canonical_json_bytes() == res_b.to_canonical_json_bytes()
+    assert res_a.to_yaml() == res_b.to_yaml()
+    assert res_a.nix_module == res_b.nix_module
+
+
+def test_nix_module_escapes_antiquotation_safely() -> None:
+    snapshot = {
+        "launchd": {
+            "user": {
+                "agents": {
+                    "quoted": {
+                        "description": 'Literal ${not_interpolated} and "quotes"',
+                        "serviceConfig": {
+                            "Label": "com.example.synthetic.quoted",
+                            "ProgramArguments": ["/usr/local/bin/quoted"],
+                        },
+                    }
+                }
+            }
+        }
+    }
+    result = import_nix_snapshot(snapshot, platform="darwin", scope="user")
+    assert result.nix_module is not None
+    assert r'\${not_interpolated}' in result.nix_module
+    assert r'\"quotes\"' in result.nix_module
+    _validate_nix_subset(result.nix_module)
+
+
+# ---------------------------------------------------------------------------
+# CLI & file-output round-trip tests
+# ---------------------------------------------------------------------------
+
+
+def test_cli_round_trip_stdout_and_output_dir(tmp_path: Path, schemas: Schemas) -> None:
+    snap_path = tmp_path / "snapshot.json"
+    snap_data = {
+        "launchd": {
+            "user": {
+                "agents": {
+                    "cli-demo": {
+                        "description": "Synthetic CLI round-trip agent",
+                        "serviceConfig": {
+                            "Label": "com.example.synthetic.cli-demo",
+                            "ProgramArguments": ["/usr/local/bin/cli-demo", "--serve"],
+                            "RunAtLoad": True,
+                            "StartInterval": 120,
+                        },
+                    }
+                }
+            },
+            "daemons": {"ignored-root": {}},
+        },
+        "home": {
+            "file": {
+                ".config/synthetic-cli/config.toml": {
+                    "text": "enabled = true\n",
+                }
+            }
+        },
+    }
+    snap_path.write_text(json.dumps(snap_data), encoding="utf-8")
+
+    # 1. Subprocess CLI invocation (`python -m tendcf.nix_importer import ...`) to stdout JSON.
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "tendcf.nix_importer",
+            "import",
+            "--input",
+            str(snap_path),
+            "--platform",
+            "darwin",
+            "--scope",
+            "user",
+            "--host",
+            "mac-cli.example.invalid",
+            "--user",
+            "alice",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    payload = json.loads(proc.stdout)
+    assert payload["platform"] == "darwin"
+    assert payload["scope"] == "user"
+    assert payload["site_model"]["services"]["services"][0]["name"] == "cli-demo"
+    assert payload["not_carried"] == [
+        {
+            "detail": "root system LaunchDaemon refused in user-scope import",
+            "option_path": "launchd.daemons.ignored-root",
+            "reason": "privileged_scope_refused",
+        }
+    ]
+
+    # 2. Subprocess CLI invocation writing `--output-dir` in YAML format + site.nix.
+    out_dir = tmp_path / "out"
+    proc_dir = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "tendcf.nix_importer",
+            "import",
+            "--input",
+            str(snap_path),
+            "--platform",
+            "darwin",
+            "--scope",
+            "user",
+            "--format",
+            "yaml",
+            "--output-dir",
+            str(out_dir),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert proc_dir.returncode == 0, proc_dir.stderr
+    summary = json.loads(proc_dir.stdout)
+    assert summary["services_imported"] == 1
+    assert summary["files_imported"] == 1
+    assert summary["not_carried_count"] == 1
+
+    # Schema-validate every emitted YAML file on disk.
+    model = SiteModel(
+        services=Document(
+            path=out_dir / "services.yml",
+            data=yaml.safe_load((out_dir / "services.yml").read_text(encoding="utf-8")),
+        ),
+        roles=Document(
+            path=out_dir / "roles.yml",
+            data=yaml.safe_load((out_dir / "roles.yml").read_text(encoding="utf-8")),
+        ),
+        launchd_writers=Document(
+            path=out_dir / "launchd-writers.yml",
+            data=yaml.safe_load((out_dir / "launchd-writers.yml").read_text(encoding="utf-8")),
+        ),
+        user_scope=Document(
+            path=out_dir / "user-scope.yml",
+            data=yaml.safe_load((out_dir / "user-scope.yml").read_text(encoding="utf-8")),
+        ),
+    )
+    assert validate_site_model(model, schemas) == []
+    assert (out_dir / "site.nix").is_file()
+    _validate_nix_subset((out_dir / "site.nix").read_text(encoding="utf-8"))
+    assert (out_dir / "files/home/.config/synthetic-cli/config.toml").read_text(
+        encoding="utf-8"
+    ) == "enabled = true\n"
+
+
+def test_cli_refuses_secret_with_exit_2_and_zero_echo(tmp_path: Path) -> None:
+    sentinel = "synthetic-cli-secret-sentinel-4242-never-echo"
+    snap_path = tmp_path / "secret.json"
+    snap_path.write_text(
+        json.dumps(
+            {
+                "launchd": {
+                    "user": {
+                        "agents": {
+                            "leaky": {
+                                "serviceConfig": {
+                                    "Label": "com.example.synthetic.leaky",
+                                    "ProgramArguments": ["/usr/local/bin/leaky"],
+                                    "EnvironmentVariables": {"CLIENT_SECRET": sentinel},
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "tendcf.nix_importer",
+            "import",
+            "--input",
+            str(snap_path),
+            "--platform",
+            "darwin",
+            "--scope",
+            "user",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert proc.returncode == 2
+    assert proc.stdout == ""
+    assert "secret_field_refused" in proc.stderr
+    assert sentinel not in proc.stderr
+
+
+def test_cli_main_in_process_and_write_import_output_symlink_refusal(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    snap_path = tmp_path / "mini.json"
+    snap_path.write_text('{"homebrew": {"casks": ["synthetic-app"]}}\n', encoding="utf-8")
+
+    rc = cli_main(
+        [
+            "import",
+            "--input",
+            str(snap_path),
+            "--platform",
+            "darwin",
+            "--scope",
+            "user",
+            "--format",
+            "yaml",
+        ]
+    )
+    assert rc == 0
+    captured = capsys.readouterr()
+    parsed = yaml.safe_load(captured.out)
+    assert parsed["not_carried"][0]["option_path"] == "homebrew.casks"
+
+    # Symlink output directory is refused fail-closed.
+    real_out = tmp_path / "real-out"
+    real_out.mkdir()
+    sym_out = tmp_path / "sym-out"
+    sym_out.symlink_to(real_out)
+    res = import_nix_file(snap_path, platform="darwin", scope="user")
+    with pytest.raises(UnsafePathError) as exc:
+        write_import_output(res, sym_out)
+    assert exc.value.code == "symlink_refused"
+
+    # Invalid platform fails closed.
+    with pytest.raises(NixImportError) as exc_plat:
+        import_nix_snapshot({}, platform="windows")
+    assert exc_plat.value.code == "invalid_option"
