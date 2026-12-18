@@ -4741,6 +4741,7 @@ class PilotAllowlistIntegrationTests(Base):
         self.assertEqual(ula.PILOT_MAX_ALLOWLIST_BYTES, v11c.PILOT_MAX_ALLOWLIST_BYTES)
         self.assertEqual(ula.PILOT_MAX_PREFIXES, v11c.PILOT_MAX_PREFIXES)
         self.assertEqual(ula.PILOT_MAX_DOMAINS, v11c.PILOT_MAX_DOMAINS)
+        self.assertEqual(ula.UNICODE_14_SAFE_RANGES, v11c.UNICODE_14_SAFE_RANGES)
 
     def test_inspect_reports_pilot_allowlist_and_accepts_capsule_surface_and_optional_lists(self) -> None:
         pa = {
@@ -4758,6 +4759,18 @@ class PilotAllowlistIntegrationTests(Base):
         self.assertEqual(len(rep["pilot_allowlist_sha256"]), 64)
         self.assertEqual(rep["pilot_allowlist_owner_user"], PILOT_ALLOWLIST["owner_user"])
 
+    def test_empty_optional_lists_and_safe_unicode_match_validator_parity(self) -> None:
+        dv = import_real_validator()
+        self.assertIsNotNone(dv)
+        for pa in (
+            {**PILOT_ALLOWLIST, "allowed_absent_prefixes": [], "allowed_writer_patterns": []},
+            {**PILOT_ALLOWLIST, "allowed_dest_prefixes": [".config/caf\u00e9"]},
+        ):
+            with self.subTest(pa=pa):
+                raw = canonical({**DEVICE_CONFIG, "pilot_allowlist": pa})
+                dv.DeviceConfig.from_bytes(raw)
+                ula.parse_device_config(raw)
+
     def test_missing_pilot_allowlist_blocks_install_and_u2a_ready(self) -> None:
         doc = {k: v for k, v in DEVICE_CONFIG.items() if k != "pilot_allowlist"}
         self.fx.write_bytes(self.fx.state + "/device-config.json", canonical(doc), 0o600)
@@ -4771,6 +4784,8 @@ class PilotAllowlistIntegrationTests(Base):
         self.assertEqual((rc, refusal_code(err)), (1, "pilot_allowlist_owner_mismatch"))
 
     def test_invalid_or_e9_forbidden_pilot_allowlist_rejected(self) -> None:
+        dv = import_real_validator()
+        self.assertIsNotNone(dv)
         bad_cases = (
             {**PILOT_ALLOWLIST, "host_id": "other-host"},
             {**PILOT_ALLOWLIST, "owner_user": "root"},
@@ -4780,13 +4795,16 @@ class PilotAllowlistIntegrationTests(Base):
             {**PILOT_ALLOWLIST, "allowed_dest_prefixes": [".claude"]},
             {**PILOT_ALLOWLIST, "allowed_dest_prefixes": [".config/ade-capsule", ".config/ade-capsule/sub"]},
             {**PILOT_ALLOWLIST, "allowed_dest_prefixes": [".config/z", ".config/a"]},
-            {**PILOT_ALLOWLIST, "allowed_writer_patterns": []},
+            {**PILOT_ALLOWLIST, "allowed_dest_prefixes": [".config/ade\u202ecapsule"]},
+            {**PILOT_ALLOWLIST, "allowed_dest_prefixes": [".config/ade\u200bcapsule"]},
         )
         for bad_pa in bad_cases:
             with self.subTest(bad_pa=bad_pa):
-                doc = {**DEVICE_CONFIG, "pilot_allowlist": bad_pa}
+                raw = canonical({**DEVICE_CONFIG, "pilot_allowlist": bad_pa})
+                with self.assertRaises(dv.DeviceValidateError):
+                    dv.DeviceConfig.from_bytes(raw)
                 with self.assertRaises(ula.LaunchAgentError) as cm:
-                    ula.parse_device_config(canonical(doc))
+                    ula.parse_device_config(raw)
                 self.assertEqual(cm.exception.code, "device_config_invalid")
 
 
