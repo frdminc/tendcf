@@ -35,6 +35,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import secrets
 import selectors
 import shutil
@@ -65,6 +66,30 @@ NIX_RESTRICTED_OPTIONS: tuple[tuple[str, str], ...] = (
     ("allowed-uris", ""),
     ("allow-unsafe-native-code-during-evaluation", "false"),
 )
+
+# Static in-tree pure-Nix module library files staged alongside a module recipe
+# inside the single `-I` digested tree (`D46 (9b)` / Stage 3 / Issue #218).
+NIX_MODULE_LIB_FILES: tuple[str, ...] = (
+    "default.nix",
+    "lib/eval-modules.nix",
+    "lib/types.nix",
+    "modules/services.nix",
+    "modules/interlocks.nix",
+    "modules/roles.nix",
+    "modules/launchd-writers.nix",
+)
+
+# Allowed `output` targets for `stage_nix_module_tree` / `eval_nix_module_file`.
+NIX_MODULE_OUTPUTS: Mapping[str, str] = {
+    "site": "evalSite",
+    "services": "evalServices",
+    "roles": "evalRoles",
+    "launchd_writers": "evalLaunchdWriters",
+}
+
+_NIX_RELPATH_SEGMENT = re.compile(r"^[A-Za-z0-9._+-]+\Z")
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 
 
 class NixEvalError(Exception):
@@ -1004,6 +1029,196 @@ def eval_nix_file(
         raise NixEvalError(
             f"nix-instantiate did not return JSON: {exc}", code="nix_eval_invalid_json"
         ) from None
+
+
+def _read_regular_file_nofollow(path: Path, *, max_bytes: int = MAX_STDOUT_BYTES) -> bytes:
+    """Read a regular non-symlink file strictly via `O_NOFOLLOW`, rejecting special files."""
+    try:
+        fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK)
+    except OSError as exc:
+        raise NixEvalError(f"cannot open file {path}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise NixEvalError(f"expected a regular file (not symlink/special): {path}")
+        if st.st_size > max_bytes:
+            raise NixEvalError(f"file exceeds size cap ({max_bytes} bytes): {path}")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise NixEvalError(f"file exceeds size cap ({max_bytes} bytes): {path}")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        with suppress(OSError):
+            os.close(fd)
+
+
+def nix_module_lib_dir() -> Path:
+    """Return the verified in-tree directory holding the pure-Nix module library."""
+    plugin_file = Path(os.path.realpath(__file__))
+    lib_dir = plugin_file.parent
+    try:
+        st_dir = os.lstat(lib_dir)
+    except OSError as exc:
+        raise NixEvalError(f"cannot inspect Nix module library directory {lib_dir}: {exc}") from exc
+    if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode):
+        raise NixEvalError(f"Nix module library directory must be a real directory: {lib_dir}")
+    resolved_dir = lib_dir.resolve(strict=True)
+    for rel in NIX_MODULE_LIB_FILES:
+        target = resolved_dir / rel
+        _reject_symlink_components_within(resolved_dir, target)
+        resolved = target.resolve(strict=True)
+        if not resolved.is_relative_to(resolved_dir):
+            raise NixEvalError(f"Nix module library file escapes plugin directory: {rel}")
+    return resolved_dir
+
+
+def _copy_confined_tree(src_root: Path, dst_root: Path) -> None:
+    """Copy a regular-file tree strictly under `src_root` into `dst_root`, refusing symlinks."""
+    dst_root.mkdir(parents=True, mode=0o700, exist_ok=True)
+    os.chmod(dst_root, 0o700)
+    stack: list[tuple[Path, Path]] = [(src_root, dst_root)]
+    while stack:
+        cur_src, cur_dst = stack.pop()
+        try:
+            entries = sorted(os.listdir(cur_src))
+        except OSError as exc:
+            raise NixEvalError(f"cannot list recipe directory {cur_src}: {exc}") from exc
+        for name in entries:
+            src_entry = cur_src / name
+            dst_entry = cur_dst / name
+            try:
+                st = os.lstat(src_entry)
+            except OSError as exc:
+                raise NixEvalError(f"cannot inspect recipe entry {src_entry}: {exc}") from exc
+            if stat.S_ISLNK(st.st_mode):
+                raise NixEvalError(
+                    f"symlink forbidden inside staged Nix module tree: {src_entry}"
+                )
+            if stat.S_ISDIR(st.st_mode):
+                dst_entry.mkdir(mode=0o700)
+                os.chmod(dst_entry, 0o700)
+                stack.append((src_entry, dst_entry))
+            elif stat.S_ISREG(st.st_mode):
+                data = _read_regular_file_nofollow(src_entry)
+                dst_entry.write_bytes(data)
+            else:
+                raise NixEvalError(
+                    f"non-regular file forbidden inside staged Nix module tree: {src_entry}"
+                )
+
+
+def _validate_nix_relpath(rel_posix: str) -> str:
+    """Ensure a staged relative path is a safe bare Nix relative path literal."""
+    parts = rel_posix.split("/")
+    if not parts or any(p in ("", ".", "..") or not _NIX_RELPATH_SEGMENT.match(p) for p in parts):
+        raise NixEvalError(
+            f"Nix module entry relative path {rel_posix!r} contains unsupported path characters"
+        )
+    return "/".join(parts)
+
+
+def stage_nix_module_tree(
+    module_file: Path | str,
+    *,
+    recipe_dir: Path | str | None = None,
+    output: str = "site",
+    staging_root: Path,
+) -> tuple[Path, Path]:
+    """Stage the in-tree pure-Nix module library and recipe tree into one digested root.
+
+    Keeps `-I` strictly scoped to a single directory (`staging_root`) containing
+    only verified non-symlink copies of `plugins/frontends/nix/*.nix` and the
+    caller's recipe tree, plus a minimal generated `entry.nix`.
+    """
+    if output not in NIX_MODULE_OUTPUTS:
+        raise NixEvalError(
+            f"unknown Nix module output target {output!r} "
+            f"(expected one of {sorted(NIX_MODULE_OUTPUTS)})"
+        )
+    try:
+        st_stage = os.lstat(staging_root)
+    except OSError as exc:
+        raise NixEvalError(f"cannot inspect staging directory {staging_root}: {exc}") from exc
+    if stat.S_ISLNK(st_stage.st_mode) or not stat.S_ISDIR(st_stage.st_mode):
+        raise NixEvalError(f"staging_root must be a real non-symlink directory: {staging_root}")
+    resolved_stage = staging_root.resolve(strict=True)
+    if "=" in str(resolved_stage) or ":" in str(resolved_stage):
+        raise NixEvalError(
+            f"staging directory {resolved_stage} contains '=' or ':' which is forbidden in -I"
+        )
+
+    allowed_dir, resolved_file = _resolve_recipe_paths(module_file, recipe_dir=recipe_dir)
+    rel_entry = _validate_nix_relpath(resolved_file.relative_to(allowed_dir).as_posix())
+    lib_dir = nix_module_lib_dir()
+
+    lib_dst = resolved_stage / "tendcf-nix"
+    lib_dst.mkdir(mode=0o700)
+    os.chmod(lib_dst, 0o700)
+    for rel in NIX_MODULE_LIB_FILES:
+        src = lib_dir / rel
+        dst = lib_dst / rel
+        dst.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        os.chmod(dst.parent, 0o700)
+        dst.write_bytes(_read_regular_file_nofollow(src))
+
+    recipe_dst = resolved_stage / "recipe"
+    _copy_confined_tree(allowed_dir, recipe_dst)
+
+    eval_fn = NIX_MODULE_OUTPUTS[output]
+    entry_nix = resolved_stage / "entry.nix"
+    entry_nix.write_text(
+        "let\n"
+        "  tendcf = import ./tendcf-nix/default.nix;\n"
+        "in\n"
+        f"tendcf.{eval_fn} {{ modules = [ (import ./recipe/{rel_entry}) ]; }}\n",
+        encoding="utf-8",
+    )
+    return resolved_stage, entry_nix
+
+
+def eval_nix_module_file(
+    module_file: Path | str,
+    *,
+    recipe_dir: Path | str | None = None,
+    output: str = "site",
+    nix_instantiate: str | os.PathLike[str] | None = None,
+    env: Mapping[str, str] | None = None,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    exec_path: str | os.PathLike[str] | None = None,
+    exec_fd: int | None = None,
+    argv_validator: Callable[[list[str], dict[str, str]], None] | None = None,
+) -> Any:
+    """Evaluate a tendcf Nix module under the restricted evaluation sandbox.
+
+    Stages the verified in-tree pure-Nix module library alongside the recipe
+    inside one private `0700` directory and runs `eval_nix_file` with `-I`
+    strictly scoped to that single staged tree.
+    """
+    with tempfile.TemporaryDirectory(prefix="tendcf-nix-mod.") as td:
+        os.chmod(td, 0o700)
+        staged_root, entry_nix = stage_nix_module_tree(
+            module_file,
+            recipe_dir=recipe_dir,
+            output=output,
+            staging_root=Path(td),
+        )
+        return eval_nix_file(
+            entry_nix,
+            recipe_dir=staged_root,
+            nix_instantiate=nix_instantiate,
+            env=env,
+            timeout=timeout,
+            exec_path=exec_path,
+            exec_fd=exec_fd,
+            argv_validator=argv_validator,
+        )
 
 
 if __name__ == "__main__" and sys.argv[1:] == [_SUPERVISOR_FLAG]:  # pragma: no cover - runs in the supervisor process

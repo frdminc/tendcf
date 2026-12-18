@@ -1,0 +1,220 @@
+{
+  "launchd_writers": {
+    "contract_version": 2,
+    "domain": {
+      "description": "The launchd label namespace on macOS"
+    },
+    "writers": [
+      {
+        "note": "Site services. Rendered from services.yml via nix2cf.",
+        "prefix": "com.djbclark.*",
+        "repo": "site-shared",
+        "writer": "cfengine"
+      },
+      {
+        "note": "Engine-owned example services. Fixture only.",
+        "prefix": "com.tendcf.example.*",
+        "repo": "tendcf",
+        "writer": "cfengine"
+      },
+      {
+        "label": "org.tendcf.execd",
+        "note": "tendcf's own root cf-execd LaunchDaemon installed by deploy/darwin/tendcf-install.sh.",
+        "repo": "tendcf",
+        "writer": "tendcf-install"
+      },
+      {
+        "note": "Toolchain shims only; mise does not own services (D13).",
+        "prefix": "dev.mise.*",
+        "writer": "mise"
+      },
+      {
+        "note": "Substrate only, and only if map \u00a714.1 resolves toward nix-darwin (Step 7).",
+        "prefix": "org.nixos.*",
+        "writer": "nix-darwin"
+      },
+      {
+        "note": "Not ours. Declared so it is not reported as an extra entry.",
+        "prefix": "com.apple.*",
+        "writer": "apple"
+      }
+    ]
+  },
+  "roles": {
+    "contract_version": 1,
+    "roles": {
+      "deploy": {
+        "backups": [
+          "vps-1"
+        ],
+        "description": "May originate a signed release deployment. Held by a host, not by a machine called 'the control node' (R2).",
+        "main": "mac",
+        "provides": [
+          "class:deploy_authority"
+        ],
+        "trust_tier_required": "operator"
+      },
+      "llm-gateway": {
+        "backups": [
+          "vps-1"
+        ],
+        "description": "Runs the LLM proxy the rest of the site talks to",
+        "main": "mac",
+        "provides": [
+          "service:litellm"
+        ],
+        "requires": [
+          "network:tailnet"
+        ],
+        "trust_tier_required": "managed"
+      },
+      "observability-main": {
+        "backups": [
+          "vps-1"
+        ],
+        "description": "Authoritative metrics/log sink",
+        "main": "mac",
+        "peers": [
+          "hd8",
+          "p7a"
+        ],
+        "trust_tier_required": "managed"
+      }
+    }
+  },
+  "services": {
+    "bundles": {
+      "edge-http": {
+        "description": "Public HTTP edge: nothing in it is modified unless the whole bundle re-verifies",
+        "domain": "macos-launchd-services"
+      },
+      "fleet-vpn": {
+        "description": "VPN transport and the lockdown policy that depends on it",
+        "domain": "macos-launchd-services",
+        "interlocks": [
+          {
+            "blocks": "enclosing-bundle",
+            "defines_class": "tailscale_authenticated",
+            "description": "The mesh VPN must be authenticated before always-on VPN lockdown may be enforced. Setting lockdown on a device whose VPN is unauthenticated severs every management path to it.",
+            "id": "tailscale-authenticated-before-lockdown",
+            "pre_action": {
+              "command": [
+                "/usr/local/bin/tailscale",
+                "status",
+                "--json"
+              ],
+              "expect_exit": 0,
+              "timeout_seconds": 15
+            },
+            "report": true
+          }
+        ]
+      }
+    },
+    "contract_version": 4,
+    "domains": {
+      "android-termux-services": {
+        "comprehensive": false,
+        "description": "Termux/tendcf-agent services on the fleet devices",
+        "note": "Transcribed at Step 2. This count is the backlog.",
+        "opt_out_reason": "not-yet-migrated"
+      },
+      "macos-launchd-services": {
+        "description": "launchd jobs on the operator's Mac under com.djbclark.* and com.tendcf.example.*"
+      },
+      "macos-user-daemons": {
+        "comprehensive": false,
+        "description": "Third-party login items and vendor updaters",
+        "note": "Another tool's territory. Permanent, and this is the rare case.",
+        "opt_out_reason": "deliberately-unmanaged"
+      }
+    },
+    "services": [
+      {
+        "bundle": "edge-http",
+        "command": [
+          "/opt/homebrew/bin/caddy",
+          "run",
+          "--config",
+          "/etc/caddy/Caddyfile"
+        ],
+        "description": "Site reverse proxy and HTTPS terminator",
+        "domain": "macos-launchd-services",
+        "hosts": [
+          "mac"
+        ],
+        "launchd": {
+          "keep_alive": true,
+          "label": "com.djbclark.caddy",
+          "run_at_load": true
+        },
+        "managed_by": "cfengine",
+        "name": "caddy",
+        "platform": "macos",
+        "platform_notes": "Port allocations are site-private authorities, existence-checked at compile time.",
+        "provides": [
+          "service:caddy",
+          "port:443",
+          "port:80"
+        ],
+        "requires": [
+          "path:/etc/caddy/Caddyfile",
+          "service:tailscaled"
+        ],
+        "runs_as": "djbclark"
+      },
+      {
+        "bundle": "edge-http",
+        "command": [
+          "/opt/homebrew/bin/litellm",
+          "--config",
+          "/etc/litellm/config.yaml"
+        ],
+        "description": "LLM gateway behind Caddy",
+        "domain": "macos-launchd-services",
+        "env": {
+          "LITELLM_MASTER_KEY": "LITELLM_MASTER_KEY",
+          "OPENAI_API_KEY": "OPENAI_API_KEY"
+        },
+        "launchd": {
+          "label": "com.djbclark.litellm"
+        },
+        "managed_by": "cfengine",
+        "name": "litellm-proxy",
+        "platform": "macos",
+        "provides": [
+          "service:litellm",
+          "port:4000"
+        ],
+        "requires": [
+          "service:caddy",
+          "secret:LITELLM_MASTER_KEY"
+        ],
+        "role": "llm-gateway",
+        "runs_as": "djbclark"
+      },
+      {
+        "bundle": "fleet-vpn",
+        "command": [
+          "/usr/local/bin/tailscaled"
+        ],
+        "description": "Mesh VPN transport",
+        "domain": "macos-launchd-services",
+        "hosts": [
+          "mac"
+        ],
+        "launchd": {
+          "label": "com.tendcf.example.tailscaled"
+        },
+        "managed_by": "cfengine",
+        "name": "tailscaled",
+        "platform": "macos",
+        "provides": [
+          "service:tailscaled",
+          "network:tailnet"
+        ],
+        "runs_as": "root"
+      }
+    ]
+  }
+}

@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: 2026 Freedom Included / Daniel Joseph Barnhart Clark
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Twin Pair 2 (darwin-and-composition): YAML twin for launchd-writers.yml.
+contract_version: 2
+
+domain:
+  description: "Launchd label namespace"
+
+writers:
+  - prefix: com.tendcf.example.*
+    writer: cfengine
+    repo: tendcf
+    note: "Fixture services rendered via nix2cf."
+  - label: org.tendcf.execd
+    writer: tendcf-install
+    repo: tendcf

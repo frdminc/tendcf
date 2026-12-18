@@ -1,0 +1,69 @@
+# SPDX-FileCopyrightText: 2026 Freedom Included / Daniel Joseph Barnhart Clark
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Twin Pair 2 (darwin-and-composition): YAML twin for services.yml.
+contract_version: 4
+
+domains:
+  macos-services:
+    description: "Managed macOS launchd services for the edge host"
+
+bundles:
+  web-edge:
+    description: "Edge HTTP reverse proxy bundle"
+    domain: macos-services
+    interlocks:
+      - id: edge-tls-ready
+        description: "TLS certificates must be present before reloading the edge proxy."
+        pre_action:
+          command: ["/usr/local/bin/check-tls", "--bundle", "web-edge"]
+          expect_exit: 0
+          timeout_seconds: 20
+        defines_class: edge_tls_ready
+        blocks: enclosing-bundle
+        report: true
+
+  user-helpers:
+    description: "Background user helper agents"
+    domain: macos-services
+
+services:
+  - name: ade-helper
+    description: "User background helper agent"
+    domain: macos-services
+    bundle: user-helpers
+    platform: macos
+    hosts: [mac]
+    runs_as: djbclark
+    command: ["/usr/local/bin/ade-helper", "--daemon"]
+    managed_by: cfengine
+    launchd:
+      label: com.tendcf.example.ade-helper
+      domain: user-background
+      run_at_load: true
+      keep_alive: false
+    provides:
+      - service:ade-helper
+      - port:9100
+
+  - name: caddy-edge
+    description: "Edge HTTPS proxy (nix-darwin LaunchDaemon)"
+    domain: macos-services
+    bundle: web-edge
+    platform: macos
+    role: web-edge
+    runs_as: djbclark
+    command: ["/opt/homebrew/bin/caddy", "run", "--config", "/etc/caddy/Caddyfile"]
+    working_dir: /var/lib/caddy
+    env:
+      CADDY_ADMIN_TOKEN: CADDY_ADMIN_TOKEN
+    managed_by: cfengine
+    launchd:
+      label: com.tendcf.example.caddy-edge
+      run_at_load: true
+      keep_alive: true
+    provides:
+      - service:caddy-edge
+      - port:443
+    requires:
+      - path:/etc/caddy/Caddyfile

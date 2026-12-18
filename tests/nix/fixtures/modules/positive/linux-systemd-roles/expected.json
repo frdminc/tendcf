@@ -1,0 +1,126 @@
+{
+  "launchd_writers": {
+    "contract_version": 2,
+    "domain": {
+      "comprehensive": false,
+      "description": "Placeholder launchd namespace for cross-platform site model",
+      "opt_out_reason": "not-yet-migrated"
+    },
+    "writers": [
+      {
+        "label": "org.tendcf.execd",
+        "repo": "tendcf",
+        "writer": "tendcf-install"
+      }
+    ]
+  },
+  "roles": {
+    "contract_version": 1,
+    "roles": {
+      "metrics-sink": {
+        "backups": [
+          "vps-2"
+        ],
+        "description": "Primary telemetry collector and forwarder role",
+        "main": "vps-1",
+        "peers": [
+          "mac"
+        ],
+        "provides": [
+          "service:metrics-sink"
+        ],
+        "trust_tier_required": "managed"
+      }
+    }
+  },
+  "services": {
+    "bundles": {
+      "metrics-stack": {
+        "description": "Metrics collector and forwarder bundle",
+        "domain": "linux-systemd-services",
+        "interlocks": [
+          {
+            "blocks": "enclosing-bundle",
+            "defines_class": "metrics_spool_writable",
+            "description": "Metrics spool directory must be mounted writable before starting collectors.",
+            "id": "disk-writable-before-metrics",
+            "pre_action": {
+              "command": [
+                "/usr/bin/test",
+                "-w",
+                "/var/lib/metrics"
+              ],
+              "expect_exit": 0,
+              "timeout_seconds": 10
+            },
+            "report": true
+          }
+        ]
+      }
+    },
+    "contract_version": 4,
+    "domains": {
+      "linux-systemd-services": {
+        "description": "Managed systemd services on Linux servers"
+      }
+    },
+    "services": [
+      {
+        "bundle": "metrics-stack",
+        "command": [
+          "/usr/local/bin/metrics-collector",
+          "--config",
+          "/etc/metrics/collector.toml"
+        ],
+        "description": "Collects host telemetry on the metrics-sink role holder",
+        "domain": "linux-systemd-services",
+        "env": {
+          "METRICS_INGEST_KEY": "METRICS_INGEST_KEY"
+        },
+        "managed_by": "cfengine",
+        "name": "metrics-collector",
+        "platform": "linux",
+        "provides": [
+          "service:metrics-collector",
+          "port:9400"
+        ],
+        "requires": [
+          "secret:METRICS_INGEST_KEY"
+        ],
+        "role": "metrics-sink",
+        "runs_as": "metrics",
+        "systemd": {
+          "unit": "metrics-collector.service"
+        },
+        "working_dir": "/var/lib/metrics"
+      },
+      {
+        "bundle": "metrics-stack",
+        "command": [
+          "/usr/local/bin/metrics-forwarder",
+          "--upstream",
+          "https://sink.example.invalid"
+        ],
+        "depends_on": [
+          "metrics-collector"
+        ],
+        "description": "Forwards collected telemetry upstream",
+        "domain": "linux-systemd-services",
+        "managed_by": "cfengine",
+        "name": "metrics-forwarder",
+        "platform": "linux",
+        "provides": [
+          "service:metrics-forwarder"
+        ],
+        "requires": [
+          "service:metrics-collector"
+        ],
+        "role": "metrics-sink",
+        "runs_as": "metrics",
+        "systemd": {
+          "unit": "metrics-forwarder.service"
+        }
+      }
+    ]
+  }
+}

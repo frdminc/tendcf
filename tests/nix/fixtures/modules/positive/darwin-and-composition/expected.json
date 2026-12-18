@@ -1,0 +1,134 @@
+{
+  "launchd_writers": {
+    "contract_version": 2,
+    "domain": {
+      "description": "Launchd label namespace"
+    },
+    "writers": [
+      {
+        "note": "Fixture services rendered via nix2cf.",
+        "prefix": "com.tendcf.example.*",
+        "repo": "tendcf",
+        "writer": "cfengine"
+      },
+      {
+        "label": "org.tendcf.execd",
+        "repo": "tendcf",
+        "writer": "tendcf-install"
+      }
+    ]
+  },
+  "roles": {
+    "contract_version": 1,
+    "roles": {
+      "web-edge": {
+        "backups": [
+          "vps-1",
+          "vps-2"
+        ],
+        "description": "Public HTTPS edge reverse proxy role",
+        "main": "mac",
+        "provides": [
+          "service:caddy-edge"
+        ],
+        "trust_tier_required": "managed"
+      }
+    }
+  },
+  "services": {
+    "bundles": {
+      "user-helpers": {
+        "description": "Background user helper agents",
+        "domain": "macos-services"
+      },
+      "web-edge": {
+        "description": "Edge HTTP reverse proxy bundle",
+        "domain": "macos-services",
+        "interlocks": [
+          {
+            "blocks": "enclosing-bundle",
+            "defines_class": "edge_tls_ready",
+            "description": "TLS certificates must be present before reloading the edge proxy.",
+            "id": "edge-tls-ready",
+            "pre_action": {
+              "command": [
+                "/usr/local/bin/check-tls",
+                "--bundle",
+                "web-edge"
+              ],
+              "expect_exit": 0,
+              "timeout_seconds": 20
+            },
+            "report": true
+          }
+        ]
+      }
+    },
+    "contract_version": 4,
+    "domains": {
+      "macos-services": {
+        "description": "Managed macOS launchd services for the edge host"
+      }
+    },
+    "services": [
+      {
+        "bundle": "user-helpers",
+        "command": [
+          "/usr/local/bin/ade-helper",
+          "--daemon"
+        ],
+        "description": "User background helper agent",
+        "domain": "macos-services",
+        "hosts": [
+          "mac"
+        ],
+        "launchd": {
+          "domain": "user-background",
+          "keep_alive": false,
+          "label": "com.tendcf.example.ade-helper",
+          "run_at_load": true
+        },
+        "managed_by": "cfengine",
+        "name": "ade-helper",
+        "platform": "macos",
+        "provides": [
+          "service:ade-helper",
+          "port:9100"
+        ],
+        "runs_as": "djbclark"
+      },
+      {
+        "bundle": "web-edge",
+        "command": [
+          "/opt/homebrew/bin/caddy",
+          "run",
+          "--config",
+          "/etc/caddy/Caddyfile"
+        ],
+        "description": "Edge HTTPS proxy (nix-darwin LaunchDaemon)",
+        "domain": "macos-services",
+        "env": {
+          "CADDY_ADMIN_TOKEN": "CADDY_ADMIN_TOKEN"
+        },
+        "launchd": {
+          "keep_alive": true,
+          "label": "com.tendcf.example.caddy-edge",
+          "run_at_load": true
+        },
+        "managed_by": "cfengine",
+        "name": "caddy-edge",
+        "platform": "macos",
+        "provides": [
+          "service:caddy-edge",
+          "port:443"
+        ],
+        "requires": [
+          "path:/etc/caddy/Caddyfile"
+        ],
+        "role": "web-edge",
+        "runs_as": "djbclark",
+        "working_dir": "/var/lib/caddy"
+      }
+    ]
+  }
+}

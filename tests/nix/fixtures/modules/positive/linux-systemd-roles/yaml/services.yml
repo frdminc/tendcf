@@ -1,0 +1,63 @@
+# SPDX-FileCopyrightText: 2026 Freedom Included / Daniel Joseph Barnhart Clark
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Twin Pair 3 (linux-systemd-roles): YAML twin for services.yml.
+contract_version: 4
+
+domains:
+  linux-systemd-services:
+    description: "Managed systemd services on Linux servers"
+
+bundles:
+  metrics-stack:
+    description: "Metrics collector and forwarder bundle"
+    domain: linux-systemd-services
+    interlocks:
+      - id: disk-writable-before-metrics
+        description: "Metrics spool directory must be mounted writable before starting collectors."
+        pre_action:
+          command: ["/usr/bin/test", "-w", "/var/lib/metrics"]
+          expect_exit: 0
+          timeout_seconds: 10
+        defines_class: metrics_spool_writable
+        blocks: enclosing-bundle
+        report: true
+
+services:
+  - name: metrics-collector
+    description: "Collects host telemetry on the metrics-sink role holder"
+    domain: linux-systemd-services
+    bundle: metrics-stack
+    platform: linux
+    role: metrics-sink
+    runs_as: metrics
+    command: ["/usr/local/bin/metrics-collector", "--config", "/etc/metrics/collector.toml"]
+    working_dir: /var/lib/metrics
+    env:
+      METRICS_INGEST_KEY: METRICS_INGEST_KEY
+    managed_by: cfengine
+    systemd:
+      unit: metrics-collector.service
+    provides:
+      - service:metrics-collector
+      - port:9400
+    requires:
+      - secret:METRICS_INGEST_KEY
+
+  - name: metrics-forwarder
+    description: "Forwards collected telemetry upstream"
+    domain: linux-systemd-services
+    bundle: metrics-stack
+    platform: linux
+    role: metrics-sink
+    runs_as: metrics
+    command: ["/usr/local/bin/metrics-forwarder", "--upstream", "https://sink.example.invalid"]
+    managed_by: cfengine
+    systemd:
+      unit: metrics-forwarder.service
+    provides:
+      - service:metrics-forwarder
+    requires:
+      - service:metrics-collector
+    depends_on:
+      - metrics-collector

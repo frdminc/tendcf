@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: 2026 Freedom Included / Daniel Joseph Barnhart Clark
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Twin Pair 3 (linux-systemd-roles): YAML twin for launchd-writers.yml.
+contract_version: 2
+
+domain:
+  description: "Placeholder launchd namespace for cross-platform site model"
+  comprehensive: false
+  opt_out_reason: not-yet-migrated
+
+writers:
+  - label: org.tendcf.execd
+    writer: tendcf-install
+    repo: tendcf

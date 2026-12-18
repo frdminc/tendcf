@@ -8,6 +8,7 @@ built-in defaults are in play.
 Usage: run_nix_eval.py matrix            print every variant, never fail
        run_nix_eval.py check VARIANT     fail unless VARIANT behaves as documented
 """
+import importlib.util
 import json
 import os
 import subprocess
@@ -15,9 +16,48 @@ import sys
 import tempfile
 from pathlib import Path
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
 FIX = Path(__file__).resolve().parent / "fixtures"
 POSITIVE = FIX / "positive" / "recipe.nix"
 POSITIVE_WANT = {"site": "ok", "greeting": "hello\n", "helper": {"n": 3}}
+MOD_FIX = FIX / "modules"
+
+# Module-system negative cases under tests/nix/fixtures/modules/negative/.
+# Each entry maps filename -> list of alternative required lowercased stderr tuples.
+MODULE_NEGATIVES = {
+    "unknown-top-level.nix": [("unknown option 'bogusoption'",)],
+    "unknown-service-option.nix": [("unknown option 'services.caddy.notanoption'",)],
+    "unknown-launchd-option.nix": [("unknown option 'services.caddy.launchd.boguskey'",)],
+    "unknown-interlock-option.nix": [("unknown option 'interlocks.vpn-check.badfield'",)],
+    "unknown-role-option.nix": [("unknown option 'roles.deploy.badrolefield'",)],
+    "unknown-darwin-serviceconfig-option.nix": [
+        ("unknown option 'launchd.daemons.caddy.serviceconfig.boguskey'",)
+    ],
+    "invalid-type-service-user.nix": [("option 'services.caddy.user'",)],
+    "invalid-type-command-not-list.nix": [("option 'services.caddy.command'",)],
+    "invalid-type-interlock-timeout.nix": [
+        ("option 'interlocks.vpn-check.preaction.timeoutseconds'",)
+    ],
+    "invalid-type-interlock-report-false.nix": [("option 'interlocks.vpn-check.report'",)],
+    "invalid-type-interlock-blocks.nix": [("option 'interlocks.vpn-check.blocks'",)],
+    "invalid-type-interlock-argv-relative.nix": [
+        ("option 'interlocks.vpn-check.preaction.command'",)
+    ],
+    "invalid-type-role-trust-tier.nix": [("option 'roles.deploy.trusttierrequired'",)],
+    "invalid-type-disabled-service.nix": [("option 'services.disabled-bad.user'",)],
+    "missing-required-option.nix": [("required option 'roles.deploy.description' is not set",)],
+    "conflicting-definitions.nix": [("conflicting definitions for option 'roles.deploy.main'",)],
+    "unknown-bundle-ref.nix": [("interlock 'vpn-check' references unknown bundle 'nonexistent'",)],
+    "domain-opt-out-without-reason.nix": [
+        ("domain 'unmanaged' sets comprehensive = false without optoutreason",)
+    ],
+    "duplicate-service-name.nix": [("duplicate service 'caddy'",)],
+    "escape-read-outside.nix": [("is forbidden in restricted mode",)],
+    "escape-read-relative.nix": [("is forbidden in restricted mode",)],
+    "escape-fetchurl.nix": [("is forbidden in restricted mode",)],
+    "escape-ifd.nix": [("is not valid",), ("allow-import-from-derivation",)],
+    "escape-nixpkgs-lookup.nix": [("was not found in the nix search path",)],
+}
 
 # Flags under test (plugin-layout.md, "Frontend inputs are code", item 3).
 BASE = [
@@ -222,9 +262,88 @@ def main():
         print(f"  control [restrict-eval=false: getenv.nix is non-empty]: rc={rc} {'OK' if good else 'STILL-EMPTY'} out={out[:40]!r}")
         if not good:
             bad.append(("control", "getenv"))
+        check_modules(env, doc, bad)
         print("== bad:", bad)
         if mode == "check" and bad:
             sys.exit(1)
+
+
+def _load_nix_eval_plugin():
+    plugin_path = REPO_ROOT / "plugins" / "frontends" / "nix" / "eval.py"
+    spec = importlib.util.spec_from_file_location("tendcf_nix_eval_runner", plugin_path)
+    if spec is None or spec.loader is None:
+        raise SystemExit(f"cannot load Nix frontend plugin from {plugin_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def check_modules(env, doc, bad):
+    """Evaluate all pure-Nix module positive & negative fixtures under base+I."""
+    plugin = _load_nix_eval_plugin()
+    pos_root = MOD_FIX / "positive"
+    neg_root = MOD_FIX / "negative"
+
+    print("== tendcf Nix module positive fixtures (base+I, single -I staged tree)")
+    pos_dirs = sorted(p for p in pos_root.iterdir() if p.is_dir())
+    if not pos_dirs:
+        bad.append(("modules", "no-positive-fixtures"))
+    for case_dir in pos_dirs:
+        expected = json.loads((case_dir / "expected.json").read_text(encoding="utf-8"))
+        outputs = ["site", "services", "roles", "launchd_writers"] if case_dir.name == "site-example" else ["site"]
+        for output in outputs:
+            want = expected if output == "site" else expected[output]
+            with tempfile.TemporaryDirectory(prefix="tendcf-mod-pos.") as mtd:
+                staged_root, entry_nix = plugin.stage_nix_module_tree(
+                    case_dir / "nix" / "site.nix",
+                    recipe_dir=case_dir / "nix",
+                    output=output,
+                    staging_root=Path(mtd),
+                )
+                rc, out, err = run(with_dir(doc, staged_root), env, entry_nix)
+                try:
+                    got = json.loads(out) if rc == 0 and out else None
+                except json.JSONDecodeError:
+                    got = None
+                ok = rc == 0 and got == want
+                print(
+                    f"  module positive {case_dir.name} [{output}]: rc={rc} "
+                    f"{'OK' if ok else 'WRONG'} err={first_line(err)!r}"
+                )
+                if not ok:
+                    bad.append(("module-positive", f"{case_dir.name}:{output}"))
+
+    print("== tendcf Nix module negative fixtures (unknown options, invalid types, escapes)")
+    actual_neg = sorted(
+        p.name for p in neg_root.glob("*.nix") if p.name != "_base.nix"
+    )
+    if set(actual_neg) != set(MODULE_NEGATIVES):
+        print(
+            f"  module negative inventory mismatch: files={actual_neg} expected={sorted(MODULE_NEGATIVES)}"
+        )
+        bad.append(("module-negative", "inventory-mismatch"))
+    for case, alts in MODULE_NEGATIVES.items():
+        with tempfile.TemporaryDirectory(prefix="tendcf-mod-neg.") as mtd:
+            outer = Path(mtd)
+            outside = outer / "outside"
+            outside.mkdir()
+            (outside / "secret.txt").write_text("outside-secret\n", encoding="utf-8")
+            staged_dir = outer / "staged"
+            staged_dir.mkdir()
+            staged_root, entry_nix = plugin.stage_nix_module_tree(
+                neg_root / case,
+                recipe_dir=neg_root,
+                output="site",
+                staging_root=staged_dir,
+            )
+            rc, out, err = run(with_dir(doc, staged_root), env, entry_nix)
+            good = refused(rc, err, alts)
+            print(
+                f"  module negative {case}: rc={rc} "
+                f"{'REFUSED' if good else 'NOT-AS-EXPECTED'} err={first_line(err)!r}"
+            )
+            if not good:
+                bad.append(("module-negative", case))
 
 
 if __name__ == "__main__":

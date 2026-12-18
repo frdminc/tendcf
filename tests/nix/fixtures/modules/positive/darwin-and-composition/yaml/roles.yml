@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: 2026 Freedom Included / Daniel Joseph Barnhart Clark
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Twin Pair 2 (darwin-and-composition): YAML twin for roles.yml.
+contract_version: 1
+
+roles:
+  web-edge:
+    description: "Public HTTPS edge reverse proxy role"
+    main: mac
+    backups: [vps-1, vps-2]
+    trust_tier_required: managed
+    provides:
+      - service:caddy-edge
