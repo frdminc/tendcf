@@ -123,16 +123,18 @@ def _sha(data: bytes) -> str:
 
 
 def _has_group_or_world_writable_ancestor(path: str) -> bool:
-    """Independent os.lstat check for a group/world-writable ancestor directory (never trusts _open_chain)."""
+    """Independent os.lstat check for unsafe writable ancestors (sticky 0o1000 allowed only above immediate parent)."""
     cur = os.path.dirname(path)
+    is_immediate = True
     while True:
-        st = os.lstat(cur)
-        if stat.S_IMODE(st.st_mode) & 0o022:
+        mode = stat.S_IMODE(os.lstat(cur).st_mode)
+        if (mode & 0o022) and (is_immediate or not (mode & stat.S_ISVTX)):
             return True
         parent = os.path.dirname(cur)
         if parent == cur:
             return False
         cur = parent
+        is_immediate = False
 
 
 class Fixture:
@@ -726,29 +728,77 @@ class IsolatedInterpreter(Base):
 
     def test_fixture_does_not_mask_false_open_chain_rejection_on_safe_interpreter(self) -> None:
         """A false _open_chain refusal on a safe interpreter (or non-path_unsafe refusal) must fail setup."""
+        orig_open = ula._open_chain
+
+        def make_injector(err_code: str) -> "tuple[list[str], object]":
+            seen: list[str] = []
+
+            def fake_open(path: str, *args: object, **kwargs: object) -> object:
+                if kwargs.get("what") == "interpreter":
+                    seen.append(path)
+                    raise ula.LaunchAgentError(err_code, "injected %s" % err_code)
+                return orig_open(path, *args, **kwargs)
+
+            return seen, fake_open
+
+        # 1. Non-Darwin platform must never fall back even if writable predicate is forced true.
+        seen, fake_open = make_injector("path_unsafe")
         with (
-            mock.patch.object(ula, "_open_chain", side_effect=ula.LaunchAgentError("path_unsafe", "false reject")),
+            mock.patch.object(ula, "_open_chain", side_effect=fake_open),
             mock.patch("sys.platform", "linux"),
+            mock.patch.object(sys.modules[__name__], "_has_group_or_world_writable_ancestor", return_value=True),
             self.assertRaises(ula.LaunchAgentError) as cm_linux,
         ):
             Fixture(self)
-        self.assertEqual(cm_linux.exception.code, "path_unsafe")
+        self.assertEqual((cm_linux.exception.code, len(seen)), ("path_unsafe", 1))
+
+        # 2. Darwin with safe ancestors must never fall back on a false path_unsafe refusal.
+        seen, fake_open = make_injector("path_unsafe")
         with (
-            mock.patch.object(ula, "_open_chain", side_effect=ula.LaunchAgentError("path_unsafe", "false reject")),
+            mock.patch.object(ula, "_open_chain", side_effect=fake_open),
+            mock.patch.object(ula, "_acl_guard", return_value=None),
             mock.patch("sys.platform", "darwin"),
             mock.patch.object(sys.modules[__name__], "_has_group_or_world_writable_ancestor", return_value=False),
             self.assertRaises(ula.LaunchAgentError) as cm_safe_darwin,
         ):
             Fixture(self)
-        self.assertEqual(cm_safe_darwin.exception.code, "path_unsafe")
+        self.assertEqual((cm_safe_darwin.exception.code, len(seen)), ("path_unsafe", 1))
+
+        # 3. Darwin with writable ancestor must still re-raise non-path_unsafe refusals (e.g. acl_unsafe).
+        seen, fake_open = make_injector("acl_unsafe")
         with (
-            mock.patch.object(ula, "_open_chain", side_effect=ula.LaunchAgentError("acl_unsafe", "bad acl")),
+            mock.patch.object(ula, "_open_chain", side_effect=fake_open),
+            mock.patch.object(ula, "_acl_guard", return_value=None),
             mock.patch("sys.platform", "darwin"),
             mock.patch.object(sys.modules[__name__], "_has_group_or_world_writable_ancestor", return_value=True),
             self.assertRaises(ula.LaunchAgentError) as cm_other_code,
         ):
             Fixture(self)
-        self.assertEqual(cm_other_code.exception.code, "acl_unsafe")
+        self.assertEqual((cm_other_code.exception.code, len(seen)), ("acl_unsafe", 1))
+
+    def test_writable_ancestor_helper_matches_sticky_depth_policy(self) -> None:
+        """Sticky 0o1777 is permitted strictly above the immediate parent, refused as immediate parent; non-sticky 0o0775 refused at any depth."""
+        root = self.fx.mk("sticky-depth")
+        sticky = root + "/sticky"
+        os.mkdir(sticky)
+        os.chmod(sticky, 0o1777)
+        self.addCleanup(os.chmod, sticky, 0o700)
+        # Immediate parent sticky writable -> unsafe (True).
+        self.assertTrue(_has_group_or_world_writable_ancestor(sticky + "/python3"))
+        # Sticky strictly above immediate 0o755 parent -> safe (False).
+        sub = sticky + "/sub"
+        os.mkdir(sub)
+        os.chmod(sub, 0o755)
+        self.assertFalse(_has_group_or_world_writable_ancestor(sub + "/python3"))
+        # Non-sticky group-writable strictly above immediate 0o755 parent -> unsafe (True).
+        grp_dir = root + "/group-writable"
+        os.mkdir(grp_dir)
+        os.chmod(grp_dir, 0o775)
+        self.addCleanup(os.chmod, grp_dir, 0o700)
+        grp_sub = grp_dir + "/sub"
+        os.mkdir(grp_sub)
+        os.chmod(grp_sub, 0o755)
+        self.assertTrue(_has_group_or_world_writable_ancestor(grp_sub + "/python3"))
 
 
 class U2bRunOnce(Base):
