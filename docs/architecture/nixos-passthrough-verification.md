@@ -2,7 +2,7 @@
 
 Status: **verification spec & hermetic contract suite** (Stage 14, rulings `D3` and `D12`, Schema `v11`).
 
-This document specifies the offline and Linux CI verification contract for NixOS gateway and operator-fleet VPS hosts managed in **passthrough mode** under `tendcf`. The executable hermetic suite lives at [`tests/passthrough/test_nixos_passthrough_contract.py`](../../tests/passthrough/test_nixos_passthrough_contract.py).
+This document specifies the offline verification contract (runnable locally or in Linux CI) for NixOS gateway and operator-fleet VPS hosts managed in **passthrough mode** under `tendcf`. The executable hermetic suite lives at [`tests/passthrough/test_nixos_passthrough_contract.py`](../../tests/passthrough/test_nixos_passthrough_contract.py).
 
 ## 1. Governing Rulings (`D3` and `D12`)
 
@@ -24,7 +24,7 @@ All fixtures in the verification suite are public-safe synthetic topologies usin
 
 Both roles declare `services.cfengine-tendcf.execd.enable = false` in their synthetic NixOS host configuration metadata and carry zero enforceable entries in their Schema `v11` goal files.
 
-## 3. Offline & Linux CI Verification Invariants
+## 3. Hermetic Verification Invariants
 
 [`tests/passthrough/test_nixos_passthrough_contract.py`](../../tests/passthrough/test_nixos_passthrough_contract.py) verifies five invariant groups hermetically with zero network access, zero root privileges, and zero live NixOS VM dependency:
 
@@ -64,10 +64,10 @@ Both roles declare `services.cfengine-tendcf.execd.enable = false` in their synt
 - **Policy guard verification (read-only inspection):** [`policy/tendcf_services.cf`](../../policy/tendcf_services.cf) retains `tendcf_systemd_units_writable` (`isdir("/etc/systemd/system")` and `!islink("/etc/systemd/system")`), `tendcf_systemd_units_elsewhere`, `tendcf_svc_tombstone_elsewhere`, and the explicit `supervisor nixos` refusal/non-actuation report lines (exercised live by `tests/policy/run.sh` check 7).
 - **Signed TUF release verification via [`tools/tendcf_validate.py`](../../tools/tendcf_validate.py):**
   - Per-host TUF bundles for `gw-01.example.invalid` and `vps-01.example.invalid` maintain strict per-host isolation (`bundle_host_release` excludes sibling hosts' goal files).
-  - Running `python3 -I -S tools/tendcf_validate.py verify` and `apply --dry-run` against an isolated scratch `--state-dir` pinned to `--expected-supervisor nixos` exits `0` with zero persistent state mutations (`hwm.json`, `current`, `host_specific.json`, and `policy_symlink` remain absent).
+  - Running `python3 -I -S tools/tendcf_validate.py verify` and `apply --dry-run` against an isolated scratch `--state-dir` pinned to `--expected-supervisor nixos` exits `0` without activating a release or writing activation outputs (`hwm.json`, `current`, `host_specific.json`, and `policy_symlink` remain absent; both commands still acquire and `fchmod` `state_dir/lock`).
   - Running `apply` in an isolated scratch `--state-dir` atomically installs `host_specific.json` containing byte-exact `{"vars":{}}` (`0600`), verifies `get_device_status()["integrity_verified"] is True`, and reports `unchanged` on idempotent re-apply.
-  - Signed releases attempting to switch a `nixos`-pinned device to `supervisor: "systemd"` or smuggle a `systemd` service into a `nixos` goal file fail closed with `DeviceValidateError(code="schema_invalid")`, leaving the active generation untouched.
-  - A `consented`-tier NixOS passthrough goal file (`local_yes_required: true`) is gated on push-only `apply` with `code="consent_required"` (requiring Step 9 local approval).
+  - Signed releases attempting to switch a `nixos`-pinned device to `supervisor: "systemd"` or smuggle a `systemd` service into a `nixos` goal file fail closed with `DeviceValidateError(code="schema_invalid")`, leaving the active generation and installed outputs untouched (non-dry-run `apply` may still record the refusal under `state_dir/rejects/`).
+  - A `consented`-tier NixOS passthrough goal file (`local_yes_required: true`) is gated on push-only `apply` (both `--dry-run` and normal commit `apply`) with `code="consent_required"` (requiring Step 9 local approval) before any activation outputs are written.
 
 ## 4. Defense-in-Depth Boundary Matrix
 
@@ -76,7 +76,7 @@ Both roles declare `services.cfengine-tendcf.execd.enable = false` in their synt
 | 1. Schema | [`schema/goal-file.schema.json`](../../schema/goal-file.schema.json) (`allOf[0]`) | Requires `supervision.coverage == "deliberately-unmanaged"`, `supervision.entries: false`; forbids all 8 state kinds across every domain; excludes `"nixos"` from `unit-writer` enum | Draft 2020-12 `ValidationError` |
 | 2. Pure-stdlib v11 contract | [`tools/v11_contract.py`](../../tools/v11_contract.py) | Enforces identical `nixos` structural and kind bans without third-party dependencies | Non-empty `(code, msg)` error list (`nixos_supervision_invalid`, `nixos_forbids_unit_kind`) |
 | 3. Projector | [`tools/projector.py`](../../tools/projector.py) | Validates Schema `v11` structure before projecting; emits `{"vars":{}}` only for valid passthrough goals | Raises `ProjectionRefused`; emits zero bytes |
-| 4. On-device TUF validator | [`tools/tendcf_validate.py`](../../tools/tendcf_validate.py) | Pins `expected_supervisor == "nixos"`, verifies TUF chain + host key + goal schema + consent tier before writing `host_specific.json` | Raises `DeviceValidateError(code="schema_invalid"|"consent_required")`; zero state mutation |
+| 4. On-device TUF validator | [`tools/tendcf_validate.py`](../../tools/tendcf_validate.py) | Pins `expected_supervisor == "nixos"`, verifies TUF chain + host key + goal schema + consent tier before writing `host_specific.json` | Raises `DeviceValidateError` (`schema_invalid` or `consent_required`); no activation (non-dry-run `apply` may record the refusal under `state_dir/rejects/`) |
 | 5. Read-only classifier | [`tools/unit_classifier.py`](../../tools/unit_classifier.py) | Gates off non-`systemd` / non-`comprehensive` hosts (`not-run`), fails closed without `dpkg`/`pacman` (`incomplete`), blocks mutating commands | `extra_scan: "not-run" \| "incomplete"`, `PermissionError` on disallowed commands |
 | 6. CFEngine policy bundle | [`policy/tendcf_services.cf`](../../policy/tendcf_services.cf) | Requires `/etc/systemd/system` to be a real non-symlink directory; refuses present services and skips tombstones when symlinked (`supervisor nixos`) | Reports refusal / `tombstone not actuated`; zero file writes, zero `systemctl` calls |
 | 7. Host flake module (`D3`) | Host NixOS flake (`services.cfengine-tendcf`) | Installs binaries and workdir only; keeps `execd.enable = false` | `cf-execd` unit not enabled; no periodic actuation |

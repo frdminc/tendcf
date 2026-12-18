@@ -7,8 +7,9 @@ Runs cleanly under BOTH:
     structural checks, and `policy/tendcf_services.cf` NixOS guard checks)
   - `(cd compiler && uv run --locked pytest -c pyproject.toml ../tests/passthrough -v)`
     (full compiler environment: additionally executes Draft 2020-12 `jsonschema`
-    validation and `tools/schema_lint.py` cross-entry / CLI validation on every
-    positive and adversarial NixOS passthrough fixture).
+    validation on every positive and adversarial fixture, plus `tools/schema_lint.py`
+    cross-entry / CLI validation on positive fixtures and representative adversarial
+    refusals).
 
 All synthetic topologies use RFC 2606 `.example.invalid` hostnames, RFC 5737
 documentation IP addresses, and deterministic test keys only.
@@ -435,7 +436,8 @@ class FakeNixOSEnv(_UC.Env):
     ) -> None:
         etc_path = f"/etc/systemd/system/{unit_name}"
         store_etc_path = f"{NIX_ETC_STORE}/{unit_name}"
-        self.fs[etc_path] = ("link", store_target)
+        # Keep the unit symlink only under the store etc tree so lookups from
+        # /etc/systemd/system/<unit> must traverse /etc/systemd/system -> /etc/static/systemd/system -> NIX_ETC_STORE.
         self.fs[store_etc_path] = ("link", store_target)
         if not dangling:
             self.fs[store_target] = ("file",)
@@ -461,8 +463,41 @@ class FakeNixOSEnv(_UC.Env):
     def manager_up(self) -> bool:
         return self.manager
 
+    def _resolve_path(self, path: str, *, follow_final: bool) -> str:
+        norm = os.path.normpath(path)
+        if norm == "/":
+            return "/"
+        parts = [seg for seg in norm.split("/") if seg]
+        cur = "/"
+        hops = 0
+        while parts:
+            seg = parts.pop(0)
+            if seg == ".":
+                continue
+            if seg == "..":
+                cur = os.path.dirname(cur)
+                continue
+            cur = f"/{seg}" if cur == "/" else f"{cur}/{seg}"
+            if parts or follow_final:
+                st = self.fs.get(cur)
+                if st is not None and st[0] == "link":
+                    hops += 1
+                    if hops > 40:
+                        raise RuntimeError(f"symlink loop resolving {path!r}")
+                    tgt = st[1]
+                    if tgt.startswith("/"):
+                        cur = "/"
+                        tgt_parts = [s for s in os.path.normpath(tgt).split("/") if s]
+                    else:
+                        parent = os.path.dirname(cur)
+                        joined = os.path.normpath(os.path.join(parent, tgt))
+                        cur = "/"
+                        tgt_parts = [s for s in joined.split("/") if s]
+                    parts = tgt_parts + parts
+        return cur
+
     def lstat(self, path: str) -> tuple[str, ...] | None:
-        p = os.path.normpath(path)
+        p = self._resolve_path(path, follow_final=False)
         if p in self.fs:
             return self.fs[p]
         if any(k.startswith(p + "/") for k in self.fs):
@@ -470,24 +505,27 @@ class FakeNixOSEnv(_UC.Env):
         return None
 
     def listdir(self, path: str) -> list[str]:
-        p = os.path.normpath(path)
+        p = self._resolve_path(path, follow_final=True)
         return sorted({k[len(p) + 1 :].split("/")[0] for k in self.fs if k.startswith(p + "/")})
 
     def realpath(self, path: str) -> str:
-        p = os.path.normpath(path)
-        if p == "/etc/systemd/system" or p == "/etc/static/systemd/system":
-            return NIX_ETC_STORE
-        if p.startswith("/etc/systemd/system/"):
-            return NIX_ETC_STORE + p[len("/etc/systemd/system") :]
-        if p.startswith("/etc/static/systemd/system/"):
-            return NIX_ETC_STORE + p[len("/etc/static/systemd/system") :]
-        return p
+        return self._resolve_path(path, follow_final=True)
 
     def run(self, argv: list[str]) -> tuple[int, str, str]:
         self.commands.append(list(argv))
         tool = os.path.basename(argv[0])
+        allowed = _UC.ALLOWED_COMMANDS.get(tool)
+        if allowed is None:
+            raise PermissionError(f"read-only classifier refuses to run {argv!r}")
         rest = list(argv[1:])
+        check_rest = tuple(rest)
+        if tool == "dpkg-query" and check_rest[:1] == ("--admindir",):
+            check_rest = check_rest[2:]
+        if not any(check_rest[: len(prefix)] == prefix for prefix in allowed):
+            raise PermissionError(f"read-only classifier refuses to run {argv!r}")
         if tool == "systemd-analyze":
+            if rest != ["unit-paths"]:
+                raise PermissionError(f"unexpected systemd-analyze arguments: {argv!r}")
             return 0, "/etc/systemd/system\n/run/systemd/system\n", ""
         if tool == "systemctl":
             return self._systemctl(rest)
@@ -715,44 +753,142 @@ class SyntheticNixOSGatewayAndVPSTests(unittest.TestCase):
 class AdversarialRefusalAndNonMutationTests(unittest.TestCase):
     """Group 3: Adversarial refusal, NixOS unit-classifier safety, D3 cf-execd OFF, & device validator."""
 
-    def _assert_rejected_by_all_validators(self, bad_doc: dict[str, Any], *, label: str) -> None:
+    def _assert_valid_under_supervisor(
+        self,
+        doc: dict[str, Any],
+        supervisor: str,
+        *,
+        label: str,
+    ) -> None:
+        """Prove a negative NixOS fixture has zero unrelated schema/contract errors under a control supervisor."""
+        ctrl = copy.deepcopy(doc)
+        ctrl["domains"]["device-trust"]["entries"]["supervisor"]["host"]["name"] = supervisor
+        ctrl_errs = _V11C.validate_v11_goal_structure(ctrl)
+        self.assertEqual(
+            ctrl_errs,
+            [],
+            f"{label}: control fixture under supervisor={supervisor!r} must be valid, got {ctrl_errs!r}",
+        )
+        if HAVE_SCHEMA_DEPS:
+            validator = _build_draft202012_validator()
+            schema_errs = [
+                (tuple(str(p) for p in e.absolute_path), e.message)
+                for e in validator.iter_errors(ctrl)
+            ]
+            self.assertEqual(
+                schema_errs,
+                [],
+                f"{label}: control fixture under supervisor={supervisor!r} failed Draft 2020-12: {schema_errs!r}",
+            )
+
+    def _assert_rejected_by_all_validators(
+        self,
+        bad_doc: dict[str, Any],
+        *,
+        label: str,
+        expected_codes: set[str],
+        expected_schema_paths: tuple[tuple[str, ...], ...] = (),
+        require_nixos_allof: bool = True,
+        check_schema_lint_cli: bool = False,
+    ) -> None:
         errs = _V11C.validate_v11_goal_structure(bad_doc)
-        self.assertTrue(errs, f"{label}: expected v11_contract structural refusal")
-        with self.assertRaises(_PROJ.ProjectionRefused, msg=f"{label}: expected ProjectionRefused"):
+        actual_codes = {code for code, _ in errs}
+        self.assertEqual(
+            actual_codes,
+            expected_codes,
+            f"{label}: expected exact v11_contract codes {sorted(expected_codes)}, got {errs!r}",
+        )
+        with self.assertRaises(_PROJ.ProjectionRefused, msg=f"{label}: expected ProjectionRefused") as cm_proj:
             _PROJ.project(bad_doc)
+        proj_msg = str(cm_proj.exception)
+        for code in expected_codes:
+            self.assertIn(
+                code,
+                proj_msg,
+                f"{label}: expected projector refusal reason to include {code!r}, got {proj_msg!r}",
+            )
         if HAVE_SCHEMA_DEPS:
             validator = _build_draft202012_validator()
             schema_errs = list(validator.iter_errors(bad_doc))
             self.assertTrue(schema_errs, f"{label}: expected Draft 2020-12 schema refusal")
+            if require_nixos_allof:
+                self.assertTrue(
+                    any(tuple(err.absolute_schema_path)[:3] == ("allOf", 0, "then") for err in schema_errs),
+                    f"{label}: expected Draft 2020-12 refusal from nixos allOf[0], got "
+                    f"{[tuple(err.absolute_schema_path) for err in schema_errs]!r}",
+                )
+            if expected_schema_paths:
+                actual_paths = [tuple(str(p) for p in err.absolute_path) for err in schema_errs]
+                for expected_path in expected_schema_paths:
+                    self.assertIn(
+                        expected_path,
+                        actual_paths,
+                        f"{label}: expected Draft 2020-12 error at path {expected_path!r}, got {actual_paths!r}",
+                    )
+            if check_schema_lint_cli:
+                with tempfile.TemporaryDirectory() as td:
+                    bad_path = Path(td) / f"{label}.goal.json"
+                    bad_path.write_bytes(_jcs_dumps(bad_doc))
+                    res = subprocess.run(
+                        [
+                            sys.executable,
+                            "-I",
+                            str(REPO / "tools" / "schema_lint.py"),
+                            "--check-goal-file",
+                            str(bad_path),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(
+                        res.returncode,
+                        0,
+                        f"{label}: expected schema_lint.py --check-goal-file refusal, got rc=0",
+                    )
 
     def test_refuse_service_and_interlock_on_nixos_passthrough(self) -> None:
-        # 1. Present systemd service in supervision (comprehensive) on gateway
+        # 1. Present systemd service smuggled into sibling domain (`gateway-routing`) while
+        #    `supervision` remains valid `deliberately-unmanaged` (isolates `nixos_forbids_unit_kind`).
         gw_svc = _make_gateway_goal()
-        gw_svc["domains"]["supervision"] = {
-            "coverage": "comprehensive",
+        gw_svc["domains"]["gateway-routing"] = {
+            "coverage": "not-yet-migrated",
             "entries": {
                 "service": {
                     "wg-quick-wg0.service": _make_systemd_service_entry(["/usr/bin/wg", "show"]),
                 }
             },
         }
-        self._assert_rejected_by_all_validators(gw_svc, label="gateway-present-systemd-service")
+        self._assert_valid_under_supervisor(gw_svc, "systemd", label="gateway-present-systemd-service")
+        self._assert_rejected_by_all_validators(
+            gw_svc,
+            label="gateway-present-systemd-service",
+            expected_codes={"nixos_forbids_unit_kind"},
+            expected_schema_paths=(("domains", "gateway-routing", "entries"),),
+            check_schema_lint_cli=True,
+        )
 
-        # 2. Tombstone targeting a NixOS unit on VPS
+        # 2. Tombstone targeting a NixOS unit in sibling domain (`reverse-proxy`) while `supervision` stays valid.
         vps_tomb = _make_vps_goal()
-        vps_tomb["domains"]["supervision"] = {
-            "coverage": "comprehensive",
+        vps_tomb["domains"]["reverse-proxy"] = {
+            "coverage": "not-yet-migrated",
             "entries": {
                 "service": {
                     "caddy.service": {"state": "absent"},
                 }
             },
         }
-        self._assert_rejected_by_all_validators(vps_tomb, label="vps-tombstone-systemd-unit")
+        self._assert_valid_under_supervisor(vps_tomb, "systemd", label="vps-tombstone-systemd-unit")
+        self._assert_rejected_by_all_validators(
+            vps_tomb,
+            label="vps-tombstone-systemd-unit",
+            expected_codes={"nixos_forbids_unit_kind"},
+            expected_schema_paths=(("domains", "reverse-proxy", "entries"),),
+        )
 
-        # 3. Non-systemd (launchd) service smuggled onto NixOS host
+        # 3. Non-systemd (`launchd`) service smuggled into sibling domain (`gateway-routing`) on NixOS host.
         gw_launchd = _make_gateway_goal()
-        gw_launchd["domains"]["supervision"] = {
+        gw_launchd["domains"]["gateway-routing"] = {
             "coverage": "not-yet-migrated",
             "entries": {
                 "service": {
@@ -767,26 +903,45 @@ class AdversarialRefusalAndNonMutationTests(unittest.TestCase):
                 }
             },
         }
-        self._assert_rejected_by_all_validators(gw_launchd, label="gateway-launchd-unit-smuggle")
+        self._assert_valid_under_supervisor(gw_launchd, "launchd", label="gateway-launchd-unit-smuggle")
+        self._assert_rejected_by_all_validators(
+            gw_launchd,
+            label="gateway-launchd-unit-smuggle",
+            expected_codes={"nixos_forbids_unit_kind"},
+            expected_schema_paths=(("domains", "gateway-routing", "entries"),),
+        )
 
-        # 4. Interlock smuggled into sibling domain (`gateway-routing`) on NixOS host
+        # 4. Otherwise-valid interlock smuggled into sibling domain (`gateway-routing`) on NixOS host.
         gw_interlock = _make_gateway_goal()
         gw_interlock["domains"]["gateway-routing"] = {
             "coverage": "not-yet-migrated",
             "entries": {
                 "interlock": {
                     "nft-check": {
-                        "blocks": "net",
+                        "blocks": "enclosing-bundle",
+                        "bundle": "net",
                         "defines_class": "nft_ok",
-                        "pre_action": {"command": ["/usr/sbin/nft", "-c", "-f", "/etc/nftables.conf"], "expect_exit": 0},
+                        "pre_action": {
+                            "command": ["/usr/sbin/nft", "-c", "-f", "/etc/nftables.conf"],
+                            "expect_exit": 0,
+                            "timeout_seconds": 30,
+                        },
+                        "report": True,
                         "state": "present",
                     }
                 }
             },
         }
-        self._assert_rejected_by_all_validators(gw_interlock, label="gateway-interlock-in-sibling-domain")
+        self._assert_valid_under_supervisor(gw_interlock, "systemd", label="gateway-interlock-in-sibling-domain")
+        self._assert_rejected_by_all_validators(
+            gw_interlock,
+            label="gateway-interlock-in-sibling-domain",
+            expected_codes={"nixos_forbids_unit_kind"},
+            expected_schema_paths=(("domains", "gateway-routing", "entries"),),
+            check_schema_lint_cli=True,
+        )
 
-        # 5. Service smuggled into sibling domain (`reverse-proxy`) while supervision stays deliberately-unmanaged
+        # 5. Service smuggled into sibling domain (`reverse-proxy`) on VPS while `supervision` stays valid.
         vps_sibling = _make_vps_goal()
         vps_sibling["domains"]["reverse-proxy"] = {
             "coverage": "not-yet-migrated",
@@ -796,10 +951,37 @@ class AdversarialRefusalAndNonMutationTests(unittest.TestCase):
                 }
             },
         }
-        self._assert_rejected_by_all_validators(vps_sibling, label="vps-service-in-sibling-domain")
+        self._assert_valid_under_supervisor(vps_sibling, "systemd", label="vps-service-in-sibling-domain")
+        self._assert_rejected_by_all_validators(
+            vps_sibling,
+            label="vps-service-in-sibling-domain",
+            expected_codes={"nixos_forbids_unit_kind"},
+            expected_schema_paths=(("domains", "reverse-proxy", "entries"),),
+        )
+
+        # 6. Combined violation: comprehensive `supervision` carrying a service entry triggers both guards.
+        gw_combined = _make_gateway_goal()
+        gw_combined["domains"]["supervision"] = {
+            "coverage": "comprehensive",
+            "entries": {
+                "service": {
+                    "wg-quick-wg0.service": _make_systemd_service_entry(["/usr/bin/wg", "show"]),
+                }
+            },
+        }
+        self._assert_valid_under_supervisor(gw_combined, "systemd", label="gateway-supervision-service-combined")
+        self._assert_rejected_by_all_validators(
+            gw_combined,
+            label="gateway-supervision-service-combined",
+            expected_codes={"nixos_supervision_invalid", "nixos_forbids_unit_kind"},
+            expected_schema_paths=(
+                ("domains", "supervision", "coverage"),
+                ("domains", "supervision"),
+            ),
+        )
 
     def test_refuse_unit_writer_unit_package_and_v11_user_kinds_on_nixos(self) -> None:
-        # 1. unit-writer (cfengine) on nixos
+        # 1. Otherwise-valid `unit-writer` (`cfengine`) on nixos
         gw_uw_cf = _make_gateway_goal()
         gw_uw_cf["domains"]["wireguard-tunnel"] = {
             "coverage": "not-yet-migrated",
@@ -809,9 +991,15 @@ class AdversarialRefusalAndNonMutationTests(unittest.TestCase):
                 }
             },
         }
-        self._assert_rejected_by_all_validators(gw_uw_cf, label="nixos-unit-writer-cfengine")
+        self._assert_valid_under_supervisor(gw_uw_cf, "systemd", label="nixos-unit-writer-cfengine")
+        self._assert_rejected_by_all_validators(
+            gw_uw_cf,
+            label="nixos-unit-writer-cfengine",
+            expected_codes={"nixos_forbids_unit_kind"},
+            expected_schema_paths=(("domains", "wireguard-tunnel", "entries"),),
+        )
 
-        # 2. unit-writer with retired writer: "nixos" (Q7)
+        # 2. `unit-writer` with retired `writer: "nixos"` (Q7) on nixos
         gw_uw_nix = _make_gateway_goal()
         gw_uw_nix["domains"]["wireguard-tunnel"] = {
             "coverage": "not-yet-migrated",
@@ -821,9 +1009,17 @@ class AdversarialRefusalAndNonMutationTests(unittest.TestCase):
                 }
             },
         }
-        self._assert_rejected_by_all_validators(gw_uw_nix, label="nixos-retired-writer-nixos")
+        self._assert_rejected_by_all_validators(
+            gw_uw_nix,
+            label="nixos-retired-writer-nixos",
+            expected_codes={"nixos_forbids_unit_kind", "invalid_unit_writer_entry"},
+            expected_schema_paths=(
+                ("domains", "wireguard-tunnel", "entries"),
+                ("domains", "wireguard-tunnel", "entries", "unit-writer", "wg-quick-wg0.service", "writer"),
+            ),
+        )
 
-        # 3. Retired writer: "nixos" even on a systemd host must be rejected (Q7)
+        # 3. Retired `writer: "nixos"` even on a `systemd` host must be rejected (Q7)
         sysd_bad_writer = _make_vps_goal()
         sysd_bad_writer["domains"]["device-trust"]["entries"]["supervisor"]["host"]["name"] = "systemd"
         sysd_bad_writer["domains"]["supervision"] = {
@@ -834,54 +1030,102 @@ class AdversarialRefusalAndNonMutationTests(unittest.TestCase):
                 }
             },
         }
-        self._assert_rejected_by_all_validators(sysd_bad_writer, label="systemd-retired-writer-nixos")
+        self._assert_rejected_by_all_validators(
+            sysd_bad_writer,
+            label="systemd-retired-writer-nixos",
+            expected_codes={"invalid_unit_writer_entry"},
+            expected_schema_paths=(
+                ("domains", "supervision", "entries", "unit-writer", "caddy.service", "writer"),
+            ),
+            require_nixos_allof=False,
+        )
 
-        # 4. unit-package on nixos
+        # 4. Otherwise-valid `unit-package` (`writer: "dpkg"`) on nixos
         vps_upkg = _make_vps_goal()
         vps_upkg["domains"]["reverse-proxy"] = {
             "coverage": "not-yet-migrated",
             "entries": {
                 "unit-package": {
-                    "caddy": {"state": "present"},
+                    "caddy": {"state": "present", "writer": "dpkg"},
                 }
             },
         }
-        self._assert_rejected_by_all_validators(vps_upkg, label="nixos-unit-package")
+        self._assert_valid_under_supervisor(vps_upkg, "systemd", label="nixos-unit-package")
+        self._assert_rejected_by_all_validators(
+            vps_upkg,
+            label="nixos-unit-package",
+            expected_codes={"nixos_forbids_unit_kind", "unit_package_requires_systemd"},
+            expected_schema_paths=(("domains", "reverse-proxy", "entries"),),
+        )
 
-        # 5. Schema v11 user-scope kinds (`file`, `symlink`, `artifact-tree`, `link-writer`) on nixos
-        for kind, entry_map in (
-            ("file", {"/home/operator/.profile": {"state": "absent"}}),
-            ("symlink", {"/home/operator/.bashrc": {"state": "absent"}}),
+        # 5. Otherwise-valid Schema v11 user-scope kinds (`file`, `symlink`, `artifact-tree`, `link-writer`) on nixos.
+        #    Each case is validated as a zero-error control under `supervisor: "launchd"`.
+        v11_cases: tuple[tuple[str, dict[str, Any]], ...] = (
+            ("file", {"file": {"/home/operator/.profile": {"state": "absent"}}}),
+            ("symlink", {"symlink": {"/home/operator/.bashrc": {"state": "absent"}}}),
             (
                 "artifact-tree",
                 {
-                    "gw-tree": {
-                        "archive_length": 512,
-                        "file_count": 1,
-                        "sha256": "sha256:" + "ab" * 32,
-                        "state": "present",
-                        "tuf_target": "targets/trees/sha256-" + "ab" * 32 + ".tar",
-                    }
+                    "artifact-tree": {
+                        "gw-tree": {
+                            "file_count": 1,
+                            "sha256": "sha256:" + "ab" * 32,
+                            "state": "present",
+                            "total_bytes": 512,
+                        }
+                    },
+                    "symlink": {
+                        "/home/operator/.config/gw": {
+                            "bundle": "net",
+                            "conflict_policy": "refuse",
+                            "group": "staff",
+                            "owner": "operator",
+                            "state": "present",
+                            "target": {"relpath": "gw.conf", "tree": "gw-tree"},
+                        }
+                    },
                 },
             ),
-            ("link-writer", {"/home/operator/.config/nix*": {"state": "present", "writer": "third-party"}}),
-        ):
+            (
+                "link-writer",
+                {"link-writer": {"/home/operator/.config/nix*": {"state": "present", "writer": "third-party"}}},
+            ),
+        )
+        for kind_label, entries_map in v11_cases:
             bad_v11 = _make_gateway_goal()
             bad_v11["domains"]["gateway-routing"] = {
                 "coverage": "not-yet-migrated",
-                "entries": {kind: entry_map},
+                "entries": entries_map,
             }
-            self._assert_rejected_by_all_validators(bad_v11, label=f"nixos-forbids-v11-{kind}")
+            self._assert_valid_under_supervisor(bad_v11, "launchd", label=f"nixos-forbids-v11-{kind_label}")
+            self._assert_rejected_by_all_validators(
+                bad_v11,
+                label=f"nixos-forbids-v11-{kind_label}",
+                expected_codes={"v11_non_launchd_kind"},
+                expected_schema_paths=(("domains", "gateway-routing", "entries"),),
+            )
 
     def test_refuse_supervision_coverage_drift_or_omission_on_nixos(self) -> None:
         for cov in ("comprehensive", "not-yet-migrated"):
             doc = _make_gateway_goal()
             doc["domains"]["supervision"] = {"coverage": cov}
-            self._assert_rejected_by_all_validators(doc, label=f"nixos-supervision-coverage-{cov}")
+            self._assert_valid_under_supervisor(doc, "systemd", label=f"nixos-supervision-coverage-{cov}")
+            self._assert_rejected_by_all_validators(
+                doc,
+                label=f"nixos-supervision-coverage-{cov}",
+                expected_codes={"nixos_supervision_invalid"},
+                expected_schema_paths=(("domains", "supervision", "coverage"),),
+            )
 
         omitted = _make_vps_goal()
         del omitted["domains"]["supervision"]
-        self._assert_rejected_by_all_validators(omitted, label="nixos-supervision-omitted")
+        self._assert_valid_under_supervisor(omitted, "systemd", label="nixos-supervision-omitted")
+        self._assert_rejected_by_all_validators(
+            omitted,
+            label="nixos-supervision-omitted",
+            expected_codes={"nixos_supervision_invalid"},
+            expected_schema_paths=(("domains",),),
+        )
 
     def test_unit_classifier_gates_off_nixos_passthrough_with_zero_subprocesses(self) -> None:
         env = FakeNixOSEnv(have_dpkg=False, have_pacman=False)
@@ -940,13 +1184,31 @@ class AdversarialRefusalAndNonMutationTests(unittest.TestCase):
         for count_key in ("extra_entries", "two_writers", "unmet_absence"):
             self.assertNotIn(count_key, result["summary"])
 
+    def _assert_commands_match_allowlist(self, commands: list[list[str]], *, label: str) -> None:
+        self.assertTrue(commands, f"{label}: expected at least one classifier command")
+        for cmd in commands:
+            tool = os.path.basename(cmd[0])
+            allowed = _UC.ALLOWED_COMMANDS.get(tool)
+            self.assertIsNotNone(allowed, f"{label}: disallowed tool in {cmd!r}")
+            rest = tuple(cmd[1:])
+            if tool == "dpkg-query" and rest[:1] == ("--admindir",):
+                rest = rest[2:]
+            assert allowed is not None
+            self.assertTrue(
+                any(rest[: len(prefix)] == prefix for prefix in allowed),
+                f"{label}: command vector {cmd!r} violated ALLOWED_COMMANDS",
+            )
+            if tool == "systemd-analyze":
+                self.assertEqual(cmd[1:], ["unit-paths"], f"{label}: unexpected systemd-analyze vector {cmd!r}")
+
     def test_unit_classifier_traces_nixos_store_symlinks_read_only_and_refuses_mutation(self) -> None:
         """Verify symlink chain tracing into `/nix/store`, writer verdicts, and strict read-only `Env.run`."""
         env = FakeNixOSEnv(have_dpkg=True, have_pacman=False)
         env.add_nixos_unit("wg-quick-wg0.service", NIX_WG_UNIT_STORE)
         env.add_nixos_unit("caddy.service", NIX_CADDY_UNIT_STORE)
 
-        # 1. Symlink resolution traces into /nix/store cleanly.
+        # 1. Symlink resolution traces through /etc/systemd/system -> /etc/static/systemd/system -> NIX_ETC_STORE
+        #    while canon_path keeps the final unit-name component unresolved (matching production unit_classifier.py).
         final_wg, devnull_wg, problem_wg = _UC.link_final(env, "/etc/systemd/system/wg-quick-wg0.service")
         self.assertEqual(final_wg, NIX_WG_UNIT_STORE)
         self.assertFalse(devnull_wg)
@@ -954,6 +1216,19 @@ class AdversarialRefusalAndNonMutationTests(unittest.TestCase):
         self.assertEqual(
             _UC.canon_path(env, "/etc/systemd/system/wg-quick-wg0.service"),
             f"{NIX_ETC_STORE}/wg-quick-wg0.service",
+        )
+        # Prove parent symlinks are actually traversed rather than bypassed by a direct shortcut.
+        broken_parent_env = FakeNixOSEnv(have_dpkg=True, have_pacman=False)
+        broken_parent_env.add_nixos_unit("wg-quick-wg0.service", NIX_WG_UNIT_STORE)
+        broken_parent_env.fs["/etc/static/systemd/system"] = ("link", "/nix/store/wrong-etc/systemd/system")
+        broken_final, _, broken_problem = _UC.link_final(
+            broken_parent_env, "/etc/systemd/system/wg-quick-wg0.service"
+        )
+        self.assertIsNone(broken_final)
+        self.assertIsNotNone(broken_problem)
+        self.assertEqual(
+            _UC.canon_path(broken_parent_env, "/etc/systemd/system/wg-quick-wg0.service"),
+            "/nix/store/wrong-etc/systemd/system/wg-quick-wg0.service",
         )
 
         # 2. Explicit non-cfengine writer claims classify NixOS store units as external-writer-owned (`clean`).
@@ -976,6 +1251,7 @@ class AdversarialRefusalAndNonMutationTests(unittest.TestCase):
                 }
             }
         )
+        env.commands.clear()
         res_ext = _UC.classify(env, ext_claims)
         self.assertEqual(res_ext["summary"]["extra_scan"], "complete")
         self.assertEqual(res_ext["summary"]["extra_entries"], 0)
@@ -987,6 +1263,7 @@ class AdversarialRefusalAndNonMutationTests(unittest.TestCase):
         wg_targets = [a["path"] for a in by_id["wg-quick-wg0.service"]["artifacts"]]
         self.assertIn(NIX_WG_UNIT_STORE, wg_targets)
         self.assertIn(f"{NIX_ETC_STORE}/wg-quick-wg0.service", wg_targets)
+        self._assert_commands_match_allowlist(env.commands, label="external-hybrid-scan")
 
         # 3. Hostile cfengine unit-writer claim + tombstone over a NixOS /nix/store unit -> flagged `unmet-absence`
         # (and never `clean`), while zero mutating commands are ever executed.
@@ -1020,12 +1297,7 @@ class AdversarialRefusalAndNonMutationTests(unittest.TestCase):
         self.assertEqual(hostile_by_id["caddy.service"]["verdict"], "extra")
         self.assertEqual(res_hostile["summary"]["unmet_absence"], 1)
         self.assertEqual(res_hostile["summary"]["extra_entries"], 1)
-        # Verify every invoked command stayed within the read-only allowlist.
-        for cmd in env.commands:
-            tool = os.path.basename(cmd[0])
-            self.assertIn(tool, _UC.ALLOWED_COMMANDS)
-            if tool == "systemctl":
-                self.assertIn(cmd[1], {"show", "cat", "list-units", "list-unit-files"})
+        self._assert_commands_match_allowlist(env.commands, label="hostile-hybrid-scan")
 
         # 4. Dangling /nix/store unit symlink fails closed to `incomplete`.
         dangling_env = FakeNixOSEnv(have_dpkg=True, have_pacman=False)
@@ -1037,13 +1309,15 @@ class AdversarialRefusalAndNonMutationTests(unittest.TestCase):
         res_dangling = _UC.classify(dangling_env, ext_claims)
         self.assertEqual(res_dangling["summary"]["extra_scan"], "incomplete")
         self.assertEqual(res_dangling["units"][0]["verdict"], "incomplete")
+        self._assert_commands_match_allowlist(dangling_env.commands, label="dangling-hybrid-scan")
 
-        # 5. Real `uc.Env.run` hard-refuses every mutating command before spawning.
+        # 5. Real `uc.Env.run` hard-refuses every mutating or malformed command before spawning.
         real_env = _UC.Env(path="")
         for forbidden_argv in (
             ["systemctl", "stop", "wg-quick-wg0.service"],
             ["systemctl", "disable", "--now", "caddy.service"],
             ["systemctl", "mask", "nftables.service"],
+            ["systemd-analyze", "unit-path"],
             ["rm", "-f", "/etc/systemd/system/wg-quick-wg0.service"],
         ):
             with self.subTest(argv=forbidden_argv):
@@ -1289,7 +1563,8 @@ class AdversarialRefusalAndNonMutationTests(unittest.TestCase):
 
             # 6. Adversarial signed v2 release:
             #    - gateway tries to switch supervisor from `nixos` to `systemd`
-            #    - VPS tries to smuggle a systemd service under `supervisor: nixos`
+            #    - VPS keeps `supervision` valid (`deliberately-unmanaged`) and smuggles a systemd service
+            #      into `reverse-proxy` under `supervisor: nixos` (isolating `nixos_forbids_unit_kind`)
             bad_gw_doc = _make_gateway_goal(policy_sha=pol_sha)
             bad_gw_doc["domains"]["device-trust"]["entries"]["supervisor"]["host"]["name"] = "systemd"
             bad_gw_doc["domains"]["supervision"] = {
@@ -1305,14 +1580,15 @@ class AdversarialRefusalAndNonMutationTests(unittest.TestCase):
             }
 
             bad_vps_doc = _make_vps_goal(policy_sha=pol_sha)
-            bad_vps_doc["domains"]["supervision"] = {
-                "coverage": "comprehensive",
+            bad_vps_doc["domains"]["reverse-proxy"] = {
+                "coverage": "not-yet-migrated",
                 "entries": {
                     "service": {
                         "caddy.service": _make_systemd_service_entry(["/usr/bin/caddy", "run"]),
                     }
                 },
             }
+            self._assert_valid_under_supervisor(bad_vps_doc, "systemd", label="signed-vps-hostile-service-smuggle")
 
             rel2_dir = root / "rel-2-hostile"
             _cut_release(
@@ -1328,9 +1604,23 @@ class AdversarialRefusalAndNonMutationTests(unittest.TestCase):
                 now=NOW + datetime.timedelta(hours=1),
             )
 
-            # 6a. Gateway supervisor flip (`nixos` -> `systemd`) refused by device validator.
+            def _snapshot_installed_outputs(
+                state_path: Path, proj_path: Path, pol_path: Path
+            ) -> tuple[bytes, int, str, str, dict[str, Any]]:
+                return (
+                    proj_path.read_bytes(),
+                    stat.S_IMODE(os.lstat(proj_path).st_mode),
+                    os.readlink(pol_path),
+                    os.readlink(state_path / "current"),
+                    copy.deepcopy(_DV.get_device_status(state_path)["high_water_mark"]),
+                )
+
+            # 6a. Gateway supervisor flip (`nixos` -> `systemd`) refused by device validator without mutating
+            #     any installed output (separate `state_dir/rejects/` logging is permitted).
             gw_state = root / f"state-{GW_HOST_ID}"
             gw_proj = root / f"data-{GW_HOST_ID}" / "host_specific.json"
+            gw_pol_link = root / f"inputs-{GW_HOST_ID}"
+            gw_before = _snapshot_installed_outputs(gw_state, gw_proj, gw_pol_link)
             gw_hostile_bundle = _DV.bundle_host_release(rel2_dir, host_id=GW_HOST_ID)
             with self.assertRaises(_DV.DeviceValidateError) as cm_gw:
                 _DV.verify_and_apply_release(
@@ -1338,19 +1628,26 @@ class AdversarialRefusalAndNonMutationTests(unittest.TestCase):
                     release_source=gw_hostile_bundle,
                     is_bundle=True,
                     projection_out=gw_proj,
+                    policy_symlink=gw_pol_link,
                     now=NOW + datetime.timedelta(hours=1),
                 )
             self.assertEqual(cm_gw.exception.code, "schema_invalid")
-            self.assertEqual(gw_proj.read_bytes(), b'{"vars":{}}')
-            self.assertEqual(_DV.get_device_status(gw_state)["high_water_mark"]["targets_version"], 1)
+            self.assertIn("expected_supervisor", str(cm_gw.exception))
+            self.assertEqual(_snapshot_installed_outputs(gw_state, gw_proj, gw_pol_link), gw_before)
+            self.assertEqual(gw_before[0], b'{"vars":{}}')
+            self.assertEqual(gw_before[1], 0o600)
+            self.assertEqual(gw_before[4]["targets_version"], 1)
 
             # 6b. VPS service smuggling under `supervisor: nixos` is refused BOTH at
             #     `bundle_host_release` AND on-device even if a hand-packed bundle bypasses bundler.
             vps_state = root / f"state-{VPS_HOST_ID}"
             vps_proj = root / f"data-{VPS_HOST_ID}" / "host_specific.json"
+            vps_pol_link = root / f"inputs-{VPS_HOST_ID}"
+            vps_before = _snapshot_installed_outputs(vps_state, vps_proj, vps_pol_link)
             with self.assertRaises(_DV.DeviceValidateError) as cm_vps_bundle:
                 _DV.bundle_host_release(rel2_dir, host_id=VPS_HOST_ID)
             self.assertEqual(cm_vps_bundle.exception.code, "schema_invalid")
+            self.assertIn("nixos_forbids_unit_kind", str(cm_vps_bundle.exception))
 
             raw_vps_bundle_buf = io.BytesIO()
             with tarfile.open(fileobj=raw_vps_bundle_buf, mode="w", format=tarfile.USTAR_FORMAT) as tf:
@@ -1373,13 +1670,18 @@ class AdversarialRefusalAndNonMutationTests(unittest.TestCase):
                     release_source=raw_vps_bundle_buf.getvalue(),
                     is_bundle=True,
                     projection_out=vps_proj,
+                    policy_symlink=vps_pol_link,
                     now=NOW + datetime.timedelta(hours=1),
                 )
             self.assertEqual(cm_vps_dev.exception.code, "schema_invalid")
-            self.assertEqual(vps_proj.read_bytes(), b'{"vars":{}}')
-            self.assertEqual(_DV.get_device_status(vps_state)["high_water_mark"]["targets_version"], 1)
+            self.assertIn("nixos_forbids_unit_kind", str(cm_vps_dev.exception))
+            self.assertEqual(_snapshot_installed_outputs(vps_state, vps_proj, vps_pol_link), vps_before)
+            self.assertEqual(vps_before[0], b'{"vars":{}}')
+            self.assertEqual(vps_before[1], 0o600)
+            self.assertEqual(vps_before[4]["targets_version"], 1)
 
-            # 7. Consented-tier NixOS passthrough goal (`local_yes_required: true`) is gated on push-only apply.
+            # 7. Consented-tier NixOS passthrough goal (`local_yes_required: true`) is gated on push-only apply
+            #    in BOTH dry-run mode and normal committing apply (the operator-tier apply above is the success control).
             consented_state = root / "state-vps-consented"
             _DV.init_device_state(
                 consented_state,
@@ -1412,6 +1714,34 @@ class AdversarialRefusalAndNonMutationTests(unittest.TestCase):
                     now=NOW,
                 )
             self.assertEqual(cm_consent.exception.code, "consent_required")
+
+            consented_commit_state = root / "state-vps-consented-commit"
+            consented_proj = root / "data-vps-consented-commit" / "host_specific.json"
+            consented_proj.parent.mkdir(parents=True)
+            consented_policy_link = root / "inputs-vps-consented-commit"
+            _DV.init_device_state(
+                consented_commit_state,
+                bootstrap_root_bytes=kr["root_v1"],
+                host_id=VPS_HOST_ID,
+                host_key=VPS_HOST_KEY,
+                expected_supervisor="nixos",
+                now=NOW,
+            )
+            with self.assertRaises(_DV.DeviceValidateError) as cm_consent_commit:
+                _DV.verify_and_apply_release(
+                    consented_commit_state,
+                    release_source=consented_bundle,
+                    is_bundle=True,
+                    projection_out=consented_proj,
+                    policy_symlink=consented_policy_link,
+                    dry_run=False,
+                    now=NOW,
+                )
+            self.assertEqual(cm_consent_commit.exception.code, "consent_required")
+            self.assertFalse((consented_commit_state / "hwm.json").exists())
+            self.assertFalse(os.path.lexists(consented_commit_state / "current"))
+            self.assertFalse(consented_proj.exists())
+            self.assertFalse(os.path.lexists(consented_policy_link))
 
 
 if __name__ == "__main__":
