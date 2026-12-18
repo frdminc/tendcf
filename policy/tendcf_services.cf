@@ -1932,17 +1932,18 @@ bundle agent tendcf_services_apply(launchd_domain, launchd_dir, launchctl_bin, l
       # Persistent reload-pending marker (mirrors launchd M1): if a systemd unit
       # file was rendered/changed in this run but activation (start/restart) did
       # not succeed (for example because daemon-reload failed, was lock-skipped
-      # without -K, or restart failed), persist a namespace class across runs
-      # (24 h TTL) keyed by SHA-256 of the exact service_id so a later run
-      # retries daemon-reload and start/restart even though the file on disk is
-      # now unchanged, and distinct ids sharing a canonify() form never collide
-      # across runs. Eligibility and !opt_dry_run live in ifvarclass so dry runs
-      # and unchanged/blocked runs never re-evaluate the promise or extend an
-      # existing marker's expiry timer. Cleared on successful start/restart or
-      # tombstone removal.
+      # without -K, or start/restart exited non-zero), persist a namespace class
+      # across runs (24 h TTL) keyed by SHA-256 of the exact service_id so a
+      # later run retries daemon-reload and start/restart even though the file
+      # on disk is now unchanged, and distinct ids sharing a canonify() form
+      # never collide across runs. Eligibility, !opt_dry_run, and
+      # !restart_timeout live in ifvarclass so dry runs, unchanged/blocked runs,
+      # and slow-stopping units whose restart job was already dispatched to PID 1
+      # never seed or extend a 24 h restart loop. Cleared on successful
+      # start/restart or tombstone removal.
       "tendcf_systemd_reload_pending__$(service_id_hash[$(service_ids)])"
         expression => "any",
-        ifvarclass => "tendcf_svc_systemd_go__$(service_canon[$(service_ids)]).tendcf_svc_unit_changed__$(service_canon[$(service_ids)]).!tendcf_svc_systemd_started__$(service_canon[$(service_ids)]).!tendcf_svc_systemd_restarted__$(service_canon[$(service_ids)]).!opt_dry_run",
+        ifvarclass => "tendcf_svc_systemd_go__$(service_canon[$(service_ids)]).tendcf_svc_unit_changed__$(service_canon[$(service_ids)]).!tendcf_svc_systemd_started__$(service_canon[$(service_ids)]).!tendcf_svc_systemd_restarted__$(service_canon[$(service_ids)]).!tendcf_svc_systemd_restart_timeout__$(service_canon[$(service_ids)]).!opt_dry_run",
         scope => "namespace",
         persistence => "1440";
 
@@ -2273,62 +2274,85 @@ bundle agent tendcf_services_apply(launchd_domain, launchd_dir, launchctl_bin, l
         ifvarclass => "(tendcf_systemd_reload|tendcf_systemd_pending_reload).!tendcf_cmdb_refused.!tendcf_interlock_gate_refused.!tendcf_service_id_malformed.!tendcf_service_id_collision.!tendcf_systemd_reload_ok.!tendcf_systemd_reload_failed";
 
       # Issue #153 N3: keep systemd's default StartLimitBurst=5/10s in
-      # systemd.service.mustache as intentional crash-loop protection, and
-      # reset failed/start-limit counters ONLY when this run just rendered a
-      # changed unit file for an already-loaded (active or failed) unit AND
-      # daemon-reload is confirmed (or no reload was required). An unchanged
-      # crash-looping service stays halted by systemd's rate limiter.
+      # systemd.service.mustache as intentional crash-loop protection. Reset
+      # failed/start-limit counters ONLY when this run rendered a changed unit
+      # file for an already-loaded (active or failed) unit, OR when a failed
+      # unit is recovering a persistent reload-pending marker from an earlier
+      # changed run whose reload failed/skipped (AND daemon-reload is confirmed).
+      # An unchanged failed unit stays halted (not started even after systemd's
+      # 10 s StartLimitIntervalSec expires) and emits an explicit report.
       "/usr/bin/systemctl"
         arglist => { "reset-failed", "$(service_ids)" },
         contain => tendcf_noshell,
         classes => tendcf_systemd_cmd(
           "tendcf_svc_systemd_reset_ok__$(service_canon[$(service_ids)])",
           "tendcf_svc_systemd_reset_failed__$(service_canon[$(service_ids)])"),
-        ifvarclass => "tendcf_svc_systemd_go__$(service_canon[$(service_ids)]).tendcf_svc_unit_changed__$(service_canon[$(service_ids)]).(tendcf_svc_active__$(service_canon[$(service_ids)])|tendcf_svc_failed__$(service_canon[$(service_ids)])).((!tendcf_systemd_reload.!tendcf_systemd_pending_reload)|tendcf_systemd_reload_ok).!tendcf_systemd_reload_failed.!tendcf_svc_systemd_reset_ok__$(service_canon[$(service_ids)]).!tendcf_svc_systemd_reset_failed__$(service_canon[$(service_ids)])";
+        ifvarclass => "tendcf_svc_systemd_go__$(service_canon[$(service_ids)]).((tendcf_svc_unit_changed__$(service_canon[$(service_ids)]).(tendcf_svc_active__$(service_canon[$(service_ids)])|tendcf_svc_failed__$(service_canon[$(service_ids)])))|(tendcf_systemd_reload_pending__$(service_id_hash[$(service_ids)]).tendcf_svc_failed__$(service_canon[$(service_ids)]))).((!tendcf_systemd_reload.!tendcf_systemd_pending_reload)|tendcf_systemd_reload_ok).!tendcf_systemd_reload_failed.!tendcf_svc_systemd_reset_ok__$(service_canon[$(service_ids)]).!tendcf_svc_systemd_reset_failed__$(service_canon[$(service_ids)])";
 
       "/usr/bin/systemctl"
         arglist => { "enable", "$(service_ids)" },
-        contain => tendcf_noshell,
-        ifvarclass => "tendcf_svc_systemd_go__$(service_canon[$(service_ids)]).tendcf_svc_enabled__$(service_canon[$(service_ids)]).!tendcf_svc_boot_enabled__$(service_canon[$(service_ids)])";
+        contain => tendcf_systemd_actuate,
+        classes => tendcf_systemd_cmd(
+          "tendcf_svc_systemd_enable_ok__$(service_canon[$(service_ids)])",
+          "tendcf_svc_systemd_enable_failed__$(service_canon[$(service_ids)])"),
+        ifvarclass => "tendcf_svc_systemd_go__$(service_canon[$(service_ids)]).tendcf_svc_enabled__$(service_canon[$(service_ids)]).!tendcf_svc_boot_enabled__$(service_canon[$(service_ids)]).!tendcf_svc_systemd_enable_ok__$(service_canon[$(service_ids)]).!tendcf_svc_systemd_enable_failed__$(service_canon[$(service_ids)])";
 
       "/usr/bin/systemctl"
         arglist => { "disable", "$(service_ids)" },
-        contain => tendcf_noshell,
-        ifvarclass => "tendcf_svc_systemd_go__$(service_canon[$(service_ids)]).!tendcf_svc_enabled__$(service_canon[$(service_ids)]).tendcf_svc_boot_enabled__$(service_canon[$(service_ids)])";
+        contain => tendcf_systemd_actuate,
+        classes => tendcf_systemd_cmd(
+          "tendcf_svc_systemd_disable_ok__$(service_canon[$(service_ids)])",
+          "tendcf_svc_systemd_disable_failed__$(service_canon[$(service_ids)])"),
+        ifvarclass => "tendcf_svc_systemd_go__$(service_canon[$(service_ids)]).!tendcf_svc_enabled__$(service_canon[$(service_ids)]).tendcf_svc_boot_enabled__$(service_canon[$(service_ids)]).!tendcf_svc_systemd_disable_ok__$(service_canon[$(service_ids)]).!tendcf_svc_systemd_disable_failed__$(service_canon[$(service_ids)])";
 
+      # Start an inactive unit unless it is in `failed` state with no unit
+      # change and no reload-pending recovery marker (so an unchanged failed /
+      # crash-looping unit stays halted across 5-minute cf-execd cadences even
+      # after systemd's 10 s StartLimitIntervalSec elapses).
       "/usr/bin/systemctl"
         arglist => { "start", "$(service_ids)" },
-        contain => tendcf_noshell,
+        contain => tendcf_systemd_actuate,
         classes => tendcf_systemd_cmd_clear(
           "tendcf_svc_systemd_started__$(service_canon[$(service_ids)])",
           "tendcf_svc_systemd_start_failed__$(service_canon[$(service_ids)])",
           "tendcf_systemd_reload_pending__$(service_id_hash[$(service_ids)])"),
-        ifvarclass => "tendcf_svc_systemd_go__$(service_canon[$(service_ids)]).!tendcf_svc_active__$(service_canon[$(service_ids)]).((!tendcf_systemd_reload.!tendcf_systemd_pending_reload)|tendcf_systemd_reload_ok).!tendcf_systemd_reload_failed.!tendcf_svc_systemd_started__$(service_canon[$(service_ids)]).!tendcf_svc_systemd_start_failed__$(service_canon[$(service_ids)])";
+        ifvarclass => "tendcf_svc_systemd_go__$(service_canon[$(service_ids)]).!tendcf_svc_active__$(service_canon[$(service_ids)]).(!tendcf_svc_failed__$(service_canon[$(service_ids)])|tendcf_svc_unit_changed__$(service_canon[$(service_ids)])|tendcf_systemd_reload_pending__$(service_id_hash[$(service_ids)])).((!tendcf_systemd_reload.!tendcf_systemd_pending_reload)|tendcf_systemd_reload_ok).!tendcf_systemd_reload_failed.!tendcf_svc_systemd_started__$(service_canon[$(service_ids)]).!tendcf_svc_systemd_start_failed__$(service_canon[$(service_ids)])";
 
       # Changed unit (or persistent reload-pending from a prior failed/skipped
-      # reload), already running: restart so the new definition runs. Do not
-      # gate on !tendcf_svc_systemd_reset_failed: if reset-failed fails
-      # transiently after the unit file was updated, skipping restart would
-      # leave the stale unit running on subsequent unchanged runs.
+      # reload), already running: restart so the new definition runs. Uses
+      # tendcf_systemd_actuate (exec_timeout=210s > 90s stop + 90s start) and
+      # records repair_timeout separately so a slow-stopping restart already
+      # queued in PID 1 does not seed a 24 h restart loop. Do not gate on
+      # !tendcf_svc_systemd_reset_failed: if reset-failed fails transiently
+      # after the unit file was updated, skipping restart would leave the stale
+      # unit running on subsequent unchanged runs.
       "/usr/bin/systemctl"
         arglist => { "restart", "$(service_ids)" },
-        contain => tendcf_noshell,
-        classes => tendcf_systemd_cmd_clear(
+        contain => tendcf_systemd_actuate,
+        classes => tendcf_systemd_restart_cmd(
           "tendcf_svc_systemd_restarted__$(service_canon[$(service_ids)])",
           "tendcf_svc_systemd_restart_failed__$(service_canon[$(service_ids)])",
+          "tendcf_svc_systemd_restart_timeout__$(service_canon[$(service_ids)])",
           "tendcf_systemd_reload_pending__$(service_id_hash[$(service_ids)])"),
         ifvarclass => "tendcf_svc_systemd_go__$(service_canon[$(service_ids)]).tendcf_svc_active__$(service_canon[$(service_ids)]).(tendcf_svc_unit_changed__$(service_canon[$(service_ids)])|tendcf_systemd_reload_pending__$(service_id_hash[$(service_ids)])).((!tendcf_systemd_reload.!tendcf_systemd_pending_reload)|tendcf_systemd_reload_ok).!tendcf_systemd_reload_failed.!tendcf_svc_systemd_restarted__$(service_canon[$(service_ids)]).!tendcf_svc_systemd_restart_failed__$(service_canon[$(service_ids)])";
 
       "/usr/bin/systemctl"
         arglist => { "disable", "--now", "$(service_ids)" },
-        classes => tendcf_command_done("tendcf_svc_torn_down__$(service_canon[$(service_ids)])"),
-        ifvarclass => "tendcf_svc_teardown__$(service_canon[$(service_ids)])";
+        contain => tendcf_systemd_actuate,
+        classes => tendcf_systemd_teardown_cmd(
+          "tendcf_svc_torn_down__$(service_canon[$(service_ids)])",
+          "tendcf_svc_systemd_teardown_failed__$(service_canon[$(service_ids)])"),
+        ifvarclass => "tendcf_svc_teardown__$(service_canon[$(service_ids)]).!tendcf_svc_torn_down__$(service_canon[$(service_ids)]).!tendcf_svc_systemd_teardown_failed__$(service_canon[$(service_ids)])";
 
       # After a removal. Spelled differently from the first daemon-reload
       # so a run that already reloaded for a render still reloads again.
       "/usr/bin/systemctl"
         arglist => { "--quiet", "daemon-reload" },
-        ifvarclass => "tendcf_systemd_unit_removed.!tendcf_cmdb_refused.!tendcf_interlock_gate_refused.!tendcf_service_id_malformed.!tendcf_service_id_collision";
+        contain => tendcf_noshell,
+        classes => tendcf_systemd_cmd(
+          "tendcf_systemd_post_remove_reload_ok",
+          "tendcf_systemd_post_remove_reload_failed"),
+        ifvarclass => "tendcf_systemd_unit_removed.!tendcf_cmdb_refused.!tendcf_interlock_gate_refused.!tendcf_service_id_malformed.!tendcf_service_id_collision.!tendcf_systemd_post_remove_reload_ok.!tendcf_systemd_post_remove_reload_failed";
 
   reports:
       "!tendcf_cmdb_refused.!tendcf_interlock_malformed_id.tendcf_local_ilk_malformed_id"::
@@ -2481,20 +2505,44 @@ bundle agent tendcf_services_apply(launchd_domain, launchd_dir, launchctl_bin, l
       "(tendcf_systemd_reload|tendcf_systemd_pending_reload).!tendcf_cmdb_refused.!tendcf_interlock_gate_refused.!tendcf_service_id_malformed.!tendcf_service_id_collision.!tendcf_systemd_reload_ok.!tendcf_systemd_reload_failed.!opt_dry_run"::
         "tendcf: systemd daemon-reload not confirmed (skipped or locked); service start/restart skipped";
 
+      "tendcf_svc_systemd_go__$(service_canon[$(service_ids)]).!tendcf_svc_active__$(service_canon[$(service_ids)]).tendcf_svc_failed__$(service_canon[$(service_ids)]).!tendcf_svc_unit_changed__$(service_canon[$(service_ids)]).!tendcf_systemd_reload_pending__$(service_id_hash[$(service_ids)]).!opt_dry_run"::
+        "tendcf: service '$(service_id_clean[$(service_ids)])' is in failed state (unchanged); staying halted until unit changes or operator runs systemctl reset-failed";
+
       "tendcf_svc_systemd_reset_failed__$(service_canon[$(service_ids)]).!opt_dry_run"::
         "tendcf: service '$(service_id_clean[$(service_ids)])' failed: systemctl reset-failed $(service_id_clean[$(service_ids)]) did not succeed";
+
+      "tendcf_svc_systemd_enable_failed__$(service_canon[$(service_ids)]).!opt_dry_run"::
+        "tendcf: service '$(service_id_clean[$(service_ids)])' failed: systemctl enable $(service_id_clean[$(service_ids)]) did not succeed";
+
+      "tendcf_svc_systemd_disable_failed__$(service_canon[$(service_ids)]).!opt_dry_run"::
+        "tendcf: service '$(service_id_clean[$(service_ids)])' failed: systemctl disable $(service_id_clean[$(service_ids)]) did not succeed";
 
       "tendcf_svc_systemd_start_failed__$(service_canon[$(service_ids)]).!opt_dry_run"::
         "tendcf: service '$(service_id_clean[$(service_ids)])' failed: systemctl start $(service_id_clean[$(service_ids)]) did not succeed";
 
       "tendcf_svc_systemd_restart_failed__$(service_canon[$(service_ids)]).!opt_dry_run"::
         "tendcf: service '$(service_id_clean[$(service_ids)])' failed: systemctl restart $(service_id_clean[$(service_ids)]) did not succeed";
+
+      "tendcf_svc_systemd_teardown_failed__$(service_canon[$(service_ids)]).!opt_dry_run"::
+        "tendcf: service '$(service_id_clean[$(service_ids)])' tombstone failed: systemctl disable --now $(service_id_clean[$(service_ids)]) did not succeed";
+
+      "tendcf_systemd_post_remove_reload_failed.!opt_dry_run"::
+        "tendcf: systemd post-removal daemon-reload failed: systemctl --quiet daemon-reload did not succeed";
 }
 
 body contain tendcf_noshell
 {
       useshell     => "noshell";
       exec_timeout => "60";
+}
+
+body contain tendcf_systemd_actuate
+{
+      # Exceeds systemd's default DefaultTimeoutStopSec (90s) +
+      # DefaultTimeoutStartSec (90s) so slow-stopping units are not killed by
+      # cf-agent at 60s while PID 1 continues executing the restart job.
+      useshell     => "noshell";
+      exec_timeout => "210";
 }
 
 body action tendcf_probe_always
@@ -2679,6 +2727,29 @@ body classes tendcf_systemd_cmd_clear(ok_class, fail_class, clear_class)
       repaired_returncodes => { "0" };
       promise_repaired     => { "$(ok_class)" };
       cancel_repaired      => { "$(clear_class)" };
+      repair_failed        => { "$(fail_class)" };
+      repair_denied        => { "$(fail_class)" };
+      repair_timeout       => { "$(fail_class)" };
+}
+
+body classes tendcf_systemd_restart_cmd(ok_class, fail_class, timeout_class, clear_class)
+{
+      scope                => "bundle";
+      repaired_returncodes => { "0" };
+      promise_repaired     => { "$(ok_class)" };
+      cancel_repaired      => { "$(clear_class)" };
+      repair_failed        => { "$(fail_class)" };
+      repair_denied        => { "$(fail_class)" };
+      repair_timeout       => { "$(fail_class)", "$(timeout_class)" };
+}
+
+body classes tendcf_systemd_teardown_cmd(ok_class, fail_class)
+{
+      scope                => "namespace";
+      kept_returncodes     => { "0" };
+      repaired_returncodes => { "0" };
+      promise_kept         => { "$(ok_class)" };
+      promise_repaired     => { "$(ok_class)" };
       repair_failed        => { "$(fail_class)" };
       repair_denied        => { "$(fail_class)" };
       repair_timeout       => { "$(fail_class)" };
