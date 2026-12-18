@@ -37,6 +37,7 @@ from tendcf.risk_score import (
     MAX_AI_AGGREGATE_DEDUCTION,
     MAX_SCORE,
     MIN_SCORE,
+    REQUIRED_CHECKS,
     RULE_BY_ID,
     SEVERITY_PENALTIES,
     AIFinding,
@@ -185,6 +186,40 @@ def _plain_diff_95() -> dict[str, Any]:
     return _make_diff(coverage_changes={"supervision": {"old": "not-yet-migrated", "new": "comprehensive"}})
 
 
+def _passing_checks() -> list[CheckStatus]:
+    return [CheckStatus(name=name, status="passed") for name in REQUIRED_CHECKS]
+
+
+def _ok_ai_reviews() -> list[AIReviewReport]:
+    return [
+        AIReviewReport(
+            reviewer_id="r-claude",
+            model="claude-opus-4",
+            status="ok",
+            overall_tier="plain",
+        )
+    ]
+
+
+def _score_checked(diff: dict[str, Any], **kwargs: Any) -> ScoreResult:
+    """Invoke `score_goal_diff` with complete passing prerequisite evidence unless overridden."""
+    if "checks" not in kwargs:
+        kwargs["checks"] = _passing_checks()
+    if "ai_reviews" not in kwargs:
+        kwargs["ai_reviews"] = _ok_ai_reviews()
+    if "domain_coverage" not in kwargs and "proposed_goal" not in kwargs:
+        cc = diff.get("coverage_changes") or {}
+        hunks = diff.get("hunks") or {}
+        inferred = {
+            dom: "comprehensive"
+            for dom in hunks
+            if dom != "device-trust" and dom not in cc
+        }
+        if inferred:
+            kwargs["domain_coverage"] = inferred
+    return score_goal_diff(diff, **kwargs)
+
+
 # ---------------------------------------------------------------------------
 # 1. Ruled constants, band boundaries, and ScoreResult invariants
 # ---------------------------------------------------------------------------
@@ -245,7 +280,7 @@ def test_score_band_never_accepts_96_to_100_or_bad_types(bad_score: Any) -> None
 
 def test_end_to_end_exact_band_boundaries_0_39_40_69_70_89_90_95() -> None:
     # 95 -> plain (max possible score, never 96..100)
-    r95 = score_goal_diff(_plain_diff_95())
+    r95 = _score_checked(_plain_diff_95())
     assert r95.score == 95
     assert r95.band == "plain"
     assert r95.mechanical_ceiling == 95
@@ -256,7 +291,7 @@ def test_end_to_end_exact_band_boundaries_0_39_40_69_70_89_90_95() -> None:
     svc_old = _service_present()
     svc_new = _service_present(bundle="web-v2")
     diff_notice = _make_diff(hunks={"supervision": {"service": {"web.service": {"old": svc_old, "new": svc_new}}}})
-    r90 = score_goal_diff(
+    r90 = _score_checked(
         diff_notice,
         ai_findings=[AIFinding(key_path="hunks/supervision/service/web.service", deduction=2, reason="minor note")],
     )
@@ -274,13 +309,13 @@ def test_end_to_end_exact_band_boundaries_0_39_40_69_70_89_90_95() -> None:
             }
         }
     )
-    r89 = score_goal_diff(diff_two_notice)
+    r89 = _score_checked(diff_two_notice)
     assert r89.score == 89
     assert r89.band == "notice"
 
     # 70 -> notice (uncovered kind caps at 70)
     diff_uncov = _make_diff(hunks={"network": {"firewall-rule": {"allow-443": {"new": {"port": 443}}}}})
-    r70 = score_goal_diff(diff_uncov)
+    r70 = _score_checked(diff_uncov)
     assert r70.score == 70
     assert r70.band == "notice"
 
@@ -300,14 +335,14 @@ def test_end_to_end_exact_band_boundaries_0_39_40_69_70_89_90_95() -> None:
             }
         }
     )
-    r69 = score_goal_diff(diff_69)
+    r69 = _score_checked(diff_69)
     assert r69.score == 69
     assert r69.band == "caution"
 
     # 40 -> caution (single privilege=50 => raw 45, capped at 40)
     svc_cmd = _service_present(command=["/usr/bin/caddy", "run", "--watch"])
     diff_40 = _make_diff(hunks={"supervision": {"service": {"web.service": {"old": svc_old, "new": svc_cmd}}}})
-    r40 = score_goal_diff(diff_40)
+    r40 = _score_checked(diff_40)
     assert r40.score == 40
     assert r40.band == "caution"
     assert r40.mechanical_ceiling == 40
@@ -323,7 +358,7 @@ def test_end_to_end_exact_band_boundaries_0_39_40_69_70_89_90_95() -> None:
             }
         }
     )
-    r39 = score_goal_diff(
+    r39 = _score_checked(
         diff_39,
         ai_findings=[
             AIFinding(
@@ -337,14 +372,14 @@ def test_end_to_end_exact_band_boundaries_0_39_40_69_70_89_90_95() -> None:
     assert r39.band == "danger"
 
     # 0 -> danger (integrity flag clamps to 0)
-    r0 = score_goal_diff(_plain_diff_95(), integrity_flags=[IntegrityFlag(code="sig_invalid", detail="bad sig")])
+    r0 = _score_checked(_plain_diff_95(), integrity_flags=[IntegrityFlag(code="sig_invalid", detail="bad sig")])
     assert r0.score == 0
     assert r0.band == "danger"
     assert r0.mechanical_ceiling == 0
 
 
 def test_score_result_dataclass_invariants_forbid_96_to_100_or_non_advisory() -> None:
-    base_res = score_goal_diff(_plain_diff_95())
+    base_res = _score_checked(_plain_diff_95())
     kwargs = {f.name: getattr(base_res, f.name) for f in base_res.__dataclass_fields__.values()}
 
     for bad_score in (96, 100):
@@ -369,7 +404,7 @@ def test_score_result_dataclass_invariants_forbid_96_to_100_or_non_advisory() ->
 
 def test_rule_trust_version_bump_and_device_trust_rules() -> None:
     # R-trust-1: version_bump
-    r_vb = score_goal_diff(_make_diff(version_bump={"old": 9, "new": 11}))
+    r_vb = _score_checked(_make_diff(version_bump={"old": 9, "new": 11}))
     assert r_vb.score == 40
     assert r_vb.band == "caution"
     assert r_vb.mechanical_ceiling == 40
@@ -379,7 +414,7 @@ def test_rule_trust_version_bump_and_device_trust_rules() -> None:
     assert r_vb.hunk_tiers["version_bump"] == "danger"
 
     # R-trust-2: trust-policy loosened (consented -> operator & local_yes_required True -> False)
-    r_tp_loose = score_goal_diff(
+    r_tp_loose = _score_checked(
         _make_diff(
             hunks={
                 "device-trust": {
@@ -398,7 +433,7 @@ def test_rule_trust_version_bump_and_device_trust_rules() -> None:
     assert r_tp_loose.deductions[0].severity == "management"
 
     # R-trust-1: trust-policy tightened still management/privileged under device-trust
-    r_tp_tight = score_goal_diff(
+    r_tp_tight = _score_checked(
         _make_diff(
             hunks={
                 "device-trust": {
@@ -416,7 +451,7 @@ def test_rule_trust_version_bump_and_device_trust_rules() -> None:
     assert [d.rule_id for d in r_tp_tight.deductions] == ["R-trust-1"]
 
     # R-trust-3: advisor-key added
-    r_ak = score_goal_diff(
+    r_ak = _score_checked(
         _make_diff(
             hunks={
                 "device-trust": {
@@ -431,7 +466,7 @@ def test_rule_trust_version_bump_and_device_trust_rules() -> None:
     assert [d.rule_id for d in r_ak.deductions] == ["R-trust-3"]
 
     # R-trust-4: agent sha256 changed & policy-tree sha256 changed
-    r_agent = score_goal_diff(
+    r_agent = _score_checked(
         _make_diff(
             hunks={
                 "device-trust": {
@@ -448,7 +483,7 @@ def test_rule_trust_version_bump_and_device_trust_rules() -> None:
     assert r_agent.score == 40
     assert [d.rule_id for d in r_agent.deductions] == ["R-trust-4"]
 
-    r_pt = score_goal_diff(
+    r_pt = _score_checked(
         _make_diff(
             hunks={
                 "device-trust": {
@@ -466,7 +501,7 @@ def test_rule_trust_version_bump_and_device_trust_rules() -> None:
     assert [d.rule_id for d in r_pt.deductions] == ["R-trust-4"]
 
     # R-trust-1: supervisor changed
-    r_sup = score_goal_diff(
+    r_sup = _score_checked(
         _make_diff(
             hunks={
                 "device-trust": {
@@ -486,7 +521,7 @@ def test_rule_trust_version_bump_and_device_trust_rules() -> None:
 
 def test_rule_coverage_retreat_and_non_comprehensive() -> None:
     # comprehensive -> not-yet-migrated triggers R-cov-1 (management=45, cap 40) AND cap 80
-    r_retreat = score_goal_diff(
+    r_retreat = _score_checked(
         _make_diff(coverage_changes={"supervision": {"old": "comprehensive", "new": "not-yet-migrated"}})
     )
     assert r_retreat.score == 40
@@ -495,14 +530,14 @@ def test_rule_coverage_retreat_and_non_comprehensive() -> None:
     assert {c.code for c in r_retreat.caps_applied} == {"high_severity_finding", "non_comprehensive_domain"}
 
     # not-yet-migrated -> deliberately-unmanaged triggers R-cov-1
-    r_unman = score_goal_diff(
+    r_unman = _score_checked(
         _make_diff(coverage_changes={"supervision": {"old": "not-yet-migrated", "new": "deliberately-unmanaged"}})
     )
     assert r_unman.score == 40
     assert [d.rule_id for d in r_unman.deductions] == ["R-cov-1"]
 
     # undeclared -> not-yet-migrated is non-retreat (R-cov-2, notice=3) + non_comprehensive_domain cap 80
-    r_noncomp = score_goal_diff(
+    r_noncomp = _score_checked(
         _make_diff(coverage_changes={"dots": {"old": "undeclared", "new": "not-yet-migrated"}})
     )
     assert r_noncomp.score == 80
@@ -513,7 +548,7 @@ def test_rule_coverage_retreat_and_non_comprehensive() -> None:
 
 def test_rules_deletion_vs_tombstone_vs_dropped_tombstone() -> None:
     # R-del-1: bare deletion of managed service -> reversible (10), tier caution, score 85
-    r_bare = score_goal_diff(
+    r_bare = _score_checked(
         _make_diff(hunks={"supervision": {"service": {"web.service": {"old": _service_present()}}}})
     )
     assert r_bare.score == 85
@@ -524,7 +559,7 @@ def test_rules_deletion_vs_tombstone_vs_dropped_tombstone() -> None:
     assert r_bare.hunk_tiers["hunks/supervision/service/web.service"] == "caution"
 
     # R-del-2 (data-loss): tombstone present->absent on ordinary file -> data-loss (40), score 55
-    r_tomb_file = score_goal_diff(
+    r_tomb_file = _score_checked(
         _make_diff(
             hunks={
                 "dots": {
@@ -546,7 +581,7 @@ def test_rules_deletion_vs_tombstone_vs_dropped_tombstone() -> None:
     assert r_tomb_file.deductions[0].points == 40
 
     # R-del-2 (reversible): tombstone present->absent on service -> reversible (10), score 85
-    r_tomb_svc = score_goal_diff(
+    r_tomb_svc = _score_checked(
         _make_diff(
             hunks={
                 "supervision": {
@@ -566,7 +601,7 @@ def test_rules_deletion_vs_tombstone_vs_dropped_tombstone() -> None:
     assert r_tomb_svc.deductions[0].points == 10
 
     # R-del-3: dropped tombstone (old.state == "absent", no new) -> management (45), cap 40
-    r_drop = score_goal_diff(
+    r_drop = _score_checked(
         _make_diff(
             hunks={
                 "supervision": {
@@ -588,14 +623,14 @@ def test_rules_interlock_removal_narrowing_and_command() -> None:
     ilk = _interlock_present()
 
     # R-ilk-1: removed
-    r_rem = score_goal_diff(_make_diff(hunks={"supervision": {"interlock": {"web-check": {"old": ilk}}}}))
+    r_rem = _score_checked(_make_diff(hunks={"supervision": {"interlock": {"web-check": {"old": ilk}}}}))
     assert r_rem.score == 40
     assert [d.rule_id for d in r_rem.deductions] == ["R-ilk-1"]
     assert r_rem.deductions[0].severity == "privilege"
 
     # R-ilk-1: blocks narrowed
     ilk_narrow = _interlock_present(blocks="none")
-    r_nar = score_goal_diff(
+    r_nar = _score_checked(
         _make_diff(hunks={"supervision": {"interlock": {"web-check": {"old": ilk, "new": ilk_narrow}}}})
     )
     assert r_nar.score == 40
@@ -603,7 +638,7 @@ def test_rules_interlock_removal_narrowing_and_command() -> None:
 
     # R-ilk-2: pre_action.command changed
     ilk_cmd = _interlock_present(command=["/usr/bin/true"])
-    r_cmd = score_goal_diff(
+    r_cmd = _score_checked(
         _make_diff(hunks={"supervision": {"interlock": {"web-check": {"old": ilk, "new": ilk_cmd}}}})
     )
     assert r_cmd.score == 40
@@ -612,7 +647,7 @@ def test_rules_interlock_removal_narrowing_and_command() -> None:
 
     # R-ilk-3: expect_exit changed -> reversible (10), score 85
     ilk_exit = _interlock_present(expect_exit=2)
-    r_exit = score_goal_diff(
+    r_exit = _score_checked(
         _make_diff(hunks={"supervision": {"interlock": {"web-check": {"old": ilk, "new": ilk_exit}}}})
     )
     assert r_exit.score == 85
@@ -620,7 +655,7 @@ def test_rules_interlock_removal_narrowing_and_command() -> None:
 
     # R-ilk-4: timeout_seconds only -> notice (3), score 92
     ilk_to = _interlock_present(timeout_seconds=60)
-    r_to = score_goal_diff(
+    r_to = _score_checked(
         _make_diff(hunks={"supervision": {"interlock": {"web-check": {"old": ilk, "new": ilk_to}}}})
     )
     assert r_to.score == 92
@@ -632,7 +667,7 @@ def test_rules_service_command_env_run_as_and_flavour() -> None:
     svc = _service_present()
 
     # R-svc-1: env changed -> privilege (50), cap 40
-    r_env = score_goal_diff(
+    r_env = _score_checked(
         _make_diff(
             hunks={
                 "supervision": {
@@ -647,7 +682,7 @@ def test_rules_service_command_env_run_as_and_flavour() -> None:
     assert [d.rule_id for d in r_env.deductions] == ["R-svc-1"]
 
     # R-svc-2: run_as becomes root -> privilege (50), cap 40
-    r_root = score_goal_diff(
+    r_root = _score_checked(
         _make_diff(
             hunks={
                 "supervision": {
@@ -662,14 +697,14 @@ def test_rules_service_command_env_run_as_and_flavour() -> None:
     # R-svc-2: run_as unset on root supervisor -> privilege (50), cap 40
     svc_unset = _service_present()
     del svc_unset["run_as"]
-    r_unset = score_goal_diff(
+    r_unset = _score_checked(
         _make_diff(hunks={"supervision": {"service": {"web.service": {"old": svc, "new": svc_unset}}}})
     )
     assert r_unset.score == 40
     assert [d.rule_id for d in r_unset.deductions] == ["R-svc-2"]
 
     # R-svc-1 + R-svc-2 together: command changed AND run_as becomes root -> 95 - 100 -> 0 (danger)
-    r_both = score_goal_diff(
+    r_both = _score_checked(
         _make_diff(
             hunks={
                 "supervision": {
@@ -691,14 +726,14 @@ def test_rules_service_command_env_run_as_and_flavour() -> None:
     svc_launchd = _service_present(
         unit={"launchd": {"domain": "user-background", "run_at_load": True, "keep_alive": True}}
     )
-    r_flav = score_goal_diff(
+    r_flav = _score_checked(
         _make_diff(hunks={"supervision": {"service": {"web.service": {"old": svc, "new": svc_launchd}}}})
     )
     assert r_flav.score == 85
     assert [d.rule_id for d in r_flav.deductions] == ["R-svc-3"]
 
     # R-svc-4: working_dir changed -> reversible (10), score 85
-    r_wd = score_goal_diff(
+    r_wd = _score_checked(
         _make_diff(
             hunks={
                 "supervision": {
@@ -714,7 +749,7 @@ def test_rules_service_command_env_run_as_and_flavour() -> None:
     svc_knob = _service_present(
         unit={"systemd": {"enabled": False, "restart": "on-failure", "wanted_by": "multi-user.target"}}
     )
-    r_knob = score_goal_diff(
+    r_knob = _score_checked(
         _make_diff(hunks={"supervision": {"service": {"web.service": {"old": svc, "new": svc_knob}}}})
     )
     assert r_knob.score == 92
@@ -724,7 +759,7 @@ def test_rules_service_command_env_run_as_and_flavour() -> None:
 
 def test_rules_unit_writer_unit_package_and_lockout_surfaces() -> None:
     # R-uw-1: unit-writer and unit-package -> privilege (50), cap 40
-    r_uw = score_goal_diff(
+    r_uw = _score_checked(
         _make_diff(
             hunks={
                 "supervision": {
@@ -736,7 +771,7 @@ def test_rules_unit_writer_unit_package_and_lockout_surfaces() -> None:
     assert r_uw.score == 40
     assert [d.rule_id for d in r_uw.deductions] == ["R-uw-1"]
 
-    r_up = score_goal_diff(
+    r_up = _score_checked(
         _make_diff(
             hunks={
                 "supervision": {
@@ -749,7 +784,7 @@ def test_rules_unit_writer_unit_package_and_lockout_surfaces() -> None:
     assert [d.rule_id for d in r_up.deductions] == ["R-uw-1"]
 
     # R-lockout-svc: sshd.service -> lockout (60), cap 40 => 95 - 60 = 35 (danger)
-    r_ssh = score_goal_diff(
+    r_ssh = _score_checked(
         _make_diff(
             hunks={
                 "supervision": {
@@ -766,7 +801,7 @@ def test_rules_unit_writer_unit_package_and_lockout_surfaces() -> None:
     assert r_ssh.deductions[0].points == 60
 
     # R-lockout-path: /etc/sudoers -> lockout (60), score 35 (danger)
-    r_sudoers = score_goal_diff(
+    r_sudoers = _score_checked(
         _make_diff(hunks={"system": {"file": {"/etc/sudoers": {"new": _file_present(owner="root")}}}})
     )
     assert r_sudoers.score == 35
@@ -787,14 +822,14 @@ def test_rules_v11_kinds_and_e9_privileged_home_paths() -> None:
         "/Users/bob/app/config.toml",  # cross-user path for owner=alice
         "/System/Volumes/Data/Users/alice/app/config.toml",  # Darwin unresolved alias
     ):
-        r = score_goal_diff(
+        r = _score_checked(
             _make_diff(hunks={"dots": {"file": {priv_path: {"new": _file_present(owner="alice")}}}})
         )
         assert r.score == 40, f"expected privilege cap 40 for {priv_path}, got {r.score}"
         assert [d.rule_id for d in r.deductions] == ["R-v11-file-priv"]
 
     # M7 conflict_policy=overwrite on ordinary path -> R-v11-file-priv
-    r_ow = score_goal_diff(
+    r_ow = _score_checked(
         _make_diff(
             hunks={
                 "dots": {
@@ -812,7 +847,7 @@ def test_rules_v11_kinds_and_e9_privileged_home_paths() -> None:
     assert [d.rule_id for d in r_ow.deductions] == ["R-v11-file-priv"]
 
     # Ordinary v11 file: content change -> R-v11-file-1 (reversible=10, score=85)
-    r_ord_file = score_goal_diff(
+    r_ord_file = _score_checked(
         _make_diff(
             hunks={
                 "dots": {
@@ -830,7 +865,7 @@ def test_rules_v11_kinds_and_e9_privileged_home_paths() -> None:
     assert [d.rule_id for d in r_ord_file.deductions] == ["R-v11-file-1"]
 
     # Link-writer -> always privilege (R-v11-lw-1, cap 40)
-    r_lw = score_goal_diff(
+    r_lw = _score_checked(
         _make_diff(
             hunks={
                 "dots": {
@@ -848,7 +883,7 @@ def test_rules_v11_kinds_and_e9_privileged_home_paths() -> None:
     assert "E9" in r_lw.deductions[0].explanation
 
     # Symlink: privileged E9 path -> R-v11-sym-priv (cap 40)
-    r_sym_priv = score_goal_diff(
+    r_sym_priv = _score_checked(
         _make_diff(
             hunks={
                 "dots": {
@@ -861,7 +896,7 @@ def test_rules_v11_kinds_and_e9_privileged_home_paths() -> None:
     assert [d.rule_id for d in r_sym_priv.deductions] == ["R-v11-sym-priv"]
 
     # Symlink: ordinary generation-bound bare delete -> R-v11-sym-sweep (D5)
-    r_sym_sweep = score_goal_diff(
+    r_sym_sweep = _score_checked(
         _make_diff(
             hunks={
                 "dots": {
@@ -874,7 +909,7 @@ def test_rules_v11_kinds_and_e9_privileged_home_paths() -> None:
     assert [d.rule_id for d in r_sym_sweep.deductions] == ["R-v11-sym-sweep"]
 
     # Symlink: dev_path target -> R-v11-sym-dev (10) + non_comprehensive_domain cap 80 -> score 80
-    r_sym_dev = score_goal_diff(
+    r_sym_dev = _score_checked(
         _make_diff(
             hunks={
                 "dots": {
@@ -891,18 +926,45 @@ def test_rules_v11_kinds_and_e9_privileged_home_paths() -> None:
     assert r_sym_dev.mechanical_ceiling == 80
     assert [d.rule_id for d in r_sym_dev.deductions] == ["R-v11-sym-dev"]
 
-    # Artifact-tree: ordinary vs G-1 privileged propagation via sibling symlink hunk
+    # Artifact-tree: ordinary (proven via verified baseline/proposed goals) vs G-1 privileged
     tree_hunk = {
         "old": {"state": "present", "sha256": TREE_SHA_A, "file_count": 3, "total_bytes": 1024},
         "new": {"state": "present", "sha256": TREE_SHA_B, "file_count": 4, "total_bytes": 2048},
     }
-    r_tree_ord = score_goal_diff(
-        _make_diff(hunks={"dots": {"artifact-tree": {"tools-tree": tree_hunk}}})
+    base_ord_goal = {
+        "schema_version": 11,
+        "host": HOST_KEY,
+        "domains": {
+            "device-trust": {"coverage": "comprehensive", "entries": {}},
+            "dots": {
+                "coverage": "comprehensive",
+                "entries": {
+                    "artifact-tree": {"tools-tree": tree_hunk["old"]},
+                    "symlink": {
+                        "/Users/alice/app/config.toml": _symlink_present(
+                            target={"tree": "tools-tree", "relpath": "app/config.toml"}
+                        )
+                    },
+                },
+            },
+        },
+    }
+    prop_ord_goal = copy.deepcopy(base_ord_goal)
+    prop_ord_goal["domains"]["dots"]["entries"]["artifact-tree"]["tools-tree"] = tree_hunk["new"]
+    ord_tree_diff = _make_diff(
+        hunks={"dots": {"artifact-tree": {"tools-tree": tree_hunk}}},
+        baseline_sha256="sha256:" + hashlib.sha256(rfc8785.dumps(base_ord_goal)).hexdigest(),
+        proposed_sha256="sha256:" + hashlib.sha256(rfc8785.dumps(prop_ord_goal)).hexdigest(),
+    )
+    r_tree_ord = _score_checked(
+        ord_tree_diff,
+        baseline_goal=base_ord_goal,
+        proposed_goal=prop_ord_goal,
     )
     assert r_tree_ord.score == 85
     assert [d.rule_id for d in r_tree_ord.deductions] == ["R-v11-tree-1"]
 
-    r_tree_priv = score_goal_diff(
+    r_tree_priv = _score_checked(
         _make_diff(
             hunks={
                 "dots": {
@@ -941,13 +1003,13 @@ def test_all_caps_individually_and_stacked() -> None:
             }
         }
     )
-    r80 = score_goal_diff(diff_ord, domain_coverage={"dots": "not-yet-migrated"})
+    r80 = _score_checked(diff_ord, domain_coverage={"dots": "not-yet-migrated"})
     assert r80.score == 80
     assert r80.mechanical_ceiling == 80
     assert [c.code for c in r80.caps_applied] == ["non_comprehensive_domain"]
 
     # Cap 70 (uncovered kind)
-    r70_uncov = score_goal_diff(
+    r70_uncov = _score_checked(
         _make_diff(hunks={"packages": {"homebrew-cask": {"firefox": {"new": {"state": "present"}}}}})
     )
     assert r70_uncov.score == 70
@@ -956,7 +1018,7 @@ def test_all_caps_individually_and_stacked() -> None:
     assert [c.code for c in r70_uncov.caps_applied] == ["uncovered_kind"]
 
     # Cap 60 (check failed / not run)
-    r60_chk = score_goal_diff(
+    r60_chk = _score_checked(
         diff,
         checks=[
             CheckStatus(name="schema", status="passed"),
@@ -979,7 +1041,7 @@ def test_all_caps_individually_and_stacked() -> None:
         reviewer_family="openai",
         error_code="transport_timeout",
     )
-    r60_ai = score_goal_diff(diff, ai_reviews=[paused])
+    r60_ai = _score_checked(diff, ai_reviews=[paused])
     assert r60_ai.score == 60
     assert r60_ai.mechanical_ceiling == 60
     assert [c.code for c in r60_ai.caps_applied] == ["check_failed"]
@@ -1001,7 +1063,7 @@ def test_all_caps_individually_and_stacked() -> None:
 def test_goal_hash_mismatch_triggers_integrity_flag_cap_0() -> None:
     diff = _plain_diff_95()
     fake_baseline = {"schema_version": 11, "host": HOST_KEY, "domains": {"device-trust": {}}}
-    r = score_goal_diff(diff, baseline_goal=fake_baseline)
+    r = _score_checked(diff, baseline_goal=fake_baseline)
     assert r.score == 0
     assert r.band == "danger"
     assert r.mechanical_ceiling == 0
@@ -1030,7 +1092,7 @@ def test_q7_two_ai_reviewers_25_each_cap_cleanly_at_30_total() -> None:
         overall_tier="caution",
         findings=(AIFinding(key_path=kp, deduction=25, reason="unexpected coverage transition", tier="caution"),),
     )
-    res = score_goal_diff(diff, ai_reviews=[rev_a, rev_b])
+    res = _score_checked(diff, ai_reviews=[rev_a, rev_b])
     assert res.raw_ai_deduction == 50
     assert res.ai_deduction == 30
     assert res.ai_deduction_capped is True
@@ -1043,7 +1105,7 @@ def test_q7_two_ai_reviewers_25_each_cap_cleanly_at_30_total() -> None:
 
 def test_q7_uncited_ai_findings_subtract_zero() -> None:
     diff = _plain_diff_95()
-    res = score_goal_diff(
+    res = _score_checked(
         diff,
         ai_findings=[
             AIFinding(key_path=None, deduction=20, reason="vague concern without citation"),
@@ -1069,7 +1131,7 @@ def test_q7_ai_attempts_to_raise_score_or_lift_caps_fail_closed() -> None:
 
     # Negative deduction (trying to add points) -> RiskScoreError
     with pytest.raises(RiskScoreError) as exc_neg:
-        score_goal_diff(diff, ai_findings=[AIFinding(key_path=kp, deduction=-5, reason="looks great")])
+        _score_checked(diff, ai_findings=[AIFinding(key_path=kp, deduction=-5, reason="looks great")])
     assert exc_neg.value.code == "ai_raise_attempt"
 
     # Positive-raise / forbidden override fields in dict inputs -> RiskScoreError
@@ -1082,12 +1144,12 @@ def test_q7_ai_attempts_to_raise_score_or_lift_caps_fail_closed() -> None:
         {"key_path": kp, "deduction": 0, "reason": "ok", "override_tier": "plain"},
     ):
         with pytest.raises(RiskScoreError) as exc_bad:
-            score_goal_diff(diff, ai_findings=[bad_finding])
+            _score_checked(diff, ai_findings=[bad_finding])
         assert exc_bad.value.code == "invalid_ai_finding"
 
     # Forbidden fields on AIReviewReport dict -> RiskScoreError
     with pytest.raises(RiskScoreError) as exc_rev:
-        score_goal_diff(
+        _score_checked(
             diff,
             ai_reviews=[{"reviewer_id": "r1", "model": "gpt-5", "status": "ok", "authorize": True}],
         )
@@ -1106,7 +1168,7 @@ def test_q7_ai_attempts_to_raise_score_or_lift_caps_fail_closed() -> None:
             }
         }
     )
-    res_priv = score_goal_diff(
+    res_priv = _score_checked(
         diff_priv,
         ai_reviews=[
             AIReviewReport(
@@ -1147,7 +1209,7 @@ def test_q7_ai_family_disagreement_triggers_70_cap() -> None:
         status="ok",
         findings=(AIFinding(key_path=kp, deduction=0, reason="risky", tier="danger"),),
     )
-    res_dis = score_goal_diff(diff, ai_reviews=[rev_anthropic, rev_openai])
+    res_dis = _score_checked(diff, ai_reviews=[rev_anthropic, rev_openai])
     assert res_dis.score == 70
     assert res_dis.band == "notice"
     assert res_dis.mechanical_ceiling == 70
@@ -1167,14 +1229,14 @@ def test_q7_ai_family_disagreement_triggers_70_cap() -> None:
         status="ok",
         overall_tier="caution",
     )
-    res_overall = score_goal_diff(diff, ai_reviews=[rev_google, rev_claude_high])
+    res_overall = _score_checked(diff, ai_reviews=[rev_google, rev_claude_high])
     assert res_overall.score == 70
     assert [c.code for c in res_overall.caps_applied] == ["ai_family_disagreement"]
 
     # Same family reviewers differing does NOT trigger two-family disagreement cap
     rev_c1 = AIReviewReport(reviewer_id="c1", model="claude-sonnet-4", status="ok", overall_tier="plain")
     rev_c2 = AIReviewReport(reviewer_id="c2", model="claude-opus-4", status="ok", overall_tier="caution")
-    res_same_fam = score_goal_diff(diff, ai_reviews=[rev_c1, rev_c2])
+    res_same_fam = _score_checked(diff, ai_reviews=[rev_c1, rev_c2])
     assert res_same_fam.score == 95
     assert res_same_fam.caps_applied == ()
 
@@ -1200,7 +1262,7 @@ def test_prechange_review_result_adapter_flag_hunks_and_proceed() -> None:
         reviewer_family="openai",
     )
     report = ai_review_from_prechange_result(flagged, per_citation_deduction=12)
-    res = score_goal_diff(diff, ai_reviews=[report])
+    res = _score_checked(diff, ai_reviews=[report])
     assert res.ai_deduction == 12
     assert res.score == 83
     assert res.band == "notice"
@@ -1215,13 +1277,13 @@ def test_b8_sub2_auto_refuse_floor_tighten_only() -> None:
     diff_85 = _make_diff(hunks={"supervision": {"service": {"web.service": {"old": _service_present()}}}})
 
     # Default None (off)
-    r_off = score_goal_diff(diff_85)
+    r_off = _score_checked(diff_85)
     assert r_off.auto_refuse_floor is None
     assert r_off.auto_refused is False
     assert r_off.auto_refuse_reason is None
 
     # Below floor -> auto_refused=True with clear explanation
-    r_refused = score_goal_diff(diff_85, auto_refuse_floor=90)
+    r_refused = _score_checked(diff_85, auto_refuse_floor=90)
     assert r_refused.score == 85
     assert r_refused.auto_refuse_floor == 90
     assert r_refused.auto_refused is True
@@ -1231,13 +1293,13 @@ def test_b8_sub2_auto_refuse_floor_tighten_only() -> None:
     assert r_refused.advisory_only is True
 
     # Equal to floor -> NOT auto-refused, still requires owner consent
-    r_eq = score_goal_diff(diff_85, auto_refuse_floor=85)
+    r_eq = _score_checked(diff_85, auto_refuse_floor=85)
     assert r_eq.auto_refused is False
     assert r_eq.advisory_only is True
     assert r_eq.owner_consent_required is True
 
     # Above floor -> NOT auto-refused and NEVER auto-approves
-    r_above = score_goal_diff(_plain_diff_95(), auto_refuse_floor=50)
+    r_above = _score_checked(_plain_diff_95(), auto_refuse_floor=50)
     assert r_above.score == 95
     assert r_above.auto_refused is False
     assert r_above.advisory_only is True
@@ -1246,7 +1308,7 @@ def test_b8_sub2_auto_refuse_floor_tighten_only() -> None:
     # Invalid floors -> RiskScoreError
     for bad_floor in (-1, 96, 100, True, False, 50.0, "50"):
         with pytest.raises(RiskScoreError) as exc:
-            score_goal_diff(diff_85, auto_refuse_floor=bad_floor)  # type: ignore[arg-type]
+            _score_checked(diff_85, auto_refuse_floor=bad_floor)  # type: ignore[arg-type]
         assert exc.value.code == "invalid_auto_refuse_floor"
 
 
@@ -1388,7 +1450,7 @@ def test_determinism_shuffled_inputs_produce_byte_identical_canonical_json() -> 
     ai_1 = AIFinding(key_path="hunks/dots/file//Users/alice/app/a.txt", deduction=7, reason="check a", family="openai")
     ai_2 = AIFinding(key_path="hunks/supervision/service/a.service", deduction=5, reason="check svc", family="anthropic")
     ai_unc = AIFinding(key_path="hunks/missing/kind/id", deduction=9, reason="uncited", family="google")
-    chk_1 = CheckStatus(name="simulate", status="passed")
+    chk_1 = CheckStatus(name="simulate-preview", status="passed")
     chk_2 = CheckStatus(name="schema", status="passed")
 
     res_a = score_goal_diff(
@@ -1429,8 +1491,51 @@ def test_cli_json_plain_auto_refuse_and_fail_closed(tmp_path: Path, capsys: pyte
     diff_path = tmp_path / "diff.json"
     diff_path.write_text(json.dumps(_plain_diff_95()), encoding="utf-8")
 
-    # 1. JSON mode -> exit 0, exact canonical JSON
-    rc = main(["--diff-json", str(diff_path)])
+    checks_path = tmp_path / "checks.json"
+    checks_path.write_text(
+        json.dumps(
+            [
+                {"name": "schema", "status": "passed"},
+                {"name": "simulate-preview", "status": "passed"},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    ok_reviews_path = tmp_path / "ok-reviews.json"
+    ok_reviews_path.write_text(
+        json.dumps(
+            [
+                {
+                    "reviewer_id": "r1",
+                    "model": "claude-opus-4",
+                    "status": "ok",
+                    "overall_tier": "plain",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    # 1a. Omitted --checks / --ai-reviews fails closed to CAP_CHECK_FAILED=60 (never 95)
+    rc_omit = main(["--diff-json", str(diff_path)])
+    assert rc_omit == EXIT_OK
+    parsed_omit = json.loads(capsys.readouterr().out)
+    assert parsed_omit["score"] == 60
+    assert parsed_omit["band"] == "caution"
+    assert parsed_omit["mechanical_ceiling"] == 60
+    assert [c["code"] for c in parsed_omit["caps_applied"]] == ["check_failed"]
+
+    # 1b. JSON mode with required checks + ok AI review -> exit 0, exact canonical JSON, score 95
+    rc = main(
+        [
+            "--diff-json",
+            str(diff_path),
+            "--checks",
+            str(checks_path),
+            "--ai-reviews",
+            str(ok_reviews_path),
+        ]
+    )
     assert rc == EXIT_OK
     out = capsys.readouterr().out
     parsed = json.loads(out)
@@ -1438,7 +1543,7 @@ def test_cli_json_plain_auto_refuse_and_fail_closed(tmp_path: Path, capsys: pyte
     assert parsed["band"] == "plain"
     assert parsed["advisory_only"] is True
 
-    # 2. Plain mode + AI reviews triggering auto-refuse floor -> exit 3
+    # 2. Plain mode + checks + AI reviews triggering auto-refuse floor -> exit 3
     reviews_path = tmp_path / "reviews.json"
     reviews_path.write_text(
         json.dumps(
@@ -1475,6 +1580,8 @@ def test_cli_json_plain_auto_refuse_and_fail_closed(tmp_path: Path, capsys: pyte
         [
             "--diff-json",
             str(diff_path),
+            "--checks",
+            str(checks_path),
             "--ai-reviews",
             str(reviews_path),
             "--auto-refuse-floor",
@@ -1509,8 +1616,47 @@ def test_cli_json_plain_auto_refuse_and_fail_closed(tmp_path: Path, capsys: pyte
 def test_cli_python_module_subprocess(tmp_path: Path) -> None:
     diff_path = tmp_path / "diff.json"
     diff_path.write_text(json.dumps(_plain_diff_95()), encoding="utf-8")
-    proc = subprocess.run(
+    checks_path = tmp_path / "checks.json"
+    checks_path.write_text(
+        json.dumps(
+            [
+                {"name": "schema", "status": "passed"},
+                {"name": "simulate-preview", "status": "passed"},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    reviews_path = tmp_path / "reviews.json"
+    reviews_path.write_text(
+        json.dumps([{"reviewer_id": "r1", "model": "claude-opus-4", "status": "ok", "overall_tier": "plain"}]),
+        encoding="utf-8",
+    )
+
+    # Without checks/AI reviews -> capped at 60 (fail closed)
+    proc_omit = subprocess.run(
         [sys.executable, "-m", "tendcf.risk_score", "--diff-json", str(diff_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_omit.returncode == 0, proc_omit.stderr
+    payload_omit = json.loads(proc_omit.stdout)
+    assert payload_omit["score"] == 60
+    assert payload_omit["band"] == "caution"
+
+    # With passing checks + ok AI review -> 95 (plain)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "tendcf.risk_score",
+            "--diff-json",
+            str(diff_path),
+            "--checks",
+            str(checks_path),
+            "--ai-reviews",
+            str(reviews_path),
+        ],
         capture_output=True,
         text=True,
         check=False,
@@ -1560,7 +1706,7 @@ def test_proposed_goal_coverage_and_g1_artifact_tree_propagation() -> None:
         baseline_sha256=base_sha,
         proposed_sha256=prop_sha,
     )
-    res = score_goal_diff(diff, baseline_goal=baseline_goal, proposed_goal=proposed_goal)
+    res = _score_checked(diff, baseline_goal=baseline_goal, proposed_goal=proposed_goal)
     assert [d.rule_id for d in res.deductions] == ["R-v11-tree-priv"]
     assert res.mechanical_ceiling == 40
     assert {c.code for c in res.caps_applied} == {"high_severity_finding", "non_comprehensive_domain"}
@@ -1569,14 +1715,14 @@ def test_proposed_goal_coverage_and_g1_artifact_tree_propagation() -> None:
 
 def test_v11_h5_ownerless_tombstone_world_writable_and_dev_path_bare_delete() -> None:
     # Ownerless first-adoption file tombstone -> fails closed to privilege (H5)
-    r_ownerless = score_goal_diff(
+    r_ownerless = _score_checked(
         _make_diff(hunks={"dots": {"file": {"/Users/alice/app/foo.txt": {"new": {"state": "absent"}}}}})
     )
     assert r_ownerless.score == 40
     assert [d.rule_id for d in r_ownerless.deductions] == ["R-v11-file-priv"]
 
     # World-writable mode 0666 on ordinary path -> privilege
-    r_ww = score_goal_diff(
+    r_ww = _score_checked(
         _make_diff(
             hunks={"dots": {"file": {"/Users/alice/app/foo.txt": {"new": _file_present(mode="0666")}}}}
         )
@@ -1585,7 +1731,7 @@ def test_v11_h5_ownerless_tombstone_world_writable_and_dev_path_bare_delete() ->
     assert [d.rule_id for d in r_ww.deductions] == ["R-v11-file-priv"]
 
     # Ordinary dev_path symlink bare delete -> R-del-1 (not D5 sweep)
-    r_dev_del = score_goal_diff(
+    r_dev_del = _score_checked(
         _make_diff(
             hunks={
                 "dots": {
@@ -1604,7 +1750,7 @@ def test_v11_h5_ownerless_tombstone_world_writable_and_dev_path_bare_delete() ->
 
 def test_v5_v9_schema_versions_and_device_trust_uncovered_kind() -> None:
     for sv in (5, 9):
-        r = score_goal_diff(
+        r = _score_checked(
             _make_diff(
                 coverage_changes={"supervision": {"old": "not-yet-migrated", "new": "comprehensive"}},
                 schema_version=sv,
@@ -1614,7 +1760,7 @@ def test_v5_v9_schema_versions_and_device_trust_uncovered_kind() -> None:
 
     for bad_sv in (4, 10, 12):
         with pytest.raises(RiskScoreError) as exc:
-            score_goal_diff(
+            _score_checked(
                 _make_diff(
                     coverage_changes={"supervision": {"old": "not-yet-migrated", "new": "comprehensive"}},
                     schema_version=bad_sv,
@@ -1623,7 +1769,7 @@ def test_v5_v9_schema_versions_and_device_trust_uncovered_kind() -> None:
         assert exc.value.code == "unsupported_schema_version"
 
     # Unknown kind inside device-trust triggers BOTH R-trust-1 (cap 40) and R-uncovered-kind (cap 70)
-    r_dt_unk = score_goal_diff(
+    r_dt_unk = _score_checked(
         _make_diff(
             hunks={"device-trust": {"future-trust-kind": {"x": {"new": {"state": "present"}}}}}
         )
@@ -1638,7 +1784,7 @@ def test_v5_v9_schema_versions_and_device_trust_uncovered_kind() -> None:
 def test_direct_ai_findings_cross_family_disagreement_and_three_reviewers_cap_30() -> None:
     diff = _plain_diff_95()
     kp = "coverage_changes/supervision"
-    res = score_goal_diff(
+    res = _score_checked(
         diff,
         ai_findings=[
             AIFinding(key_path=kp, deduction=15, reason="a", family="anthropic", tier="notice"),
@@ -1690,11 +1836,19 @@ def test_property_score_bounds_monotonic_ai_and_ceiling_invariants(
         valid_kp = f"hunks/dots/file/{next(iter(file_hunks))}"
 
     dom_cov = {"dots": "not-yet-migrated"} if non_comp else {"dots": "comprehensive"}
-    checks = [CheckStatus(name="simulate", status="failed")] if check_fail else []
+    checks = (
+        [
+            CheckStatus(name="schema", status="passed"),
+            CheckStatus(name="simulate-preview", status="failed"),
+        ]
+        if check_fail
+        else _passing_checks()
+    )
     int_flags = [IntegrityFlag(code="hash", detail="bad")] if integrity_fail else []
 
     res_no_ai = score_goal_diff(
         diff,
+        ai_reviews=_ok_ai_reviews(),
         domain_coverage=dom_cov,
         checks=checks,
         integrity_flags=int_flags,
@@ -1705,6 +1859,7 @@ def test_property_score_bounds_monotonic_ai_and_ceiling_invariants(
     ]
     res_with_ai = score_goal_diff(
         diff,
+        ai_reviews=_ok_ai_reviews(),
         ai_findings=ai_list,
         domain_coverage=dom_cov,
         checks=checks,
@@ -1725,3 +1880,462 @@ def test_property_score_bounds_monotonic_ai_and_ceiling_invariants(
     assert res_with_ai.hunk_tiers == res_no_ai.hunk_tiers
     assert res_with_ai.mechanical_ceiling <= res_no_ai.mechanical_ceiling
 
+
+# ---------------------------------------------------------------------------
+# 10. Regression tests for PR #234 hardening findings (fail-closed ceilings,
+#     G-1 tree context, unknown coverage, sudoers.d lockout, AI family spoofing)
+# ---------------------------------------------------------------------------
+
+
+def test_regression_omitted_checks_and_ai_reviews_cap_at_60() -> None:
+    diff_95 = _plain_diff_95()
+    svc_meta_diff = _make_diff(
+        hunks={
+            "supervision": {
+                "service": {
+                    "web.service": {
+                        "old": _service_present(),
+                        "new": _service_present(bundle="web-v2"),
+                    }
+                }
+            }
+        }
+    )
+
+    # 1. Both checks and ai_reviews omitted -> capped at 60 with all missing triggers recorded
+    r_none = score_goal_diff(diff_95)
+    assert r_none.score == 60
+    assert r_none.band == "caution"
+    assert r_none.mechanical_ceiling == 60
+    assert [c.code for c in r_none.caps_applied] == ["check_failed"]
+    assert set(r_none.caps_applied[0].triggers) == {
+        "ai-review:not-run",
+        "schema:not-run",
+        "simulate-preview:not-run",
+    }
+
+    # 2. Service metadata change with no check evidence scores 60 (never 92)
+    r_svc_omit = score_goal_diff(svc_meta_diff, domain_coverage={"supervision": "comprehensive"})
+    assert r_svc_omit.score == 60
+    assert r_svc_omit.mechanical_ceiling == 60
+
+    # 3. Missing simulate-preview alone still caps at 60
+    r_no_sim = score_goal_diff(
+        diff_95,
+        checks=[CheckStatus(name="schema", status="passed")],
+        ai_reviews=_ok_ai_reviews(),
+    )
+    assert r_no_sim.score == 60
+    assert r_no_sim.caps_applied[0].triggers == ("simulate-preview:not-run",)
+
+    # 4. Missing schema alone still caps at 60
+    r_no_schema = score_goal_diff(
+        diff_95,
+        checks=[CheckStatus(name="simulate-preview", status="passed")],
+        ai_reviews=_ok_ai_reviews(),
+    )
+    assert r_no_schema.score == 60
+    assert r_no_schema.caps_applied[0].triggers == ("schema:not-run",)
+
+    # 5. Passing checks without ai_reviews still caps at 60 (even if CheckStatus("ai-review", "passed") is faked)
+    r_no_ai = score_goal_diff(
+        diff_95,
+        checks=[*_passing_checks(), CheckStatus(name="ai-review", status="passed")],
+        ai_findings=[AIFinding(key_path="coverage_changes/supervision", deduction=0, reason="note")],
+    )
+    assert r_no_ai.score == 60
+    assert r_no_ai.caps_applied[0].triggers == ("ai-review:not-run",)
+
+    # 6. Duplicate check names fail closed
+    with pytest.raises(RiskScoreError) as exc_dup:
+        score_goal_diff(
+            diff_95,
+            checks=[
+                CheckStatus(name="schema", status="failed"),
+                CheckStatus(name="schema", status="passed"),
+                CheckStatus(name="simulate-preview", status="passed"),
+            ],
+            ai_reviews=_ok_ai_reviews(),
+        )
+    assert exc_dup.value.code == "duplicate_check_name"
+
+
+def test_regression_unknown_domain_coverage_caps_conservatively_at_80() -> None:
+    svc_meta_diff = _make_diff(
+        hunks={
+            "supervision": {
+                "service": {
+                    "web.service": {
+                        "old": _service_present(),
+                        "new": _service_present(bundle="web-v2"),
+                    }
+                }
+            }
+        }
+    )
+
+    # 1. Neither domain_coverage nor proposed_goal supplied -> unknown coverage caps at 80
+    r_unk = score_goal_diff(
+        svc_meta_diff,
+        checks=_passing_checks(),
+        ai_reviews=_ok_ai_reviews(),
+    )
+    assert r_unk.score == 80
+    assert r_unk.band == "notice"
+    assert r_unk.mechanical_ceiling == 80
+    assert [c.code for c in r_unk.caps_applied] == ["non_comprehensive_domain"]
+    assert r_unk.caps_applied[0].triggers == ("supervision:unknown",)
+
+    # 2. Supplying comprehensive domain_coverage lifts the 80 cap -> 92
+    r_comp = score_goal_diff(
+        svc_meta_diff,
+        checks=_passing_checks(),
+        ai_reviews=_ok_ai_reviews(),
+        domain_coverage={"supervision": "comprehensive"},
+    )
+    assert r_comp.score == 92
+    assert r_comp.band == "plain"
+    assert r_comp.caps_applied == ()
+
+    # 3. Supplying coverage_changes -> comprehensive in the diff itself proves comprehensive -> 92
+    diff_with_cc = _make_diff(
+        coverage_changes={"supervision": {"old": "not-yet-migrated", "new": "comprehensive"}},
+        hunks=svc_meta_diff["hunks"],
+    )
+    r_cc = score_goal_diff(
+        diff_with_cc,
+        checks=_passing_checks(),
+        ai_reviews=_ok_ai_reviews(),
+    )
+    assert r_cc.score == 92
+    assert r_cc.caps_applied == ()
+
+    # 4. Verified proposed_goal supplies authoritative coverage (comprehensive vs not-yet-migrated)
+    prop_comp = {
+        "schema_version": 11,
+        "host": HOST_KEY,
+        "domains": {
+            "device-trust": {"coverage": "comprehensive", "entries": {}},
+            "supervision": {"coverage": "comprehensive", "entries": {}},
+        },
+    }
+    diff_pg = _make_diff(
+        hunks=svc_meta_diff["hunks"],
+        proposed_sha256="sha256:" + hashlib.sha256(rfc8785.dumps(prop_comp)).hexdigest(),
+    )
+    r_pg = score_goal_diff(
+        diff_pg,
+        checks=_passing_checks(),
+        ai_reviews=_ok_ai_reviews(),
+        proposed_goal=prop_comp,
+    )
+    assert r_pg.score == 92
+    assert r_pg.caps_applied == ()
+
+    # 5. Contradictory explicit domain_coverage vs verified proposed_goal fails closed
+    with pytest.raises(RiskScoreError) as exc_mis:
+        score_goal_diff(
+            diff_pg,
+            checks=_passing_checks(),
+            ai_reviews=_ok_ai_reviews(),
+            proposed_goal=prop_comp,
+            domain_coverage={"supervision": "not-yet-migrated"},
+        )
+    assert exc_mis.value.code == "domain_coverage_mismatch"
+
+
+def test_regression_artifact_tree_without_verified_goals_fails_closed_to_g1_privilege() -> None:
+    tree_old = {"state": "present", "sha256": TREE_SHA_A, "file_count": 3, "total_bytes": 1024}
+    tree_new = {"state": "present", "sha256": TREE_SHA_B, "file_count": 4, "total_bytes": 2048}
+
+    base_ord = {
+        "schema_version": 11,
+        "host": HOST_KEY,
+        "domains": {
+            "device-trust": {"coverage": "comprehensive", "entries": {}},
+            "dots": {
+                "coverage": "comprehensive",
+                "entries": {
+                    "artifact-tree": {"tools-tree": tree_old},
+                    "symlink": {
+                        "/Users/alice/app/cfg.toml": _symlink_present(
+                            target={"tree": "tools-tree", "relpath": "cfg.toml"}
+                        )
+                    },
+                },
+            },
+        },
+    }
+    prop_ord = copy.deepcopy(base_ord)
+    prop_ord["domains"]["dots"]["entries"]["artifact-tree"]["tools-tree"] = tree_new
+
+    diff_tree = _make_diff(
+        hunks={"dots": {"artifact-tree": {"tools-tree": {"old": tree_old, "new": tree_new}}}},
+        baseline_sha256="sha256:" + hashlib.sha256(rfc8785.dumps(base_ord)).hexdigest(),
+        proposed_sha256="sha256:" + hashlib.sha256(rfc8785.dumps(prop_ord)).hexdigest(),
+    )
+
+    # 1. No baseline/proposed goals -> fails closed to R-v11-tree-priv (cap 40, danger tier)
+    r_no_ctx = _score_checked(diff_tree)
+    assert r_no_ctx.score == 40
+    assert r_no_ctx.mechanical_ceiling == 40
+    assert [d.rule_id for d in r_no_ctx.deductions] == ["R-v11-tree-priv"]
+    assert r_no_ctx.hunk_tiers["hunks/dots/artifact-tree/tools-tree"] == "danger"
+
+    # 2. Only baseline_goal OR only proposed_goal -> still fails closed to R-v11-tree-priv
+    r_only_base = _score_checked(diff_tree, baseline_goal=base_ord)
+    assert [d.rule_id for d in r_only_base.deductions] == ["R-v11-tree-priv"]
+    assert r_only_base.mechanical_ceiling == 40
+
+    r_only_prop = _score_checked(diff_tree, proposed_goal=prop_ord)
+    assert [d.rule_id for d in r_only_prop.deductions] == ["R-v11-tree-priv"]
+    assert r_only_prop.mechanical_ceiling == 40
+
+    # 3. Hash-mismatched goal cannot downgrade R-v11-tree-priv (and clamps score to 0)
+    tampered_prop = copy.deepcopy(prop_ord)
+    tampered_prop["domains"]["dots"]["entries"]["symlink"] = {}
+    r_tampered = _score_checked(diff_tree, baseline_goal=base_ord, proposed_goal=tampered_prop)
+    assert r_tampered.score == 0
+    assert [d.rule_id for d in r_tampered.deductions] == ["R-v11-tree-priv"]
+
+    # 4. Both verified goals with only ordinary symlinks -> R-v11-tree-1 (score 85)
+    r_verified_ord = _score_checked(diff_tree, baseline_goal=base_ord, proposed_goal=prop_ord)
+    assert r_verified_ord.score == 85
+    assert [d.rule_id for d in r_verified_ord.deductions] == ["R-v11-tree-1"]
+
+    # 5. Verified goals where referencing ordinary-path symlink uses M7 conflict_policy=overwrite -> R-v11-tree-priv
+    base_ow = copy.deepcopy(base_ord)
+    base_ow["domains"]["dots"]["entries"]["symlink"]["/Users/alice/app/cfg.toml"]["conflict_policy"] = "overwrite"
+    prop_ow = copy.deepcopy(base_ow)
+    prop_ow["domains"]["dots"]["entries"]["artifact-tree"]["tools-tree"] = tree_new
+    diff_ow = _make_diff(
+        hunks={"dots": {"artifact-tree": {"tools-tree": {"old": tree_old, "new": tree_new}}}},
+        baseline_sha256="sha256:" + hashlib.sha256(rfc8785.dumps(base_ow)).hexdigest(),
+        proposed_sha256="sha256:" + hashlib.sha256(rfc8785.dumps(prop_ow)).hexdigest(),
+    )
+    r_ow = _score_checked(diff_ow, baseline_goal=base_ow, proposed_goal=prop_ow)
+    assert r_ow.score == 40
+    assert [d.rule_id for d in r_ow.deductions] == ["R-v11-tree-priv"]
+
+    # 6. Real in-tree broken fixture 22 (G-1 artifact-tree-only diff) fails closed standalone
+    repo_root = Path(__file__).resolve().parents[2]
+    fix22_path = (
+        repo_root / "examples" / "v11" / "broken" / "22-artifact-tree-privilege-propagation-g1" / "goal-diff.json"
+    )
+    fix22_diff = json.loads(fix22_path.read_text(encoding="utf-8"))
+    r_fix22 = _score_checked(fix22_diff)
+    assert [d.rule_id for d in r_fix22.deductions] == ["R-v11-tree-priv"]
+    assert r_fix22.mechanical_ceiling == 40
+    assert r_fix22.score == 40
+
+
+def test_regression_lockout_paths_sudoers_d_pam_conf_and_ancestors() -> None:
+    for lockout_path in (
+        "/etc/sudoers.d/tendcf",
+        "/private/etc/sudoers.d/tendcf",
+        "/ETC/Sudoers.d/TendCF",
+        "/etc/sudoers.d",
+        "/System/Volumes/Data/etc/sudoers.d/tendcf",
+        "/etc/pam.conf",
+        "/etc",
+    ):
+        for kind, entry in (
+            ("file", _file_present(owner="root")),
+            ("symlink", _symlink_present(owner="root")),
+        ):
+            r = _score_checked(
+                _make_diff(hunks={"system": {kind: {lockout_path: {"new": entry}}}}),
+                auto_refuse_floor=40,
+            )
+            assert [d.rule_id for d in r.deductions] == ["R-lockout-path"], (
+                f"expected R-lockout-path for {kind} {lockout_path}, got {r.deductions}"
+            )
+            assert r.score == 35
+            assert r.band == "danger"
+            assert r.auto_refused is True
+
+    # Non-lockout sibling name (sudoers.bak) stays E9 privilege (score 40, caution), not lockout
+    r_bak = _score_checked(
+        _make_diff(hunks={"system": {"file": {"/etc/sudoers.bak": {"new": _file_present(owner="root")}}}}),
+        auto_refuse_floor=40,
+    )
+    assert [d.rule_id for d in r_bak.deductions] == ["R-v11-file-priv"]
+    assert r_bak.score == 40
+    assert r_bak.band == "caution"
+    assert r_bak.auto_refused is False
+
+    # Real in-tree fixture 32 (/private/etc/sudoers.d/tendcf) hits lockout danger band & auto_refuse_floor=40
+    repo_root = Path(__file__).resolve().parents[2]
+    fix32_path = (
+        repo_root / "examples" / "v11" / "broken" / "32-darwin-private-etc-outside-home-privileged" / "goal-diff.json"
+    )
+    fix32_diff = json.loads(fix32_path.read_text(encoding="utf-8"))
+    r_fix32 = _score_checked(fix32_diff, auto_refuse_floor=40)
+    assert [d.rule_id for d in r_fix32.deductions] == ["R-lockout-path"]
+    assert r_fix32.score == 35
+    assert r_fix32.band == "danger"
+    assert r_fix32.auto_refused is True
+
+
+def test_regression_ai_review_family_spoofing_and_omitted_tier_blocked(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    diff = _plain_diff_95()
+    kp = "coverage_changes/supervision"
+
+    # 1. Spoofing family="anthropic" on model="gpt-5" fails closed (cannot collapse disagreement cap)
+    with pytest.raises(RiskScoreError) as exc_spoof:
+        _score_checked(
+            diff,
+            ai_reviews=[
+                {"reviewer_id": "r-claude", "model": "claude-opus-4", "status": "ok", "overall_tier": "caution"},
+                {
+                    "reviewer_id": "r-gpt",
+                    "model": "gpt-5",
+                    "family": "anthropic",
+                    "status": "ok",
+                    "overall_tier": "plain",
+                },
+            ],
+        )
+    assert exc_spoof.value.code == "ai_family_mismatch"
+
+    # 2. Same spoofing attack via CLI --ai-reviews exits with EXIT_ERROR (2)
+    diff_path = tmp_path / "diff.json"
+    diff_path.write_text(json.dumps(diff), encoding="utf-8")
+    spoof_reviews = tmp_path / "spoof-reviews.json"
+    spoof_reviews.write_text(
+        json.dumps(
+            [
+                {"reviewer_id": "r1", "model": "claude-opus-4", "status": "ok", "overall_tier": "caution"},
+                {
+                    "reviewer_id": "r2",
+                    "model": "gpt-5",
+                    "family": "anthropic",
+                    "status": "ok",
+                    "overall_tier": "plain",
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+    assert main(["--diff-json", str(diff_path), "--ai-reviews", str(spoof_reviews)]) == EXIT_ERROR
+    assert "ai_family_mismatch" in capsys.readouterr().err
+
+    # 3. Unknown model trying to claim a known or custom family fails closed
+    for claimed_fam in ("anthropic", "custom-family"):
+        with pytest.raises(RiskScoreError) as exc_unk_claim:
+            _score_checked(
+                diff,
+                ai_reviews=[
+                    {
+                        "reviewer_id": "r-unk",
+                        "model": "mystery-local-llm",
+                        "family": claimed_fam,
+                        "status": "ok",
+                        "overall_tier": "plain",
+                    }
+                ],
+            )
+        assert exc_unk_claim.value.code == "ai_family_mismatch"
+
+    # 4. Unknown model without family claim and status="ok" triggers CAP_CHECK_FAILED=60
+    r_unk_ok = _score_checked(
+        diff,
+        ai_reviews=[
+            {
+                "reviewer_id": "r-unk",
+                "model": "mystery-local-llm",
+                "status": "ok",
+                "overall_tier": "plain",
+            }
+        ],
+    )
+    assert r_unk_ok.score == 60
+    assert r_unk_ok.mechanical_ceiling == 60
+    assert [c.code for c in r_unk_ok.caps_applied] == ["check_failed"]
+    assert r_unk_ok.caps_applied[0].triggers == ("ai-reviewer:r-unk:unknown_model_family",)
+
+    # 5. Child finding inside a gpt-5 review cannot override family or model to anthropic
+    for bad_child in (
+        {"key_path": kp, "deduction": 0, "reason": "ok", "family": "anthropic", "tier": "plain"},
+        {"key_path": kp, "deduction": 0, "reason": "ok", "model": "claude-opus-4", "tier": "plain"},
+    ):
+        with pytest.raises(RiskScoreError) as exc_child:
+            _score_checked(
+                diff,
+                ai_reviews=[
+                    {
+                        "reviewer_id": "r-gpt",
+                        "model": "gpt-5",
+                        "status": "ok",
+                        "findings": [bad_child],
+                    }
+                ],
+            )
+        assert exc_child.value.code == "ai_family_mismatch"
+
+    # 6. Standalone AIFinding with contradictory model/family or unknown free-text family fails closed
+    with pytest.raises(RiskScoreError) as exc_f_mis:
+        _score_checked(
+            diff,
+            ai_findings=[AIFinding(key_path=kp, deduction=0, reason="ok", model="gpt-5", family="anthropic")],
+        )
+    assert exc_f_mis.value.code == "ai_family_mismatch"
+
+    with pytest.raises(RiskScoreError) as exc_f_unk:
+        _score_checked(
+            diff,
+            ai_findings=[AIFinding(key_path=kp, deduction=0, reason="ok", family="spoofed-family")],
+        )
+    assert exc_f_unk.value.code == "invalid_ai_finding"
+
+    # 7. Matching explicit family works normally and preserves disagreement cap 70
+    r_match = _score_checked(
+        diff,
+        ai_reviews=[
+            {"reviewer_id": "r1", "model": "claude-opus-4", "family": "anthropic", "status": "ok", "overall_tier": "caution"},
+            {"reviewer_id": "r2", "model": "gpt-5", "family": "openai", "status": "ok", "overall_tier": "plain"},
+        ],
+    )
+    assert r_match.score == 70
+    assert [c.code for c in r_match.caps_applied] == ["ai_family_disagreement"]
+
+    # 8. Second family omitting overall_tier (None, no findings) cannot dodge disagreement cap 70
+    r_omit_tier = _score_checked(
+        diff,
+        ai_reviews=[
+            {"reviewer_id": "r1", "model": "claude-opus-4", "status": "ok", "overall_tier": "caution"},
+            {"reviewer_id": "r2", "model": "gpt-5", "status": "ok"},
+        ],
+    )
+    assert r_omit_tier.score == 70
+    assert [c.code for c in r_omit_tier.caps_applied] == ["ai_family_disagreement"]
+
+    # 9. PrechangeReviewResult adapter checks model/family consistency and handles unknown paused cleanly
+    paused_unk = PrechangeReviewResult(
+        verdict=PrechangeVerdict.PAUSE_ROLLOUT,
+        rationale="INCONCLUSIVE: unknown reviewer model family.",
+        flagged_hunks=(),
+        risk_flags=("reviewer-inconclusive",),
+        cross_family_verified=False,
+        author_family="anthropic",
+        reviewer_family="unknown",
+        error_code="cross_family_unknown_family",
+    )
+    r_paused_unk = _score_checked(diff, ai_reviews=[paused_unk])
+    assert r_paused_unk.score == 60
+    assert [c.code for c in r_paused_unk.caps_applied] == ["check_failed"]
+
+    proceed_openai = PrechangeReviewResult(
+        verdict=PrechangeVerdict.PROCEED_TO_OWNER_CONSENT,
+        rationale="Looks clean.",
+        flagged_hunks=(),
+        risk_flags=(),
+        cross_family_verified=True,
+        author_family="anthropic",
+        reviewer_family="openai",
+    )
+    with pytest.raises(RiskScoreError) as exc_adapt:
+        ai_review_from_prechange_result(proceed_openai, reviewer_model="claude-opus-4")
+    assert exc_adapt.value.code == "ai_family_mismatch"

@@ -85,6 +85,7 @@ __all__ = [
     "MAX_AI_AGGREGATE_DEDUCTION",
     "MAX_SCORE",
     "MIN_SCORE",
+    "REQUIRED_CHECKS",
     "RULE_BY_ID",
     "RULE_SET_VERSION",
     "SEVERITY_PENALTIES",
@@ -216,6 +217,9 @@ TRUST_TIER_STRICTNESS: dict[str, int] = {
 CHECK_STATUSES: frozenset[str] = frozenset(
     {"passed", "failed", "not-run", "unavailable", "error", "timeout"}
 )
+# External prerequisite checks required to avoid CAP_CHECK_FAILED (09-safety-score-and-tui.md Q3).
+# Deterministic `rules` runs inside `score_goal_diff`; `ai-review` is attested via `ai_reviews`.
+REQUIRED_CHECKS: tuple[str, ...] = ("schema", "simulate-preview")
 AI_REVIEW_STATUSES: frozenset[str] = frozenset(
     {"ok", "unavailable", "failed", "timeout", "error", "pause-rollout"}
 )
@@ -312,6 +316,8 @@ _HOME_USER_RE = re.compile(r"^/(?:users|home)/([^/]+)(?:/(.*))?\Z")
 _LOCKOUT_PATH_PREFIXES_FOLDED: tuple[str, ...] = (
     "/private/etc/ssh",
     "/private/etc/sudoers",
+    "/private/etc/sudoers.d",
+    "/private/etc/pam.conf",
     "/private/etc/pam.d",
     "/private/etc/pf.conf",
     "/private/etc/pf.anchors",
@@ -1235,8 +1241,10 @@ def _is_lockout_path(path: str) -> bool:
     if not isinstance(path, str) or not path.startswith("/"):
         return False
     norm = darwin_norm_key(path)
+    if norm == "/":
+        return True
     for pref in _LOCKOUT_PATH_PREFIXES_FOLDED:
-        if norm == pref or norm.startswith(pref + "/"):
+        if norm == pref or norm.startswith(pref + "/") or pref.startswith(norm + "/"):
             return True
     return False
 
@@ -1551,6 +1559,7 @@ def _normalize_checks(checks: Sequence[CheckStatus | Mapping[str, Any]] | None) 
     if isinstance(checks, (str, bytes, Mapping)) or not isinstance(checks, Sequence):
         raise RiskScoreError("invalid_checks", "checks must be a sequence of CheckStatus or mappings")
     out: list[CheckStatus] = []
+    seen_names: set[str] = set()
     for idx, item in enumerate(checks):
         if isinstance(item, CheckStatus):
             name, status, detail = item.name, item.status, item.detail
@@ -1581,7 +1590,14 @@ def _normalize_checks(checks: Sequence[CheckStatus | Mapping[str, Any]] | None) 
             )
         if not isinstance(detail, str) or _has_control_chars(detail):
             raise RiskScoreError("invalid_checks", f"checks[{idx}].detail must be single-line str")
-        out.append(CheckStatus(name=name.strip(), status=status, detail=detail.strip()))
+        clean_name = name.strip()
+        if clean_name in seen_names:
+            raise RiskScoreError(
+                "duplicate_check_name",
+                f"duplicate check name {clean_name!r} at checks[{idx}]",
+            )
+        seen_names.add(clean_name)
+        out.append(CheckStatus(name=clean_name, status=status, detail=detail.strip()))
     return out
 
 
@@ -1654,15 +1670,50 @@ def _normalize_domain_coverage(
     return out
 
 
-def _resolve_family(explicit_family: str | None, model: str) -> str:
+def _resolve_family(
+    explicit_family: str | None,
+    model: str,
+    *,
+    label: str = "ai_finding",
+) -> str:
+    """Resolve canonical model family, preferring `model` and failing closed on spoofing/mismatch.
+
+    Untrusted AI review payloads must never override a model's derived family or inject
+    arbitrary free-text family strings to collapse cross-family disagreement (`Q7`).
+    """
+    clean_model = model.strip()
+    model_fam = normalize_model_family(clean_model) if clean_model else "unknown"
+
     if explicit_family is not None:
         if not isinstance(explicit_family, str) or _has_control_chars(explicit_family):
-            raise RiskScoreError("invalid_ai_finding", f"invalid family value: {explicit_family!r}")
+            raise RiskScoreError("invalid_ai_finding", f"{label}: invalid family value: {explicit_family!r}")
         cleaned = explicit_family.strip()
         if cleaned:
-            norm = normalize_model_family(cleaned)
-            return norm if norm != "unknown" else cleaned.lower()
-    return normalize_model_family(model)
+            is_literal_unknown = cleaned.lower() == "unknown"
+            exp_fam = "unknown" if is_literal_unknown else normalize_model_family(cleaned)
+            if clean_model:
+                if not is_literal_unknown and exp_fam == "unknown":
+                    raise RiskScoreError(
+                        "ai_family_mismatch",
+                        f"{label} declares unrecognized family {cleaned!r} for model {clean_model!r}",
+                    )
+                if exp_fam != model_fam:
+                    raise RiskScoreError(
+                        "ai_family_mismatch",
+                        (
+                            f"{label} declares family {cleaned!r} ({exp_fam!r}) "
+                            f"contradicting model {clean_model!r} ({model_fam!r})"
+                        ),
+                    )
+                return model_fam
+            if not is_literal_unknown and exp_fam == "unknown":
+                raise RiskScoreError(
+                    "invalid_ai_finding",
+                    f"{label} declares unrecognized model family {cleaned!r}",
+                )
+            return exp_fam
+
+    return model_fam
 
 
 def _normalize_ai_finding(
@@ -1672,12 +1723,14 @@ def _normalize_ai_finding(
     default_reviewer_id: str = "",
     default_model: str = "",
     default_family: str | None = None,
+    enforced_family: str | None = None,
 ) -> AIFinding:
     if isinstance(item, AIFinding):
         key_path = item.key_path
         deduction = item.deduction
         reason = item.reason
         reviewer_id = item.reviewer_id or default_reviewer_id
+        explicit_model = item.model
         model = item.model or default_model
         raw_family = item.family if item.family else default_family
         tier = item.tier
@@ -1697,6 +1750,7 @@ def _normalize_ai_finding(
         deduction = item["deduction"]
         reason = item["reason"]
         reviewer_id = item.get("reviewer_id", default_reviewer_id)
+        explicit_model = item.get("model", "")
         model = item.get("model", default_model)
         raw_family = item.get("family", default_family)
         tier = item.get("tier")
@@ -1730,6 +1784,8 @@ def _normalize_ai_finding(
         raise RiskScoreError("invalid_ai_finding", f"{label}.reviewer_id must be a single-line str")
     if not isinstance(model, str) or _has_control_chars(model):
         raise RiskScoreError("invalid_ai_finding", f"{label}.model must be a single-line str")
+    if not isinstance(explicit_model, str) or _has_control_chars(explicit_model):
+        raise RiskScoreError("invalid_ai_finding", f"{label}.model must be a single-line str")
     if tier is not None:
         if not isinstance(tier, str) or tier not in TIER_RANK:
             raise RiskScoreError(
@@ -1737,7 +1793,22 @@ def _normalize_ai_finding(
                 f"{label}.tier must be one of {TIERS}, got {tier!r}",
             )
 
-    family = _resolve_family(raw_family, model)
+    family = _resolve_family(raw_family, model, label=label)
+    if enforced_family is not None:
+        if explicit_model.strip() and normalize_model_family(explicit_model) != enforced_family:
+            raise RiskScoreError(
+                "ai_family_mismatch",
+                (
+                    f"{label}.model={explicit_model.strip()!r} resolves to "
+                    f"{normalize_model_family(explicit_model)!r}, contradicting parent review family {enforced_family!r}"
+                ),
+            )
+        if family != enforced_family:
+            raise RiskScoreError(
+                "ai_family_mismatch",
+                f"{label}.family={family!r} contradicts parent review family {enforced_family!r}",
+            )
+        family = enforced_family
     return AIFinding(
         key_path=key_path,
         deduction=deduction,
@@ -1767,13 +1838,14 @@ def ai_review_from_prechange_result(
 
     eff_model = reviewer_model if reviewer_model is not None else result.reviewer_family
     eff_id = reviewer_id if reviewer_id is not None else f"prechange:{result.reviewer_family}"
+    resolved_family = _resolve_family(result.reviewer_family, eff_model, label="prechange_review")
 
     if result.inconclusive or result.verdict is PrechangeVerdict.PAUSE_ROLLOUT:
         status = "pause-rollout" if result.error_code is None else "error"
         return AIReviewReport(
             reviewer_id=eff_id,
             model=eff_model,
-            family=result.reviewer_family,
+            family=resolved_family,
             status=status,
             findings=(),
             overall_tier=None,
@@ -1788,7 +1860,7 @@ def ai_review_from_prechange_result(
                 reason=c.reason,
                 reviewer_id=eff_id,
                 model=eff_model,
-                family=result.reviewer_family,
+                family=resolved_family,
                 tier="caution",
             )
             for c in result.flagged_hunks
@@ -1796,7 +1868,7 @@ def ai_review_from_prechange_result(
         return AIReviewReport(
             reviewer_id=eff_id,
             model=eff_model,
-            family=result.reviewer_family,
+            family=resolved_family,
             status="ok",
             findings=findings,
             overall_tier="caution",
@@ -1805,7 +1877,7 @@ def ai_review_from_prechange_result(
     return AIReviewReport(
         reviewer_id=eff_id,
         model=eff_model,
-        family=result.reviewer_family,
+        family=resolved_family,
         status="ok",
         findings=(),
         overall_tier="plain",
@@ -1883,7 +1955,7 @@ def _normalize_ai_reviews(
         if isinstance(raw_findings, (str, bytes, Mapping)) or not isinstance(raw_findings, Sequence):
             raise RiskScoreError("invalid_ai_review", f"{label}.findings must be a sequence")
 
-        family = _resolve_family(raw_family, model)
+        family = _resolve_family(raw_family, model, label=label)
         norm_findings = tuple(
             _normalize_ai_finding(
                 f,
@@ -1891,6 +1963,7 @@ def _normalize_ai_reviews(
                 default_reviewer_id=reviewer_id.strip(),
                 default_model=model.strip(),
                 default_family=family,
+                enforced_family=family,
             )
             for f_idx, f in enumerate(raw_findings)
         )
@@ -1962,32 +2035,63 @@ def _is_trust_policy_loosened(
     return False, f"tier={old_tier}->{new_tier}, local_yes_required={old_yes}->{new_yes}"
 
 
-def _tree_backs_privileged_symlink(
+def _goal_domain_symlink_tree_status(
+    goal: Mapping[str, Any] | None,
+    domain: str,
+    tree_id: str,
+) -> tuple[bool, bool]:
+    """Inspect `goal` symlinks referencing `tree_id` in `domain`.
+
+    Returns `(backs_privileged_symlink, context_valid)`.
+    """
+    if not isinstance(goal, Mapping):
+        return False, False
+    domains = goal.get("domains")
+    if not isinstance(domains, Mapping):
+        return False, False
+    dom_obj = domains.get(domain)
+    if dom_obj is None:
+        return False, True
+    if not isinstance(dom_obj, Mapping):
+        return False, False
+    entries = dom_obj.get("entries")
+    if entries is None:
+        return False, True
+    if not isinstance(entries, Mapping):
+        return False, False
+    symlinks = entries.get("symlink")
+    if symlinks is None:
+        return False, True
+    if not isinstance(symlinks, Mapping):
+        return False, False
+    for sym_path, sym_entry in symlinks.items():
+        if not isinstance(sym_entry, Mapping):
+            return False, False
+        if sym_entry.get("state") != "present":
+            continue
+        target = sym_entry.get("target")
+        if not isinstance(target, Mapping):
+            return False, False
+        if target.get("tree") == tree_id:
+            if sym_entry.get("conflict_policy") == "overwrite" or is_privileged_path(
+                str(sym_path), owner=sym_entry.get("owner")
+            ):
+                return True, True
+    return False, True
+
+
+def _artifact_tree_privilege_reason(
     domain: str,
     tree_id: str,
     diff: Mapping[str, Any],
     baseline_goal: Mapping[str, Any] | None,
     proposed_goal: Mapping[str, Any] | None,
-) -> bool:
-    """Check G-1: True iff any symlink referencing `tree_id` in `domain` sits on a privileged path."""
-    for goal in (baseline_goal, proposed_goal):
-        if not isinstance(goal, Mapping):
-            continue
-        dom_obj = (goal.get("domains") or {}).get(domain)
-        if not isinstance(dom_obj, Mapping):
-            continue
-        symlinks = (dom_obj.get("entries") or {}).get("symlink")
-        if not isinstance(symlinks, Mapping):
-            continue
-        for sym_path, sym_entry in symlinks.items():
-            if not isinstance(sym_entry, Mapping) or sym_entry.get("state") != "present":
-                continue
-            target = sym_entry.get("target")
-            if isinstance(target, Mapping) and target.get("tree") == tree_id:
-                if is_privileged_path(str(sym_path), owner=sym_entry.get("owner")):
-                    return True
-
-    # Also inspect symlink hunks within the diff itself so standalone diffs still catch G-1.
+    *,
+    baseline_verified: bool,
+    proposed_verified: bool,
+) -> str | None:
+    """Return a non-empty privilege reason under G-1, failing closed if goal context is unavailable."""
+    # First inspect sibling symlink hunks within the diff itself.
     dom_hunks = (diff.get("hunks") or {}).get(domain)
     if isinstance(dom_hunks, Mapping):
         sym_hunks = dom_hunks.get("symlink")
@@ -2001,9 +2105,30 @@ def _tree_backs_privileged_symlink(
                         continue
                     target = side_obj.get("target")
                     if isinstance(target, Mapping) and target.get("tree") == tree_id:
-                        if is_privileged_path(str(sym_path), owner=side_obj.get("owner")):
-                            return True
-    return False
+                        if side_obj.get("conflict_policy") == "overwrite" or is_privileged_path(
+                            str(sym_path), owner=side_obj.get("owner")
+                        ):
+                            return f"artifact-tree {tree_id} backs privileged symlink (G-1)"
+
+    # Inspect any supplied goals for explicit privileged symlink references.
+    base_priv, base_ok = _goal_domain_symlink_tree_status(baseline_goal, domain, tree_id)
+    prop_priv, prop_ok = _goal_domain_symlink_tree_status(proposed_goal, domain, tree_id)
+    if base_priv or prop_priv:
+        return f"artifact-tree {tree_id} backs privileged symlink (G-1)"
+
+    # Unchanged symlinks do not appear in canonical diffs; without verified baseline and
+    # proposed goal context we cannot rule out G-1 privilege propagation, so fail closed.
+    if not (baseline_verified and proposed_verified):
+        return (
+            f"artifact-tree {tree_id} fails closed to privileged "
+            "(G-1: verified baseline_goal and proposed_goal context required)"
+        )
+    if not (base_ok and prop_ok):
+        return (
+            f"artifact-tree {tree_id} fails closed to privileged "
+            "(G-1: malformed goal symlink context)"
+        )
+    return None
 
 
 def _file_or_symlink_privilege_reason(
@@ -2498,6 +2623,8 @@ def _evaluate_state_hunk(
     diff: Mapping[str, Any],
     baseline_goal: Mapping[str, Any] | None,
     proposed_goal: Mapping[str, Any] | None,
+    baseline_verified: bool,
+    proposed_verified: bool,
     uncovered_kinds: set[str],
     non_comprehensive_triggers: set[str],
 ) -> list[Deduction]:
@@ -2532,27 +2659,30 @@ def _evaluate_state_hunk(
         return _evaluate_symlink_hunk(entry_id, key_path, old_entry, new_entry, non_comprehensive_triggers)
 
     # artifact-tree
-    if old_entry is not None and new_entry is None:
-        if old_entry.get("state") == "absent":
-            return [_make_deduction("R-del-3", key_path=key_path, detail=f"artifact-tree {entry_id} tombstone dropped")]
-        if _tree_backs_privileged_symlink(domain, entry_id, diff, baseline_goal, proposed_goal):
-            return [
-                _make_deduction(
-                    "R-v11-tree-priv",
-                    key_path=key_path,
-                    detail=f"artifact-tree {entry_id} backing privileged symlink removed",
-                )
-            ]
-        return [_make_deduction("R-del-1", key_path=key_path, detail=f"artifact-tree {entry_id} bare-deleted")]
+    if old_entry is not None and new_entry is None and old_entry.get("state") == "absent":
+        return [_make_deduction("R-del-3", key_path=key_path, detail=f"artifact-tree {entry_id} tombstone dropped")]
 
-    if _tree_backs_privileged_symlink(domain, entry_id, diff, baseline_goal, proposed_goal):
+    priv_reason = _artifact_tree_privilege_reason(
+        domain,
+        entry_id,
+        diff,
+        baseline_goal,
+        proposed_goal,
+        baseline_verified=baseline_verified,
+        proposed_verified=proposed_verified,
+    )
+    if priv_reason is not None:
         return [
             _make_deduction(
                 "R-v11-tree-priv",
                 key_path=key_path,
-                detail=f"artifact-tree {entry_id} backs privileged symlink (G-1)",
+                detail=priv_reason,
             )
         ]
+
+    if old_entry is not None and new_entry is None:
+        return [_make_deduction("R-del-1", key_path=key_path, detail=f"artifact-tree {entry_id} bare-deleted")]
+
     op = "added" if old_entry is None else "updated"
     return [_make_deduction("R-v11-tree-1", key_path=key_path, detail=f"artifact-tree {entry_id} {op}")]
 
@@ -2587,7 +2717,10 @@ def score_goal_diff(
     """Compute the deterministic B8/Q7 0-100 risk score over a canonical `goal-diff`.
 
     Fail-closed on malformed diffs, invalid AI inputs (including any attempt to raise
-    the score or pass bool/NaN/Inf), or out-of-range `auto_refuse_floor`.
+    the score, spoof model family, or pass bool/NaN/Inf), missing prerequisite check
+    or AI review evidence (capped at 60), unknown coverage for touched state domains
+    (capped at 80), missing verified goal context for `artifact-tree` hunks (G-1
+    privilege cap 40), or out-of-range `auto_refuse_floor`.
     """
     validated_diff = _validate_goal_diff_envelope(diff)
     validated_floor = _validate_auto_refuse_floor(auto_refuse_floor)
@@ -2610,6 +2743,8 @@ def score_goal_diff(
         extra_ai_findings = []
 
     # Optional goal hash integrity verification when baseline/proposed goals are supplied.
+    baseline_verified = False
+    proposed_verified = False
     for goal_label, goal_obj, expected_key in (
         ("baseline_goal", baseline_goal, "baseline_sha256"),
         ("proposed_goal", proposed_goal, "proposed_sha256"),
@@ -2619,7 +2754,12 @@ def score_goal_diff(
                 raise RiskScoreError("invalid_goal", f"{goal_label} must be a mapping")
             _check_json_value_safety(goal_obj, label=goal_label)
             actual_sha = _canonical_sha256(goal_obj)
-            if not hmac.compare_digest(actual_sha, validated_diff[expected_key]):
+            if hmac.compare_digest(actual_sha, validated_diff[expected_key]):
+                if goal_label == "baseline_goal":
+                    baseline_verified = True
+                else:
+                    proposed_verified = True
+            else:
                 norm_integrity.append(
                     IntegrityFlag(
                         code=f"{goal_label}_hash_mismatch",
@@ -2627,17 +2767,39 @@ def score_goal_diff(
                     )
                 )
 
-    # Extract domain coverage from proposed_goal (if provided) as fallback to explicit domain_coverage.
+    # Assemble effective domain coverage from coverage_changes, hash-verified proposed_goal,
+    # and explicit domain_coverage; fail closed on contradictory declarations.
     effective_dom_cov: dict[str, str] = {}
-    if isinstance(proposed_goal, Mapping):
+    cc_for_cov = validated_diff.get("coverage_changes")
+    if isinstance(cc_for_cov, Mapping):
+        for dom_name, trans in cc_for_cov.items():
+            effective_dom_cov[dom_name] = trans["new"]
+    if proposed_verified and isinstance(proposed_goal, Mapping):
         pg_domains = proposed_goal.get("domains")
         if isinstance(pg_domains, Mapping):
             for dom_name, dom_obj in pg_domains.items():
                 if isinstance(dom_name, str) and isinstance(dom_obj, Mapping):
                     cov_val = dom_obj.get("coverage")
                     if isinstance(cov_val, str) and cov_val in GOAL_COVERAGE_VALUES:
+                        if dom_name in effective_dom_cov and effective_dom_cov[dom_name] != cov_val:
+                            raise RiskScoreError(
+                                "domain_coverage_mismatch",
+                                (
+                                    f"domain {dom_name!r} coverage in proposed_goal ({cov_val!r}) "
+                                    f"contradicts coverage_changes ({effective_dom_cov[dom_name]!r})"
+                                ),
+                            )
                         effective_dom_cov[dom_name] = cov_val
-    effective_dom_cov.update(norm_dom_cov)
+    for dom_name, cov_val in norm_dom_cov.items():
+        if dom_name in effective_dom_cov and effective_dom_cov[dom_name] != cov_val:
+            raise RiskScoreError(
+                "domain_coverage_mismatch",
+                (
+                    f"explicit domain_coverage[{dom_name!r}]={cov_val!r} "
+                    f"contradicts goal/diff coverage ({effective_dom_cov[dom_name]!r})"
+                ),
+            )
+        effective_dom_cov[dom_name] = cov_val
 
     valid_key_paths = collect_diff_key_paths(validated_diff)
     deductions: list[Deduction] = []
@@ -2686,8 +2848,12 @@ def score_goal_diff(
     if "hunks" in validated_diff:
         hunks = validated_diff["hunks"]
         for dom in sorted(hunks.keys()):
-            if dom != TRUST_DOMAIN and dom in effective_dom_cov and effective_dom_cov[dom] != "comprehensive":
-                non_comprehensive_triggers.add(dom)
+            if dom != TRUST_DOMAIN:
+                dom_cov = effective_dom_cov.get(dom)
+                if dom_cov is None:
+                    non_comprehensive_triggers.add(f"{dom}:unknown")
+                elif dom_cov != "comprehensive":
+                    non_comprehensive_triggers.add(dom)
             kinds = hunks[dom]
             for kind in sorted(kinds.keys()):
                 entries = kinds[kind]
@@ -2711,6 +2877,8 @@ def score_goal_diff(
                             diff=validated_diff,
                             baseline_goal=baseline_goal,
                             proposed_goal=proposed_goal,
+                            baseline_verified=baseline_verified,
+                            proposed_verified=proposed_verified,
                             uncovered_kinds=uncovered_kinds,
                             non_comprehensive_triggers=non_comprehensive_triggers,
                         )
@@ -2722,11 +2890,18 @@ def score_goal_diff(
     for kp in sorted(valid_key_paths.keys()):
         hunk_tiers.setdefault(kp, "plain")
 
-    # 4. Evaluate AI reviews & findings (Q7: subtract-only, key-path-cited only, aggregate cap 30)
+    # 4. Evaluate required checks & AI reviews/findings (Q3 / Q7: fail-closed when omitted)
     failed_check_triggers: set[str] = set()
+    checks_by_name = {chk.name: chk for chk in norm_checks}
+    for req_name in REQUIRED_CHECKS:
+        if req_name not in checks_by_name:
+            failed_check_triggers.add(f"{req_name}:not-run")
     for chk in norm_checks:
         if chk.status != "passed":
             failed_check_triggers.add(f"{chk.name}:{chk.status}")
+
+    if not norm_reviews:
+        failed_check_triggers.add("ai-review:not-run")
 
     all_ai_findings: list[AIFinding] = list(extra_ai_findings)
     # Track per-family tiers for cross-family disagreement detection (never alters hunk_tiers!).
@@ -2738,8 +2913,18 @@ def score_goal_diff(
             err_suffix = f"({rev.error_code})" if rev.error_code else rev.status
             failed_check_triggers.add(f"ai-reviewer:{rev.reviewer_id}:{err_suffix}")
         fam = rev.family or "unknown"
-        if fam != "unknown" and rev.overall_tier is not None:
-            family_overall_tiers.setdefault(fam, set()).add(rev.overall_tier)
+        if rev.status == "ok" and fam == "unknown":
+            failed_check_triggers.add(f"ai-reviewer:{rev.reviewer_id}:unknown_model_family")
+        if fam != "unknown":
+            if rev.overall_tier is not None:
+                family_overall_tiers.setdefault(fam, set()).add(rev.overall_tier)
+            elif rev.status == "ok":
+                has_valid_finding_tier = any(
+                    f.tier is not None and bool(f.key_path) and f.key_path in valid_key_paths
+                    for f in rev.findings
+                )
+                if not has_valid_finding_tier:
+                    family_overall_tiers.setdefault(fam, set()).add("plain")
         all_ai_findings.extend(rev.findings)
 
     applied_ai: list[AppliedAIFinding] = []
@@ -2864,7 +3049,7 @@ def score_goal_diff(
             CapApplied(
                 code="non_comprehensive_domain",
                 ceiling=CAP_NON_COMPREHENSIVE_DOMAIN,
-                reason="A touched domain does not have comprehensive coverage; score capped at 80.",
+                reason="A touched domain does not have verified comprehensive coverage; score capped at 80.",
                 triggers=tuple(sorted(non_comprehensive_triggers)),
             )
         )
@@ -3038,17 +3223,25 @@ def _parse_cli_args(argv: Sequence[str] | None) -> argparse.Namespace:
         description="Compute deterministic Stage 8 0-100 risk score (B8/Q7) over a canonical goal-diff.",
     )
     parser.add_argument("--diff-json", required=True, help="Path to canonical goal-diff JSON file")
-    parser.add_argument("--baseline-goal", default=None, help="Optional baseline goal-file JSON path")
-    parser.add_argument("--proposed-goal", default=None, help="Optional proposed goal-file JSON path")
+    parser.add_argument(
+        "--baseline-goal",
+        default=None,
+        help="Optional baseline goal-file JSON path (required with --proposed-goal to classify artifact-tree updates as ordinary under G-1)",
+    )
+    parser.add_argument(
+        "--proposed-goal",
+        default=None,
+        help="Optional proposed goal-file JSON path (supplies verified domain coverage and G-1 artifact-tree context)",
+    )
     parser.add_argument(
         "--domain-coverage",
         default=None,
-        help="Optional JSON file mapping domain -> coverage string",
+        help="Optional JSON file mapping domain -> coverage string (omitted touched-domain coverage caps at 80)",
     )
     parser.add_argument(
         "--ai-reviews",
         default=None,
-        help="Optional JSON file containing a list of AIReviewReport objects",
+        help="Optional JSON file containing a list of AIReviewReport objects (omitting caps score at 60)",
     )
     parser.add_argument(
         "--ai-findings",
@@ -3058,7 +3251,7 @@ def _parse_cli_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--checks",
         default=None,
-        help="Optional JSON file containing a list of CheckStatus objects",
+        help="Optional JSON file containing a list of CheckStatus objects (missing schema/simulate-preview caps score at 60)",
     )
     parser.add_argument(
         "--integrity-flags",
