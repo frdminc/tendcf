@@ -29,10 +29,16 @@ N4 = _load_drills()
 
 
 def _persistent_test_parent() -> Path:
-    p = Path.home() / ".cache" / "tendcf-n4-test"
-    p.mkdir(parents=True, exist_ok=True)
-    os.chmod(p, 0o700)
-    return p
+    """Validate `$HOME/.cache` without following symlinks and NEVER chmod an existing shared directory."""
+    home = Path(N4.pwd.getpwuid(os.geteuid()).pw_dir)
+    N4._validate_path_no_symlinks(home, label="test home", must_exist=True, expect_kind="dir", require_owned=True)
+    cache = home / ".cache"
+    try:
+        os.lstat(cache)
+    except FileNotFoundError:
+        os.mkdir(cache, 0o700)
+    N4._validate_path_no_symlinks(cache, label="test cache", must_exist=True, expect_kind="dir", require_owned=True)
+    return cache
 
 
 class N4VolumePlanTests(unittest.TestCase):
@@ -97,6 +103,7 @@ class N4VolumePlanTests(unittest.TestCase):
         }
         good_info = {
             "NEW-UUID": {
+                "VolumeUUID": "NEW-UUID",
                 "APFSContainerReference": "disk3",
                 "Internal": True,
                 "FilesystemType": "apfs",
@@ -114,8 +121,27 @@ class N4VolumePlanTests(unittest.TestCase):
             N4.select_new_apfs_volume(
                 before, before, expected_container="disk3", expected_name="TendcfAnchor", expected_mount="/Volumes/TendcfAnchor", info_by_uuid=good_info
             )
-        # Wrong container / external disk / wrong mount
+        # Missing before container must fail (not look like empty inventory)
+        with self.assertRaises(RuntimeError):
+            N4.select_new_apfs_volume(
+                {"Containers": []}, after, expected_container="disk3", expected_name="TendcfAnchor", expected_mount="/Volumes/TendcfAnchor", info_by_uuid=good_info
+            )
+        # Multiple added volumes refused
+        after_two = {
+            "Containers": [
+                {
+                    "ContainerReference": "disk3",
+                    "Volumes": [{"APFSVolumeUUID": "OLD-UUID"}, {"APFSVolumeUUID": "NEW-UUID"}, {"APFSVolumeUUID": "NEW-2"}],
+                }
+            ]
+        }
+        with self.assertRaises(RuntimeError):
+            N4.select_new_apfs_volume(
+                before, after_two, expected_container="disk3", expected_name="TendcfAnchor", expected_mount="/Volumes/TendcfAnchor", info_by_uuid=good_info
+            )
+        # Wrong VolumeUUID / wrong container / external disk / wrong mount
         for patch in (
+            {"VolumeUUID": "OLD-UUID"},
             {"APFSContainerReference": "disk4"},
             {"Internal": False},
             {"VolumeName": "OtherVol"},
@@ -126,6 +152,81 @@ class N4VolumePlanTests(unittest.TestCase):
                 N4.select_new_apfs_volume(
                     before, after, expected_container="disk3", expected_name="TendcfAnchor", expected_mount="/Volumes/TendcfAnchor", info_by_uuid=bad_info
                 )
+
+    def test_rendered_plan_volume_python_verifier_executes_and_rejects_uuid_mismatch(self) -> None:
+        """Actually execute the emitted ACTUAL_MOUNT verifier from build_volume_plan against a fake diskutil."""
+        import plistlib
+
+        plan = N4.build_volume_plan(container="disk3", volume_name="TendcfAnchor", owner_user="alice", quota="256m")
+        verifier_line = next(line for line in plan["bootstrap_commands"] if line.startswith("ACTUAL_MOUNT="))
+
+        with tempfile.TemporaryDirectory(prefix="tendcf-n4-exec-", dir=_persistent_test_parent()) as td:
+            fake_du = Path(td) / "diskutil"
+            fake_du.write_text(
+                f"#!{sys.executable}\n"
+                "import os, plistlib, sys\n"
+                "mode = os.environ['FAKE_DU_MODE']\n"
+                "uid = 'OLD-UUID' if mode == 'bad_uuid' else 'NEW-UUID'\n"
+                "sys.stdout.buffer.write(plistlib.dumps({\n"
+                "  'VolumeUUID': uid, 'APFSContainerReference': 'disk3', 'Internal': True,\n"
+                "  'FilesystemType': 'apfs', 'VolumeName': 'TendcfAnchor', 'MountPoint': '/Volumes/TendcfAnchor',\n"
+                "}))\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_du, 0o700)
+            patched_cmd = verifier_line.replace("/usr/sbin/diskutil", os.fspath(fake_du))
+            before_xml = plistlib.dumps(
+                {"Containers": [{"ContainerReference": "disk3", "Volumes": [{"APFSVolumeUUID": "OLD-UUID"}]}]}
+            ).decode("utf-8")
+            after_one_xml = plistlib.dumps(
+                {
+                    "Containers": [
+                        {
+                            "ContainerReference": "disk3",
+                            "Volumes": [{"APFSVolumeUUID": "OLD-UUID"}, {"APFSVolumeUUID": "NEW-UUID"}],
+                        }
+                    ]
+                }
+            ).decode("utf-8")
+            after_two_xml = plistlib.dumps(
+                {
+                    "Containers": [
+                        {
+                            "ContainerReference": "disk3",
+                            "Volumes": [
+                                {"APFSVolumeUUID": "OLD-UUID"},
+                                {"APFSVolumeUUID": "NEW-UUID"},
+                                {"APFSVolumeUUID": "NEW-2"},
+                            ],
+                        }
+                    ]
+                }
+            ).decode("utf-8")
+            missing_before_xml = plistlib.dumps({"Containers": []}).decode("utf-8")
+
+            def _run_verifier(b_xml: str, a_xml: str, mode: str) -> subprocess.CompletedProcess[str]:
+                bash_bin = N4.shutil.which("bash") or "/bin/bash"
+                py_dir = os.path.dirname(sys.executable)
+                env = {
+                    "PATH": f"{py_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                    "BEFORE_PLIST": b_xml,
+                    "AFTER_PLIST": a_xml,
+                    "FAKE_DU_MODE": mode,
+                }
+                return subprocess.run(
+                    [bash_bin, "-euo", "pipefail", "-c", f'{patched_cmd}; printf "%s" "$ACTUAL_MOUNT"'],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+
+            ok = _run_verifier(before_xml, after_one_xml, "ok")
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertEqual(ok.stdout, "/Volumes/TendcfAnchor")
+            self.assertNotEqual(_run_verifier(before_xml, after_one_xml, "bad_uuid").returncode, 0)
+            self.assertNotEqual(_run_verifier(missing_before_xml, after_one_xml, "ok").returncode, 0)
+            self.assertNotEqual(_run_verifier(before_xml, after_two_xml, "ok").returncode, 0)
 
     def test_cli_plan_volume_json_under_isolated_python(self) -> None:
         res = subprocess.run(
@@ -207,10 +308,28 @@ class N4SecurityAndHygieneTests(unittest.TestCase):
             self.assertIn("already exists", str(cm_ex.exception))
             self.assertEqual(existing.read_bytes(), b"{}")
 
-            # Case-variant ephemeral path refused (/PRIVATE/TMP/...)
-            with self.assertRaises(RuntimeError) as cm_eph:
-                N4._check_not_ephemeral_manifest_path(Path("/PRIVATE/TMP/tendcf-n4-bad.json"))
-            self.assertIn("ephemeral", str(cm_eph.exception))
+            # Case-variant, Data-alias, and /dev/shm ephemeral paths refused for both manifest and state-parent!
+            for bad_eph in (
+                Path("/PRIVATE/TMP/tendcf-n4-bad.json"),
+                Path("/dev/shm/sub/tendcf-n4-bad.json"),
+                Path("/System/Volumes/Data/private/tmp/sub/tendcf-n4-bad.json"),
+            ):
+                with self.assertRaises(RuntimeError, msg=str(bad_eph)) as cm_eph:
+                    N4._check_not_ephemeral_persistent_path(bad_eph, label="test")
+                self.assertIn("ephemeral", str(cm_eph.exception))
+
+            # Ephemeral --state-parent rejected when --keep-for-reboot is requested!
+            if os.path.isdir("/tmp"):
+                with tempfile.TemporaryDirectory(prefix="tendcf-n4-tmpstate-", dir="/tmp") as tmp_st:
+                    os.chmod(tmp_st, 0o700)
+                    with self.assertRaises(RuntimeError) as cm_sp:
+                        N4.run_n4_drills(
+                            anchor_dir=real_dir,
+                            state_parent=Path(tmp_st),
+                            keep_for_reboot=real_dir / "kept-manifest.json",
+                            allow_same_fs_for_hermetic_test=False,
+                        )
+                    self.assertIn("ephemeral", str(cm_sp.exception))
 
             # Symlinked ~/.local refused BEFORE creating ~/.local/state!
             fake_home = root / "fake_home"
@@ -271,52 +390,92 @@ class N4SecurityAndHygieneTests(unittest.TestCase):
                     self.assertTrue(res["tmutil_excluded"])
                     self.assertTrue(res["metadata_never_index_regular"])
 
-    def test_inspect_darwin_apfs_volume_resolves_firmlink_and_apfs_data_role(self) -> None:
+    def test_inspect_darwin_apfs_volume_resolves_firmlink_renumbering_and_role_guards(self) -> None:
         import plistlib
 
-        df_out = "Filesystem 512-blocks Used Available Capacity Mounted on\n/dev/disk3s5 100 50 50 50% /System/Volumes/Data\n"
-        info_plist = plistlib.dumps(
-            {
-                "APFSContainerReference": "disk3",
-                "DeviceIdentifier": "disk3s5",
-                "FilesystemType": "apfs",
-                "Internal": True,
-                "MountPoint": "/System/Volumes/Data",
-                "VolumeUUID": "00000000-0000-0000-0000-000000000001",
-            }
-        )
-        apfs_list_plist = plistlib.dumps(
-            {
-                "Containers": [
-                    {
-                        "ContainerReference": "disk3",
-                        "Volumes": [
-                            {"APFSVolumeUUID": "00000000-0000-0000-0000-000000000001", "Roles": ["Data"]},
-                        ],
-                    }
-                ]
-            }
-        )
+        cont_uuid = "11111111-1111-1111-1111-111111111111"
+        data_uuid = "00000000-0000-0000-0000-000000000001"
+        anc_uuid = "00000000-0000-0000-0000-000000000002"
 
-        def _fake_run(argv, **kw):
-            if argv[0].endswith("df"):
-                return subprocess.CompletedProcess(argv, 0, stdout=df_out, stderr="")
-            if argv[1] == "info":
-                return subprocess.CompletedProcess(argv, 0, stdout=info_plist, stderr=b"")
-            if argv[1] == "apfs":
-                return subprocess.CompletedProcess(argv, 0, stdout=apfs_list_plist, stderr=b"")
-            raise AssertionError(f"unexpected argv: {argv}")
+        def _make_fake_run(cont_ref: str, *, anchor_roles: list[str] | None, include_anchor: bool):
+            def _fake_run(argv, **kw):
+                if argv[0].endswith("df"):
+                    p = argv[-1]
+                    if "anchor" in p:
+                        return subprocess.CompletedProcess(
+                            argv, 0, stdout=f"Filesystem 512-blocks Used Available Capacity Mounted on\n/dev/{cont_ref}s8 100 10 90 10% /Volumes/TendcfAnchor\n", stderr=""
+                        )
+                    return subprocess.CompletedProcess(
+                        argv, 0, stdout=f"Filesystem 512-blocks Used Available Capacity Mounted on\n/dev/{cont_ref}s5 100 50 50 50% /System/Volumes/Data\n", stderr=""
+                    )
+                if argv[1] == "info":
+                    is_anc = argv[-1].endswith("s8")
+                    return subprocess.CompletedProcess(
+                        argv,
+                        0,
+                        stdout=plistlib.dumps(
+                            {
+                                "APFSContainerReference": cont_ref,
+                                "DeviceIdentifier": f"{cont_ref}s8" if is_anc else f"{cont_ref}s5",
+                                "FilesystemType": "apfs",
+                                "Internal": True,
+                                "MountPoint": "/Volumes/TendcfAnchor" if is_anc else "/System/Volumes/Data",
+                                "VolumeUUID": anc_uuid if is_anc else data_uuid,
+                            }
+                        ),
+                        stderr=b"",
+                    )
+                if argv[1] == "apfs":
+                    vols = [{"APFSVolumeUUID": data_uuid, "Roles": ["Data"]}]
+                    if include_anchor:
+                        vols.append({"APFSVolumeUUID": anc_uuid, "Roles": anchor_roles or []})
+                    return subprocess.CompletedProcess(
+                        argv,
+                        0,
+                        stdout=plistlib.dumps(
+                            {
+                                "Containers": [
+                                    {
+                                        "ContainerReference": cont_ref,
+                                        "APFSContainerUUID": cont_uuid,
+                                        "Volumes": vols,
+                                    }
+                                ]
+                            }
+                        ),
+                        stderr=b"",
+                    )
+                raise AssertionError(f"unexpected argv: {argv}")
+
+            return _fake_run
 
         with mock.patch.object(N4.platform, "system", return_value="Darwin"), mock.patch.object(
             N4.shutil, "which", side_effect=lambda name: f"/bin/{name}"
-        ), mock.patch.object(N4.os.path, "isfile", return_value=True), mock.patch.object(
-            N4.subprocess, "run", side_effect=_fake_run
-        ):
-            res = N4._inspect_darwin_apfs_volume(Path("/Users/alice/.local/state"))
-            self.assertTrue(res["is_apfs"])
-            self.assertTrue(res["is_internal"])
-            self.assertTrue(res["is_data_role"])
-            self.assertEqual(len(res["identity_sha256"]), 64)
+        ), mock.patch.object(N4.os.path, "isfile", return_value=True):
+            # 1. disk3 vs disk4 renumbering preserves IDENTICAL volume identity SHA-256!
+            with mock.patch.object(N4.subprocess, "run", side_effect=_make_fake_run("disk3", anchor_roles=[], include_anchor=True)):
+                st_d3 = N4._inspect_darwin_apfs_volume(Path("/Users/alice/.local/state"))
+                an_d3 = N4._inspect_darwin_apfs_volume(Path("/Volumes/TendcfAnchor/tendcf-anchor"))
+            with mock.patch.object(N4.subprocess, "run", side_effect=_make_fake_run("disk4", anchor_roles=[], include_anchor=True)):
+                st_d4 = N4._inspect_darwin_apfs_volume(Path("/Users/alice/.local/state"))
+                an_d4 = N4._inspect_darwin_apfs_volume(Path("/Volumes/TendcfAnchor/tendcf-anchor"))
+            self.assertTrue(st_d3["is_primary_boot_data"])
+            self.assertTrue(an_d3["is_dedicated_anchor"])
+            self.assertEqual(st_d3["identity_sha256"], st_d4["identity_sha256"])
+            self.assertEqual(an_d3["identity_sha256"], an_d4["identity_sha256"])
+            self.assertEqual(len(st_d3["identity_sha256"]), 64)
+
+            # 2. Second internal Data-role volume is REFUSED as dedicated anchor!
+            with mock.patch.object(N4.subprocess, "run", side_effect=_make_fake_run("disk3", anchor_roles=["Data"], include_anchor=True)):
+                an_bad_role = N4._inspect_darwin_apfs_volume(Path("/Volumes/TendcfAnchor/tendcf-anchor"))
+                self.assertFalse(an_bad_role["is_dedicated_anchor"])
+
+            # 3. Missing anchor membership in `diskutil apfs list` is REFUSED!
+            with mock.patch.object(N4.subprocess, "run", side_effect=_make_fake_run("disk3", anchor_roles=[], include_anchor=False)):
+                an_missing = N4._inspect_darwin_apfs_volume(Path("/Volumes/TendcfAnchor/tendcf-anchor"))
+                self.assertFalse(an_missing["found_in_apfs_list"])
+                self.assertFalse(an_missing["is_dedicated_anchor"])
+                self.assertFalse(an_missing["has_volume_identity"])
 
 
 class N4DrillExecutionTests(unittest.TestCase):
@@ -400,30 +559,74 @@ class N4DrillExecutionTests(unittest.TestCase):
             finally:
                 cur_goal_p.write_bytes(orig_goal_bytes)
 
-            # 3b. Extra managed-links ledger row pointing outside drill -> refused BEFORE doctor or apply!
+            # 3a. Config drift (`generations_root` added or `expected_supervisor` changed) -> refused BEFORE doctor/apply!
+            cfg_p = Path(raw_m["work_state_root"]) / "state" / "device-config.json"
+            orig_cfg_bytes = cfg_p.read_bytes()
+            for cfg_patch in ({"generations_root": os.fspath(sentinel)}, {"expected_supervisor": "systemd"}):
+                mut_cfg = {**json.loads(orig_cfg_bytes), **cfg_patch}
+                cfg_p.write_bytes(json.dumps(mut_cfg).encode("utf-8"))
+                os.chmod(cfg_p, 0o600)
+                try:
+                    with mock.patch.object(dv, "doctor_device_state", side_effect=AssertionError("doctor called")), mock.patch.object(
+                        dv, "apply_v11_user_state", side_effect=AssertionError("apply called")
+                    ), mock.patch.object(N4, "_get_boot_session_id", return_value="simulated-new-boot-uuid"):
+                        with self.assertRaises(RuntimeError) as cm_cfg:
+                            N4.verify_post_reboot(manifest, cleanup=False)
+                        self.assertIn("device-config.json", str(cm_cfg.exception))
+                finally:
+                    cfg_p.write_bytes(orig_cfg_bytes)
+                    os.chmod(cfg_p, 0o600)
+
+            # 3b. Redirected `state/current` symlink outside `gen/` -> refused BEFORE doctor/apply!
+            cur_link = Path(raw_m["work_state_root"]) / "state" / "current"
+            orig_target = os.readlink(cur_link)
+            cur_link.unlink()
+            cur_link.symlink_to(sentinel)
+            try:
+                with mock.patch.object(dv, "doctor_device_state", side_effect=AssertionError("doctor called")), mock.patch.object(
+                    dv, "apply_v11_user_state", side_effect=AssertionError("apply called")
+                ), mock.patch.object(N4, "_get_boot_session_id", return_value="simulated-new-boot-uuid"):
+                    with self.assertRaises(RuntimeError) as cm_cl:
+                        N4.verify_post_reboot(manifest, cleanup=False)
+                    self.assertIn("current symlink", str(cm_cl.exception))
+            finally:
+                cur_link.unlink()
+                cur_link.symlink_to(orig_target)
+
+            # 3c. Valid sha256:-prefixed extra managed-links ledger row -> refused BEFORE doctor or apply!
             ledger_p = Path(raw_m["work_state_root"]) / "state" / "managed-links.tsv"
             orig_ledger_bytes = ledger_p.read_bytes()
             ledger_p.write_bytes(
                 orig_ledger_bytes
-                + f"/tmp/unrelated-link\tdotfiles\ttree1\t{'a' * 64}\tfoo\t/tmp/store/foo\tuser\n".encode("utf-8")
+                + f"/tmp/unrelated-link\tdotfiles\ttree1\tsha256:{'a' * 64}\tfoo\t/tmp/store/foo\tuser\n".encode("utf-8")
             )
             try:
                 with mock.patch.object(dv, "doctor_device_state", side_effect=AssertionError("doctor called")), mock.patch.object(
                     dv, "apply_v11_user_state", side_effect=AssertionError("apply called")
-                ):
+                ), mock.patch.object(N4, "_get_boot_session_id", return_value="simulated-new-boot-uuid"):
                     with self.assertRaises(RuntimeError) as cm_l:
                         N4.verify_post_reboot(manifest, cleanup=False)
-                    self.assertIn("managed-links ledger", str(cm_l.exception))
+                    self.assertIn("unexpected managed-links ledger rows", str(cm_l.exception))
             finally:
                 ledger_p.write_bytes(orig_ledger_bytes)
 
-            # 4. Incomplete apply-user MUST fail even when doctor is clean!
-            with mock.patch.object(dv, "apply_v11_user_state", return_value={"status": "incomplete"}):
+            # 4. Same boot session refused BEFORE doctor/apply/cleanup even with cleanup=False!
+            with mock.patch.object(dv, "doctor_device_state", side_effect=AssertionError("doctor called")), mock.patch.object(
+                dv, "apply_v11_user_state", side_effect=AssertionError("apply called")
+            ):
+                with self.assertRaises(RuntimeError) as cm_sb:
+                    N4.verify_post_reboot(manifest, cleanup=False)
+                self.assertIn("boot session UUID has not changed", str(cm_sb.exception))
+
+            # 4b. Incomplete apply-user MUST fail even when doctor is clean (after boot change)!
+            with mock.patch.object(N4, "_get_boot_session_id", return_value="simulated-new-boot-uuid"), mock.patch.object(
+                dv, "apply_v11_user_state", return_value={"status": "incomplete"}
+            ):
                 with self.assertRaises(RuntimeError) as cm_inc:
                     N4.verify_post_reboot(manifest, cleanup=False)
                 self.assertIn("incomplete", str(cm_inc.exception))
 
-            # 5. Changed volume identity across reboot refused before doctor/apply!
+            # 5a. Changed volume identity across reboot refused before doctor/apply!
             fake_apfs_m = root / "apfs-vol-mismatch.json"
             fake_apfs_m.write_bytes(
                 json.dumps(
@@ -436,7 +639,7 @@ class N4DrillExecutionTests(unittest.TestCase):
                 ).encode("utf-8")
             )
             os.chmod(fake_apfs_m, 0o600)
-            with mock.patch.object(
+            with mock.patch.object(N4, "_get_boot_session_id", return_value="simulated-new-boot-uuid"), mock.patch.object(
                 N4,
                 "_verify_physical_apfs_pair",
                 return_value={
@@ -451,6 +654,53 @@ class N4DrillExecutionTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError) as cm_vol:
                     N4.verify_post_reboot(fake_apfs_m, cleanup=False)
                 self.assertIn("anchor volume identity changed", str(cm_vol.exception))
+
+            # 5b. Mocked Darwin non-simulated manifest with physical_apfs_verified=False and null hashes MUST refuse before apply/cleanup!
+            fake_darwin_null = root / "darwin-null-hashes.json"
+            fake_darwin_null.write_bytes(
+                json.dumps(
+                    {
+                        **raw_m,
+                        "platform": "Darwin",
+                        "simulated_same_fs": False,
+                        "physical_apfs_verified": False,
+                        "state_volume_id_sha256": None,
+                        "anchor_volume_id_sha256": None,
+                    }
+                ).encode("utf-8")
+            )
+            os.chmod(fake_darwin_null, 0o600)
+            # Patch device-config temporarily to disallow_simulated_anchor=True so confinement passes and hits the Darwin APFS guard!
+            cfg_prod = {**json.loads(orig_cfg_bytes), "disallow_simulated_anchor": True}
+            cfg_p.write_bytes(json.dumps(cfg_prod).encode("utf-8"))
+            os.chmod(cfg_p, 0o600)
+            try:
+                with mock.patch.object(N4.platform, "system", return_value="Darwin"), mock.patch.object(
+                    N4, "_get_boot_session_id", return_value="darwin-new-boot"
+                ), mock.patch.object(
+                    N4.os, "stat", side_effect=[mock.Mock(st_dev=10), mock.Mock(st_dev=20)]
+                ), mock.patch.object(
+                    N4,
+                    "_verify_physical_apfs_pair",
+                    return_value={
+                        "platform": "Darwin",
+                        "distinct_st_dev": True,
+                        "physical_apfs_verified": True,
+                        "state_volume_id_sha256": "a" * 64,
+                        "anchor_volume_id_sha256": "b" * 64,
+                        "volume_hygiene": {},
+                    },
+                ), mock.patch.object(
+                    dv, "apply_v11_user_state", side_effect=AssertionError("apply called")
+                ), mock.patch.object(
+                    N4.shutil, "rmtree", side_effect=AssertionError("rmtree called")
+                ):
+                    with self.assertRaises(RuntimeError) as cm_dn:
+                        N4.verify_post_reboot(fake_darwin_null, cleanup=True)
+                    self.assertIn("physical_apfs_verified=true", str(cm_dn.exception))
+            finally:
+                cfg_p.write_bytes(orig_cfg_bytes)
+                os.chmod(cfg_p, 0o600)
 
             # 6. Simulated boot-session change + cleanup succeeds cleanly
             with mock.patch.object(N4, "_get_boot_session_id", return_value="simulated-new-boot-uuid"):
