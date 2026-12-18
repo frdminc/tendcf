@@ -28,6 +28,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -1943,6 +1944,114 @@ class TestR2ReviewRegressions(unittest.TestCase):
                 audit_index.rebuild(bad_pin_db, scope="fleet", jsonl_files=[jsonl])
             self.assertEqual(bad_pin_db.read_bytes(), orig_bad_pin)
 
+            # 1j. R3 Finding R1-1: WAL-shadowed unrelated committed DB (stale checkpointed main has
+            #     audit tables, uncheckpointed WAL drops all audit tables and commits `notes(42)`).
+            #     Rebuild MUST inspect the latest committed view, fail closed, and preserve main/WAL/SHM!
+            wal_shadow_src = root / "wal_shadow_src.sqlite3"
+            with audit_index.AuditIndex(wal_shadow_src, scope="fleet", journal_mode="WAL") as sidx:
+                sidx.ingest_jsonl_file(jsonl)
+            wconn = sqlite3.connect(str(wal_shadow_src), isolation_level=None)
+            try:
+                wconn.execute("PRAGMA journal_mode = WAL")
+                wconn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                wconn.execute("PRAGMA foreign_keys = OFF")
+                wconn.execute("BEGIN IMMEDIATE")
+                for tbl in sorted(audit_index.REQUIRED_TABLES):
+                    wconn.execute(f"DROP TABLE {tbl}")
+                wconn.execute("CREATE TABLE notes (val INTEGER NOT NULL)")
+                wconn.execute("INSERT INTO notes (val) VALUES (42)")
+                wconn.execute("COMMIT")
+                # Copy quiescent main/WAL/SHM before close so WAL stays uncheckpointed.
+                wal_shadow_dst = root / "wal_shadow_target.sqlite3"
+                for suffix in ("", "-wal", "-shm"):
+                    src_f = Path(f"{wal_shadow_src}{suffix}")
+                    self.assertTrue(src_f.exists(), msg=f"expected {src_f} to exist before close")
+                    dst_f = Path(f"{wal_shadow_dst}{suffix}")
+                    shutil.copy2(src_f, dst_f)
+                    os.chmod(dst_f, 0o600)
+            finally:
+                wconn.close()
+
+            # Confirm a normal read-only SQLite open sees ONLY `notes(42)`.
+            ro_chk = sqlite3.connect(wal_shadow_dst.as_uri() + "?mode=ro", uri=True)
+            try:
+                ro_tables = [
+                    r[0]
+                    for r in ro_chk.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
+                    ).fetchall()
+                ]
+                self.assertEqual(ro_tables, ["notes"])
+                self.assertEqual(ro_chk.execute("SELECT val FROM notes").fetchall(), [(42,)])
+            finally:
+                ro_chk.close()
+
+            before_shadow = {
+                suffix: Path(f"{wal_shadow_dst}{suffix}").read_bytes()
+                for suffix in ("", "-wal", "-shm")
+            }
+            with self.assertRaises(audit_index.IndexFileSecurityError):
+                audit_index.rebuild(wal_shadow_dst, scope="fleet", jsonl_files=[jsonl])
+            for suffix, expected_bytes in before_shadow.items():
+                self.assertEqual(
+                    Path(f"{wal_shadow_dst}{suffix}").read_bytes(),
+                    expected_bytes,
+                    msg=f"rebuild mutated wal-shadowed target{suffix}",
+                )
+            self.assertFalse((root / f".{wal_shadow_dst.name}.lock").exists())
+
+            # 1k. R3 Finding R1-1: Hot rollback `-journal` rolling back uncommitted audit schema to
+            #     unrelated committed `notes(99)` MUST fail closed preserving main and `-journal`.
+            jrn_src = root / "hot_jrn_src.sqlite3"
+            jconn = sqlite3.connect(str(jrn_src), isolation_level=None)
+            try:
+                jconn.execute("PRAGMA journal_mode = DELETE")
+                jconn.execute("PRAGMA cache_size = 1")
+                jconn.execute("CREATE TABLE notes (val INTEGER NOT NULL, pad TEXT NOT NULL)")
+                jconn.executemany(
+                    "INSERT INTO notes (val, pad) VALUES (?, ?)",
+                    [(i, "x" * 2048) for i in range(40)],
+                )
+                jconn.execute("BEGIN IMMEDIATE")
+                jconn.execute("DROP TABLE notes")
+                for stmt in audit_index._SCHEMA_SQL.split(";"):
+                    s = stmt.strip()
+                    if s:
+                        jconn.execute(s)
+                jconn.executemany(
+                    "INSERT INTO index_meta (key, value) VALUES (?, ?)",
+                    [
+                        ("schema_version", "1"),
+                        ("scope", "fleet"),
+                        ("pinned_host", ""),
+                        ("pinned_src", ""),
+                    ],
+                )
+                # Force dirty pages to spill into main file while rollback journal stays hot.
+                jconn.executemany(
+                    "INSERT INTO domain_coverage_rows VALUES (?, ?, ?, ?, ?, 1, 0, 0, 'not-run', NULL, NULL, NULL, ?)",
+                    [
+                        ("mac", "r1", "2026-12-10T00:00:00Z", "2026-12-10T00:00:00.000000000Z", f"d{i}", f"sha256:{i:064x}")
+                        for i in range(40)
+                    ],
+                )
+                jrn_dst = root / "hot_jrn_target.sqlite3"
+                self.assertTrue(Path(f"{jrn_src}-journal").exists())
+                for suffix in ("", "-journal"):
+                    shutil.copy2(f"{jrn_src}{suffix}", f"{jrn_dst}{suffix}")
+                    os.chmod(f"{jrn_dst}{suffix}", 0o600)
+                jconn.execute("ROLLBACK")
+            finally:
+                jconn.close()
+            before_jrn = {
+                suffix: Path(f"{jrn_dst}{suffix}").read_bytes() for suffix in ("", "-journal")
+            }
+            with self.assertRaises(audit_index.IndexFileSecurityError):
+                audit_index.rebuild(jrn_dst, scope="fleet", jsonl_files=[jsonl])
+            for suffix, expected_bytes in before_jrn.items():
+                self.assertEqual(Path(f"{jrn_dst}{suffix}").read_bytes(), expected_bytes)
+            self.assertFalse((root / f".{jrn_dst.name}.lock").exists())
+
     # Finding #2 (P1): Strict v11 approval-record schema enforcement & honest digest vs signature/target binding.
     def test_approval_witness_strict_v11_contract_and_negative_cases_both_orders(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -3285,6 +3394,116 @@ class TestR2ReviewRegressions(unittest.TestCase):
                 )
             self.assertEqual(db_new_race.read_bytes(), b"unexpected-concurrent-file\n")
 
+            # 3e. R3 Finding R1-5: Unlink-and-recreate staging leaf inside `after_build` with literal
+            #     `b"wrong"` (mode 0600) MUST NOT recycle the pinned inode, MUST fail closed, and MUST
+            #     preserve both the original destination and the recreated file!
+            db_recycle = root / "pub_recycle.sqlite3"
+            audit_index.rebuild(db_recycle, scope="device", host="mac", jsonl_files=[p1])
+            orig_recycle_st = os.lstat(db_recycle)
+            orig_recycle_bytes = db_recycle.read_bytes()
+            recreated_paths: list[Path] = []
+
+            def _unlink_recreate_tmp_hook(stage: str) -> None:
+                if stage == "after_build":
+                    tmps = [f for f in root.iterdir() if f.name.startswith(f".{db_recycle.name}.rebuild.")]
+                    self.assertEqual(len(tmps), 1)
+                    target_tmp = tmps[0]
+                    target_tmp.unlink()
+                    target_tmp.write_bytes(b"wrong")
+                    os.chmod(target_tmp, 0o600)
+                    recreated_paths.append(target_tmp)
+
+            with self.assertRaises(audit_index.IndexFileSecurityError):
+                audit_index.rebuild(
+                    db_recycle,
+                    scope="device",
+                    host="mac",
+                    jsonl_files=[p2],
+                    _publication_hook=_unlink_recreate_tmp_hook,
+                )
+            cur_recycle_st = os.lstat(db_recycle)
+            self.assertEqual(
+                (cur_recycle_st.st_dev, cur_recycle_st.st_ino),
+                (orig_recycle_st.st_dev, orig_recycle_st.st_ino),
+            )
+            self.assertEqual(db_recycle.read_bytes(), orig_recycle_bytes)
+            with audit_index.AuditIndex(db_recycle, scope="device", host="mac", create=False, read_only=True) as chk:
+                self.assertEqual(chk.query_fleet_status()[0]["last_seq"], 1)
+            self.assertEqual(len(recreated_paths), 1)
+            self.assertTrue(recreated_paths[0].exists())
+            self.assertEqual(recreated_paths[0].read_bytes(), b"wrong")
+            recreated_paths[0].unlink()
+
+            # 3f. R3 Finding R1-5: Distinct-inode swap of rebuild staging leaf alongside an unrelated
+            #     private `-journal` file MUST fail closed AND preserve BOTH decoy and its `-journal`!
+            db_decoy_jrn = root / "pub_decoy_jrn.sqlite3"
+            audit_index.rebuild(db_decoy_jrn, scope="device", host="mac", jsonl_files=[p1])
+            decoy_jrn_src = root / "decoy_with_jrn.sqlite3"
+            decoy_jrn_src.write_bytes(b"decoy-main-bytes\n")
+            os.chmod(decoy_jrn_src, 0o600)
+            swapped_with_jrn: list[Path] = []
+
+            def _swap_tmp_and_add_journal_hook(stage: str) -> None:
+                if stage == "after_build":
+                    tmps = [f for f in root.iterdir() if f.name.startswith(f".{db_decoy_jrn.name}.rebuild.")]
+                    self.assertEqual(len(tmps), 1)
+                    os.replace(decoy_jrn_src, tmps[0])
+                    decoy_jrn_file = Path(f"{tmps[0]}-journal")
+                    decoy_jrn_file.write_bytes(b"unrelated-private-decoy-journal\n")
+                    os.chmod(decoy_jrn_file, 0o600)
+                    swapped_with_jrn.append(tmps[0])
+
+            with self.assertRaises(audit_index.IndexFileSecurityError):
+                audit_index.rebuild(
+                    db_decoy_jrn,
+                    scope="device",
+                    host="mac",
+                    jsonl_files=[p2],
+                    _publication_hook=_swap_tmp_and_add_journal_hook,
+                )
+            self.assertEqual(len(swapped_with_jrn), 1)
+            self.assertTrue(swapped_with_jrn[0].exists())
+            self.assertEqual(swapped_with_jrn[0].read_bytes(), b"decoy-main-bytes\n")
+            decoy_jrn_after = Path(f"{swapped_with_jrn[0]}-journal")
+            self.assertTrue(decoy_jrn_after.exists())
+            self.assertEqual(decoy_jrn_after.read_bytes(), b"unrelated-private-decoy-journal\n")
+            decoy_jrn_after.unlink()
+            swapped_with_jrn[0].unlink()
+
+            # 3g. R3 Finding R1-5: Same lost-identity sidecar preservation in live `_private_staging_db`.
+            db_live_jrn = root / "live_stage_decoy_jrn.sqlite3"
+            with audit_index.AuditIndex(db_live_jrn, scope="device", host="mac") as idx:
+                idx.ingest_jsonl_file(p1)
+                live_decoy = root / "live_decoy_stage.sqlite3"
+                live_decoy.write_bytes(b"live-decoy-bytes\n")
+                os.chmod(live_decoy, 0o600)
+                swapped_live: list[Path] = []
+                real_connect_live = sqlite3.connect
+
+                def _swap_live_stage_with_journal(database: str, *args: Any, **kwargs: Any) -> sqlite3.Connection:
+                    db_s = str(database)
+                    if ".stage." in db_s:
+                        raw_p = Path(db_s.split("?", 1)[0].removeprefix("file://"))
+                        os.replace(live_decoy, raw_p)
+                        live_jrn = Path(f"{raw_p}-journal")
+                        live_jrn.write_bytes(b"unrelated-live-stage-journal\n")
+                        os.chmod(live_jrn, 0o600)
+                        swapped_live.append(raw_p)
+                    return real_connect_live(database, *args, **kwargs)
+
+                with mock.patch.object(sqlite3, "connect", side_effect=_swap_live_stage_with_journal):
+                    with self.assertRaises(audit_index.IndexFileSecurityError):
+                        idx.ingest_jsonl_file(p2)
+
+                self.assertEqual(len(swapped_live), 1)
+                self.assertTrue(swapped_live[0].exists())
+                self.assertEqual(swapped_live[0].read_bytes(), b"live-decoy-bytes\n")
+                live_jrn_after = Path(f"{swapped_live[0]}-journal")
+                self.assertTrue(live_jrn_after.exists())
+                self.assertEqual(live_jrn_after.read_bytes(), b"unrelated-live-stage-journal\n")
+                live_jrn_after.unlink()
+                swapped_live[0].unlink()
+
     # R2 Finding #4 (P2 · New): Zero file descriptor leak across repeated staging/ingest/rebuild cycles.
     def test_no_file_descriptor_leak_across_repeated_ingest_and_rebuild_cycles(self) -> None:
         def _count_open_fds() -> int:
@@ -3401,6 +3620,65 @@ class TestR2ReviewRegressions(unittest.TestCase):
                 db_open, scope="device", host="mac", create=False, read_only=True
             ) as fixed:
                 self.assertEqual(fixed.query_release_joins()[0]["promise_summary"]["total"], 1)
+
+            # 5e. R3 Finding R1-7: Same-key, same-`h` projection payload drift (`outcome` mutated
+            #     from `"repaired"` to `"error"` via another WAL connection while leaving `h` & keys
+            #     intact) MUST be detected by: (a) open reader on next query, (b) open writer on
+            #     duplicate replay, and (c) fresh reopen!
+            db_drift = root / "payload_drift.sqlite3"
+            with audit_index.AuditIndex(db_drift, scope="device", host="mac", journal_mode="WAL") as widx:
+                widx.ingest_jsonl_file(p)
+                with audit_index.AuditIndex(
+                    db_drift, scope="device", host="mac", create=False, read_only=True
+                ) as reader:
+                    self.assertEqual(
+                        reader.query_promise_joins()[0]["outcome"],
+                        "repaired",
+                    )
+                    # External WAL writer mutates ONLY `promise_outcomes.outcome`, leaving `h` intact.
+                    tc = sqlite3.connect(str(db_drift))
+                    tc.execute(
+                        "UPDATE promise_outcomes SET outcome = 'error' WHERE host = 'mac' AND seq = 2"
+                    )
+                    tc.commit()
+                    tc.close()
+
+                    # (a) Open reader detects drift on next query via PRAGMA data_version.
+                    with self.assertRaises(audit_index.IndexVerificationError) as ctx_r:
+                        reader.query_promise_joins()
+                    self.assertIn("rebuild required", str(ctx_r.exception))
+
+                # (b) Duplicate replay rejects as rebuild-required integrity error (never accepts as duplicate).
+                with self.assertRaises(audit_index.IndexVerificationError) as ctx_w:
+                    widx.ingest_jsonl_file(p)
+                self.assertIn("rebuild required", str(ctx_w.exception))
+
+            # (c) Fresh reopen (both read-only and read-write) fails closed requiring rebuild.
+            for ro_flag, cr_flag in ((True, False), (False, False), (False, True)):
+                with self.assertRaises(audit_index.IndexVerificationError) as ctx_o:
+                    audit_index.AuditIndex(
+                        db_drift, scope="device", host="mac", create=cr_flag, read_only=ro_flag
+                    )
+                self.assertIn("rebuild required", str(ctx_o.exception))
+
+            # Nullable column drift (NULL -> non-NULL) is also caught on reopen & replay.
+            tc_null = sqlite3.connect(str(db_drift))
+            tc_null.execute(
+                "UPDATE promise_outcomes SET outcome = 'repaired', blocked_by_interlock = 'tampered' "
+                "WHERE host = 'mac' AND seq = 2"
+            )
+            tc_null.commit()
+            tc_null.close()
+            with self.assertRaises(audit_index.IndexVerificationError) as ctx_n:
+                audit_index.AuditIndex(db_drift, scope="device", host="mac", create=False, read_only=True)
+            self.assertIn("rebuild required", str(ctx_n.exception))
+
+            # Rebuild cleanly repairs the drifted projection table.
+            audit_index.rebuild(db_drift, scope="device", host="mac", jsonl_files=[p])
+            with audit_index.AuditIndex(
+                db_drift, scope="device", host="mac", create=False, read_only=True
+            ) as fixed_drift:
+                self.assertEqual(fixed_drift.query_promise_joins()[0]["outcome"], "repaired")
 
     # R2 Finding #6 (P2 · R1-9): Bounded conflict pagination, nested outcome cap, & unlocked sink pin verification.
     def test_bounded_conflict_pagination_nested_outcome_limit_and_unlocked_sink_pins(self) -> None:
@@ -3639,6 +3917,323 @@ class TestR2ReviewRegressions(unittest.TestCase):
             with audit_index.AuditIndex(root / "sink_pins_bad.sqlite3", scope="device", host="mac") as bidx:
                 with self.assertRaises(audit_index.IndexVerificationError):
                     bidx.ingest_sink_stream(sink.stream_dir)
+
+    # R3 Finding R1-9: Bounded conflict digests, bounded linked consents (full-history status), and SQL latest coverage.
+    def test_r3_bounded_conflict_digests_linked_consents_and_sql_latest_coverage(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1. 300 distinct digest triples on one ambiguous release stamp.
+            ambig_events: list[tuple[str, dict[str, Any], str, int]] = []
+            for i in range(300):
+                ambig_events.append(
+                    (
+                        "release_decision",
+                        {
+                            "release": "release-ambig-300",
+                            "release_sha256": f"sha256:{i:064x}",
+                            "goal_sha256": H_GOAL_1,
+                            "projection_sha256": H_PROJ_1,
+                            "verdict": "pass",
+                        },
+                        f"2026-12-10T10:{i // 60:02d}:{i % 60:02d}Z",
+                        (i + 1) * 10,
+                    )
+                )
+            p_ambig = root / "ambig300.jsonl"
+            _write_chain(p_ambig, host="mac", events=ambig_events)
+            db_ambig = root / "ambig300.sqlite3"
+            audit_index.rebuild(db_ambig, scope="device", host="mac", jsonl_files=[p_ambig])
+
+            with audit_index.AuditIndex(db_ambig, scope="device", host="mac", create=False, read_only=True) as idx:
+                unl_default = idx.query_unlinked_events(limit=1)
+                self.assertEqual(len(unl_default["ambiguous_release_stamps"]), 1)
+                st0 = unl_default["ambiguous_release_stamps"][0]
+                self.assertEqual(len(st0["distinct_digests"]), audit_index.DEFAULT_MAX_CONFLICT_DIGESTS)
+                self.assertEqual(st0["total_distinct_digests"], 300)
+                self.assertTrue(st0["digests_truncated"])
+                self.assertEqual(st0["distinct_digests_limit"], audit_index.DEFAULT_MAX_CONFLICT_DIGESTS)
+
+                unl_10 = idx.query_unlinked_events(limit=1, conflict_digest_limit=10)
+                st10 = unl_10["ambiguous_release_stamps"][0]
+                self.assertEqual(len(st10["distinct_digests"]), 10)
+                self.assertEqual(st10["total_distinct_digests"], 300)
+                self.assertTrue(st10["digests_truncated"])
+                self.assertEqual(st10["distinct_digests_limit"], 10)
+
+                unl_zero = idx.query_unlinked_events(limit=1, conflict_digest_limit=0)
+                st0_zero = unl_zero["ambiguous_release_stamps"][0]
+                self.assertEqual(st0_zero["distinct_digests"], [])
+                self.assertEqual(st0_zero["total_distinct_digests"], 300)
+                self.assertTrue(st0_zero["digests_truncated"])
+
+                snap = idx.export_canonical_snapshot()
+                st_full = snap["unlinked"]["ambiguous_release_stamps"][0]
+                self.assertEqual(len(st_full["distinct_digests"]), 300)
+                self.assertEqual(st_full["total_distinct_digests"], 300)
+                self.assertFalse(st_full["digests_truncated"])
+
+            # CLI `--conflict-digest-limit` works on `--mode unlinked` and fails closed on other modes.
+            cmd_base = [sys.executable, "-I", "-S", str(AUDIT_INDEX_TOOL)]
+            p_cli_cdl = subprocess.run(
+                [
+                    *cmd_base,
+                    "query-joins",
+                    "--db",
+                    str(db_ambig),
+                    "--scope",
+                    "device",
+                    "--pinned-host",
+                    "mac",
+                    "--mode",
+                    "unlinked",
+                    "--limit",
+                    "1",
+                    "--conflict-digest-limit",
+                    "7",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_cli_cdl.returncode, 0, msg=p_cli_cdl.stderr)
+            cli_unl = json.loads(p_cli_cdl.stdout)
+            self.assertEqual(len(cli_unl["ambiguous_release_stamps"][0]["distinct_digests"]), 7)
+            self.assertEqual(cli_unl["ambiguous_release_stamps"][0]["total_distinct_digests"], 300)
+            self.assertTrue(cli_unl["ambiguous_release_stamps"][0]["digests_truncated"])
+
+            for bad_mode in ("release", "promise"):
+                p_bad = subprocess.run(
+                    [
+                        *cmd_base,
+                        "query-joins",
+                        "--db",
+                        str(db_ambig),
+                        "--scope",
+                        "device",
+                        "--pinned-host",
+                        "mac",
+                        "--mode",
+                        bad_mode,
+                        "--conflict-digest-limit",
+                        "7",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(p_bad.returncode, 0)
+                self.assertEqual(p_bad.stdout, "")
+
+            # 2. 80 linked witnessed consents where #1..79 are target-bound `accept` and #80 is
+            #    target-unbound `withdraw`, plus 50 historical `domain_coverage` revisions across 2 domains.
+            consent_events: list[tuple[str, dict[str, Any], str, int]] = [
+                (
+                    "release_decision",
+                    {
+                        "release": "release-consents",
+                        "release_sha256": H_REL_1,
+                        "goal_sha256": H_GOAL_1,
+                        "projection_sha256": H_PROJ_1,
+                        "verdict": "pass",
+                    },
+                    "2026-12-10T10:00:00Z",
+                    10,
+                ),
+                (
+                    "promise_outcome",
+                    {
+                        "release": "release-consents",
+                        "domain": "linux-systemd-services",
+                        "bundle": "edge",
+                        "entry": "caddy.service",
+                        "mode": "enforce",
+                        "outcome": "repaired",
+                    },
+                    "2026-12-10T10:00:01Z",
+                    20,
+                ),
+            ]
+            bound_witnesses: list[dict[str, Any]] = []
+            unbound_witnesses: list[dict[str, Any]] = []
+            for idx_c in range(1, 81):
+                is_last = idx_c == 80
+                verdict = "withdraw" if is_last else "accept"
+                rec, dec_sha = _make_per_change_approval(
+                    proposed_sha256=H_GOAL_1,
+                    verdict=verdict,
+                    ceremony_class="ordinary",
+                    approval_seq=idx_c,
+                )
+                if is_last:
+                    unbound_witnesses.append(rec)
+                else:
+                    bound_witnesses.append(rec)
+                ts_c = f"2026-12-10T10:{(idx_c + 1) // 60:02d}:{(idx_c + 1) % 60:02d}Z"
+                consent_events.append(
+                    (
+                        "consent_decision",
+                        {
+                            "verdict": verdict,
+                            "key_id": OWNER_KEY,
+                            "decided_at": ts_c,
+                            "decision_sha256": dec_sha,
+                            "ceremony_class": "ordinary",
+                        },
+                        ts_c,
+                        20 + idx_c * 10,
+                    )
+                )
+
+            p_cons = root / "consents80.jsonl"
+            _write_chain(p_cons, host="mac", events=consent_events)
+            w_bound_file = root / "witnesses_bound.jsonl"
+            w_bound_file.write_text(
+                "".join(json.dumps(r, sort_keys=True) + "\n" for r in bound_witnesses),
+                encoding="utf-8",
+            )
+            w_unbound_file = root / "witnesses_unbound.jsonl"
+            w_unbound_file.write_text(
+                "".join(json.dumps(r, sort_keys=True) + "\n" for r in unbound_witnesses),
+                encoding="utf-8",
+            )
+
+            cov_rows_file = root / "coverage_50.jsonl"
+            cov_lines: list[str] = []
+            for rev in range(1, 26):
+                for dom in ("linux-systemd-services", "packages"):
+                    cov_lines.append(
+                        json.dumps(
+                            {
+                                "row_type": "domain_coverage",
+                                "device": "mac",
+                                "recorded_at": f"2026-12-10T11:00:{rev:02d}Z",
+                                "release": "release-consents",
+                                "domain": dom,
+                                "managed": rev,
+                                "not_yet_migrated": 25 - rev,
+                                "deliberately_unmanaged": 1,
+                                "extra_scan": "complete",
+                                "extra_entries": 0,
+                                "two_writers": 0,
+                                "unmet_absence": 0,
+                            },
+                            sort_keys=True,
+                        )
+                        + "\n"
+                    )
+            cov_rows_file.write_text("".join(cov_lines), encoding="utf-8")
+
+            db_cons = root / "consents_cov.sqlite3"
+            with audit_index.AuditIndex(db_cons, scope="device", host="mac") as cidx:
+                cidx.ingest_jsonl_file(p_cons)
+                cidx.ingest_approval_records_file(
+                    w_bound_file, host="mac", src="tendcf", expected_target_key_id=HOST_KEY_MAC
+                )
+                cidx.ingest_approval_records_file(
+                    w_unbound_file, host="mac", src="tendcf", expected_target_key_id=None
+                )
+                cidx.ingest_report_rows_file(cov_rows_file)
+
+            with audit_index.AuditIndex(db_cons, scope="device", host="mac", create=False, read_only=True) as ridx:
+                # Default consent cap (64) preserves full-history status (`withdrawn`, target_unbound) from #80!
+                rj_def = ridx.query_release_joins(host="mac", release="release-consents")[0]
+                self.assertEqual(len(rj_def["consent_decisions"]), audit_index.DEFAULT_MAX_CONSENTS_PER_RELEASE)
+                self.assertEqual(rj_def["consent_count"], 80)
+                self.assertTrue(rj_def["consents_truncated"])
+                self.assertEqual(rj_def["consent_decisions_limit"], audit_index.DEFAULT_MAX_CONSENTS_PER_RELEASE)
+                self.assertEqual(rj_def["consent_status"], "withdrawn")
+                self.assertEqual(rj_def["consent_verification"], "digest_correlated_target_unbound")
+
+                # Custom cap (5) and zero cap (0) also preserve full-history status!
+                rj_5 = ridx.query_release_joins(host="mac", release="release-consents", consent_limit=5)[0]
+                self.assertEqual(len(rj_5["consent_decisions"]), 5)
+                self.assertEqual(rj_5["consent_count"], 80)
+                self.assertTrue(rj_5["consents_truncated"])
+                self.assertEqual(rj_5["consent_status"], "withdrawn")
+                self.assertEqual(rj_5["consent_verification"], "digest_correlated_target_unbound")
+
+                rj_0 = ridx.query_release_joins(host="mac", release="release-consents", consent_limit=0)[0]
+                self.assertEqual(rj_0["consent_decisions"], [])
+                self.assertEqual(rj_0["consent_count"], 80)
+                self.assertTrue(rj_0["consents_truncated"])
+                self.assertEqual(rj_0["consent_status"], "withdrawn")
+                self.assertEqual(rj_0["consent_verification"], "digest_correlated_target_unbound")
+
+                # Promise joins also cap linked consents with accurate count and full-history status.
+                pj_5 = ridx.query_promise_joins(host="mac", release="release-consents", consent_limit=5)[0]
+                self.assertEqual(len(pj_5["consent_decisions"]), 5)
+                self.assertEqual(pj_5["consent_count"], 80)
+                self.assertTrue(pj_5["consents_truncated"])
+                self.assertEqual(pj_5["consent_status"], "withdrawn")
+                self.assertEqual(pj_5["consent_verification"], "digest_correlated_target_unbound")
+
+                # `export_canonical_snapshot()` keeps all 80 consents untruncated.
+                full_snap = ridx.export_canonical_snapshot()
+                self.assertEqual(len(full_snap["release_joins"][0]["consent_decisions"]), 80)
+                self.assertEqual(full_snap["release_joins"][0]["consent_count"], 80)
+                self.assertFalse(full_snap["release_joins"][0]["consents_truncated"])
+
+                # Multi-revision domain coverage: SQL window query returns ONLY the 2 latest rows (never 50)!
+                self.assertEqual(
+                    [(c["domain"], c["managed"], c["recorded_at"]) for c in rj_def["domain_coverage"]],
+                    [
+                        ("linux-systemd-services", 25, "2026-12-10T11:00:25Z"),
+                        ("packages", 25, "2026-12-10T11:00:25Z"),
+                    ],
+                )
+                assert ridx._conn is not None
+                raw_sql_rows = ridx._conn.execute(
+                    """
+                    SELECT domain, managed
+                    FROM (
+                        SELECT domain, managed,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY domain
+                                   ORDER BY recorded_at_utc DESC, row_sha256 DESC
+                               ) AS rn
+                        FROM domain_coverage_rows
+                        WHERE host = ? AND release = ?
+                    )
+                    WHERE rn = 1
+                    ORDER BY domain ASC
+                    """,
+                    ("mac", "release-consents"),
+                ).fetchall()
+                self.assertEqual(len(raw_sql_rows), 2)
+                self.assertEqual(
+                    ridx._conn.execute("SELECT COUNT(*) FROM domain_coverage_rows").fetchone()[0], 50
+                )
+
+            # CLI `--consent-limit` works on `--mode release`.
+            p_cli_cl = subprocess.run(
+                [
+                    *cmd_base,
+                    "query-joins",
+                    "--db",
+                    str(db_cons),
+                    "--scope",
+                    "device",
+                    "--pinned-host",
+                    "mac",
+                    "--mode",
+                    "release",
+                    "--release",
+                    "release-consents",
+                    "--consent-limit",
+                    "6",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_cli_cl.returncode, 0, msg=p_cli_cl.stderr)
+            cli_cons = json.loads(p_cli_cl.stdout)
+            self.assertEqual(len(cli_cons[0]["consent_decisions"]), 6)
+            self.assertEqual(cli_cons[0]["consent_count"], 80)
+            self.assertTrue(cli_cons[0]["consents_truncated"])
+            self.assertEqual(cli_cons[0]["consent_status"], "withdrawn")
+            self.assertEqual(cli_cons[0]["consent_verification"], "digest_correlated_target_unbound")
 
 
 if __name__ == "__main__":

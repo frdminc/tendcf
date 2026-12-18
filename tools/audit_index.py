@@ -48,6 +48,7 @@ import secrets
 import sqlite3
 import stat
 import sys
+import tempfile
 import unicodedata
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
@@ -117,6 +118,8 @@ INDEX_SCHEMA_VERSION = "1"
 SQLITE_HEADER_MAGIC = b"SQLite format 3\x00"
 STREAM_CHUNK_SIZE = 256
 DEFAULT_MAX_OUTCOMES_PER_RELEASE = 256
+DEFAULT_MAX_CONSENTS_PER_RELEASE = 64
+DEFAULT_MAX_CONFLICT_DIGESTS = 64
 _RETIRE_BUSY_TIMEOUT_MS = 5000
 
 VALID_SCOPES = frozenset({"device", "fleet"})
@@ -204,6 +207,209 @@ _PROJECTION_TABLES_BY_EVENT_TYPE: tuple[tuple[str, str], ...] = (
     ("lifecycle", "lifecycle_events"),
 )
 _PROJECTION_TABLE_MAP: dict[str, str] = dict(_PROJECTION_TABLES_BY_EVENT_TYPE)
+
+_PROJECTION_CONSISTENCY_SPECS: tuple[tuple[str, str, str], ...] = (
+    (
+        "release_decision",
+        "release_decisions",
+        """
+        p.h IS NOT ae.h
+        OR p.ts IS NOT ae.ts
+        OR p.release IS NOT json_extract(ae.data_json, '$.release')
+        OR p.release_sha256 IS NOT json_extract(ae.data_json, '$.release_sha256')
+        OR p.goal_sha256 IS NOT json_extract(ae.data_json, '$.goal_sha256')
+        OR p.projection_sha256 IS NOT json_extract(ae.data_json, '$.projection_sha256')
+        OR p.verdict IS NOT json_extract(ae.data_json, '$.verdict')
+        OR p.validator_version IS NOT json_extract(ae.data_json, '$.validator_version')
+        """,
+    ),
+    (
+        "consent_decision",
+        "consent_decisions",
+        """
+        p.h IS NOT ae.h
+        OR p.ts IS NOT ae.ts
+        OR p.verdict IS NOT json_extract(ae.data_json, '$.verdict')
+        OR p.key_id IS NOT json_extract(ae.data_json, '$.key_id')
+        OR p.decided_at IS NOT json_extract(ae.data_json, '$.decided_at')
+        OR p.decision_sha256 IS NOT json_extract(ae.data_json, '$.decision_sha256')
+        OR p.ceremony_class IS NOT json_extract(ae.data_json, '$.ceremony_class')
+        OR p.grant_id IS NOT json_extract(ae.data_json, '$.grant_id')
+        """,
+    ),
+    (
+        "promise_outcome",
+        "promise_outcomes",
+        """
+        p.h IS NOT ae.h
+        OR p.ts IS NOT ae.ts
+        OR p.release IS NOT json_extract(ae.data_json, '$.release')
+        OR p.domain IS NOT json_extract(ae.data_json, '$.domain')
+        OR p.bundle IS NOT json_extract(ae.data_json, '$.bundle')
+        OR p.entry IS NOT json_extract(ae.data_json, '$.entry')
+        OR p.mode IS NOT json_extract(ae.data_json, '$.mode')
+        OR p.outcome IS NOT json_extract(ae.data_json, '$.outcome')
+        OR p.blocked_by_interlock IS NOT json_extract(ae.data_json, '$.blocked_by_interlock')
+        """,
+    ),
+    (
+        "heartbeat",
+        "heartbeats",
+        """
+        p.h IS NOT ae.h
+        OR p.ts IS NOT ae.ts
+        OR p.running_release IS NOT json_extract(ae.data_json, '$.running_release')
+        OR p.goal_sha256 IS NOT json_extract(ae.data_json, '$.goal_sha256')
+        OR p.projection_sha256 IS NOT json_extract(ae.data_json, '$.projection_sha256')
+        OR p.converged IS NOT (
+            CASE
+                WHEN json_type(ae.data_json, '$.converged') = 'true' THEN 1
+                WHEN json_type(ae.data_json, '$.converged') = 'false' THEN 0
+                ELSE NULL
+            END
+        )
+        OR p.unshipped_count IS NOT json_extract(ae.data_json, '$.unshipped_count')
+        """,
+    ),
+    (
+        "lifecycle",
+        "lifecycle_events",
+        """
+        p.h IS NOT ae.h
+        OR p.ts IS NOT ae.ts
+        OR p.action IS NOT json_extract(ae.data_json, '$.action')
+        OR p.release IS NOT json_extract(ae.data_json, '$.release')
+        OR p.prefix_sha256 IS NOT json_extract(ae.data_json, '$.prefix_sha256')
+        OR p.policy_sha256 IS NOT json_extract(ae.data_json, '$.policy_sha256')
+        OR p.projector_sha256 IS NOT json_extract(ae.data_json, '$.projector_sha256')
+        """,
+    ),
+)
+
+
+def _expected_projection_row(
+    etype: str, *, h: str, ts: str, data: dict[str, Any]
+) -> tuple[str, tuple[str, ...], tuple[Any, ...]] | None:
+    """Return `(table, non_pk_columns, expected_values)` for an authenticated event's projection row."""
+    if etype == "release_decision":
+        return (
+            "release_decisions",
+            (
+                "h",
+                "ts",
+                "release",
+                "release_sha256",
+                "goal_sha256",
+                "projection_sha256",
+                "verdict",
+                "validator_version",
+            ),
+            (
+                h,
+                ts,
+                data["release"],
+                data["release_sha256"],
+                data["goal_sha256"],
+                data["projection_sha256"],
+                data["verdict"],
+                data.get("validator_version"),
+            ),
+        )
+    if etype == "consent_decision":
+        return (
+            "consent_decisions",
+            (
+                "h",
+                "ts",
+                "verdict",
+                "key_id",
+                "decided_at",
+                "decision_sha256",
+                "ceremony_class",
+                "grant_id",
+            ),
+            (
+                h,
+                ts,
+                data["verdict"],
+                data["key_id"],
+                data["decided_at"],
+                data["decision_sha256"],
+                data["ceremony_class"],
+                data.get("grant_id"),
+            ),
+        )
+    if etype == "promise_outcome":
+        return (
+            "promise_outcomes",
+            (
+                "h",
+                "ts",
+                "release",
+                "domain",
+                "bundle",
+                "entry",
+                "mode",
+                "outcome",
+                "blocked_by_interlock",
+            ),
+            (
+                h,
+                ts,
+                data["release"],
+                data["domain"],
+                data["bundle"],
+                data["entry"],
+                data["mode"],
+                data["outcome"],
+                data.get("blocked_by_interlock"),
+            ),
+        )
+    if etype == "heartbeat":
+        return (
+            "heartbeats",
+            (
+                "h",
+                "ts",
+                "running_release",
+                "goal_sha256",
+                "projection_sha256",
+                "converged",
+                "unshipped_count",
+            ),
+            (
+                h,
+                ts,
+                data["running_release"],
+                data["goal_sha256"],
+                data["projection_sha256"],
+                1 if data["converged"] else 0,
+                data.get("unshipped_count"),
+            ),
+        )
+    if etype == "lifecycle":
+        return (
+            "lifecycle_events",
+            (
+                "h",
+                "ts",
+                "action",
+                "release",
+                "prefix_sha256",
+                "policy_sha256",
+                "projector_sha256",
+            ),
+            (
+                h,
+                ts,
+                data["action"],
+                data["release"],
+                data.get("prefix_sha256"),
+                data.get("policy_sha256"),
+                data.get("projector_sha256"),
+            ),
+        )
+    return None
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS index_meta (
@@ -378,7 +584,7 @@ CREATE TABLE IF NOT EXISTS domain_coverage_rows (
 );
 
 CREATE INDEX IF NOT EXISTS idx_domain_coverage_host_release
-    ON domain_coverage_rows (host, release, domain, recorded_at_utc);
+    ON domain_coverage_rows (host, release, domain, recorded_at_utc DESC, row_sha256 DESC);
 
 CREATE TABLE IF NOT EXISTS device_convergence_rows (
     host TEXT NOT NULL,
@@ -777,11 +983,15 @@ def _ensure_safe_parent_dir(db_path: Path, *, create_missing: bool) -> Path:
     return abs_db
 
 
-def _create_exclusive_private_file_in_dir(dir_fd: int, name: str, *, mode: int = 0o600) -> os.stat_result:
-    """Create a new regular file exclusively (`O_CREAT | O_EXCL | O_NOFOLLOW`) at `0600`."""
+def _create_exclusive_private_file_pinned_in_dir(
+    dir_fd: int, name: str, *, mode: int = 0o600
+) -> tuple[int, os.stat_result]:
+    """Create a new regular file exclusively (`O_CREAT | O_EXCL | O_NOFOLLOW`) at `0600`
+    and return a live `O_RDONLY | O_NOFOLLOW | O_CLOEXEC` pin descriptor keeping its inode allocated.
+    """
     if not name or "/" in name or name in (".", "..") or "\x00" in name:
         raise IndexFileSecurityError(f"unsafe leaf filename: {name!r}")
-    flags = (
+    rw_flags = (
         os.O_RDWR
         | os.O_CREAT
         | os.O_EXCL
@@ -789,51 +999,165 @@ def _create_exclusive_private_file_in_dir(dir_fd: int, name: str, *, mode: int =
         | getattr(os, "O_CLOEXEC", 0)
     )
     try:
-        fd = os.open(name, flags, mode, dir_fd=dir_fd)
+        fd_rw = os.open(name, rw_flags, mode, dir_fd=dir_fd)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise IndexFileSecurityError(f"refusing symlink: {name}") from exc
         raise
+    pin_fd: int | None = None
     created_ok = False
+    st_rw: os.stat_result | None = None
     try:
         try:
-            os.fchmod(fd, mode)
+            os.fchmod(fd_rw, mode)
         except OSError as exc:
             raise IndexFileSecurityError(
                 f"cannot enforce {oct(mode)} permissions on {name}: {exc}"
             ) from exc
-        st = os.fstat(fd)
-        _verify_private_regular_stat(st, name)
+        st_rw = os.fstat(fd_rw)
+        _verify_private_regular_stat(st_rw, name)
+        ro_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        try:
+            pin_fd = os.open(name, ro_flags, dir_fd=dir_fd)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise IndexFileSecurityError(f"refusing symlink: {name}") from exc
+            raise
+        st_pin = os.fstat(pin_fd)
+        _verify_private_regular_stat(st_pin, name)
+        if (st_pin.st_dev, st_pin.st_ino) != (st_rw.st_dev, st_rw.st_ino):
+            raise IndexFileSecurityError(f"newly created file identity changed before pin: {name}")
         created_ok = True
-        return st
+        return pin_fd, st_pin
     finally:
-        os.close(fd)
         if not created_ok:
-            try:
-                os.unlink(name, dir_fd=dir_fd)
-            except OSError:
-                pass
+            if st_rw is not None:
+                try:
+                    st_cur = os.lstat(name, dir_fd=dir_fd)
+                except OSError:
+                    st_cur = None
+                if (
+                    st_cur is not None
+                    and not stat.S_ISLNK(st_cur.st_mode)
+                    and stat.S_ISREG(st_cur.st_mode)
+                    and (st_cur.st_dev, st_cur.st_ino) == (st_rw.st_dev, st_rw.st_ino)
+                ):
+                    try:
+                        os.unlink(name, dir_fd=dir_fd)
+                    except OSError:
+                        pass
+            if pin_fd is not None:
+                os.close(pin_fd)
+        os.close(fd_rw)
 
 
-def _fsync_file_in_dir(dir_fd: int, name: str, *, enforce_mode: int | None = None) -> os.stat_result:
+def _verify_pinned_leaf_in_dir(
+    dir_fd: int, name: str, pin_fd: int, *, label: str
+) -> os.stat_result:
+    """Verify `name` inside `dir_fd` still refers to the exact live-pinned private inode."""
+    st_pin = os.fstat(pin_fd)
+    _verify_private_regular_stat(st_pin, label)
     try:
-        fd, _ = audit_log._open_regular_in_dir(dir_fd, name, os.O_RDONLY)
-    except audit_log.AuditFileSecurityError as exc:
-        raise IndexFileSecurityError(str(exc)) from exc
+        st_cur = os.lstat(name, dir_fd=dir_fd)
+    except FileNotFoundError as exc:
+        raise IndexFileSecurityError(f"pinned file disappeared: {label}") from exc
+    if stat.S_ISLNK(st_cur.st_mode):
+        raise IndexFileSecurityError(f"pinned file replaced with symlink: {label}")
+    _verify_private_regular_stat(st_cur, label)
+    if (st_cur.st_dev, st_cur.st_ino) != (st_pin.st_dev, st_pin.st_ino):
+        raise IndexFileSecurityError(f"pinned file identity changed (TOCTOU): {label}")
+    return st_cur
+
+
+def _leaf_matches_pin_in_dir(dir_fd: int, name: str, pin_fd: int) -> bool:
+    """Return True iff `name` inside `dir_fd` still matches the live-pinned private regular inode."""
     try:
-        if enforce_mode is not None:
-            try:
-                os.fchmod(fd, enforce_mode)
-            except OSError as exc:
-                raise IndexFileSecurityError(
-                    f"cannot enforce {oct(enforce_mode)} permissions on {name}: {exc}"
-                ) from exc
-        st = os.fstat(fd)
-        _verify_private_regular_stat(st, name)
-        os.fsync(fd)
-        return st
-    finally:
-        os.close(fd)
+        st_pin = os.fstat(pin_fd)
+        _verify_private_regular_stat(st_pin, name)
+        st_cur = os.lstat(name, dir_fd=dir_fd)
+        if stat.S_ISLNK(st_cur.st_mode):
+            return False
+        _verify_private_regular_stat(st_cur, name)
+        return (st_cur.st_dev, st_cur.st_ino) == (st_pin.st_dev, st_pin.st_ino)
+    except (OSError, IndexFileSecurityError):
+        return False
+
+
+def _record_owned_sidecars_in_dir(
+    dir_fd: int, name: str, owned: dict[str, tuple[int, int]]
+) -> None:
+    """Snapshot `(st_dev, st_ino)` of private regular sidecars belonging to a verified staging leaf."""
+    for sname in _sqlite_sidecar_names(name):
+        try:
+            st_s = os.lstat(sname, dir_fd=dir_fd)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st_s.st_mode) or not stat.S_ISREG(st_s.st_mode):
+            continue
+        if st_s.st_uid != os.geteuid() or st_s.st_nlink != 1 or (stat.S_IMODE(st_s.st_mode) & 0o6177):
+            continue
+        owned[sname] = (st_s.st_dev, st_s.st_ino)
+
+
+def _unlink_owned_sidecars_in_dir(
+    dir_fd: int, owned: Mapping[str, tuple[int, int]]
+) -> None:
+    """Unlink only previously recorded private regular sidecars whose `(st_dev, st_ino)` still match."""
+    for sname, expected_id in owned.items():
+        try:
+            st_s = os.lstat(sname, dir_fd=dir_fd)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st_s.st_mode) or not stat.S_ISREG(st_s.st_mode):
+            continue
+        if st_s.st_uid != os.geteuid() or st_s.st_nlink != 1 or (stat.S_IMODE(st_s.st_mode) & 0o6177):
+            continue
+        if (st_s.st_dev, st_s.st_ino) != expected_id:
+            continue
+        try:
+            os.unlink(sname, dir_fd=dir_fd)
+        except FileNotFoundError:
+            pass
+
+
+def _cleanup_pinned_file_and_owned_sidecars_in_dir(
+    dir_fd: int,
+    name: str,
+    pin_fd: int | None,
+    owned_sidecars: Mapping[str, tuple[int, int]],
+) -> None:
+    """Unlink a staging leaf and its owned sidecars ONLY if leaf identity still matches `pin_fd`.
+
+    If leaf identity was lost (swapped decoy or unlinked), stops immediately and never unlinks
+    any sidecar file.
+    """
+    if pin_fd is None:
+        return
+    if not _leaf_matches_pin_in_dir(dir_fd, name, pin_fd):
+        return
+    try:
+        os.unlink(name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return
+    _unlink_owned_sidecars_in_dir(dir_fd, owned_sidecars)
+
+
+def _fsync_pinned_file_in_dir(
+    dir_fd: int, name: str, pin_fd: int, *, enforce_mode: int | None = None
+) -> os.stat_result:
+    """Verify `pin_fd` matches `name` in `dir_fd`, optionally enforce mode on `pin_fd`, and fsync it."""
+    _verify_pinned_leaf_in_dir(dir_fd, name, pin_fd, label=name)
+    if enforce_mode is not None:
+        try:
+            os.fchmod(pin_fd, enforce_mode)
+        except OSError as exc:
+            raise IndexFileSecurityError(
+                f"cannot enforce {oct(enforce_mode)} permissions on {name}: {exc}"
+            ) from exc
+    st = os.fstat(pin_fd)
+    _verify_private_regular_stat(st, name)
+    os.fsync(pin_fd)
+    return _verify_pinned_leaf_in_dir(dir_fd, name, pin_fd, label=name)
 
 
 def _open_db_lock_fd(db_path: Path) -> int:
@@ -1029,83 +1353,201 @@ def _is_positive_tendcf_audit_index_conn(conn: sqlite3.Connection) -> tuple[bool
     return True, ""
 
 
-def _check_existing_replaceable_audit_index_in_dir(
-    dfd: int, abs_db: Path
-) -> tuple[int, int] | None:
-    """Under a pinned private `dir_fd`, verify `abs_db` is absent (with zero orphan sidecars)
-    or is positively a private, single-link tendcf audit index.
+def _copy_fd_to_private_file(src_fd: int, dst_path: Path) -> None:
+    """Stream bytes from an open read-only FD into a new private `0600` file via `pread`."""
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | os.O_NOFOLLOW
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    dst_fd = os.open(str(dst_path), flags, 0o600)
+    try:
+        os.fchmod(dst_fd, 0o600)
+        offset = 0
+        while True:
+            chunk = os.pread(src_fd, 65536, offset)
+            if not chunk:
+                break
+            offset += len(chunk)
+            written = 0
+            while written < len(chunk):
+                written += os.write(dst_fd, chunk[written:])
+    finally:
+        os.close(dst_fd)
 
-    Returns `None` if `abs_db` does not exist, or `(st_dev, st_ino)` if it exists and is valid.
+
+def _probe_isolated_db_copy_in_dir(
+    dfd: int,
+    abs_db: Path,
+    main_pin_fd: int,
+    *,
+    copy_wal: bool,
+    copy_journal: bool,
+) -> tuple[bool, str]:
+    """Validate the latest committed SQLite view on an isolated private copy without mutating sources.
+
+    Copies the pinned main DB plus any `-wal` / `-journal` files (omitting `-shm` so SQLite
+    reconstructs the WAL index fresh from committed `-wal` frames) into a private `0700`
+    temporary directory and inspects the recovered committed view.
     """
-    st_parent = os.fstat(dfd)
-    try:
-        st_db, hdr = _read_existing_db_header_in_dir(dfd, abs_db.name)
-    except FileNotFoundError:
-        _refuse_orphan_sidecars_in_dir(dfd, abs_db.name, abs_db)
-        return None
+    with tempfile.TemporaryDirectory(prefix=".tendcf-probe-") as tmp_dir:
+        probe_dir = Path(tmp_dir)
+        os.chmod(probe_dir, 0o700)
+        probe_db = probe_dir / "probe.sqlite3"
+        _copy_fd_to_private_file(main_pin_fd, probe_db)
 
-    if st_db.st_size == 0:
-        raise IndexFileSecurityError(
-            f"refusing to overwrite empty 0-byte existing file (remove it or choose a separate index path): {abs_db}"
-        )
-    if hdr != SQLITE_HEADER_MAGIC:
-        raise IndexFileSecurityError(
-            f"refusing to overwrite unrelated non-SQLite existing file: {abs_db}"
-        )
-    _verify_existing_sidecars_in_dir(dfd, abs_db.name)
+        for suffix, do_copy in (("-wal", copy_wal), ("-journal", copy_journal)):
+            if not do_copy:
+                continue
+            sname = f"{abs_db.name}{suffix}"
+            try:
+                sfd, _ = audit_log._open_regular_in_dir(dfd, sname, os.O_RDONLY)
+            except FileNotFoundError as exc:
+                raise IndexFileSecurityError(
+                    f"SQLite sidecar {sname} disappeared concurrently during probe of {abs_db}"
+                ) from exc
+            except audit_log.AuditFileSecurityError as exc:
+                raise IndexFileSecurityError(str(exc)) from exc
+            try:
+                st_s = os.fstat(sfd)
+                _verify_private_regular_stat(st_s, sname)
+                _copy_fd_to_private_file(sfd, probe_dir / f"probe.sqlite3{suffix}")
+            finally:
+                os.close(sfd)
 
-    wal_exists = False
-    try:
-        os.lstat(f"{abs_db.name}-wal", dir_fd=dfd)
-        wal_exists = True
-    except FileNotFoundError:
-        pass
-
-    def _probe_meta_uri(uri_str: str) -> tuple[bool, str]:
-        conn = sqlite3.connect(uri_str, uri=True, isolation_level=None, timeout=5.0)
+        conn = sqlite3.connect(probe_db.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=5.0)
         try:
-            _verify_connected_db_identity(
-                conn,
-                abs_db,
-                dfd,
-                (st_parent.st_dev, st_parent.st_ino),
-                (st_db.st_dev, st_db.st_ino),
-            )
             return _is_positive_tendcf_audit_index_conn(conn)
         finally:
             conn.close()
 
-    try:
-        # Probe main file immutably first (zero writes, safe even with stale hot journals).
-        is_valid, reason = _probe_meta_uri(abs_db.as_uri() + "?mode=ro&immutable=1")
-        if not is_valid and wal_exists:
-            # Uncheckpointed brand-new WAL DB may hold schema/index_meta only in `-wal`.
-            is_valid, reason = _probe_meta_uri(abs_db.as_uri() + "?mode=ro")
-    except sqlite3.DatabaseError as exc:
-        raise IndexFileSecurityError(
-            f"refusing to overwrite unreadable/unrelated existing file {abs_db}: {exc}"
-        ) from exc
 
-    if not is_valid:
-        raise IndexFileSecurityError(
-            f"refusing to overwrite non-audit-index SQLite database ({reason}): {abs_db}"
-        )
-    return (st_db.st_dev, st_db.st_ino)
+def _check_existing_replaceable_audit_index_in_dir(
+    dfd: int, abs_db: Path, *, keep_pin_fd: bool = False
+) -> tuple[int | None, tuple[int, int] | None]:
+    """Under a pinned private `dir_fd`, verify `abs_db` is absent (with zero orphan sidecars)
+    or is positively a private, single-link tendcf audit index in its latest committed view.
+
+    Returns `(None, None)` if `abs_db` does not exist. When `abs_db` exists and is valid,
+    returns `(pin_fd, (st_dev, st_ino))` if `keep_pin_fd=True` (caller owns and must close `pin_fd`),
+    or `(None, (st_dev, st_ino))` if `keep_pin_fd=False`.
+    """
+    st_parent = os.fstat(dfd)
+    try:
+        pin_fd, _ = audit_log._open_regular_in_dir(dfd, abs_db.name, os.O_RDONLY)
+    except FileNotFoundError:
+        _refuse_orphan_sidecars_in_dir(dfd, abs_db.name, abs_db)
+        return None, None
+    except audit_log.AuditFileSecurityError as exc:
+        raise IndexFileSecurityError(str(exc)) from exc
+
+    hand_off_pin = False
+    try:
+        st_db = os.fstat(pin_fd)
+        _verify_private_regular_stat(st_db, abs_db.name)
+        hdr = os.pread(pin_fd, len(SQLITE_HEADER_MAGIC), 0)
+
+        if st_db.st_size == 0:
+            raise IndexFileSecurityError(
+                f"refusing to overwrite empty 0-byte existing file (remove it or choose a separate index path): {abs_db}"
+            )
+        if hdr != SQLITE_HEADER_MAGIC:
+            raise IndexFileSecurityError(
+                f"refusing to overwrite unrelated non-SQLite existing file: {abs_db}"
+            )
+        _verify_existing_sidecars_in_dir(dfd, abs_db.name)
+
+        def _sidecar_exists(suffix: str) -> bool:
+            try:
+                os.lstat(f"{abs_db.name}{suffix}", dir_fd=dfd)
+                return True
+            except FileNotFoundError:
+                return False
+
+        wal_exists = _sidecar_exists("-wal")
+        journal_exists = _sidecar_exists("-journal")
+
+        def _probe_immutable_main() -> tuple[bool, str]:
+            conn = sqlite3.connect(
+                abs_db.as_uri() + "?mode=ro&immutable=1",
+                uri=True,
+                isolation_level=None,
+                timeout=5.0,
+            )
+            try:
+                _verify_connected_db_identity(
+                    conn,
+                    abs_db,
+                    dfd,
+                    (st_parent.st_dev, st_parent.st_ino),
+                    (st_db.st_dev, st_db.st_ino),
+                )
+                return _is_positive_tendcf_audit_index_conn(conn)
+            finally:
+                conn.close()
+
+        try:
+            if wal_exists or journal_exists:
+                # Never trust `immutable=1` on a stale checkpointed main file when `-wal` or
+                # `-journal` exists: validate the latest committed view on an isolated copy.
+                is_valid, reason = _probe_isolated_db_copy_in_dir(
+                    dfd,
+                    abs_db,
+                    pin_fd,
+                    copy_wal=wal_exists,
+                    copy_journal=journal_exists,
+                )
+            else:
+                is_valid, reason = _probe_immutable_main()
+                # Re-check in case a `-wal` or `-journal` appeared concurrently during the probe.
+                wal_after = _sidecar_exists("-wal")
+                journal_after = _sidecar_exists("-journal")
+                if wal_after or journal_after:
+                    _verify_existing_sidecars_in_dir(dfd, abs_db.name)
+                    is_valid, reason = _probe_isolated_db_copy_in_dir(
+                        dfd,
+                        abs_db,
+                        pin_fd,
+                        copy_wal=wal_after,
+                        copy_journal=journal_after,
+                    )
+        except sqlite3.DatabaseError as exc:
+            raise IndexFileSecurityError(
+                f"refusing to overwrite unreadable/unrelated existing file {abs_db}: {exc}"
+            ) from exc
+
+        _verify_pinned_leaf_in_dir(dfd, abs_db.name, pin_fd, label=str(abs_db))
+
+        if not is_valid:
+            raise IndexFileSecurityError(
+                f"refusing to overwrite non-audit-index SQLite database ({reason}): {abs_db}"
+            )
+        db_id = (st_db.st_dev, st_db.st_ino)
+        if keep_pin_fd:
+            hand_off_pin = True
+            return pin_fd, db_id
+        return None, db_id
+    finally:
+        if not hand_off_pin:
+            os.close(pin_fd)
 
 
 def _check_existing_replaceable_audit_index(abs_db: Path) -> tuple[int, int] | None:
     """If `abs_db` exists, verify it is a private, single-link SQLite tendcf audit index.
 
     Refuses orphan sidecars when `abs_db` is absent and refuses unrelated files
-    (JSONL, text, 0-byte files, non-tendcf SQLite DBs) byte-for-byte before any
-    lock, temp file, or write occurs.
+    (JSONL, text, 0-byte files, non-tendcf SQLite DBs, WAL-shadowed unrelated DBs)
+    byte-for-byte before any lock, temp file, or write occurs.
     """
     parent = abs_db.parent
     if not parent.exists() and not parent.is_symlink():
         return None
     try:
         with audit_log._open_dir_fd(parent, require_private=True) as dfd:
-            return _check_existing_replaceable_audit_index_in_dir(dfd, abs_db)
+            _, db_id = _check_existing_replaceable_audit_index_in_dir(dfd, abs_db, keep_pin_fd=False)
+            return db_id
     except audit_log.AuditFileSecurityError as exc:
         raise IndexFileSecurityError(str(exc)) from exc
 
@@ -2450,25 +2892,34 @@ class _StagingHandle:
 
 @contextlib.contextmanager
 def _private_staging_db(parent_dir: Path, prefix: str, schema_sql: str) -> Iterator[_StagingHandle]:
-    """Create a private `0600` ephemeral SQLite staging file via `dir_fd` + `O_EXCL` and unlink on exit."""
+    """Create a private `0600` ephemeral SQLite staging file via `dir_fd` + `O_EXCL`, pin its inode
+    with a live read-only FD across its lifetime, and unlink only owned files on exit.
+    """
     stage_name = f".{prefix}.stage.{os.getpid()}.{secrets.token_hex(8)}"
     stage_path = parent_dir / stage_name
     conn: sqlite3.Connection | None = None
     stage_id: tuple[int, int] | None = None
+    stage_pin_fd: int | None = None
+    owned_sidecars: dict[str, tuple[int, int]] = {}
     try:
         with audit_log._open_dir_fd(parent_dir, require_private=True) as dfd:
             st_parent = os.fstat(dfd)
             parent_id = (st_parent.st_dev, st_parent.st_ino)
             try:
-                st_stage = _create_exclusive_private_file_in_dir(dfd, stage_name, mode=0o600)
+                _refuse_orphan_sidecars_in_dir(dfd, stage_name, stage_path)
+                stage_pin_fd, st_stage = _create_exclusive_private_file_pinned_in_dir(
+                    dfd, stage_name, mode=0o600
+                )
                 stage_id = (st_stage.st_dev, st_stage.st_ino)
                 conn = sqlite3.connect(stage_path.as_uri() + "?mode=rw", uri=True, isolation_level=None)
                 conn.row_factory = sqlite3.Row
 
                 def _verify_stage() -> None:
-                    assert conn is not None and stage_id is not None
+                    assert conn is not None and stage_id is not None and stage_pin_fd is not None
+                    _verify_pinned_leaf_in_dir(dfd, stage_name, stage_pin_fd, label=stage_name)
                     _verify_connected_db_identity(conn, stage_path, dfd, parent_id, stage_id)
                     _verify_existing_sidecars_in_dir(dfd, stage_name)
+                    _record_owned_sidecars_in_dir(dfd, stage_name, owned_sidecars)
 
                 _verify_stage()
                 conn.execute("PRAGMA journal_mode = OFF")
@@ -2477,39 +2928,21 @@ def _private_staging_db(parent_dir: Path, prefix: str, schema_sql: str) -> Itera
                 _verify_stage()
                 yield _StagingHandle(conn=conn, verify=_verify_stage)
             finally:
-                if conn is not None:
-                    try:
-                        conn.close()
-                    except Exception:  # noqa: BLE001  Best-effort close during staging cleanup.
-                        pass
-                if stage_id is not None:
-                    try:
-                        st_cur = os.lstat(stage_name, dir_fd=dfd)
-                    except FileNotFoundError:
-                        pass
-                    else:
-                        if (
-                            not stat.S_ISLNK(st_cur.st_mode)
-                            and stat.S_ISREG(st_cur.st_mode)
-                            and (st_cur.st_dev, st_cur.st_ino) == stage_id
-                        ):
-                            try:
-                                os.unlink(stage_name, dir_fd=dfd)
-                            except FileNotFoundError:
-                                pass
-                    for sname in _sqlite_sidecar_names(stage_name):
+                try:
+                    if stage_pin_fd is not None and _leaf_matches_pin_in_dir(dfd, stage_name, stage_pin_fd):
+                        _record_owned_sidecars_in_dir(dfd, stage_name, owned_sidecars)
+                    if conn is not None:
                         try:
-                            st_s = os.lstat(sname, dir_fd=dfd)
-                        except FileNotFoundError:
-                            continue
-                        if stat.S_ISLNK(st_s.st_mode) or not stat.S_ISREG(st_s.st_mode):
-                            continue
-                        if st_s.st_uid != os.geteuid() or st_s.st_nlink != 1:
-                            continue
-                        try:
-                            os.unlink(sname, dir_fd=dfd)
-                        except FileNotFoundError:
+                            conn.close()
+                        except Exception:  # noqa: BLE001  Best-effort close during staging cleanup.
                             pass
+                    _cleanup_pinned_file_and_owned_sidecars_in_dir(
+                        dfd, stage_name, stage_pin_fd, owned_sidecars
+                    )
+                finally:
+                    if stage_pin_fd is not None:
+                        os.close(stage_pin_fd)
+                        stage_pin_fd = None
     except audit_log.AuditFileSecurityError as exc:
         raise IndexFileSecurityError(str(exc)) from exc
 
@@ -2533,6 +2966,7 @@ class AuditIndex:
         read_only: bool = False,
         _stream_direct: bool = False,
         _skip_lock: bool = False,
+        _keep_pin_fd: bool = False,
     ) -> None:
         if scope not in VALID_SCOPES:
             raise IndexScopeError(f"scope must be one of {sorted(VALID_SCOPES)}, got {scope!r}")
@@ -2566,6 +3000,7 @@ class AuditIndex:
         self._stream_direct = _stream_direct
         self._in_read_tx = False
         self._lock_fd: int | None = None
+        self._pin_fd: int | None = None
         self._db_id: tuple[int, int] | None = None
         self._validated_data_version: int | None = None
 
@@ -2613,62 +3048,74 @@ class AuditIndex:
             with audit_log._open_dir_fd(self.db_path.parent, require_private=True) as dfd:
                 st_parent = os.fstat(dfd)
                 parent_id = (st_parent.st_dev, st_parent.st_ino)
+                create_pin_fd: int | None = None
                 try:
-                    st_db, hdr = _read_existing_db_header_in_dir(dfd, self.db_path.name)
-                    existed = True
-                except FileNotFoundError:
-                    existed = False
-                    if not eff_create:
-                        raise IndexVerificationError(
-                            f"SQLite index database not found: {self.db_path}"
-                        ) from None
-                    # Refuse unexpected orphan sidecars beside a brand-new DB target.
-                    _refuse_orphan_sidecars_in_dir(dfd, self.db_path.name, self.db_path)
-                    st_db = _create_exclusive_private_file_in_dir(dfd, self.db_path.name, mode=0o600)
-                    audit_log._fsync_dir_fd(dfd)
-                    hdr = b""
-
-                db_id = (st_db.st_dev, st_db.st_ino)
-                self._db_id = db_id
-                if existed:
-                    if st_db.st_size == 0:
-                        raise IndexVerificationError(
-                            f"existing SQLite index file is empty (0 bytes); delete and rebuild: {self.db_path}"
+                    try:
+                        st_db, hdr = _read_existing_db_header_in_dir(dfd, self.db_path.name)
+                        existed = True
+                    except FileNotFoundError:
+                        existed = False
+                        if not eff_create:
+                            raise IndexVerificationError(
+                                f"SQLite index database not found: {self.db_path}"
+                            ) from None
+                        # Refuse unexpected orphan sidecars beside a brand-new DB target.
+                        _refuse_orphan_sidecars_in_dir(dfd, self.db_path.name, self.db_path)
+                        create_pin_fd, st_db = _create_exclusive_private_file_pinned_in_dir(
+                            dfd, self.db_path.name, mode=0o600
                         )
-                    if hdr != SQLITE_HEADER_MAGIC:
-                        raise IndexVerificationError(
-                            f"existing file is not a valid SQLite audit index (rebuild required): {self.db_path}"
-                        )
-                    _verify_existing_sidecars_in_dir(dfd, self.db_path.name)
-                    uri = self.db_path.as_uri() + ("?mode=ro" if read_only else "?mode=rw")
-                else:
-                    uri = self.db_path.as_uri() + "?mode=rw"
+                        audit_log._fsync_dir_fd(dfd)
+                        hdr = b""
 
-                conn = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=5.0)
-                conn.row_factory = sqlite3.Row
-                self._conn = conn
-                _verify_connected_db_identity(conn, self.db_path, dfd, parent_id, db_id)
-
-                if existed:
-                    self._validate_existing_db()
-                    conn.execute("PRAGMA foreign_keys = ON")
-                    conn.execute("PRAGMA busy_timeout = 5000")
-                    if read_only:
-                        conn.execute("PRAGMA query_only = ON")
+                    db_id = (st_db.st_dev, st_db.st_ino)
+                    self._db_id = db_id
+                    if existed:
+                        if st_db.st_size == 0:
+                            raise IndexVerificationError(
+                                f"existing SQLite index file is empty (0 bytes); delete and rebuild: {self.db_path}"
+                            )
+                        if hdr != SQLITE_HEADER_MAGIC:
+                            raise IndexVerificationError(
+                                f"existing file is not a valid SQLite audit index (rebuild required): {self.db_path}"
+                            )
+                        _verify_existing_sidecars_in_dir(dfd, self.db_path.name)
+                        uri = self.db_path.as_uri() + ("?mode=ro" if read_only else "?mode=rw")
                     else:
-                        cur_jm_row = conn.execute("PRAGMA journal_mode").fetchone()
-                        cur_jm = str(cur_jm_row[0]).upper() if cur_jm_row else ""
-                        if cur_jm != journal_mode:
-                            conn.execute(f"PRAGMA journal_mode = {journal_mode}")
+                        uri = self.db_path.as_uri() + "?mode=rw"
+
+                    conn = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=5.0)
+                    conn.row_factory = sqlite3.Row
+                    self._conn = conn
+                    if create_pin_fd is not None:
+                        _verify_pinned_leaf_in_dir(dfd, self.db_path.name, create_pin_fd, label=str(self.db_path))
+                    _verify_connected_db_identity(conn, self.db_path, dfd, parent_id, db_id)
+
+                    if existed:
+                        self._validate_existing_db()
+                        conn.execute("PRAGMA foreign_keys = ON")
+                        conn.execute("PRAGMA busy_timeout = 5000")
+                        if read_only:
+                            conn.execute("PRAGMA query_only = ON")
+                        else:
+                            cur_jm_row = conn.execute("PRAGMA journal_mode").fetchone()
+                            cur_jm = str(cur_jm_row[0]).upper() if cur_jm_row else ""
+                            if cur_jm != journal_mode:
+                                conn.execute(f"PRAGMA journal_mode = {journal_mode}")
+                            conn.execute("PRAGMA synchronous = FULL")
+                            _tighten_and_verify_sidecars_in_dir(dfd, self.db_path.name)
+                    else:
+                        conn.execute("PRAGMA foreign_keys = ON")
+                        conn.execute("PRAGMA busy_timeout = 5000")
+                        conn.execute(f"PRAGMA journal_mode = {journal_mode}")
                         conn.execute("PRAGMA synchronous = FULL")
+                        self._initialize_new_db()
                         _tighten_and_verify_sidecars_in_dir(dfd, self.db_path.name)
-                else:
-                    conn.execute("PRAGMA foreign_keys = ON")
-                    conn.execute("PRAGMA busy_timeout = 5000")
-                    conn.execute(f"PRAGMA journal_mode = {journal_mode}")
-                    conn.execute("PRAGMA synchronous = FULL")
-                    self._initialize_new_db()
-                    _tighten_and_verify_sidecars_in_dir(dfd, self.db_path.name)
+                        if _keep_pin_fd and create_pin_fd is not None:
+                            self._pin_fd = create_pin_fd
+                            create_pin_fd = None
+                finally:
+                    if create_pin_fd is not None:
+                        os.close(create_pin_fd)
             if held_ex_for_create and self._lock_fd is not None:
                 fcntl.flock(self._lock_fd, fcntl.LOCK_SH)
         except audit_log.AuditFileSecurityError as exc:
@@ -2686,10 +3133,16 @@ class AuditIndex:
                 finally:
                     self._conn = None
         finally:
-            if self._lock_fd is not None:
-                fd = self._lock_fd
-                self._lock_fd = None
-                _release_db_lock(fd)
+            try:
+                if self._pin_fd is not None:
+                    pfd = self._pin_fd
+                    self._pin_fd = None
+                    os.close(pfd)
+            finally:
+                if self._lock_fd is not None:
+                    fd = self._lock_fd
+                    self._lock_fd = None
+                    _release_db_lock(fd)
 
     def __enter__(self) -> AuditIndex:
         return self
@@ -2723,79 +3176,119 @@ class AuditIndex:
             raise IndexScopeError("cannot modify a read-only AuditIndex")
 
     def _verify_projection_consistency_in_tx(self) -> None:
-        """Verify 1:1 consistency between `audit_events`, typed projection tables, and `streams`."""
+        """Verify 1:1 row and full typed payload consistency between `audit_events`, projection tables, and `streams`."""
         assert self._conn is not None
-        for etype, proj_tbl in _PROJECTION_TABLES_BY_EVENT_TYPE:
-            missing_proj = self._conn.execute(
-                f"""
-                SELECT ae.host, ae.src, ae.seq
-                FROM audit_events ae
-                LEFT JOIN {proj_tbl} p
-                    ON p.host = ae.host AND p.src = ae.src AND p.seq = ae.seq
-                WHERE ae.event_type = ?
-                  AND (p.seq IS NULL OR p.h != ae.h)
+        try:
+            bad_json = self._conn.execute(
+                """
+                SELECT host, src, seq
+                FROM audit_events
+                WHERE NOT json_valid(data_json)
                 LIMIT 1
-                """,
-                (etype,),
+                """
             ).fetchone()
-            if missing_proj is not None:
+            if bad_json is not None:
                 raise IndexVerificationError(
-                    f"damaged SQLite index: audit_events ({missing_proj['host']}, "
-                    f"{missing_proj['src']}, seq={missing_proj['seq']}) missing or "
-                    f"mismatched {proj_tbl} projection row (rebuild required)"
-                )
-            orphan_proj = self._conn.execute(
-                f"""
-                SELECT p.host, p.src, p.seq
-                FROM {proj_tbl} p
-                LEFT JOIN audit_events ae
-                    ON ae.host = p.host AND ae.src = p.src AND ae.seq = p.seq
-                WHERE ae.seq IS NULL OR ae.event_type != ? OR ae.h != p.h
-                LIMIT 1
-                """,
-                (etype,),
-            ).fetchone()
-            if orphan_proj is not None:
-                raise IndexVerificationError(
-                    f"damaged SQLite index: {proj_tbl} ({orphan_proj['host']}, "
-                    f"{orphan_proj['src']}, seq={orphan_proj['seq']}) disagrees with "
-                    f"audit_events (rebuild required)"
+                    f"damaged SQLite index: audit_events ({bad_json['host']}, "
+                    f"{bad_json['src']}, seq={bad_json['seq']}) contains invalid data_json (rebuild required)"
                 )
 
-        bad_stream = self._conn.execute(
-            """
-            SELECT ae.host, ae.src
-            FROM audit_events ae
-            LEFT JOIN streams s
-                ON s.host = ae.host AND s.src = ae.src
-            GROUP BY ae.host, ae.src
-            HAVING s.host IS NULL
-                OR COUNT(*) != s.event_count
-                OR MAX(ae.seq) != s.last_seq
-                OR MIN(ae.seq) != s.first_seq
-            LIMIT 1
-            """
-        ).fetchone()
-        if bad_stream is not None:
+            for etype, proj_tbl, mismatch_expr in _PROJECTION_CONSISTENCY_SPECS:
+                missing_proj = self._conn.execute(
+                    f"""
+                    SELECT ae.host, ae.src, ae.seq
+                    FROM audit_events ae
+                    LEFT JOIN {proj_tbl} p
+                        ON p.host = ae.host AND p.src = ae.src AND p.seq = ae.seq
+                    WHERE ae.event_type = ?
+                      AND (p.seq IS NULL OR ({mismatch_expr}))
+                    LIMIT 1
+                    """,
+                    (etype,),
+                ).fetchone()
+                if missing_proj is not None:
+                    raise IndexVerificationError(
+                        f"damaged SQLite index: audit_events ({missing_proj['host']}, "
+                        f"{missing_proj['src']}, seq={missing_proj['seq']}) missing or "
+                        f"mismatched {proj_tbl} projection row (rebuild required)"
+                    )
+                orphan_proj = self._conn.execute(
+                    f"""
+                    SELECT p.host, p.src, p.seq
+                    FROM {proj_tbl} p
+                    LEFT JOIN audit_events ae
+                        ON ae.host = p.host AND ae.src = p.src AND ae.seq = p.seq
+                    WHERE ae.seq IS NULL OR ae.event_type != ? OR ({mismatch_expr})
+                    LIMIT 1
+                    """,
+                    (etype,),
+                ).fetchone()
+                if orphan_proj is not None:
+                    raise IndexVerificationError(
+                        f"damaged SQLite index: {proj_tbl} ({orphan_proj['host']}, "
+                        f"{orphan_proj['src']}, seq={orphan_proj['seq']}) disagrees with "
+                        f"audit_events (rebuild required)"
+                    )
+
+            bad_stream = self._conn.execute(
+                """
+                SELECT ae.host, ae.src
+                FROM audit_events ae
+                LEFT JOIN streams s
+                    ON s.host = ae.host AND s.src = ae.src
+                GROUP BY ae.host, ae.src
+                HAVING s.host IS NULL
+                    OR COUNT(*) != s.event_count
+                    OR MAX(ae.seq) != s.last_seq
+                    OR MIN(ae.seq) != s.first_seq
+                LIMIT 1
+                """
+            ).fetchone()
+            if bad_stream is not None:
+                raise IndexVerificationError(
+                    f"damaged SQLite index: streams metadata disagrees with audit_events "
+                    f"for ({bad_stream['host']}, {bad_stream['src']}) (rebuild required)"
+                )
+            bad_stream_tip = self._conn.execute(
+                """
+                SELECT s.host, s.src
+                FROM streams s
+                LEFT JOIN audit_events ae
+                    ON ae.host = s.host AND ae.src = s.src AND ae.seq = s.last_seq
+                WHERE s.last_seq > 0
+                  AND (
+                      ae.seq IS NULL
+                      OR ae.h IS NOT s.tip_h
+                      OR ae.ts IS NOT s.last_ts
+                      OR ae.boot_id IS NOT s.boot_id
+                  )
+                LIMIT 1
+                """
+            ).fetchone()
+            if bad_stream_tip is not None:
+                raise IndexVerificationError(
+                    f"damaged SQLite index: streams tip metadata disagrees with audit_events "
+                    f"for ({bad_stream_tip['host']}, {bad_stream_tip['src']}) (rebuild required)"
+                )
+            orphan_stream = self._conn.execute(
+                """
+                SELECT s.host, s.src
+                FROM streams s
+                LEFT JOIN audit_events ae
+                    ON ae.host = s.host AND ae.src = s.src
+                WHERE (s.event_count > 0 OR s.last_seq > 0) AND ae.seq IS NULL
+                LIMIT 1
+                """
+            ).fetchone()
+            if orphan_stream is not None:
+                raise IndexVerificationError(
+                    f"damaged SQLite index: streams row ({orphan_stream['host']}, "
+                    f"{orphan_stream['src']}) has no matching audit_events rows (rebuild required)"
+                )
+        except sqlite3.DatabaseError as exc:
             raise IndexVerificationError(
-                f"damaged SQLite index: streams metadata disagrees with audit_events "
-                f"for ({bad_stream['host']}, {bad_stream['src']}) (rebuild required)"
-            )
-        orphan_stream = self._conn.execute(
-            """
-            SELECT s.host, s.src
-            FROM streams s
-            LEFT JOIN audit_events ae
-                ON ae.host = s.host AND ae.src = s.src
-            WHERE (s.event_count > 0 OR s.last_seq > 0) AND ae.seq IS NULL
-            LIMIT 1
-            """
-        ).fetchone()
-        if orphan_stream is not None:
-            raise IndexVerificationError(
-                f"damaged SQLite index: streams row ({orphan_stream['host']}, "
-                f"{orphan_stream['src']}) has no matching audit_events rows (rebuild required)"
-            )
+                f"damaged SQLite index during projection consistency check (rebuild required): {exc}"
+            ) from exc
 
     def _initialize_new_db(self) -> None:
         assert self._conn is not None
@@ -2956,7 +3449,11 @@ class AuditIndex:
         assert self._conn is not None
         if seq <= existing_last_seq:
             stored = self._conn.execute(
-                "SELECT h, canonical_sha256, event_type FROM audit_events WHERE host = ? AND src = ? AND seq = ?",
+                """
+                SELECT h, canonical_sha256, event_type, v, boot_id, ts, mono_ms, prev, data_json
+                FROM audit_events
+                WHERE host = ? AND src = ? AND seq = ?
+                """,
                 (host, src, seq),
             ).fetchone()
             if stored is None:
@@ -2969,22 +3466,41 @@ class AuditIndex:
                 raise IndexConflictError(
                     f"fork/equivocation detected on ({host}, {src}) at seq {seq}"
                 )
-            if stored["event_type"] != etype:
+            if (
+                stored["event_type"] != etype
+                or stored["v"] != v
+                or type(stored["v"]) is not int
+                or stored["boot_id"] != boot_id
+                or stored["ts"] != ts
+                or stored["mono_ms"] != mono_ms
+                or type(stored["mono_ms"]) is not int
+                or stored["prev"] != prev
+                or stored["data_json"] != data_json
+            ):
                 raise IndexVerificationError(
-                    f"damaged SQLite index: stored event_type {stored['event_type']!r} disagrees "
+                    f"damaged SQLite index: stored audit_events row disagrees "
                     f"with verified {etype!r} on ({host}, {src}, seq={seq}) (rebuild required)"
                 )
-            proj_tbl = _PROJECTION_TABLE_MAP.get(etype)
-            if proj_tbl is not None:
+            expected_proj = _expected_projection_row(etype, h=h, ts=ts, data=data)
+            if expected_proj is not None:
+                proj_tbl, proj_cols, expected_vals = expected_proj
+                cols_sql = ", ".join(proj_cols)
                 proj_row = self._conn.execute(
-                    f"SELECT h FROM {proj_tbl} WHERE host = ? AND src = ? AND seq = ?",
+                    f"SELECT {cols_sql} FROM {proj_tbl} WHERE host = ? AND src = ? AND seq = ?",
                     (host, src, seq),
                 ).fetchone()
-                if proj_row is None or not audit_log._safe_digest_equal(proj_row["h"], h):
+                if proj_row is None:
                     raise IndexVerificationError(
                         f"damaged SQLite index: replayed event ({host}, {src}, seq={seq}) "
-                        f"missing or mismatched {proj_tbl} projection row (rebuild required)"
+                        f"missing {proj_tbl} projection row (rebuild required)"
                     )
+                for col_name, exp_val in zip(proj_cols, expected_vals, strict=True):
+                    act_val = proj_row[col_name]
+                    if type(act_val) is not type(exp_val) or act_val != exp_val:
+                        raise IndexVerificationError(
+                            f"damaged SQLite index: replayed event ({host}, {src}, seq={seq}) "
+                            f"mismatched {proj_tbl}.{col_name} projection column (rebuild required)"
+                        )
             return False
 
         if seq == existing_last_seq + 1 and existing_last_seq > 0:
@@ -3014,114 +3530,14 @@ class AuditIndex:
             (host, src, seq, v, boot_id, ts, mono_ms, prev, etype, h, canon_sha, data_json),
         )
 
-        if etype == "release_decision":
+        expected_proj = _expected_projection_row(etype, h=h, ts=ts, data=data)
+        if expected_proj is not None:
+            proj_tbl, proj_cols, proj_vals = expected_proj
+            all_cols = ("host", "src", "seq", *proj_cols)
+            placeholders = ", ".join("?" for _ in all_cols)
             self._conn.execute(
-                """
-                INSERT INTO release_decisions (
-                    host, src, seq, h, ts, release, release_sha256,
-                    goal_sha256, projection_sha256, verdict, validator_version
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    host,
-                    src,
-                    seq,
-                    h,
-                    ts,
-                    data["release"],
-                    data["release_sha256"],
-                    data["goal_sha256"],
-                    data["projection_sha256"],
-                    data["verdict"],
-                    data.get("validator_version"),
-                ),
-            )
-        elif etype == "consent_decision":
-            self._conn.execute(
-                """
-                INSERT INTO consent_decisions (
-                    host, src, seq, h, ts, verdict, key_id,
-                    decided_at, decision_sha256, ceremony_class, grant_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    host,
-                    src,
-                    seq,
-                    h,
-                    ts,
-                    data["verdict"],
-                    data["key_id"],
-                    data["decided_at"],
-                    data["decision_sha256"],
-                    data["ceremony_class"],
-                    data.get("grant_id"),
-                ),
-            )
-        elif etype == "promise_outcome":
-            self._conn.execute(
-                """
-                INSERT INTO promise_outcomes (
-                    host, src, seq, h, ts, release, domain,
-                    bundle, entry, mode, outcome, blocked_by_interlock
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    host,
-                    src,
-                    seq,
-                    h,
-                    ts,
-                    data["release"],
-                    data["domain"],
-                    data["bundle"],
-                    data["entry"],
-                    data["mode"],
-                    data["outcome"],
-                    data.get("blocked_by_interlock"),
-                ),
-            )
-        elif etype == "heartbeat":
-            self._conn.execute(
-                """
-                INSERT INTO heartbeats (
-                    host, src, seq, h, ts, running_release,
-                    goal_sha256, projection_sha256, converged, unshipped_count
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    host,
-                    src,
-                    seq,
-                    h,
-                    ts,
-                    data["running_release"],
-                    data["goal_sha256"],
-                    data["projection_sha256"],
-                    1 if data["converged"] else 0,
-                    data.get("unshipped_count"),
-                ),
-            )
-        elif etype == "lifecycle":
-            self._conn.execute(
-                """
-                INSERT INTO lifecycle_events (
-                    host, src, seq, h, ts, action, release,
-                    prefix_sha256, policy_sha256, projector_sha256
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    host,
-                    src,
-                    seq,
-                    h,
-                    ts,
-                    data["action"],
-                    data["release"],
-                    data.get("prefix_sha256"),
-                    data.get("policy_sha256"),
-                    data.get("projector_sha256"),
-                ),
+                f"INSERT INTO {proj_tbl} ({', '.join(all_cols)}) VALUES ({placeholders})",
+                (host, src, seq, *proj_vals),
             )
         return True
 
@@ -4011,16 +4427,18 @@ class AuditIndex:
         )
 
     def _linked_consents_for_goal(
-        self, host: str, src: str, goal_sha256: str
-    ) -> tuple[str, str, list[dict[str, Any]]]:
+        self,
+        host: str,
+        src: str,
+        goal_sha256: str,
+        *,
+        consent_limit: int | None = DEFAULT_MAX_CONSENTS_PER_RELEASE,
+    ) -> tuple[str, str, list[dict[str, Any]], int, bool]:
         assert self._conn is not None
-        rows = self._conn.execute(
+        agg = self._conn.execute(
             """
-            SELECT cd.seq, cd.h, cd.ts, cd.verdict, cd.key_id, cd.decided_at,
-                   cd.decision_sha256, cd.ceremony_class, cd.grant_id,
-                   cw.schema_version, cw.sig_alg, cw.record_kind, cw.target_key_id,
-                   cw.baseline_sha256, cw.proposed_sha256, cw.briefing_sha256,
-                   cw.target_key_verified, cw.signature_verified
+            SELECT COUNT(*) AS cnt,
+                   MIN(cw.target_key_verified) AS min_target_bound
             FROM consent_decisions cd
             INNER JOIN consent_witnesses cw
                 ON cw.host = cd.host
@@ -4029,16 +4447,80 @@ class AuditIndex:
             WHERE cd.host = ?
               AND cd.src = ?
               AND cw.proposed_sha256 = ?
-            ORDER BY cd.seq ASC
             """,
             (host, src, goal_sha256),
-        ).fetchall()
+        ).fetchone()
+        total_consents = int(agg["cnt"]) if agg is not None else 0
+        if total_consents == 0:
+            return "unwitnessed", "unwitnessed", [], 0, False
+
+        all_target_bound = bool(agg["min_target_bound"])
+        latest_row = self._conn.execute(
+            """
+            SELECT cd.verdict
+            FROM consent_decisions cd
+            INNER JOIN consent_witnesses cw
+                ON cw.host = cd.host
+               AND cw.src = cd.src
+               AND cw.decision_sha256 = cd.decision_sha256
+            WHERE cd.host = ?
+              AND cd.src = ?
+              AND cw.proposed_sha256 = ?
+            ORDER BY cd.seq DESC
+            LIMIT 1
+            """,
+            (host, src, goal_sha256),
+        ).fetchone()
+        assert latest_row is not None
+        latest_verdict = latest_row["verdict"]
+
+        if consent_limit == 0:
+            rows: list[sqlite3.Row] = []
+        elif consent_limit is not None:
+            rows = self._conn.execute(
+                """
+                SELECT cd.seq, cd.h, cd.ts, cd.verdict, cd.key_id, cd.decided_at,
+                       cd.decision_sha256, cd.ceremony_class, cd.grant_id,
+                       cw.schema_version, cw.sig_alg, cw.record_kind, cw.target_key_id,
+                       cw.baseline_sha256, cw.proposed_sha256, cw.briefing_sha256,
+                       cw.target_key_verified, cw.signature_verified
+                FROM consent_decisions cd
+                INNER JOIN consent_witnesses cw
+                    ON cw.host = cd.host
+                   AND cw.src = cd.src
+                   AND cw.decision_sha256 = cd.decision_sha256
+                WHERE cd.host = ?
+                  AND cd.src = ?
+                  AND cw.proposed_sha256 = ?
+                ORDER BY cd.seq ASC
+                LIMIT ?
+                """,
+                (host, src, goal_sha256, consent_limit),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                """
+                SELECT cd.seq, cd.h, cd.ts, cd.verdict, cd.key_id, cd.decided_at,
+                       cd.decision_sha256, cd.ceremony_class, cd.grant_id,
+                       cw.schema_version, cw.sig_alg, cw.record_kind, cw.target_key_id,
+                       cw.baseline_sha256, cw.proposed_sha256, cw.briefing_sha256,
+                       cw.target_key_verified, cw.signature_verified
+                FROM consent_decisions cd
+                INNER JOIN consent_witnesses cw
+                    ON cw.host = cd.host
+                   AND cw.src = cd.src
+                   AND cw.decision_sha256 = cd.decision_sha256
+                WHERE cd.host = ?
+                  AND cd.src = ?
+                  AND cw.proposed_sha256 = ?
+                ORDER BY cd.seq ASC
+                """,
+                (host, src, goal_sha256),
+            ).fetchall()
+
         consents: list[dict[str, Any]] = []
-        all_target_bound = True
         for r in rows:
             target_bound = bool(r["target_key_verified"])
-            if not target_bound:
-                all_target_bound = False
             item: dict[str, Any] = {
                 "consent_seq": r["seq"],
                 "consent_h": r["h"],
@@ -4067,16 +4549,14 @@ class AuditIndex:
             if r["briefing_sha256"] is not None:
                 item["briefing_sha256"] = r["briefing_sha256"]
             consents.append(item)
-        if not consents:
-            return "unwitnessed", "unwitnessed", []
-        latest_verdict = consents[-1]["verdict"]
+
         status_map = {"accept": "accepted", "reject": "rejected", "withdraw": "withdrawn"}
         verif = (
             "digest_correlated_target_bound"
             if all_target_bound
             else "digest_correlated_target_unbound"
         )
-        return status_map[latest_verdict], verif, consents
+        return status_map[latest_verdict], verif, consents, total_consents, total_consents > len(consents)
 
     def _latest_heartbeat_for_release(
         self, host: str, src: str, release: str, goal_sha256: str, projection_sha256: str
@@ -4111,24 +4591,31 @@ class AuditIndex:
         return out
 
     def _latest_domain_coverage_for_release(self, host: str, release: str) -> list[dict[str, Any]]:
+        """Select only the latest coverage row per domain directly in SQL via window ranking."""
         assert self._conn is not None
         rows = self._conn.execute(
             """
             SELECT domain, recorded_at, managed, not_yet_migrated, deliberately_unmanaged,
                    extra_scan, extra_entries, two_writers, unmet_absence, row_sha256
-            FROM domain_coverage_rows
-            WHERE host = ? AND release = ?
-            ORDER BY domain ASC, recorded_at_utc DESC, row_sha256 DESC
+            FROM (
+                SELECT domain, recorded_at, managed, not_yet_migrated, deliberately_unmanaged,
+                       extra_scan, extra_entries, two_writers, unmet_absence, row_sha256,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY domain
+                           ORDER BY recorded_at_utc DESC, row_sha256 DESC
+                       ) AS rn
+                FROM domain_coverage_rows
+                WHERE host = ? AND release = ?
+            )
+            WHERE rn = 1
+            ORDER BY domain ASC
             """,
             (host, release),
         ).fetchall()
-        latest_by_domain: dict[str, dict[str, Any]] = {}
+        out: list[dict[str, Any]] = []
         for r in rows:
-            dom = r["domain"]
-            if dom in latest_by_domain:
-                continue
             item: dict[str, Any] = {
-                "domain": dom,
+                "domain": r["domain"],
                 "recorded_at": r["recorded_at"],
                 "managed": r["managed"],
                 "not_yet_migrated": r["not_yet_migrated"],
@@ -4140,8 +4627,8 @@ class AuditIndex:
                 item["extra_entries"] = r["extra_entries"]
                 item["two_writers"] = r["two_writers"]
                 item["unmet_absence"] = r["unmet_absence"]
-            latest_by_domain[dom] = item
-        return [latest_by_domain[d] for d in sorted(latest_by_domain)]
+            out.append(item)
+        return out
 
     def _latest_device_convergence_for_release(self, host: str, release: str) -> dict[str, Any] | None:
         assert self._conn is not None
@@ -4181,6 +4668,7 @@ class AuditIndex:
         limit: int | None = None,
         offset: int = 0,
         outcome_limit: int | None = DEFAULT_MAX_OUTCOMES_PER_RELEASE,
+        consent_limit: int | None = DEFAULT_MAX_CONSENTS_PER_RELEASE,
     ) -> list[dict[str, Any]]:
         """Join `release_decision`, `consent_decision`, `promise_outcome`, `heartbeat`, and report rows."""
         limit, offset = _validate_pagination(limit, offset)
@@ -4190,6 +4678,12 @@ class AuditIndex:
             or outcome_limit > audit_log.MAX_SAFE_INT
         ):
             raise IndexVerificationError("outcome_limit must be a non-negative integer")
+        if consent_limit is not None and (
+            not _is_exact_int(consent_limit)
+            or consent_limit < 0
+            or consent_limit > audit_log.MAX_SAFE_INT
+        ):
+            raise IndexVerificationError("consent_limit must be a non-negative integer")
         assert self._conn is not None
         clauses: list[str] = []
         params: list[Any] = []
@@ -4322,8 +4816,14 @@ class AuditIndex:
                         item["blocked_by_interlock"] = po["blocked_by_interlock"]
                     outcomes.append(item)
 
-                consent_status, consent_verification, consents = self._linked_consents_for_goal(
-                    h_name, s_name, rd["goal_sha256"]
+                (
+                    consent_status,
+                    consent_verification,
+                    consents,
+                    consent_count,
+                    consents_truncated,
+                ) = self._linked_consents_for_goal(
+                    h_name, s_name, rd["goal_sha256"], consent_limit=consent_limit
                 )
                 latest_hb = self._latest_heartbeat_for_release(
                     h_name, s_name, r_stamp, rd["goal_sha256"], rd["projection_sha256"]
@@ -4346,6 +4846,9 @@ class AuditIndex:
                     "consent_status": consent_status,
                     "consent_verification": consent_verification,
                     "consent_decisions": consents,
+                    "consent_count": consent_count,
+                    "consents_truncated": consents_truncated,
+                    "consent_decisions_limit": consent_limit,
                     "promise_outcomes": outcomes,
                     "promise_outcomes_truncated": total_outcomes > len(outcomes),
                     "promise_outcomes_limit": outcome_limit,
@@ -4370,6 +4873,7 @@ class AuditIndex:
         conflicts: set[tuple[str, str, str]],
         *,
         include_consents: bool = True,
+        consent_limit: int | None = DEFAULT_MAX_CONSENTS_PER_RELEASE,
     ) -> dict[str, Any]:
         assert self._conn is not None
         h_name = po["host"]
@@ -4393,6 +4897,8 @@ class AuditIndex:
             consent_status = "unlinked"
             consent_verification = "unlinked"
             consents: list[dict[str, Any]] = []
+            consent_count = 0
+            consents_truncated = False
         else:
             r_conflict = (h_name, s_name, r_stamp) in conflicts
             if rd["verdict"] != "pass":
@@ -4415,11 +4921,19 @@ class AuditIndex:
             if rd["validator_version"] is not None:
                 rd_dict["validator_version"] = rd["validator_version"]
             if include_consents:
-                consent_status, consent_verification, consents = self._linked_consents_for_goal(
-                    h_name, s_name, rd["goal_sha256"]
+                (
+                    consent_status,
+                    consent_verification,
+                    consents,
+                    consent_count,
+                    consents_truncated,
+                ) = self._linked_consents_for_goal(
+                    h_name, s_name, rd["goal_sha256"], consent_limit=consent_limit
                 )
             else:
                 consent_status, consent_verification, consents = "unwitnessed", "unwitnessed", []
+                consent_count = 0
+                consents_truncated = False
 
         row: dict[str, Any] = {
             "host": h_name,
@@ -4438,6 +4952,9 @@ class AuditIndex:
             "consent_verification": consent_verification,
             "release_decision": rd_dict,
             "consent_decisions": consents,
+            "consent_count": consent_count,
+            "consents_truncated": consents_truncated,
+            "consent_decisions_limit": consent_limit,
         }
         if po["blocked_by_interlock"] is not None:
             row["blocked_by_interlock"] = po["blocked_by_interlock"]
@@ -4453,9 +4970,16 @@ class AuditIndex:
         outcome: str | None = None,
         limit: int | None = None,
         offset: int = 0,
+        consent_limit: int | None = DEFAULT_MAX_CONSENTS_PER_RELEASE,
     ) -> list[dict[str, Any]]:
         """Join verified `promise_outcome` rows to their preceding `release_decision` & witnessed consents."""
         limit, offset = _validate_pagination(limit, offset)
+        if consent_limit is not None and (
+            not _is_exact_int(consent_limit)
+            or consent_limit < 0
+            or consent_limit > audit_log.MAX_SAFE_INT
+        ):
+            raise IndexVerificationError("consent_limit must be a non-negative integer")
         assert self._conn is not None
         clauses: list[str] = []
         params: list[Any] = []
@@ -4492,7 +5016,12 @@ class AuditIndex:
 
             page_keys = {(po["host"], po["src"], po["release"]) for po in po_rows}
             conflicts = self._conflicting_release_stamps(keys=page_keys)
-            return [self._hydrate_promise_row(po, conflicts, include_consents=True) for po in po_rows]
+            return [
+                self._hydrate_promise_row(
+                    po, conflicts, include_consents=True, consent_limit=consent_limit
+                )
+                for po in po_rows
+            ]
 
     def query_unlinked_events(
         self,
@@ -4501,9 +5030,23 @@ class AuditIndex:
         src: str | None = None,
         limit: int | None = None,
         offset: int = 0,
+        consent_limit: int | None = DEFAULT_MAX_CONSENTS_PER_RELEASE,
+        conflict_digest_limit: int | None = DEFAULT_MAX_CONFLICT_DIGESTS,
     ) -> dict[str, list[dict[str, Any]]]:
         """Return diagnostic anomalies directly via SQL (never materializing passing promise joins)."""
         limit, offset = _validate_pagination(limit, offset)
+        if consent_limit is not None and (
+            not _is_exact_int(consent_limit)
+            or consent_limit < 0
+            or consent_limit > audit_log.MAX_SAFE_INT
+        ):
+            raise IndexVerificationError("consent_limit must be a non-negative integer")
+        if conflict_digest_limit is not None and (
+            not _is_exact_int(conflict_digest_limit)
+            or conflict_digest_limit < 0
+            or conflict_digest_limit > audit_log.MAX_SAFE_INT
+        ):
+            raise IndexVerificationError("conflict_digest_limit must be a non-negative integer")
         assert self._conn is not None
         page_sql, page_params = _limit_offset_clause(limit, offset)
 
@@ -4552,7 +5095,9 @@ class AuditIndex:
             po_keys = {(po["host"], po["src"], po["release"]) for po in unlinked_po_rows}
             conflicts = self._conflicting_release_stamps(keys=po_keys)
             unlinked_promises = [
-                self._hydrate_promise_row(po, conflicts, include_consents=True)
+                self._hydrate_promise_row(
+                    po, conflicts, include_consents=True, consent_limit=consent_limit
+                )
                 for po in unlinked_po_rows
             ]
 
@@ -4596,15 +5141,41 @@ class AuditIndex:
 
             ambiguous: list[dict[str, Any]] = []
             for h_name, s_name, r_stamp in filtered_conflicts:
-                digests = self._conn.execute(
-                    """
-                    SELECT DISTINCT release_sha256, goal_sha256, projection_sha256
-                    FROM release_decisions
-                    WHERE host = ? AND src = ? AND release = ?
-                    ORDER BY release_sha256 ASC, goal_sha256 ASC, projection_sha256 ASC
-                    """,
-                    (h_name, s_name, r_stamp),
-                ).fetchall()
+                total_distinct_digests = int(
+                    self._conn.execute(
+                        """
+                        SELECT COUNT(*) FROM (
+                            SELECT DISTINCT release_sha256, goal_sha256, projection_sha256
+                            FROM release_decisions
+                            WHERE host = ? AND src = ? AND release = ?
+                        )
+                        """,
+                        (h_name, s_name, r_stamp),
+                    ).fetchone()[0]
+                )
+                if conflict_digest_limit == 0:
+                    digests: list[sqlite3.Row] = []
+                elif conflict_digest_limit is not None:
+                    digests = self._conn.execute(
+                        """
+                        SELECT DISTINCT release_sha256, goal_sha256, projection_sha256
+                        FROM release_decisions
+                        WHERE host = ? AND src = ? AND release = ?
+                        ORDER BY release_sha256 ASC, goal_sha256 ASC, projection_sha256 ASC
+                        LIMIT ?
+                        """,
+                        (h_name, s_name, r_stamp, conflict_digest_limit),
+                    ).fetchall()
+                else:
+                    digests = self._conn.execute(
+                        """
+                        SELECT DISTINCT release_sha256, goal_sha256, projection_sha256
+                        FROM release_decisions
+                        WHERE host = ? AND src = ? AND release = ?
+                        ORDER BY release_sha256 ASC, goal_sha256 ASC, projection_sha256 ASC
+                        """,
+                        (h_name, s_name, r_stamp),
+                    ).fetchall()
                 ambiguous.append(
                     {
                         "host": h_name,
@@ -4618,6 +5189,9 @@ class AuditIndex:
                             }
                             for d in digests
                         ],
+                        "total_distinct_digests": total_distinct_digests,
+                        "digests_truncated": total_distinct_digests > len(digests),
+                        "distinct_digests_limit": conflict_digest_limit,
                     }
                 )
 
@@ -4877,9 +5451,11 @@ class AuditIndex:
             return {
                 "meta": meta,
                 "fleet_status": self.query_fleet_status(),
-                "release_joins": self.query_release_joins(outcome_limit=None),
-                "promise_joins": self.query_promise_joins(),
-                "unlinked": self.query_unlinked_events(),
+                "release_joins": self.query_release_joins(outcome_limit=None, consent_limit=None),
+                "promise_joins": self.query_promise_joins(consent_limit=None),
+                "unlinked": self.query_unlinked_events(
+                    consent_limit=None, conflict_digest_limit=None
+                ),
                 "audit_events": events,
                 "consent_witnesses": witnesses,
                 "domain_coverage_rows": coverage,
@@ -4897,10 +5473,10 @@ def _verify_publication_identities_in_dir(
     *,
     parent_id: tuple[int, int],
     tmp_name: str,
-    tmp_id: tuple[int, int],
-    expected_old_id: tuple[int, int] | None,
+    tmp_pin_fd: int,
+    old_pin_fd: int | None,
 ) -> None:
-    """Verify ancestor, parent, staging leaf, and destination leaf identities inside pinned `dir_fd`."""
+    """Verify ancestor, parent, live-pinned staging leaf, and live-pinned destination leaf identities."""
     try:
         audit_log._check_ancestors_no_symlinks(abs_db)
     except audit_log.AuditFileSecurityError as exc:
@@ -4915,21 +5491,9 @@ def _verify_publication_identities_in_dir(
             f"database parent directory identity changed before publication: {abs_db.parent}"
         )
 
-    try:
-        st_tmp = os.lstat(tmp_name, dir_fd=dir_fd)
-    except FileNotFoundError as exc:
-        raise IndexFileSecurityError(
-            f"rebuild staging file disappeared before publication: {tmp_name}"
-        ) from exc
-    if stat.S_ISLNK(st_tmp.st_mode):
-        raise IndexFileSecurityError(f"rebuild staging file replaced with symlink: {tmp_name}")
-    _verify_private_regular_stat(st_tmp, tmp_name)
-    if (st_tmp.st_dev, st_tmp.st_ino) != tmp_id:
-        raise IndexFileSecurityError(
-            f"rebuild staging file identity changed before publication: {tmp_name}"
-        )
+    _verify_pinned_leaf_in_dir(dir_fd, tmp_name, tmp_pin_fd, label=tmp_name)
 
-    if expected_old_id is None:
+    if old_pin_fd is None:
         try:
             os.lstat(abs_db.name, dir_fd=dir_fd)
         except FileNotFoundError:
@@ -4939,28 +5503,14 @@ def _verify_publication_identities_in_dir(
                 f"unexpected file appeared at rebuild destination before publication: {abs_db}"
             )
     else:
-        try:
-            st_dst = os.lstat(abs_db.name, dir_fd=dir_fd)
-        except FileNotFoundError as exc:
-            raise IndexFileSecurityError(
-                f"existing rebuild destination disappeared before publication: {abs_db}"
-            ) from exc
-        if stat.S_ISLNK(st_dst.st_mode):
-            raise IndexFileSecurityError(
-                f"rebuild destination replaced with symlink before publication: {abs_db}"
-            )
-        _verify_private_regular_stat(st_dst, abs_db.name)
-        if (st_dst.st_dev, st_dst.st_ino) != expected_old_id:
-            raise IndexFileSecurityError(
-                f"rebuild destination file identity changed before publication: {abs_db}"
-            )
+        _verify_pinned_leaf_in_dir(dir_fd, abs_db.name, old_pin_fd, label=str(abs_db))
 
 
 def _retire_previous_journals_in_dir(
     dir_fd: int,
     abs_db: Path,
     *,
-    expected_old_id: tuple[int, int] | None,
+    old_pin_fd: int | None,
 ) -> None:
     """Under exclusive lock, checkpoint/detach any prior DB journal generation BEFORE `os.replace`.
 
@@ -4968,7 +5518,7 @@ def _retire_previous_journals_in_dir(
     sidecars if WAL checkpointing or `PRAGMA journal_mode = DELETE` detachment fails.
     """
     db_name = abs_db.name
-    if expected_old_id is None:
+    if old_pin_fd is None:
         try:
             os.lstat(db_name, dir_fd=dir_fd)
         except FileNotFoundError:
@@ -4978,17 +5528,9 @@ def _retire_previous_journals_in_dir(
             f"unexpected file appeared at rebuild destination before journal retirement: {abs_db}"
         )
 
-    try:
-        st_old, hdr_old = _read_existing_db_header_in_dir(dir_fd, db_name)
-    except FileNotFoundError as exc:
-        raise IndexFileSecurityError(
-            f"existing rebuild destination disappeared before journal retirement: {abs_db}"
-        ) from exc
-
-    if (st_old.st_dev, st_old.st_ino) != expected_old_id:
-        raise IndexFileSecurityError(
-            f"rebuild destination identity changed before journal retirement: {abs_db}"
-        )
+    st_old = _verify_pinned_leaf_in_dir(dir_fd, db_name, old_pin_fd, label=str(abs_db))
+    expected_old_id = (st_old.st_dev, st_old.st_ino)
+    hdr_old = os.pread(old_pin_fd, len(SQLITE_HEADER_MAGIC), 0)
     if hdr_old != SQLITE_HEADER_MAGIC:
         raise IndexFileSecurityError(
             f"refusing to retire journals on non-SQLite file: {abs_db}"
@@ -5040,17 +5582,8 @@ def _retire_previous_journals_in_dir(
     finally:
         old_conn.close()
 
-    # Re-verify destination identity after recovery/detachment before unlinking residual sidecars.
-    try:
-        st_after = os.lstat(db_name, dir_fd=dir_fd)
-    except FileNotFoundError as exc:
-        raise IndexFileSecurityError(
-            f"rebuild destination disappeared after journal detachment: {abs_db}"
-        ) from exc
-    if stat.S_ISLNK(st_after.st_mode) or (st_after.st_dev, st_after.st_ino) != expected_old_id:
-        raise IndexFileSecurityError(
-            f"rebuild destination identity changed after journal detachment: {abs_db}"
-        )
+    # Re-verify destination identity against live pin FD after detachment before unlinking residual sidecars.
+    _verify_pinned_leaf_in_dir(dir_fd, db_name, old_pin_fd, label=str(abs_db))
 
     # Remove any residual private sidecars AFTER recovery & detachment succeeded, BEFORE os.replace.
     _unlink_verified_private_sidecars_in_dir(dir_fd, db_name)
@@ -5156,38 +5689,6 @@ def rebuild(
     tmp_name = f".{abs_db.name}.rebuild.{os.getpid()}.{secrets.token_hex(8)}"
     tmp_path = abs_db.parent / tmp_name
 
-    tmp_db_id: tuple[int, int] | None = None
-
-    def _cleanup_tmp_in_dir(dir_fd: int) -> None:
-        if tmp_db_id is not None:
-            try:
-                st_cur = os.lstat(tmp_name, dir_fd=dir_fd)
-            except FileNotFoundError:
-                pass
-            else:
-                if (
-                    not stat.S_ISLNK(st_cur.st_mode)
-                    and stat.S_ISREG(st_cur.st_mode)
-                    and (st_cur.st_dev, st_cur.st_ino) == tmp_db_id
-                ):
-                    try:
-                        os.unlink(tmp_name, dir_fd=dir_fd)
-                    except FileNotFoundError:
-                        pass
-        for sname in _sqlite_sidecar_names(tmp_name):
-            try:
-                st_s = os.lstat(sname, dir_fd=dir_fd)
-            except FileNotFoundError:
-                continue
-            if stat.S_ISLNK(st_s.st_mode) or not stat.S_ISREG(st_s.st_mode):
-                continue
-            if st_s.st_uid != os.geteuid() or st_s.st_nlink != 1:
-                continue
-            try:
-                os.unlink(sname, dir_fd=dir_fd)
-            except FileNotFoundError:
-                pass
-
     total_events = 0
     witnesses_loaded = 0
     report_rows_loaded = 0
@@ -5200,7 +5701,7 @@ def rebuild(
                 st_parent = os.fstat(dfd)
                 parent_id = (st_parent.st_dev, st_parent.st_ino)
 
-                # Re-verify disjointness and capture exact existing target identity under exclusive lock.
+                # Re-verify disjointness and pin exact existing destination inode under exclusive lock.
                 _validate_rebuild_destination_disjoint(
                     abs_db,
                     jsonl_files=jsonl_files,
@@ -5210,115 +5711,132 @@ def rebuild(
                     approval_record_files=normalized_witness_specs,
                     report_row_files=report_row_files,
                 )
-                old_db_id = _check_existing_replaceable_audit_index_in_dir(dfd, abs_db)
-
+                old_pin_fd, _ = _check_existing_replaceable_audit_index_in_dir(
+                    dfd, abs_db, keep_pin_fd=True
+                )
+                tmp_pin_fd: int | None = None
+                owned_tmp_sidecars: dict[str, tuple[int, int]] = {}
                 replaced = False
                 try:
-                    with AuditIndex(
-                        tmp_path,
-                        scope=scope,
-                        host=host,
-                        src=src,
-                        journal_mode="DELETE",
-                        create=True,
-                        _stream_direct=True,
-                        _skip_lock=True,
-                    ) as idx:
-                        assert idx._db_id is not None and idx._conn is not None
-                        tmp_db_id = idx._db_id
-                        for jpath in jsonl_files:
-                            res = idx.ingest_jsonl_file(Path(jpath))
-                            if res.total_verified > 0 or res.quarantine_count > 0:
-                                streams_seen.add((res.host, res.src))
-                            total_events += res.inserted
+                    try:
+                        with AuditIndex(
+                            tmp_path,
+                            scope=scope,
+                            host=host,
+                            src=src,
+                            journal_mode="DELETE",
+                            create=True,
+                            _stream_direct=True,
+                            _skip_lock=True,
+                            _keep_pin_fd=True,
+                        ) as idx:
+                            assert idx._db_id is not None and idx._conn is not None
+                            assert idx._pin_fd is not None
+                            tmp_pin_fd = idx._pin_fd
+                            idx._pin_fd = None
+                            tmp_db_id = idx._db_id
+                            try:
+                                for jpath in jsonl_files:
+                                    res = idx.ingest_jsonl_file(Path(jpath))
+                                    if res.total_verified > 0 or res.quarantine_count > 0:
+                                        streams_seen.add((res.host, res.src))
+                                    total_events += res.inserted
 
-                        for spdir in spool_dirs:
-                            res = idx.ingest_spool(Path(spdir))
-                            if res.total_verified > 0 or res.quarantine_count > 0:
-                                streams_seen.add((res.host, res.src))
-                            total_events += res.inserted
+                                for spdir in spool_dirs:
+                                    res = idx.ingest_spool(Path(spdir))
+                                    if res.total_verified > 0 or res.quarantine_count > 0:
+                                        streams_seen.add((res.host, res.src))
+                                    total_events += res.inserted
 
-                        for ssdir in sink_stream_dirs:
-                            res = idx.ingest_sink_stream(
-                                Path(ssdir), fail_on_quarantine=fail_on_quarantine
-                            )
-                            if res.total_verified > 0 or res.quarantine_count > 0:
-                                streams_seen.add((res.host, res.src))
-                            total_events += res.inserted
+                                for ssdir in sink_stream_dirs:
+                                    res = idx.ingest_sink_stream(
+                                        Path(ssdir), fail_on_quarantine=fail_on_quarantine
+                                    )
+                                    if res.total_verified > 0 or res.quarantine_count > 0:
+                                        streams_seen.add((res.host, res.src))
+                                    total_events += res.inserted
 
-                        for sroot in sink_roots:
-                            fres = idx.ingest_sink_root(
-                                Path(sroot), fail_on_quarantine=fail_on_quarantine
-                            )
-                            for sr in fres.streams:
-                                if sr.total_verified > 0 or sr.quarantine_count > 0:
-                                    streams_seen.add((sr.host, sr.src))
-                            total_events += fres.inserted
+                                for sroot in sink_roots:
+                                    fres = idx.ingest_sink_root(
+                                        Path(sroot), fail_on_quarantine=fail_on_quarantine
+                                    )
+                                    for sr in fres.streams:
+                                        if sr.total_verified > 0 or sr.quarantine_count > 0:
+                                            streams_seen.add((sr.host, sr.src))
+                                    total_events += fres.inserted
 
-                        for w_host, w_src, w_path, exp_key in normalized_witness_specs:
-                            w_res = idx.ingest_approval_records_file(
-                                w_path,
-                                host=w_host,
-                                src=w_src,
-                                expected_target_key_id=exp_key,
-                            )
-                            witnesses_loaded += sum(item.inserted for item in w_res)
+                                for w_host, w_src, w_path, exp_key in normalized_witness_specs:
+                                    w_res = idx.ingest_approval_records_file(
+                                        w_path,
+                                        host=w_host,
+                                        src=w_src,
+                                        expected_target_key_id=exp_key,
+                                    )
+                                    witnesses_loaded += sum(item.inserted for item in w_res)
 
-                        for rpath in report_row_files:
-                            r_res = idx.ingest_report_rows_file(Path(rpath))
-                            report_rows_loaded += r_res.inserted
+                                for rpath in report_row_files:
+                                    r_res = idx.ingest_report_rows_file(Path(rpath))
+                                    report_rows_loaded += r_res.inserted
 
-                        _verify_connected_db_identity(idx._conn, tmp_path, dfd, parent_id, tmp_db_id)
+                                _verify_pinned_leaf_in_dir(dfd, tmp_name, tmp_pin_fd, label=tmp_name)
+                                _verify_connected_db_identity(idx._conn, tmp_path, dfd, parent_id, tmp_db_id)
+                            finally:
+                                if _leaf_matches_pin_in_dir(dfd, tmp_name, tmp_pin_fd):
+                                    _record_owned_sidecars_in_dir(dfd, tmp_name, owned_tmp_sidecars)
 
-                    assert tmp_db_id is not None
-                    st_tmp = _fsync_file_in_dir(dfd, tmp_name, enforce_mode=0o600)
-                    if (st_tmp.st_dev, st_tmp.st_ino) != tmp_db_id:
-                        raise IndexFileSecurityError(
-                            f"rebuild staging file identity changed after close: {tmp_name}"
+                        assert tmp_pin_fd is not None
+                        _fsync_pinned_file_in_dir(dfd, tmp_name, tmp_pin_fd, enforce_mode=0o600)
+                        # Clean up only owned residual temp sidecars (DELETE mode leaves none) and refuse unowned ones.
+                        _unlink_owned_sidecars_in_dir(dfd, owned_tmp_sidecars)
+                        _refuse_orphan_sidecars_in_dir(dfd, tmp_name, tmp_path)
+
+                        if _publication_hook is not None:
+                            _publication_hook("after_build")
+
+                        # Verify parent, live-pinned staging leaf, and live-pinned destination leaf BEFORE touching prior journals.
+                        _verify_publication_identities_in_dir(
+                            dfd,
+                            abs_db,
+                            parent_id=parent_id,
+                            tmp_name=tmp_name,
+                            tmp_pin_fd=tmp_pin_fd,
+                            old_pin_fd=old_pin_fd,
                         )
-                    # Clean up any residual temp sidecars (DELETE mode leaves none).
-                    _unlink_verified_private_sidecars_in_dir(dfd, tmp_name)
 
-                    if _publication_hook is not None:
-                        _publication_hook("after_build")
+                        # Atomically retire the prior DB's journal generation BEFORE replacing main DB.
+                        _retire_previous_journals_in_dir(dfd, abs_db, old_pin_fd=old_pin_fd)
 
-                    # Verify parent, staging leaf, and destination leaf BEFORE touching prior journals.
-                    _verify_publication_identities_in_dir(
-                        dfd,
-                        abs_db,
-                        parent_id=parent_id,
-                        tmp_name=tmp_name,
-                        tmp_id=tmp_db_id,
-                        expected_old_id=old_db_id,
-                    )
+                        if _publication_hook is not None:
+                            _publication_hook("after_retire_journals")
 
-                    # Atomically retire the prior DB's journal generation BEFORE replacing main DB.
-                    _retire_previous_journals_in_dir(dfd, abs_db, expected_old_id=old_db_id)
+                        # Final ancestor, parent, live-pinned staging leaf, and live-pinned destination leaf check immediately before replace.
+                        _verify_publication_identities_in_dir(
+                            dfd,
+                            abs_db,
+                            parent_id=parent_id,
+                            tmp_name=tmp_name,
+                            tmp_pin_fd=tmp_pin_fd,
+                            old_pin_fd=old_pin_fd,
+                        )
 
-                    if _publication_hook is not None:
-                        _publication_hook("after_retire_journals")
+                        os.replace(tmp_name, abs_db.name, src_dir_fd=dfd, dst_dir_fd=dfd)
+                        replaced = True
 
-                    # Final ancestor, parent, staging leaf, and destination leaf check immediately before replace.
-                    _verify_publication_identities_in_dir(
-                        dfd,
-                        abs_db,
-                        parent_id=parent_id,
-                        tmp_name=tmp_name,
-                        tmp_id=tmp_db_id,
-                        expected_old_id=old_db_id,
-                    )
+                        if _publication_hook is not None:
+                            _publication_hook("after_replace")
 
-                    os.replace(tmp_name, abs_db.name, src_dir_fd=dfd, dst_dir_fd=dfd)
-                    replaced = True
-
-                    if _publication_hook is not None:
-                        _publication_hook("after_replace")
-
-                    audit_log._fsync_dir_fd(dfd)
-                except BaseException:
-                    if not replaced:
-                        _cleanup_tmp_in_dir(dfd)
-                    raise
+                        audit_log._fsync_dir_fd(dfd)
+                    except BaseException:
+                        if not replaced:
+                            _cleanup_pinned_file_and_owned_sidecars_in_dir(
+                                dfd, tmp_name, tmp_pin_fd, owned_tmp_sidecars
+                            )
+                        raise
+                finally:
+                    if tmp_pin_fd is not None:
+                        os.close(tmp_pin_fd)
+                    if old_pin_fd is not None:
+                        os.close(old_pin_fd)
         except audit_log.AuditFileSecurityError as exc:
             raise IndexFileSecurityError(str(exc)) from exc
 
@@ -5394,11 +5912,13 @@ def _validate_query_join_filters(args: argparse.Namespace) -> None:
         "release": (
             ("domain", "--domain"),
             ("outcome", "--outcome"),
+            ("conflict_digest_limit", "--conflict-digest-limit"),
         ),
         "promise": (
             ("goal_sha256", "--goal-sha256"),
             ("verdict", "--verdict"),
             ("outcome_limit", "--outcome-limit"),
+            ("conflict_digest_limit", "--conflict-digest-limit"),
         ),
         "unlinked": (
             ("release", "--release"),
@@ -5489,6 +6009,18 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         default=None,
         help="max embedded promise_outcomes per release in --mode release (default: 256)",
+    )
+    p_jq.add_argument(
+        "--consent-limit",
+        type=int,
+        default=None,
+        help="max embedded consent_decisions per release/promise (default: 64)",
+    )
+    p_jq.add_argument(
+        "--conflict-digest-limit",
+        type=int,
+        default=None,
+        help="max embedded distinct_digests per ambiguous release stamp in --mode unlinked (default: 64)",
     )
 
     p_st = sub.add_parser("status", help="show per-device or fleet index status")
@@ -5587,6 +6119,11 @@ def main(argv: list[str] | None = None) -> int:
                 create=False,
                 read_only=True,
             ) as idx:
+                eff_consent_limit = (
+                    args.consent_limit
+                    if args.consent_limit is not None
+                    else DEFAULT_MAX_CONSENTS_PER_RELEASE
+                )
                 if args.mode == "release":
                     eff_outcome_limit = (
                         args.outcome_limit
@@ -5602,6 +6139,7 @@ def main(argv: list[str] | None = None) -> int:
                         limit=args.limit,
                         offset=args.offset,
                         outcome_limit=eff_outcome_limit,
+                        consent_limit=eff_consent_limit,
                     )
                 elif args.mode == "promise":
                     out = idx.query_promise_joins(
@@ -5612,13 +6150,21 @@ def main(argv: list[str] | None = None) -> int:
                         outcome=args.outcome,
                         limit=args.limit,
                         offset=args.offset,
+                        consent_limit=eff_consent_limit,
                     )
                 else:
+                    eff_conflict_digest_limit = (
+                        args.conflict_digest_limit
+                        if args.conflict_digest_limit is not None
+                        else DEFAULT_MAX_CONFLICT_DIGESTS
+                    )
                     out = idx.query_unlinked_events(
                         host=args.host,
                         src=args.src,
                         limit=args.limit,
                         offset=args.offset,
+                        consent_limit=eff_consent_limit,
+                        conflict_digest_limit=eff_conflict_digest_limit,
                     )
             print(json.dumps(out, sort_keys=True))
             return 0
