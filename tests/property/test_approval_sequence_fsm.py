@@ -255,6 +255,7 @@ class _CapturedApplication:
     proposed_goal: dict[str, Any]
     derived_class: str
     carved_out: bool
+    consumed: bool
 
 
 @dataclasses.dataclass
@@ -728,6 +729,7 @@ class ApprovalLifecycleStateMachine(RuleBasedStateMachine):
                     proposed_goal=proposed,
                     derived_class=derived_class,
                     carved_out=carved_out,
+                    consumed=(expected.decision != "parked"),
                 )
             )
         else:
@@ -772,17 +774,30 @@ class ApprovalLifecycleStateMachine(RuleBasedStateMachine):
             now_dt=self.now_utc,
         )
 
-        # A previously applied/held standing application MUST NEVER re-apply!
-        # (A previously parked wait-for-user application may only park again without advancing HWM.)
+        # A previously consumed (applied/held) standing application MUST NEVER re-apply.
+        # A previously parked wait-for-user application did not consume its application_seq,
+        # so if the wait-for-user grant was later revoked or expired, redelivery follows
+        # the oracle's current precedence decision (and once consumed, future replays fail).
         if expected.ok:
-            assert expected.decision == "parked"
+            assert not cap.consumed, "previously consumed standing application unexpectedly re-accepted"
             res = self.enforcer.process_standing_application(
                 cap.raw,
                 proposed_goal=cap.proposed_goal,
                 now_utc=self.now_utc,
             )
-            assert res.decision == "parked"
-            assert self.enforcer.actuation_count == act_before
+            assert res.decision == expected.decision
+            assert res.effective_mode == expected.effective_mode
+            if expected.decision == "applied":
+                assert self.enforcer.actuation_count == act_before + 1
+                cap.consumed = True
+            else:
+                assert self.enforcer.actuation_count == act_before
+            if expected.decision == "held":
+                assert res.hold_id == expected.hold_id
+                assert res.hold_seconds == expected.hold_seconds
+                cap.consumed = True
+            if expected.zero_write:
+                self._assert_zero_mutation(snap_before, writes_before)
         else:
             with pytest.raises(AE.EnforcementError) as exc:
                 self.enforcer.process_standing_application(
@@ -1941,6 +1956,68 @@ def test_rolled_back_or_corrupt_anchor_refuses_and_colocated_anchor_is_rejected(
         reloaded = AE.ReplayStore(fs_store_dir, KEY_HOST, anchor=AE.FileRollbackAnchor(fs_anchor_path))
         with pytest.raises(AE.StoreRollbackError):
             reloaded.snapshot(allow_voided=True)
+
+
+def test_parked_application_follows_updated_precedence_and_still_prevents_replay_once_consumed() -> None:
+    """A parked wait-for-user application did not consume application_seq, so revoking
+    the wait-for-user grant lets redelivery follow updated precedence once, after which
+    a further replay is refused."""
+    m = ApprovalLifecycleStateMachine()
+    try:
+        m.enroll_standing_grant(
+            grant_id="g-0",
+            mode="standing-approval",
+            grant_class="ordinary",
+            developer_mode=False,
+            signer_choice="covered1",
+            hold_seconds=60,
+            expiry_delta_s=600,
+            gen_delta=1,
+            owner_key=KEY_OWNER,
+            use_insufficient_ceremony=False,
+        )
+        m.enroll_standing_grant(
+            grant_id="g-1",
+            mode="wait-for-user",
+            grant_class="ordinary",
+            developer_mode=False,
+            signer_choice="covered1",
+            hold_seconds=60,
+            expiry_delta_s=600,
+            gen_delta=1,
+            owner_key=KEY_OWNER,
+            use_insufficient_ceremony=False,
+        )
+        # Apply against g-0 while g-1 (wait-for-user) dominates -> parked without consuming seq.
+        m.standing_application(
+            grant_id="g-0",
+            change_kind="ordinary",
+            signer=KEY_COVERED,
+            seq_mode="next",
+            tamper_mode="none",
+            display_confirmed=False,
+            target_persisted_reject=False,
+        )
+        assert len(m.captured_applications) == 1
+        assert m.captured_applications[0].consumed is False
+        assert m.enforcer.actuation_count == 0
+
+        # Replay while g-1 is still active -> still parked, still not consumed.
+        m.replay_captured_standing_application(0)
+        assert m.captured_applications[0].consumed is False
+        assert m.enforcer.actuation_count == 0
+
+        # Revoke g-1 (wait-for-user), then redeliver the previously parked application -> applies once.
+        m.revoke_grant(grant_id="g-1", generation=2, signer=KEY_OWNER)
+        m.replay_captured_standing_application(0)
+        assert m.captured_applications[0].consumed is True
+        assert m.enforcer.actuation_count == 1
+
+        # Replaying again after consumption must fail replay protection without actuating.
+        m.replay_captured_standing_application(0)
+        assert m.enforcer.actuation_count == 1
+    finally:
+        m.teardown()
 
 
 def test_every_state_machine_here_is_derandomized_without_database_or_deadline() -> None:
