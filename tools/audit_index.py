@@ -35,6 +35,8 @@ import argparse
 import contextlib
 import dataclasses
 import datetime
+import errno
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -275,6 +277,7 @@ CREATE TABLE IF NOT EXISTS domain_coverage_rows (
     host TEXT NOT NULL,
     release TEXT NOT NULL,
     recorded_at TEXT NOT NULL,
+    recorded_at_utc TEXT NOT NULL,
     domain TEXT NOT NULL,
     managed INTEGER NOT NULL,
     not_yet_migrated INTEGER NOT NULL,
@@ -288,12 +291,13 @@ CREATE TABLE IF NOT EXISTS domain_coverage_rows (
 );
 
 CREATE INDEX IF NOT EXISTS idx_domain_coverage_host_release
-    ON domain_coverage_rows (host, release, domain, recorded_at);
+    ON domain_coverage_rows (host, release, domain, recorded_at_utc);
 
 CREATE TABLE IF NOT EXISTS device_convergence_rows (
     host TEXT NOT NULL,
     release TEXT NOT NULL,
     recorded_at TEXT NOT NULL,
+    recorded_at_utc TEXT NOT NULL,
     converged_release TEXT NOT NULL,
     converged_at TEXT NOT NULL,
     complete INTEGER NOT NULL,
@@ -304,7 +308,7 @@ CREATE TABLE IF NOT EXISTS device_convergence_rows (
 );
 
 CREATE INDEX IF NOT EXISTS idx_device_convergence_host_release
-    ON device_convergence_rows (host, release, recorded_at);
+    ON device_convergence_rows (host, release, recorded_at_utc);
 """
 
 
@@ -373,18 +377,41 @@ def _is_exact_int(val: Any) -> bool:
     return type(val) is int
 
 
-def _validate_rfc3339_timestamp(val: Any, *, field: str) -> str:
+def _validate_rfc3339_timestamp(val: Any, *, field: str) -> tuple[str, str]:
+    """Validate an RFC 3339 timestamp and return `(raw_ts, normalized_utc_ns_key)`.
+
+    The normalized key is fixed-width UTC with 9 fractional nanosecond digits
+    (`YYYY-MM-DDTHH:MM:SS.NNNNNNNNNZ`) so SQLite lexicographic ordering matches
+    exact chronological instant order across whole seconds, fractional seconds,
+    and arbitrary `±HH:MM` offsets.
+    """
     if not isinstance(val, str):
         raise IndexVerificationError(f"{field} must be a string")
     m = RFC3339_TS_RE.match(val)
     if not m:
         raise IndexVerificationError(f"{field} is not a valid RFC 3339 timestamp")
     year, month, day, hour, minute, second = (int(m.group(i)) for i in range(1, 7))
+    frac = m.group(7) or ""
+    tz_str = m.group(8)
+    if tz_str == "Z":
+        tz = datetime.timezone.utc
+    else:
+        sign = 1 if tz_str[0] == "+" else -1
+        tz_h = int(tz_str[1:3])
+        tz_m = int(tz_str[4:6])
+        tz = datetime.timezone(datetime.timedelta(hours=sign * tz_h, minutes=sign * tz_m))
     try:
-        datetime.datetime(year, month, day, hour, minute, second, tzinfo=datetime.timezone.utc)
+        dt_utc = datetime.datetime(
+            year, month, day, hour, minute, second, tzinfo=tz
+        ).astimezone(datetime.timezone.utc)
     except ValueError as exc:
         raise IndexVerificationError(f"{field} has a non-existent calendar date") from exc
-    return val
+    ns_str = frac.ljust(9, "0")[:9]
+    utc_key = (
+        f"{dt_utc.year:04d}-{dt_utc.month:02d}-{dt_utc.day:02d}"
+        f"T{dt_utc.hour:02d}:{dt_utc.minute:02d}:{dt_utc.second:02d}.{ns_str}Z"
+    )
+    return val, utc_key
 
 
 def _validate_host(host: str, *, field: str = "host") -> str:
@@ -468,15 +495,62 @@ def _fsync_file_path(path: Path) -> None:
         os.close(fd)
 
 
-@contextlib.contextmanager
-def _exclusive_db_lock(db_path: Path) -> Iterator[None]:
+def _open_db_lock_fd(db_path: Path) -> int:
     lock_name = f".{db_path.name}.lock"
     try:
         with audit_log._open_dir_fd(db_path.parent, require_private=False) as dfd:
-            with audit_log._exclusive_lock_in_dir(dfd, lock_name):
-                yield
+            fd, _ = audit_log._open_regular_in_dir(
+                dfd, lock_name, os.O_RDWR | os.O_CREAT, mode=0o600
+            )
     except audit_log.AuditFileSecurityError as exc:
         raise IndexFileSecurityError(str(exc)) from exc
+    try:
+        st = os.fstat(fd)
+        if st.st_uid == os.geteuid() and stat.S_IMODE(st.st_mode) != 0o600:
+            os.fchmod(fd, 0o600)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _acquire_shared_db_lock(db_path: Path) -> int:
+    """Acquire a shared lifetime advisory lock coordinating with `rebuild()`."""
+    fd = _open_db_lock_fd(db_path)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _release_db_lock(fd: int) -> None:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def _exclusive_db_lock(db_path: Path, *, nonblocking: bool = True) -> Iterator[None]:
+    fd = _open_db_lock_fd(db_path)
+    try:
+        flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
+        try:
+            fcntl.flock(fd, flags)
+        except OSError as exc:
+            if nonblocking and exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                raise IndexConflictError(
+                    f"cannot rebuild {db_path} while another AuditIndex connection or rebuild is active"
+                ) from exc
+            raise
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 # ---------------------------------------------------------------------------
@@ -913,7 +987,9 @@ def _validate_report_row(obj: dict[str, Any], *, expected_host: str | None = Non
     device = _validate_host(obj.get("device"), field="report_row.device")
     if expected_host is not None and device != expected_host:
         raise IndexVerificationError("report row device does not match expected host")
-    recorded_at = _validate_rfc3339_timestamp(obj.get("recorded_at"), field="report_row.recorded_at")
+    recorded_at, recorded_at_utc = _validate_rfc3339_timestamp(
+        obj.get("recorded_at"), field="report_row.recorded_at"
+    )
     try:
         release = audit_log._require_regex(obj.get("release"), audit_log.RELEASE_STAMP_RE, "report_row.release")
     except audit_log.AuditError as exc:
@@ -987,6 +1063,7 @@ def _validate_report_row(obj: dict[str, Any], *, expected_host: str | None = Non
             "host": device,
             "release": release,
             "recorded_at": recorded_at,
+            "recorded_at_utc": recorded_at_utc,
             "domain": domain,
             "managed": obj["managed"],
             "not_yet_migrated": obj["not_yet_migrated"],
@@ -1034,7 +1111,9 @@ def _validate_report_row(obj: dict[str, Any], *, expected_host: str | None = Non
         )
     except audit_log.AuditError as exc:
         raise IndexVerificationError(str(exc)) from exc
-    converged_at = _validate_rfc3339_timestamp(obj["converged_at"], field="device_convergence.converged_at")
+    converged_at, _ = _validate_rfc3339_timestamp(
+        obj["converged_at"], field="device_convergence.converged_at"
+    )
     if type(obj["complete"]) is not bool:
         raise IndexVerificationError("device_convergence.complete must be a boolean")
     schema_ceiling = obj["schema_ceiling"]
@@ -1053,6 +1132,7 @@ def _validate_report_row(obj: dict[str, Any], *, expected_host: str | None = Non
         "host": device,
         "release": release,
         "recorded_at": recorded_at,
+        "recorded_at_utc": recorded_at_utc,
         "converged_release": converged_release,
         "converged_at": converged_at,
         "complete": 1 if obj["complete"] else 0,
@@ -1098,10 +1178,18 @@ class AuditIndex:
         self.pinned_host = pinned_host
         self.pinned_src = pinned_src
         self._journal_mode = journal_mode
+        self._lock_fd: int | None = _acquire_shared_db_lock(self.db_path)
 
-        existed = self.db_path.exists()
-        self._conn = sqlite3.connect(str(self.db_path), isolation_level=None, timeout=5.0)
-        self._conn.row_factory = sqlite3.Row
+        try:
+            existed = self.db_path.exists()
+            self._conn = sqlite3.connect(str(self.db_path), isolation_level=None, timeout=5.0)
+            self._conn.row_factory = sqlite3.Row
+        except BaseException:
+            if self._lock_fd is not None:
+                _release_db_lock(self._lock_fd)
+                self._lock_fd = None
+            raise
+
         try:
             self._conn.execute("PRAGMA foreign_keys = ON")
             self._conn.execute("PRAGMA busy_timeout = 5000")
@@ -1117,11 +1205,17 @@ class AuditIndex:
                     pass
             self._init_or_verify_meta()
         except BaseException:
-            self._conn.close()
+            self.close()
             raise
 
     def close(self) -> None:
-        self._conn.close()
+        try:
+            self._conn.close()
+        finally:
+            if self._lock_fd is not None:
+                fd = self._lock_fd
+                self._lock_fd = None
+                _release_db_lock(fd)
 
     def __enter__(self) -> AuditIndex:
         return self
@@ -1801,15 +1895,16 @@ class AuditIndex:
                     cur = self._conn.execute(
                         """
                         INSERT OR IGNORE INTO domain_coverage_rows (
-                            host, release, recorded_at, domain, managed,
+                            host, release, recorded_at, recorded_at_utc, domain, managed,
                             not_yet_migrated, deliberately_unmanaged, extra_scan,
                             extra_entries, two_writers, unmet_absence, row_sha256
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             row["host"],
                             row["release"],
                             row["recorded_at"],
+                            row["recorded_at_utc"],
                             row["domain"],
                             row["managed"],
                             row["not_yet_migrated"],
@@ -1830,15 +1925,16 @@ class AuditIndex:
                     cur = self._conn.execute(
                         """
                         INSERT OR IGNORE INTO device_convergence_rows (
-                            host, release, recorded_at, converged_release,
+                            host, release, recorded_at, recorded_at_utc, converged_release,
                             converged_at, complete, schema_ceiling,
                             validator_version, row_sha256
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             row["host"],
                             row["release"],
                             row["recorded_at"],
+                            row["recorded_at_utc"],
                             row["converged_release"],
                             row["converged_at"],
                             row["complete"],
@@ -1963,7 +2059,7 @@ class AuditIndex:
                    extra_scan, extra_entries, two_writers, unmet_absence, row_sha256
             FROM domain_coverage_rows
             WHERE host = ? AND release = ?
-            ORDER BY domain ASC, recorded_at DESC, row_sha256 DESC
+            ORDER BY domain ASC, recorded_at_utc DESC, row_sha256 DESC
             """,
             (host, release),
         ).fetchall()
@@ -1995,7 +2091,7 @@ class AuditIndex:
                    schema_ceiling, validator_version, row_sha256
             FROM device_convergence_rows
             WHERE host = ? AND release = ?
-            ORDER BY recorded_at DESC, row_sha256 DESC
+            ORDER BY recorded_at_utc DESC, row_sha256 DESC
             LIMIT 1
             """,
             (host, release),
@@ -2424,7 +2520,7 @@ class AuditIndex:
                        complete, schema_ceiling, validator_version, row_sha256
                 FROM device_convergence_rows
                 WHERE host = ?
-                ORDER BY recorded_at DESC, row_sha256 DESC
+                ORDER BY recorded_at_utc DESC, row_sha256 DESC
                 LIMIT 1
                 """,
                 (h_name,),
@@ -2534,7 +2630,7 @@ class AuditIndex:
                        not_yet_migrated, deliberately_unmanaged, extra_scan,
                        extra_entries, two_writers, unmet_absence, row_sha256
                 FROM domain_coverage_rows
-                ORDER BY host ASC, release ASC, domain ASC, recorded_at ASC, row_sha256 ASC
+                ORDER BY host ASC, release ASC, domain ASC, recorded_at_utc ASC, row_sha256 ASC
                 """
             ).fetchall()
         ]
@@ -2545,7 +2641,7 @@ class AuditIndex:
                 SELECT host, release, recorded_at, converged_release, converged_at,
                        complete, schema_ceiling, validator_version, row_sha256
                 FROM device_convergence_rows
-                ORDER BY host ASC, release ASC, recorded_at ASC, row_sha256 ASC
+                ORDER BY host ASC, release ASC, recorded_at_utc ASC, row_sha256 ASC
                 """
             ).fetchall()
         ]
@@ -2584,17 +2680,21 @@ def rebuild(
 
     Builds into a private `0600` sibling temporary file (`journal_mode=DELETE`
     so there are zero orphaned WAL sidecars), `fsync`s the file, atomically
-    swaps it into `db_path` under an exclusive advisory lock, clears any stale
-    `<db>-wal`/`<db>-shm` sidecars, and `fsync`s the parent directory.
-    If any source fails verification, leaves any pre-existing `db_path` untouched.
+    swaps it into `db_path` under a non-blocking exclusive advisory lock
+    (refusing with `IndexConflictError` if any `AuditIndex` connection is open
+    on `db_path`), clears any stale `<db>-wal`/`<db>-shm` sidecars, and
+    `fsync`s the parent directory. If any source fails verification, leaves any
+    pre-existing `db_path` untouched.
     """
     abs_db = _ensure_safe_parent_dir(Path(db_path))
     tmp_name = f".{abs_db.name}.rebuild.{os.getpid()}.{secrets.token_hex(8)}"
     tmp_path = abs_db.parent / tmp_name
+    tmp_lock = abs_db.parent / f".{tmp_name}.lock"
 
     def _cleanup_tmp() -> None:
         for cand in (
             tmp_path,
+            tmp_lock,
             Path(f"{tmp_path}-wal"),
             Path(f"{tmp_path}-shm"),
             Path(f"{tmp_path}-journal"),
@@ -2653,7 +2753,7 @@ def rebuild(
         os.chmod(tmp_path, 0o600)
         _fsync_file_path(tmp_path)
 
-        with _exclusive_db_lock(abs_db):
+        with _exclusive_db_lock(abs_db, nonblocking=True):
             # Re-verify target is not a symlink right before atomic replace.
             for candidate in (abs_db, Path(f"{abs_db}-wal"), Path(f"{abs_db}-shm")):
                 try:
@@ -2673,6 +2773,11 @@ def rebuild(
     except BaseException:
         _cleanup_tmp()
         raise
+    else:
+        try:
+            os.unlink(tmp_lock)
+        except FileNotFoundError:
+            pass
 
     return RebuildResult(
         db_path=str(abs_db),

@@ -1430,6 +1430,132 @@ class TestFailClosedFaultsAndSecurity(unittest.TestCase):
             self.assertEqual(_count_rows(db, "audit_events"), 0)
             self.assertEqual(_count_rows(db, "streams"), 0)
 
+    def test_rebuild_refuses_while_open_connection_holds_shared_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            p = root / "mac.jsonl"
+            _write_chain(p, host="mac", events=self._sample_events()[:1])
+            p2 = root / "mac2.jsonl"
+            _write_chain(p2, host="mac", events=self._sample_events()[:2])
+            db = root / "idx.sqlite3"
+
+            with audit_index.AuditIndex(db, scope="device", host="mac") as open_idx:
+                open_idx.ingest_jsonl_file(p)
+                # Another concurrent AuditIndex connection can still open (LOCK_SH is shared).
+                with audit_index.AuditIndex(db, scope="device", host="mac") as reader_idx:
+                    self.assertEqual(reader_idx.query_fleet_status()[0]["last_seq"], 1)
+                # Rebuilding while `open_idx` is still open MUST fail closed with IndexConflictError.
+                with self.assertRaises(audit_index.IndexConflictError):
+                    audit_index.rebuild(db, scope="device", host="mac", jsonl_files=[p2])
+                # No leftover rebuild temp or lock files.
+                self.assertEqual([f for f in root.iterdir() if ".rebuild." in f.name], [])
+                # Subsequent ingestion on `open_idx` still writes to the real DB at `db`.
+                res = open_idx.ingest_jsonl_file(p2)
+                self.assertEqual(res.inserted, 1)
+
+            # A fresh connection sees the committed row (inode was never swapped out from under open_idx).
+            with audit_index.AuditIndex(db, scope="device", host="mac") as fresh:
+                self.assertEqual(fresh.query_fleet_status()[0]["last_seq"], 2)
+
+            # Once all connections are closed, rebuild succeeds cleanly.
+            reb = audit_index.rebuild(db, scope="device", host="mac", jsonl_files=[p2])
+            self.assertEqual(reb.total_events, 2)
+            self.assertEqual([f for f in root.iterdir() if ".rebuild." in f.name], [])
+
+    def test_report_row_timestamps_order_chronologically_across_fractional_and_offsets(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            log_p = root / "mac.jsonl"
+            _write_chain(log_p, host="mac", events=self._sample_events()[:1])
+
+            rr_path = root / "mixed_ts.jsonl"
+            rr_path.write_text(
+                "\n".join(
+                    [
+                        # Older whole-second Z timestamp (lexically 'Z' > '.' would wrongly beat .500Z!)
+                        json.dumps(
+                            {
+                                "row_type": "device_convergence",
+                                "device": "mac",
+                                "recorded_at": "2026-12-18T00:00:00Z",
+                                "release": "release-1.0.0",
+                                "converged_release": "release-1.0.0",
+                                "converged_at": "2026-12-18T00:00:00Z",
+                                "complete": False,
+                                "schema_ceiling": 10,
+                            }
+                        ),
+                        # Newer fractional-second Z timestamp (+500ms)
+                        json.dumps(
+                            {
+                                "row_type": "device_convergence",
+                                "device": "mac",
+                                "recorded_at": "2026-12-18T00:00:00.500Z",
+                                "release": "release-1.0.0",
+                                "converged_release": "release-1.0.0",
+                                "converged_at": "2026-12-18T00:00:00.500Z",
+                                "complete": True,
+                                "schema_ceiling": 11,
+                            }
+                        ),
+                        # Domain coverage: older Z vs newer offset timestamp (-05:00 -> 04:00:00Z)
+                        json.dumps(
+                            {
+                                "row_type": "domain_coverage",
+                                "device": "mac",
+                                "recorded_at": "2026-12-18T03:00:00Z",
+                                "release": "release-1.0.0",
+                                "domain": "macos-launchd-services",
+                                "managed": 2,
+                                "not_yet_migrated": 10,
+                                "deliberately_unmanaged": 1,
+                                "extra_scan": "incomplete",
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "row_type": "domain_coverage",
+                                "device": "mac",
+                                "recorded_at": "2026-12-17T23:00:00-05:00",
+                                "release": "release-1.0.0",
+                                "domain": "macos-launchd-services",
+                                "managed": 5,
+                                "not_yet_migrated": 7,
+                                "deliberately_unmanaged": 1,
+                                "extra_scan": "complete",
+                                "extra_entries": 0,
+                                "two_writers": 0,
+                                "unmet_absence": 0,
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            db = root / "idx.sqlite3"
+            with audit_index.AuditIndex(db, scope="device", host="mac") as idx:
+                idx.ingest_jsonl_file(log_p)
+                idx.ingest_report_rows_file(rr_path)
+
+                joins = idx.query_release_joins(host="mac")
+                self.assertEqual(len(joins), 1)
+                conv = joins[0]["device_convergence"]
+                self.assertEqual(conv["recorded_at"], "2026-12-18T00:00:00.500Z")
+                self.assertTrue(conv["complete"])
+                self.assertEqual(conv["schema_ceiling"], 11)
+
+                cov = joins[0]["domain_coverage"]
+                self.assertEqual(len(cov), 1)
+                self.assertEqual(cov[0]["recorded_at"], "2026-12-17T23:00:00-05:00")
+                self.assertEqual(cov[0]["managed"], 5)
+                self.assertEqual(cov[0]["extra_scan"], "complete")
+
+                st = idx.query_fleet_status(host="mac")
+                self.assertEqual(st[0]["latest_device_convergence"]["recorded_at"], "2026-12-18T00:00:00.500Z")
+                self.assertTrue(st[0]["latest_device_convergence"]["complete"])
+
 
 class TestIsolatedCLI(unittest.TestCase):
     def test_cli_ingest_query_status_rebuild_under_python_I_S(self) -> None:

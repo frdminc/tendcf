@@ -133,8 +133,8 @@ PRAGMA synchronous = FULL;
 | `heartbeats` | `PRIMARY KEY (host, src, seq)` (FK → `audit_events`) | Typed projection of `heartbeat` (`running_release`, `goal_sha256`, `projection_sha256`, `converged`, `unshipped_count`). |
 | `lifecycle_events` | `PRIMARY KEY (host, src, seq)` (FK → `audit_events`) | Typed projection of `lifecycle` (`action`, `release`, `prefix_sha256`, `policy_sha256`, `projector_sha256`). |
 | `consent_witnesses` | `PRIMARY KEY (host, src, decision_sha256)` | Verified `approval-record` digest bindings (`proposed_sha256`, `baseline_sha256`, `signer_key_id`, `target_key_id`, `record_kind`, `verdict`, `ceremony_class`, `grant_id`). Never stores `refused` prose. |
-| `domain_coverage_rows` | `PRIMARY KEY (host, row_sha256)` | Verified `report-row.schema.json` `domain_coverage` rows, indexed on `(host, release, domain, recorded_at)`. |
-| `device_convergence_rows` | `PRIMARY KEY (host, row_sha256)` | Verified `report-row.schema.json` `device_convergence` rows, indexed on `(host, release, recorded_at)`. |
+| `domain_coverage_rows` | `PRIMARY KEY (host, row_sha256)` | Verified `report-row.schema.json` `domain_coverage` rows, indexed chronologically on `(host, release, domain, recorded_at_utc)` (`YYYY-MM-DDTHH:MM:SS.NNNNNNNNNZ` UTC normalization while preserving original `recorded_at` and `row_sha256`). |
+| `device_convergence_rows` | `PRIMARY KEY (host, row_sha256)` | Verified `report-row.schema.json` `device_convergence` rows, indexed chronologically on `(host, release, recorded_at_utc)`. |
 
 ---
 
@@ -144,7 +144,7 @@ PRAGMA synchronous = FULL;
 2. **Out-of-order multi-device fleet arrival:** A fleet index (`scope = "fleet"`) accepts streams from devices in arbitrary order (`host-b` before `host-a`, interleaved updates as intermittent devices reconnect). Each `(host, src)` stream maintains an independent hash chain and watermark.
 3. **Full delete-and-rebuild guarantee (`rebuild(...)`):**
    - Deleting the SQLite file loses zero durable history because all inputs remain in the verified JSONL streams (and signed approval-record / report-row files).
-   - `rebuild(...)` builds a fresh SQLite database in a private `0600` sibling temporary file, verifies and ingests all specified sources, switches the temporary database to `PRAGMA journal_mode = DELETE` and closes it cleanly (so no orphaned WAL frames exist), `fsync`s the file, acquires an exclusive advisory lock (`.<db_name>.lock`), atomically `os.replace`s the target database path, removes any stale `<db>-wal` / `<db>-shm` sidecars left by a prior database, and `fsync`s the parent directory.
+   - Every open `AuditIndex` connection holds a **shared lifetime advisory lock** (`flock(LOCK_SH)`) on `.<db_name>.lock`. `rebuild(...)` builds a fresh SQLite database in a private `0600` sibling temporary file, verifies and ingests all specified sources, switches the temporary database to `PRAGMA journal_mode = DELETE` and closes it cleanly (so no orphaned WAL frames exist), `fsync`s the file, acquires a **non-blocking exclusive advisory lock** (`flock(LOCK_EX | LOCK_NB)`) on `.<db_name>.lock` (refusing fail-closed with `IndexConflictError` if any `AuditIndex` connection is still open on `db_path`, so an open writer can never silently commit to an unlinked inode), atomically `os.replace`s the target database path, removes any stale `<db>-wal` / `<db>-shm` sidecars left by a prior database, and `fsync`s the parent directory.
    - If any source fails verification during `rebuild(...)`, the temporary file is removed and any pre-existing SQLite database remains untouched.
    - **Query-equivalence invariant:** `export_canonical_snapshot()`, `query_release_joins()`, `query_promise_joins()`, `query_unlinked_events()`, and `query_fleet_status()` produce identical deterministic output whether the DB was built incrementally across offline reconnects and duplicate deliveries or deleted and rebuilt from scratch via `rebuild(...)`.
 
