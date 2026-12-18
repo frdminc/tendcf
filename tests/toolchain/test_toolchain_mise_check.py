@@ -286,9 +286,15 @@ class TestCanonicalFormatAndDoctorClean(_ToolchainFixtureBase):
             calls: list[tuple[tuple[str, ...], str, dict[str, str], float]] = []
 
             def fake_run(
-                argv: Any, cwd: str, env: Any, timeout: float, *, _pref: bool = use_core_prefix
+                argv: Any,
+                cwd: str,
+                env: Any,
+                timeout: float,
+                *,
+                _pref: bool = use_core_prefix,
+                _calls: list[tuple[tuple[str, ...], str, dict[str, str], float]] = calls,
             ) -> Any:
-                calls.append((tuple(argv), cwd, dict(env), timeout))
+                _calls.append((tuple(argv), cwd, dict(env), timeout))
                 return TMC.CommandResult(
                     argv=tuple(argv),
                     returncode=0,
