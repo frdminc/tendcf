@@ -739,11 +739,16 @@ def _assert_launchd_job_absent(s1: Any, ctx: Any, target: Any, domain_target: st
     lc_rc = doc.get("rc")
     lc_out = str(doc.get("stdout", ""))
     lc_err = str(doc.get("stderr", ""))
-    combined = f"{lc_out}\n{lc_err}"
     if lc_rc == 0:
         raise LaunchAgentCanaryError(f"launchd job {domain_target} is still loaded")
     label_part = domain_target.rsplit("/", 1)[-1]
-    if lc_rc != 113 or "Could not find service" not in combined or label_part not in combined:
+    exact_re = re.compile(rf'Could not find service "{re.escape(label_part)}"(?:\s|$)')
+    exact_line_hit = any(
+        exact_re.search(line) is not None
+        for stream in (lc_err, lc_out)
+        for line in stream.splitlines()
+    )
+    if lc_rc != 113 or not exact_line_hit:
         raise LaunchAgentCanaryError(
             f"launchctl print for {domain_target} failed without explicit service-not-found evidence "
             f"(rc={lc_rc}, stderr={lc_err.strip()!r}, stdout={lc_out.strip()!r})"

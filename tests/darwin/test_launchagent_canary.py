@@ -325,6 +325,38 @@ class TestLaunchAgentCanaryPackAndRecords(unittest.TestCase):
             _Res(0, json.dumps({"rc": 0, "stdout": "state = running", "stderr": ""})),
             _Res(0, json.dumps({"rc": 1, "stdout": "", "stderr": "permission denied"})),
             _Res(0, json.dumps({"rc": 113, "stdout": "", "stderr": 'Could not find service "other.label" in domain'})),
+            # R3 R2-3: suffix-extended sibling label MUST NOT match the exact target label.
+            _Res(
+                0,
+                json.dumps(
+                    {
+                        "rc": 113,
+                        "stdout": "",
+                        "stderr": f'Could not find service "{LC.CANARY_LABEL}.old" in domain for uid: 501\n',
+                    }
+                ),
+            ),
+            # R3 R2-3: split-stream / split-line phrase + label MUST NOT match.
+            _Res(
+                0,
+                json.dumps(
+                    {
+                        "rc": 113,
+                        "stdout": f'"{LC.CANARY_LABEL}"\n',
+                        "stderr": 'Could not find service "other.label" in domain\n',
+                    }
+                ),
+            ),
+            _Res(
+                0,
+                json.dumps(
+                    {
+                        "rc": 113,
+                        "stdout": "",
+                        "stderr": f'Could not find service\n"{LC.CANARY_LABEL}" in domain\n',
+                    }
+                ),
+            ),
         ):
             with self.assertRaises(LC.LaunchAgentCanaryError):
                 LC._assert_launchd_job_absent(_S1(bad_lc), None, None, target_name)
