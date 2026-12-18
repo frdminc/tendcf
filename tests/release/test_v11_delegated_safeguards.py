@@ -334,6 +334,91 @@ class TestSafeguardPolicyUnit(unittest.TestCase):
         self.assertIn("validator_state_path", {t.code for t in ev_floor_cap.blocking})
         self.assertEqual(ev_floor_cap.blocking[0].category, _V11C.SAFEGUARD_TRUST_OR_POLICY)
 
+    def test_r2_custom_limits_indicator_validator_state_lw_tree_and_truncation(self) -> None:
+        # 1. Astra R1 #1 + CodeRabbit :2353 — custom limits with no disabled categories MUST NOT claim "All default safeguards enforced".
+        custom_pol = _V11C.SafeguardPolicy(max_changed_entries=64, max_changed_domains=2)
+        custom_sum = custom_pol.doctor_summary()
+        self.assertNotEqual(custom_sum["indicator"], "All default safeguards enforced")
+        self.assertIn("configured limits apply", custom_sum["indicator"])
+        self.assertIn("max_changed_entries=64", custom_sum["indicator"])
+
+        # 2. CodeRabbit :2641 — link-writer intersecting validator state and artifact-tree backing a validator-state
+        # symlink MUST classify under permanent floor `trust_or_policy_boundary`, even when privilege safeguard is disabled!
+        all_optouts = _V11C.SafeguardPolicy(
+            disabled_categories=(
+                _V11C.SAFEGUARD_DESTRUCTIVE,
+                _V11C.SAFEGUARD_MASS_BLAST_RADIUS,
+                _V11C.SAFEGUARD_PRIVILEGE_SURFACE,
+            ),
+            r9_disclosure_acknowledged=True,
+        )
+        base_goal = {
+            "domains": {
+                "dotfiles": {
+                    "entries": {
+                        "symlink": {
+                            "/Users/alice/.local/state/tendcf/link": {
+                                "state": "present",
+                                "owner": "alice",
+                                "target": {"tree": "skills-tree", "subpath": "a"},
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        lw_tree_diff = {
+            "hunks": {
+                "dotfiles": {
+                    "link-writer": {
+                        "/Users/alice/.local/state/tendcf/*": {
+                            "new": {"state": "present", "owner": "alice"},
+                        }
+                    },
+                    "artifact-tree": {
+                        "skills-tree": {
+                            "old": {"state": "present"},
+                            "new": {"state": "present"},
+                        }
+                    },
+                }
+            }
+        }
+        ev_vs = _V11C.evaluate_safeguards(
+            lw_tree_diff,
+            policy=all_optouts,
+            baseline_goal=base_goal,
+            proposed_goal=base_goal,
+            pw_dir_resolver=lambda u: f"/Users/{u}",
+        )
+        self.assertFalse(ev_vs.delegated_auto_apply_allowed)
+        self.assertEqual(
+            {t.code for t in ev_vs.blocking},
+            {"validator_state_link_writer", "validator_state_artifact_tree"},
+        )
+        self.assertTrue(all(t.category == _V11C.SAFEGUARD_TRUST_OR_POLICY for t in ev_vs.blocking))
+
+        # 3. CodeRabbit :2692 — 65 ordinary removals + 1 entry_count_exceeded = 66 total blocking triggers;
+        # retained list caps at 64, total_blocking_count == 66, blocking_truncated is True, and halt summary reports (+61 more; detail list truncated).
+        many_hunks = {
+            f"/Users/alice/.config/demo/f{i:03d}.conf": {
+                "old": {"state": "present", "owner": "alice", "conflict_policy": "refuse"},
+                "new": {"state": "absent"},
+            }
+            for i in range(65)
+        }
+        ev_many = _V11C.evaluate_safeguards(
+            {"hunks": {"dotfiles": {"file": many_hunks}}},
+            policy=_V11C.SafeguardPolicy(),
+            pw_dir_resolver=lambda u: f"/Users/{u}",
+        )
+        self.assertFalse(ev_many.delegated_auto_apply_allowed)
+        self.assertEqual(len(ev_many.blocking), _V11C.SAFEGUARD_MAX_TRIGGERS)
+        self.assertEqual(ev_many.total_blocking_count, 66)
+        self.assertTrue(ev_many.blocking_truncated)
+        summary_msg = _DV._format_safeguard_halt_summary(ev_many)
+        self.assertIn("(+61 more; detail list truncated)", summary_msg)
+
 
 class TestDelegatedSafeguardsEndToEnd(unittest.TestCase):
     def setUp(self) -> None:
@@ -1387,6 +1472,256 @@ class TestDelegatedSafeguardsEndToEnd(unittest.TestCase):
         self.assertEqual(upd_doc["status"], "safeguard_policy_updated")
         self.assertEqual(upd_doc["safeguard_policy"]["max_changed_entries"], 25)
         self.assertTrue(upd_doc["doctor_summary"]["opt_out_active"])
+
+    def test_r2_non_ascii_r9_lone_surrogate_host_id_and_busy_doctor(self) -> None:
+        # CodeRabbit :14624 (non-ASCII R9 digest) & :14649 (lone-surrogate host_id) & :20116 (busy doctor explicit pin only)
+        dev = self._make_dev()
+        anchor_kw = dev._anc_kw()
+        issued = _DV.issue_safeguard_update_nonce(dev.state, now=NOW, **anchor_kw)
+        now_s = NOW.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        # Non-ASCII r9_disclosure_sha256 raises DeviceValidateError(r9_disclosure_required), never TypeError.
+        bad_r9_bytes = json.dumps(
+            {
+                "kind": _V11C.SAFEGUARD_UPDATE_KIND,
+                "host_id": HOST_ID,
+                "host": HOST_KEY,
+                "nonce": issued["nonce"],
+                "signer": OWNER_KEY,
+                "sig_alg": "ed25519",
+                "issued_at": now_s,
+                "safeguard_policy": {
+                    "disabled_categories": [_V11C.SAFEGUARD_DESTRUCTIVE],
+                    "max_changed_entries": 10,
+                    "max_changed_domains": 2,
+                    "r9_disclosure_acknowledged": True,
+                },
+                "r9_disclosure_sha256": "\u00e9" * 64,
+                "signature": "ed25519-sig:" + "00" * 64,
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        with self.assertRaises(_DV.DeviceValidateError) as ctx_r9:
+            _DV.apply_safeguard_policy_update(dev.state, record_bytes=bad_r9_bytes, now=NOW, **anchor_kw)
+        self.assertEqual(ctx_r9.exception.code, "r9_disclosure_required")
+
+        # Lone-surrogate host_id (escaped in JSON) raises DeviceValidateError(malformed_record), never UnicodeEncodeError.
+        surrogate_raw = (
+            '{"kind":"safeguard-policy-update","host_id":"bad\\ud800host","host":"'
+            + HOST_KEY
+            + '","nonce":"'
+            + issued["nonce"]
+            + '","signer":"'
+            + OWNER_KEY
+            + '","sig_alg":"ed25519","issued_at":"'
+            + now_s
+            + '","safeguard_policy":{"disabled_categories":[],"max_changed_entries":10,"max_changed_domains":2,"r9_disclosure_acknowledged":false},"signature":"ed25519-sig:'
+            + ("00" * 64)
+            + '"}'
+        ).encode("utf-8")
+        with self.assertRaises(_DV.DeviceValidateError) as ctx_sur:
+            _DV.apply_safeguard_policy_update(dev.state, record_bytes=surrogate_raw, now=NOW, **anchor_kw)
+        self.assertEqual(ctx_sur.exception.code, "malformed_record")
+
+        # Busy doctor on a pinned device keeps reporting the explicit pin, whereas an unpinned max_schema_version=11
+        # device on the busy path (where active goal schema cannot be verified) omits safeguard_policy.
+        with _DV._acquire_state_lock(dev.state, nonblocking=False, timeout_seconds=5.0):
+            busy_pinned = _DV.doctor_device_state(dev.state, now=NOW, **anchor_kw)
+        self.assertEqual(busy_pinned["status"], "busy")
+        self.assertIn("safeguard_policy", busy_pinned)
+
+        unpinned_root = self.root / "unpinned-busy"
+        unpinned_root.mkdir(mode=0o700)
+        unpinned_anchor = unpinned_root / "anchor" / "witness.json"
+        unpinned_anchor.parent.mkdir(mode=0o700)
+        dev_unpinned = _U1._Device(
+            unpinned_root,
+            anchor=unpinned_anchor,
+            flags={"require_briefing_sha256": True},
+            same_fs=True,
+        )
+        with _DV._acquire_state_lock(dev_unpinned.state, nonblocking=False, timeout_seconds=5.0):
+            busy_unpinned = _DV.doctor_device_state(dev_unpinned.state, now=NOW, **dev_unpinned._anc_kw())
+        self.assertEqual(busy_unpinned["status"], "busy")
+        self.assertNotIn("safeguard_policy", busy_unpinned)
+
+    def test_r2_covering_refusal_durable_expiry_and_zero_staging_or_output_lock_on_halt(self) -> None:
+        # CodeRabbit :13845 (covering standing-refusal precedence), :14378 (durable expiry watermark),
+        # and :13870 (abandoned staging & output lock sidecar untouched on safeguard halt).
+        with mock.patch.object(_DV, "_default_pw_dir_resolver", lambda u: "/home/alice" if u == "alice" else None):
+            dev = self._make_dev(virtual_home_dest=True)
+            anchor_kw = dev._anc_kw()
+            enonce = _enroll_ai_grant(dev)
+
+            rel_dest_dir = dev.build_rel(
+                self.root / "rel-dest-r2",
+                2,
+                {"/home/alice/app.conf": {"state": "absent"}},
+                {},
+            )
+            prev_dest = _DV.preview_release(dev.state, release_source=rel_dest_dir, now=NOW, **anchor_kw)
+            base_sha = prev_dest["baseline_sha256"]
+            dest_sha = prev_dest["proposed_sha256"]
+
+            # Seed abandoned staging + clean output dir before safeguard halt.
+            staging_dir = dev.state / "staging"
+            staging_dir.mkdir(mode=0o700, exist_ok=True)
+            abandoned = staging_dir / "tendcf-apply-abandoned-r2"
+            abandoned.mkdir(mode=0o700)
+            (abandoned / "keep.txt").write_text("untouched", encoding="utf-8")
+            out_dir = self.root / "r2-halt-out"
+            out_dir.mkdir(mode=0o700)
+            proj_out = out_dir / "projection.json"
+            pol_link = out_dir / "policy.cf"
+
+            app_rec = _standing_app_record(
+                enrollment_nonce=enonce,
+                baseline_sha=base_sha,
+                proposed_sha=dest_sha,
+                seq=1,
+            )
+            with self.assertRaises(_DV.DeviceValidateError) as ctx_halt:
+                _DV.accept_release(
+                    dev.state,
+                    release_source=rel_dest_dir,
+                    record_bytes=app_rec,
+                    projection_out=proj_out,
+                    policy_symlink=pol_link,
+                    now=NOW,
+                    **anchor_kw,
+                )
+            self.assertEqual(ctx_halt.exception.code, "safeguard_halt_needs_owner")
+            # Zero durable filesystem changes: abandoned staging intact, zero output lock sidecars created!
+            self.assertTrue((abandoned / "keep.txt").exists())
+            self.assertEqual(os.listdir(out_dir), [])
+
+            # Enroll a covering standing-refusal grant: must fail with `standing_refusal` (NOT safeguard_halt_needs_owner)
+            # AND be logged in rejects/!
+            not_after = (NOW + datetime.timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            en_ref = _DV.issue_enrollment_nonce_for_device(
+                dev.state,
+                grant_id="cover-refusal-1",
+                mode="standing-refusal",
+                covered_signers=(DELEGATED_SIGNER,),
+                grant_class="ordinary",
+                developer_mode=False,
+                ceremony_level="privileged",
+                not_after=not_after,
+                now=NOW,
+                **anchor_kw,
+            )
+            ref_rec = {
+                "schema_version": 11,
+                "record_kind": "standing-enrollment",
+                "host": HOST_KEY,
+                "signer": OWNER_KEY,
+                "sig_alg": "ed25519",
+                "nonce": en_ref["nonce"],
+                "grant_id": "cover-refusal-1",
+                "grant_state": "active",
+                "generation": 1,
+                "mode": "standing-refusal",
+                "covered_signers": [DELEGATED_SIGNER],
+                "class": "ordinary",
+                "developer_mode": False,
+                "not_after": not_after,
+            }
+            _DV.enroll_standing_grant(
+                dev.state,
+                record_bytes=_H._sign_approval_record(ref_rec, SEED_OWNER),
+                now=NOW,
+                **anchor_kw,
+            )
+            rejects_before = sorted((dev.state / "rejects").iterdir()) if (dev.state / "rejects").exists() else []
+            with self.assertRaises(_DV.DeviceValidateError) as ctx_ref:
+                _DV.accept_release(
+                    dev.state,
+                    release_source=rel_dest_dir,
+                    record_bytes=app_rec,
+                    projection_out=proj_out,
+                    policy_symlink=pol_link,
+                    now=NOW,
+                    **anchor_kw,
+                )
+            self.assertEqual(ctx_ref.exception.code, "standing_refusal")
+            rejects_after = sorted((dev.state / "rejects").iterdir())
+            self.assertGreater(len(rejects_after), len(rejects_before))
+
+            # Durable expiry watermark check: enroll a short-lived grant (`not_after = NOW + 1h`, well inside TUF
+            # metadata freshness) and run at `NOW + 2h` after revoking the covering refusal; `grant_expired` MUST
+            # fire BEFORE safeguards AND durably advance `last_seen_utc`!
+            rev_rec = {
+                "schema_version": 11,
+                "record_kind": "standing-enrollment",
+                "host": HOST_KEY,
+                "signer": OWNER_KEY,
+                "sig_alg": "ed25519",
+                "grant_id": "cover-refusal-1",
+                "grant_state": "revoked",
+                "generation": 2,
+            }
+            _DV.enroll_standing_grant(
+                dev.state,
+                record_bytes=_H._sign_approval_record(rev_rec, SEED_OWNER),
+                now=NOW,
+                **anchor_kw,
+            )
+            short_not_after = (NOW + datetime.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            en_short = _DV.issue_enrollment_nonce_for_device(
+                dev.state,
+                grant_id="ai-short-1",
+                mode="standing-approval",
+                covered_signers=(DELEGATED_SIGNER,),
+                grant_class="ordinary",
+                developer_mode=False,
+                ceremony_level="privileged",
+                not_after=short_not_after,
+                now=NOW,
+                **anchor_kw,
+            )
+            short_rec = {
+                "schema_version": 11,
+                "record_kind": "standing-enrollment",
+                "host": HOST_KEY,
+                "signer": OWNER_KEY,
+                "sig_alg": "ed25519",
+                "nonce": en_short["nonce"],
+                "grant_id": "ai-short-1",
+                "grant_state": "active",
+                "generation": 1,
+                "mode": "standing-approval",
+                "covered_signers": [DELEGATED_SIGNER],
+                "class": "ordinary",
+                "developer_mode": False,
+                "not_after": short_not_after,
+            }
+            _DV.enroll_standing_grant(
+                dev.state,
+                record_bytes=_H._sign_approval_record(short_rec, SEED_OWNER),
+                now=NOW,
+                **anchor_kw,
+            )
+            app_short = _standing_app_record(
+                enrollment_nonce=str(en_short["nonce"]),
+                baseline_sha=base_sha,
+                proposed_sha=dest_sha,
+                seq=1,
+                grant_id="ai-short-1",
+            )
+            past_expiry = NOW + datetime.timedelta(hours=2)
+            with self.assertRaises(_DV.DeviceValidateError) as ctx_exp:
+                _DV.accept_release(
+                    dev.state,
+                    release_source=rel_dest_dir,
+                    record_bytes=app_short,
+                    now=past_expiry,
+                    **anchor_kw,
+                )
+            self.assertEqual(ctx_exp.exception.code, "grant_expired")
+            snap_exp = _DV._open_approval_store(
+                dev.state, _DV._load_device_config(dev.state), create_if_missing=False, **anchor_kw
+            ).inspect_readonly(allow_voided=False, require_private=True)
+            self.assertEqual(snap_exp["last_seen_utc"], past_expiry.strftime("%Y-%m-%dT%H:%M:%SZ"))
 
 
 if __name__ == "__main__":

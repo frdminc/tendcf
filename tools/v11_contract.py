@@ -592,10 +592,10 @@ def is_privileged_path(
     return _rel_hits_home_floor(rel)
 
 
-def _parent_prefix_hits_home_floor(parent_rel: str, prefix_no_star: str) -> bool:
-    if parent_rel and _is_at_or_under_rel(parent_rel, HOME_PRIVILEGED_RELPATHS_FOLDED):
+def _parent_prefix_hits_relpaths(parent_rel: str, prefix_no_star: str, relpaths: Collection[str]) -> bool:
+    if parent_rel and _is_at_or_under_rel(parent_rel, relpaths):
         return True
-    for hrel in HOME_PRIVILEGED_RELPATHS_FOLDED:
+    for hrel in relpaths:
         parts = hrel.split("/")
         cur_rel = ""
         for part in parts:
@@ -603,6 +603,49 @@ def _parent_prefix_hits_home_floor(parent_rel: str, prefix_no_star: str) -> bool
                 return True
             cur_rel = f"{cur_rel}/{part}" if cur_rel else part
     return False
+
+
+def _parent_prefix_hits_home_floor(parent_rel: str, prefix_no_star: str) -> bool:
+    return _parent_prefix_hits_relpaths(parent_rel, prefix_no_star, HOME_PRIVILEGED_RELPATHS_FOLDED)
+
+
+def is_validator_state_link_writer_key(
+    lw_key: str,
+    *,
+    pw_dir_resolver: Callable[[str], str | None] | None = None,
+    extra_state_dirs: Collection[str] = (),
+) -> bool:
+    """Return True iff a `link-writer` key (exact or prefix) can intersect any validator state dir."""
+    if is_darwin_unresolved_alias(lw_key):
+        return True
+    if not lw_key.endswith("*"):
+        return is_validator_state_path(
+            lw_key, owner=None, pw_dir_resolver=pw_dir_resolver, extra_state_dirs=extra_state_dirs
+        )
+    norm_key = darwin_norm_key(lw_key)
+    parent, _, base_prefix = norm_key.rpartition("/")
+    prefix_no_star = base_prefix[:-1]
+    if not parent or parent in HOME_ROOT_ANCESTORS_FOLDED:
+        return True
+    for sp in (*SYSTEM_VALIDATOR_STATE_PATHS_FOLDED, *_normalize_extra_state_dirs(extra_state_dirs)):
+        if parent == sp or parent.startswith(sp + "/"):
+            return True
+        for anc in (*proper_ancestors(sp), sp):
+            ap, _, ab = anc.rpartition("/")
+            if ap == parent and ab.startswith(prefix_no_star):
+                return True
+    m = HOME_USER_RE.match(parent)
+    if not m:
+        return False
+    path_user, home_parent_rel = m.group(1), m.group(2) or ""
+    if pw_dir_resolver is not None:
+        pw_dir = pw_dir_resolver(path_user)
+        norm_pw = _is_safe_user_home_dir(pw_dir)
+        if norm_pw is not None and (parent == norm_pw or parent.startswith(norm_pw + "/")):
+            pw_parent_rel = "" if parent == norm_pw else parent[len(norm_pw) + 1 :]
+            if _parent_prefix_hits_relpaths(pw_parent_rel, prefix_no_star, VALIDATOR_STATE_RELPATHS_FOLDED):
+                return True
+    return _parent_prefix_hits_relpaths(home_parent_rel, prefix_no_star, VALIDATOR_STATE_RELPATHS_FOLDED)
 
 
 def is_privileged_link_writer_key(
@@ -717,6 +760,42 @@ def link_writer_conflicts_with_managed_path(lw_key: str, managed_path: str) -> b
     # A managed path equal to a proper ancestor of the link-writer key (its glob children all
     # sit under the key's parent directories): same no-strip rule as the helper above.
     return n_m in proper_ancestors(darwin_norm_key(lw_key))
+
+
+def tree_backs_validator_state_path(
+    domain: str,
+    tree_id: str,
+    baseline: dict[str, Any],
+    proposed: dict[str, Any],
+    *,
+    pw_dir_resolver: Callable[[str], str | None] | None = None,
+    extra_state_dirs: Collection[str] = (),
+) -> bool:
+    """True iff ANY baseline or proposed present symlink in `domain` referencing `tree_id` targets validator state."""
+    for doc in (baseline, proposed):
+        dom = (doc.get("domains") or {}).get(domain) or {}
+        symlinks = (dom.get("entries") or {}).get("symlink") or {}
+        for sym_path, sym_entry in symlinks.items():
+            if isinstance(sym_entry, dict) and sym_entry.get("state") == "present":
+                target = sym_entry.get("target") or {}
+                if isinstance(target, dict) and target.get("tree") == tree_id:
+                    own = sym_entry.get("owner") if isinstance(sym_entry.get("owner"), str) else None
+                    if is_validator_state_path(
+                        sym_path,
+                        owner=own,
+                        pw_dir_resolver=pw_dir_resolver,
+                        extra_state_dirs=extra_state_dirs,
+                    ) or (
+                        own is not None
+                        and is_validator_state_path(
+                            sym_path,
+                            owner=None,
+                            pw_dir_resolver=pw_dir_resolver,
+                            extra_state_dirs=extra_state_dirs,
+                        )
+                    ):
+                        return True
+    return False
 
 
 def tree_backs_privileged_path(
@@ -2345,10 +2424,19 @@ class SafeguardPolicy:
 
     def doctor_summary(self) -> dict[str, Any]:
         """Structured persistent indicator for `doctor` reports (never leaks host secrets)."""
+        custom_limits = (
+            self.max_changed_entries != SAFEGUARD_DEFAULT_MAX_CHANGED_ENTRIES
+            or self.max_changed_domains != SAFEGUARD_DEFAULT_MAX_CHANGED_DOMAINS
+        )
         if self.opt_out_active:
             cats = ", ".join(self.disabled_categories)
             r9_note = " (R9 same-UID/root disclosure acknowledged)" if self.r9_disclosure_active else ""
             indicator = f"SAFEGUARD OPT-OUT ACTIVE: owner disabled {cats}{r9_note}"
+        elif custom_limits:
+            indicator = (
+                "All safeguard categories enabled; configured limits apply "
+                f"(max_changed_entries={self.max_changed_entries}, max_changed_domains={self.max_changed_domains})"
+            )
         else:
             indicator = "All default safeguards enforced"
         return {
@@ -2423,10 +2511,22 @@ class SafeguardEvaluation:
     blocking: tuple[SafeguardTrigger, ...]
     suppressed: tuple[SafeguardTrigger, ...]
     disabled_categories: tuple[str, ...]
+    total_blocking_count: int = 0
+    total_suppressed_count: int = 0
+
+    def __post_init__(self) -> None:
+        if self.total_blocking_count < len(self.blocking):
+            object.__setattr__(self, "total_blocking_count", len(self.blocking))
+        if self.total_suppressed_count < len(self.suppressed):
+            object.__setattr__(self, "total_suppressed_count", len(self.suppressed))
+
+    @property
+    def blocking_truncated(self) -> bool:
+        return self.total_blocking_count > len(self.blocking)
 
     @property
     def delegated_auto_apply_allowed(self) -> bool:
-        return len(self.blocking) == 0
+        return self.total_blocking_count == 0 and len(self.blocking) == 0
 
     def to_doc(self) -> dict[str, Any]:
         return {
@@ -2434,6 +2534,8 @@ class SafeguardEvaluation:
             "disabled_categories": list(self.disabled_categories),
             "blocking": [t.to_doc() for t in self.blocking],
             "suppressed": [t.to_doc() for t in self.suppressed],
+            "total_blocking_count": self.total_blocking_count,
+            "blocking_truncated": self.blocking_truncated,
         }
 
 
@@ -2468,17 +2570,25 @@ def evaluate_safeguards(
     floor_blocking: list[SafeguardTrigger] = []
     opt_blocking: list[SafeguardTrigger] = []
     suppressed: list[SafeguardTrigger] = []
+    total_floor_blocking = 0
+    total_opt_blocking = 0
+    total_suppressed = 0
 
     def record(category: str, code: str, where: str, plain_english: str) -> None:
+        nonlocal total_floor_blocking, total_opt_blocking, total_suppressed
         trig = SafeguardTrigger(category=category, code=code, where=where, plain_english=plain_english)
         if category in SAFEGUARD_NON_OPTOUTABLE_CATEGORIES:
+            total_floor_blocking += 1
             if len(floor_blocking) < SAFEGUARD_MAX_TRIGGERS:
                 floor_blocking.append(trig)
         elif category in disabled:
+            total_suppressed += 1
             if len(suppressed) < SAFEGUARD_MAX_TRIGGERS:
                 suppressed.append(trig)
-        elif len(opt_blocking) < SAFEGUARD_MAX_TRIGGERS:
-            opt_blocking.append(trig)
+        else:
+            total_opt_blocking += 1
+            if len(opt_blocking) < SAFEGUARD_MAX_TRIGGERS:
+                opt_blocking.append(trig)
 
     if "version_bump" in diff:
         vb = diff["version_bump"]
@@ -2630,7 +2740,16 @@ def evaluate_safeguards(
                             f"Touches a privileged system, credential, shell, hook, or startup path ('{eid}').",
                         )
                 elif kind_name == "link-writer":
-                    if is_privileged_link_writer_key(
+                    if is_validator_state_link_writer_key(
+                        eid, pw_dir_resolver=pw_dir_resolver, extra_state_dirs=extra_state_dirs
+                    ):
+                        record(
+                            SAFEGUARD_TRUST_OR_POLICY,
+                            "validator_state_link_writer",
+                            where,
+                            f"Modifies a link-writer reservation intersecting validator state or trust storage ('{eid}'; requires direct owner approval).",
+                        )
+                    elif is_privileged_link_writer_key(
                         eid, pw_dir_resolver=pw_dir_resolver, extra_state_dirs=extra_state_dirs
                     ):
                         record(
@@ -2646,6 +2765,20 @@ def evaluate_safeguards(
                             "artifact_tree_unverified_privilege",
                             where,
                             f"Modifies artifact-tree '{eid}' without baseline/proposed context to verify target privilege.",
+                        )
+                    elif tree_backs_validator_state_path(
+                        dom_name,
+                        eid,
+                        base_dict,
+                        prop_dict,
+                        pw_dir_resolver=pw_dir_resolver,
+                        extra_state_dirs=extra_state_dirs,
+                    ):
+                        record(
+                            SAFEGUARD_TRUST_OR_POLICY,
+                            "validator_state_artifact_tree",
+                            where,
+                            f"Modifies artifact-tree '{eid}' backing a validator state or trust storage symlink (requires direct owner approval).",
                         )
                     elif tree_backs_privileged_path(
                         dom_name,
@@ -2689,4 +2822,6 @@ def evaluate_safeguards(
         blocking=tuple(blocking),
         suppressed=tuple(suppressed),
         disabled_categories=eff_policy.disabled_categories,
+        total_blocking_count=total_floor_blocking + total_opt_blocking,
+        total_suppressed_count=total_suppressed,
     )

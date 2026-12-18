@@ -4284,6 +4284,7 @@ class ApprovalEnforcer:
         before_anchor_hook: Callable[[], None] | None = None,
         before_apply_hook: Callable[[], None] | None = None,
         before_publish_hook: Callable[[], None] | None = None,
+        pre_commit_gate: Callable[[], None] | None = None,
     ) -> ApplicationResult:
         """Validate and execute/hold/park a `standing-application`.
 
@@ -4534,6 +4535,9 @@ class ApprovalEnforcer:
                     effective_mode="wait-for-user",
                 )
 
+            if pre_commit_gate is not None:
+                pre_commit_gate()
+
             # Persist application_seq durably BEFORE actuation or starting hold (Item 5).
             grant["application_seq_mark"] = app_seq
             self._advance_utc_clock(state, now_dt)
@@ -4678,6 +4682,7 @@ class ApprovalEnforcer:
         expected_display_binding: dict[str, Any] | None = None,
         before_apply_hook: Callable[[], None] | None = None,
         before_publish_hook: Callable[[], None] | None = None,
+        pre_commit_gate: Callable[[], None] | None = None,
     ) -> ApplicationResult:
         """Complete a confirmed hold window after monotonic elapsed time, re-evaluating EVERY check."""
         proposed_goal = copy.deepcopy(proposed_goal)
@@ -4924,6 +4929,9 @@ class ApprovalEnforcer:
                     "hold_window_not_elapsed",
                     f"hold window elapsed {elapsed:.3f}s < required {required_hold}s",
                 )
+
+            if pre_commit_gate is not None:
+                pre_commit_gate()
 
             # Phase A: remove pending hold, record pending_actuation & UTC durably BEFORE actuating.
             del state["pending_holds"][proposed_sha256]

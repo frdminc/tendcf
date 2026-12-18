@@ -13590,15 +13590,10 @@ def accept_release(
                     pilot_check=not pilot_reject,
                 ),
             ),
-            _acquire_output_locks((abs_proj, abs_pol), nonblocking=False, timeout_seconds=lock_timeout),
+            contextlib.ExitStack() as act_stack,
         ):
             verify_time = _sample_utc(now, clock_fn)
             current_time = verify_time
-            _cleanup_abandoned_staging(
-                abs_state / "staging",
-                exclude_name=exclude_name,
-                nonblocking=True,
-            )
             try:
                 vc = _verify_release_under_lock(
                     abs_state,
@@ -13824,58 +13819,69 @@ def accept_release(
                             )
                         standing_display_binding = _build_hold_display_binding(vc, briefing_sha256=exp_st_brief_sha)
 
-                # 2026-12-18 delegated-decisions ruling (Design A, PR #248 F2+F3):
-                # Enforce the effective SafeguardPolicy (explicit pin, OR true default-on `SafeguardPolicy()` on any
-                # Schema v11 device where standing grants are allowed) on EVERY authorized `standing-application`
-                # BEFORE quarantine materialization or approval-store mutation.
-                # Authenticate signer, active unexpired grant, enrollment_nonce, R1 carve-out, class, and seq
-                # read-only against `snap_before` FIRST so unauthorized/revoked/expired/carved-out records ALWAYS
-                # fail with their true enforcement error code and ARE logged to `rejects/`.
+                # 2026-12-18 delegated-decisions ruling (Design A, PR #248):
+                # Enforce the effective SafeguardPolicy inside ApprovalEnforcer's canonical pre_commit_gate
+                # AFTER all signature, grant, expiry (with durable last_seen_utc), covering-grant precedence,
+                # R1 carve-out, and sequence checks succeed, and BEFORE burning application_seq_mark, creating
+                # output lock sidecars, reclaiming abandoned staging, materializing quarantine, or actuating.
                 eff_sg_accept = _effective_safeguard_policy(vc.cfg, schema_version=int(vc.goal_doc["schema_version"]))
-                standing_sg_eval: Any | None = None
-                if record_kind == "standing-application" and eff_sg_accept is not None:
-                    _preflight_standing_application_auth_readonly(
-                        abs_state,
-                        vc=vc,
-                        rec_shape=rec_shape,
-                        snap_before=snap_before,
-                        authoritative_diff=authoritative_diff,
-                        is_readoption=is_readoption,
-                        now_dt=verify_time,
-                    )
-                    assert authoritative_diff is not None
-                    try:
-                        standing_sg_eval = _get_v11_contract().evaluate_safeguards(
-                            authoritative_diff,
-                            policy=eff_sg_accept,
-                            baseline_goal=vc.prior_goal_doc,
-                            proposed_goal=vc.goal_doc,
-                            pw_dir_resolver=_default_pw_dir_resolver,
-                            extra_state_dirs=_state_dir_extra_paths(abs_state, vc.cfg),
-                        )
-                    except ValueError as exc:
-                        raise DeviceValidateError(
-                            f"REFUSED: safeguard evaluation failed closed: {exc}",
-                            code="integrity_error",
-                        ) from exc
-                    if not standing_sg_eval.delegated_auto_apply_allowed:
-                        shown = [t.plain_english for t in standing_sg_eval.blocking[:5]]
-                        extra_n = len(standing_sg_eval.blocking) - len(shown)
-                        summary = "; ".join(shown) + (f" (+{extra_n} more)" if extra_n > 0 else "")
-                        raise DeviceValidateError(
-                            "HALTED (needs-owner): delegated change triggered default-on safeguards and requires "
-                            f"direct owner approval: {summary}",
-                            code="safeguard_halt_needs_owner",
-                            details={"safeguard_evaluation": standing_sg_eval.to_doc()},
-                        )
-
-                if not (record_kind == "per-change" and rec_shape["verdict"] == "reject"):
-                    # A per-change REJECT never activates anything, so it needs no quarantine copy; persisting one for a
-                    # rejected release would be a durable write on a refusal path. All other v11 accepts materialize
-                    # quarantine here AFTER every pre-activation gate (E4, N2, N6/E10, SafeguardPolicy) has passed.
-                    vc = _materialize_v11_quarantine(abs_state, release_dir, vc)
+                standing_sg_eval_box: list[Any | None] = [None]
                 if vc.cfg.require_complete_display and display_evidence_sha is not None:
                     vc = dataclasses.replace(vc, display_complete_briefing_sha256=display_evidence_sha)
+                vc_box: list[_VerifiedRelease] = [vc]
+
+                if record_kind == "per-change":
+                    act_stack.enter_context(
+                        _acquire_output_locks((abs_proj, abs_pol), nonblocking=False, timeout_seconds=lock_timeout)
+                    )
+                    _cleanup_abandoned_staging(
+                        abs_state / "staging",
+                        exclude_name=exclude_name,
+                        nonblocking=True,
+                    )
+                    if rec_shape["verdict"] != "reject":
+                        # A per-change REJECT never activates anything, so it needs no quarantine copy; persisting one
+                        # for a rejected release would be a durable write on a refusal path.
+                        vc_box[0] = _materialize_v11_quarantine(abs_state, release_dir, vc_box[0])
+                        vc = vc_box[0]
+
+                def _standing_pre_commit_gate() -> None:
+                    if eff_sg_accept is not None:
+                        assert authoritative_diff is not None
+                        try:
+                            sg_ev = _get_v11_contract().evaluate_safeguards(
+                                authoritative_diff,
+                                policy=eff_sg_accept,
+                                baseline_goal=vc.prior_goal_doc,
+                                proposed_goal=vc.goal_doc,
+                                pw_dir_resolver=_default_pw_dir_resolver,
+                                extra_state_dirs=_state_dir_extra_paths(abs_state, vc.cfg),
+                            )
+                        except ValueError as exc:
+                            raise DeviceValidateError(
+                                f"REFUSED: safeguard evaluation failed closed: {exc}",
+                                code="integrity_error",
+                            ) from exc
+                        standing_sg_eval_box[0] = sg_ev
+                        if not sg_ev.delegated_auto_apply_allowed:
+                            summary = _format_safeguard_halt_summary(sg_ev)
+                            raise DeviceValidateError(
+                                "HALTED (needs-owner): delegated change triggered default-on safeguards and requires "
+                                f"direct owner approval: {summary}",
+                                code="safeguard_halt_needs_owner",
+                                details={"safeguard_evaluation": sg_ev.to_doc()},
+                            )
+                    # Only acquire output locks, reclaim abandoned staging, and materialize quarantine AFTER
+                    # every canonical enforcer check AND SafeguardPolicy admission have passed.
+                    act_stack.enter_context(
+                        _acquire_output_locks((abs_proj, abs_pol), nonblocking=False, timeout_seconds=lock_timeout)
+                    )
+                    _cleanup_abandoned_staging(
+                        abs_state / "staging",
+                        exclude_name=exclude_name,
+                        nonblocking=True,
+                    )
+                    vc_box[0] = _materialize_v11_quarantine(abs_state, release_dir, vc_box[0])
 
                 # R12 M2 + R6 M4 + R5 M5: Preflight serialized anchor witness size ONLY for file-backed anchor BEFORE reservation!
                 owners_for_budget = _extract_owners_for_authority_pin(vc.cfg, vc.goal_doc)
@@ -13915,6 +13921,7 @@ def accept_release(
                 actuation_id_box: list[str | None] = [None]
 
                 def _actuate_verified(_approved_goal: dict[str, Any]) -> None:
+                    vc_cur = vc_box[0]
                     cur_snap = store.inspect_readonly(allow_voided=False, require_private=True)
                     pa_now = cur_snap.get("pending_actuation")
                     act_id = pa_now["actuation_id"] if isinstance(pa_now, dict) else None
@@ -13922,7 +13929,7 @@ def accept_release(
                     commit_result_box.append(
                         _commit_verified_generation_locked(
                             abs_state,
-                            vc,
+                            vc_cur,
                             current_time=decision_time,
                             projection_out=abs_proj,
                             policy_symlink=abs_pol,
@@ -13936,9 +13943,9 @@ def accept_release(
                     # H2 + R8 H2 + R6 H1 + R4 H2: Atomically pin baseline hash, full HWM, AND v11 tombstone context digest!
                     if isinstance(store.anchor, _StrictFileRollbackAnchor):
                         store.anchor.set_authority_pin(
-                            baseline_sha256=_AE.canonical_sha256(vc.goal_doc),
-                            owners=_extract_owners_for_authority_pin(vc.cfg, vc.goal_doc) if update_pinned_owners else None,
-                            hwm=vc.verified.next_high_water_mark.to_dict(),
+                            baseline_sha256=_AE.canonical_sha256(vc_cur.goal_doc),
+                            owners=_extract_owners_for_authority_pin(vc_cur.cfg, vc_cur.goal_doc) if update_pinned_owners else None,
+                            hwm=vc_cur.verified.next_high_water_mark.to_dict(),
                             update_hwm=True,
                             v11_tombstone_context_sha256=v11_tctx_sha_pre,
                             prior_goal_sha256=v11_prior_sha_pre,
@@ -14022,7 +14029,9 @@ def accept_release(
                         before_anchor_hook=before_anchor_hook,
                         before_apply_hook=before_apply_hook,
                         before_publish_hook=before_publish_hook,
+                        pre_commit_gate=_standing_pre_commit_gate,
                     )
+                    standing_sg_eval = standing_sg_eval_box[0]
                     if app_res.decision == "applied":
                         _clear_prepared_generations(abs_state, actuation_id=actuation_id_box[0])
                         committed = commit_result_box[0] if commit_result_box else vc.result_base
@@ -14269,136 +14278,14 @@ def _effective_safeguard_policy(cfg: DeviceConfig | None, *, schema_version: int
     return None
 
 
-def _preflight_standing_application_auth_readonly(
-    abs_state: Path,
-    *,
-    vc: _VerifiedRelease,
-    rec_shape: Mapping[str, Any],
-    snap_before: Mapping[str, Any],
-    authoritative_diff: dict[str, Any] | None,
-    is_readoption: bool,
-    now_dt: datetime.datetime,
-) -> None:
-    """Read-only authorization pre-check before safeguard evaluation (PR #248 F2).
-
-    Ensures an unauthorized, non-covered, revoked, expired, replayed, wrong-class, or R1-carved-out
-    `standing-application` always fails with its exact enforcement error (and enters `rejects/`) rather
-    than short-circuiting into an unlogged `safeguard_halt_needs_owner`.
-    """
-    try:
-        if rec_shape["host"] != vc.cfg.host_key:
-            raise _AE.ScopeError("wrong_host", f"record host {rec_shape['host']!r} != {vc.cfg.host_key!r}")
-        signer = rec_shape["signer"]
-        if signer == vc.cfg.host_key:
-            raise _AE.TrustRootError("host_key_as_signer", "device host key may never sign records")
-        _AE.verify_record_signature(dict(rec_shape))
-        if is_readoption:
-            raise _AE.ScopeError(
-                "readoption_disallowed",
-                "re-adoption is never permitted via standing-application (Item 15)",
-            )
-        actual_proposed_hash = _AE.canonical_sha256(vc.goal_doc)
-        if not hmac.compare_digest(rec_shape["proposed_sha256"], actual_proposed_hash):
-            raise _AE.ScopeError(
-                "proposed_sha256_mismatch",
-                "application proposed_sha256 does not match proposed goal file (Item 25)",
-            )
-        if vc.prior_goal_doc is None or authoritative_diff is None:
-            raise _AE.ReplayError(
-                "first_adoption_disallowed",
-                "first adoption is never permitted via standing-application (Item 4)",
-            )
-        current_baseline_hash = snap_before.get("applied_baseline_sha256")
-        if not isinstance(current_baseline_hash, str) or not hmac.compare_digest(
-            rec_shape["baseline_sha256"], current_baseline_hash
-        ):
-            raise _AE.ReplayError(
-                "baseline_sha256_mismatch",
-                "application baseline_sha256 does not match currently applied baseline (Item 4)",
-            )
-        _AE._check_record_goal_version_alignment(rec_shape["schema_version"], vc.prior_goal_doc, vc.goal_doc)
-        extra_dirs = _state_dir_extra_paths(abs_state, vc.cfg)
-        _AE.check_standing_carve_out(
-            authoritative_diff,
-            baseline_goal=vc.prior_goal_doc,
-            proposed_goal=vc.goal_doc,
-            pw_dir_resolver=_default_pw_dir_resolver,
-            extra_state_dirs=extra_dirs,
-        )
-        overall_class, per_item_classes = _AE.analyze_diff_classes(
-            authoritative_diff,
-            baseline_goal=vc.prior_goal_doc,
-            proposed_goal=vc.goal_doc,
-            pw_dir_resolver=_default_pw_dir_resolver,
-            extra_state_dirs=extra_dirs,
-        )
-        if len(per_item_classes) != 1:
-            raise _AE.ScopeError(
-                "mixed_class_application",
-                f"standing-application refuses mixed-class diff: {sorted(per_item_classes)}",
-            )
-        derived_class = next(iter(per_item_classes))
-        if rec_shape["ceremony_class"] != derived_class:
-            raise _AE.ScopeError(
-                "ceremony_class_mismatch",
-                f"asserted ceremony_class {rec_shape['ceremony_class']!r} != derived {derived_class!r}",
-            )
-        roles = _AE.extract_baseline_roles(vc.prior_goal_doc, vc.cfg.host_key)
-        if roles.get(signer) == "owner":
-            raise _AE.TrustRootError(
-                "owner_cannot_sign_application",
-                "an owner key may never sign a standing-application (even in developer mode)",
-            )
-        if actual_proposed_hash in (snap_before.get("persisted_rejects") or {}):
-            raise _AE.ReplayError(
-                "persisted_reject_active",
-                "proposed_sha256 has a persisted DC-2 owner reject (wins over all grants)",
-            )
-        grant_id = rec_shape["grant_id"]
-        grant = (snap_before.get("grants") or {}).get(grant_id)
-        if not isinstance(grant, dict):
-            raise _AE.ReplayError("unknown_grant", f"grant_id {grant_id!r} is not enrolled")
-        if grant.get("tombstoned") is True or grant.get("grant_state") != "active":
-            raise _AE.ReplayError("grant_revoked", f"grant_id {grant_id!r} is revoked/inactive")
-        if rec_shape["generation"] != grant.get("generation"):
-            raise _AE.ReplayError(
-                "generation_mismatch",
-                f"application generation {rec_shape['generation']} != stored active {grant.get('generation')}",
-            )
-        stored_enonce = grant.get("enrollment_nonce")
-        if not isinstance(stored_enonce, str) or not hmac.compare_digest(
-            rec_shape["enrollment_nonce"].encode("utf-8"), stored_enonce.encode("utf-8")
-        ):
-            raise _AE.NonceError(
-                "enrollment_nonce_mismatch",
-                "application enrollment_nonce does not match stored active enrollment (R10)",
-            )
-        scope = grant.get("scope") or {}
-        if _AE.ApprovalEnforcer._is_expired(scope.get("not_after"), now_dt):
-            raise _AE.ScopeError("grant_expired", f"grant_id {grant_id!r} has expired")
-        if scope.get("class") != derived_class:
-            raise _AE.ScopeError(
-                "grant_class_mismatch",
-                f"grant class {scope.get('class')!r} != derived class {derived_class!r}",
-            )
-        if signer not in (scope.get("covered_signers") or ()):
-            raise _AE.ScopeError(
-                "signer_not_covered",
-                f"signer {signer!r} is not in grant {grant_id!r}'s covered_signers",
-            )
-        if not scope.get("developer_mode") and roles.get(signer) != "covered-signer":
-            raise _AE.TrustRootError(
-                "signer_not_covered_signer_role",
-                f"signer {signer!r} is not a baseline covered-signer (non-developer grant)",
-            )
-        stored_mark = grant.get("application_seq_mark", 0)
-        if rec_shape["application_seq"] <= stored_mark:
-            raise _AE.ReplayError(
-                "stale_application_seq",
-                f"application_seq {rec_shape['application_seq']} <= stored mark {stored_mark}",
-            )
-    except _AE.EnforcementError as exc:
-        raise _map_enforcement_error(exc) from exc
+def _format_safeguard_halt_summary(sg_eval: Any) -> str:
+    """Format a concise plain-English safeguard halt summary preserving exact count and truncation notice."""
+    shown = [t.plain_english for t in sg_eval.blocking[:5]]
+    extra_n = sg_eval.total_blocking_count - len(shown)
+    if extra_n <= 0:
+        return "; ".join(shown)
+    trunc_note = "; detail list truncated" if sg_eval.blocking_truncated else ""
+    return "; ".join(shown) + f" (+{extra_n} more{trunc_note})"
 
 
 def _load_safeguard_nonces_locked(abs_state: Path) -> list[dict[str, Any]]:
@@ -14621,7 +14508,11 @@ def apply_safeguard_policy_update(
         raise DeviceValidateError(f"REFUSED: invalid safeguard_policy: {exc}", code="invalid_safeguard_policy") from exc
     if new_policy.r9_disclosure_active:
         r9_sha = doc.get("r9_disclosure_sha256")
-        if not isinstance(r9_sha, str) or not hmac.compare_digest(r9_sha, v11c.SAFEGUARD_R9_DISCLOSURE_SHA256):
+        if (
+            not isinstance(r9_sha, str)
+            or _SAFEGUARD_NONCE_RE.match(r9_sha) is None
+            or not hmac.compare_digest(r9_sha, v11c.SAFEGUARD_R9_DISCLOSURE_SHA256)
+        ):
             raise DeviceValidateError(
                 "REFUSED: disabling destructive or privilege/persistence safeguards requires signed r9_disclosure_sha256 "
                 "matching the exact R9 same-UID/root disclosure text",
@@ -14646,11 +14537,12 @@ def apply_safeguard_policy_update(
         or not isinstance(nonce, str)
         or not _SAFEGUARD_NONCE_RE.match(nonce)
         or not isinstance(rec_host_id, str)
-        or not rec_host_id
+        or not HOST_ID_RE.match(rec_host_id)
+        or rec_host_id in (".", "..")
         or not isinstance(rec_host_key, str)
         or not _AE.KEY_ID_RE.match(rec_host_key)
     ):
-        raise DeviceValidateError("REFUSED: safeguard policy update has invalid key, nonce, or signature syntax", code="malformed_record")
+        raise DeviceValidateError("REFUSED: safeguard policy update has invalid key, nonce, host_id, or signature syntax", code="malformed_record")
     try:
         rec_issued_at = _TUF.parse_utc_timestamp(doc["issued_at"], label="safeguard_update.issued_at")
     except _TUF.TufReleaseError as exc:
@@ -15061,11 +14953,10 @@ def complete_hold_for_device(
                     clock_fn=clock_fn,
                 ),
             ),
-            _acquire_output_locks((abs_proj, abs_pol), nonblocking=False, timeout_seconds=lock_timeout),
+            contextlib.ExitStack() as act_stack,
         ):
             verify_time = _sample_utc(now, clock_fn)
             current_time = verify_time
-            _cleanup_abandoned_staging(abs_state / "staging", exclude_name=exclude_name, nonblocking=True)
             try:
                 vc = _verify_release_under_lock(
                     abs_state,
@@ -15121,69 +15012,13 @@ def complete_hold_for_device(
                     briefing_format_version=2,
                 )
                 _require_complete_display(vc.cfg, hold_done_completeness, what="hold completion")
-                # 2026-12-18 delegated-decisions ruling (PR #248 F1+F2+F3):
-                # Re-evaluate the CURRENT effective SafeguardPolicy at hold completion (BEFORE quarantine
-                # materialization or activation) AFTER verifying the hold exists, matches hold_id, its grant is
-                # still active, and R1 carve-out passes.
+                # 2026-12-18 delegated-decisions ruling (PR #248):
+                # Re-evaluate the CURRENT effective SafeguardPolicy inside ApprovalEnforcer.complete_hold_window's
+                # canonical pre_commit_gate AFTER all hold-existence, display, elapsed, grant-expiry (with dead-hold
+                # pruning), and covering-grant checks pass, and BEFORE removing the hold, acquiring output locks,
+                # reclaiming abandoned staging, materializing quarantine, or actuating.
                 eff_sg_hold = _effective_safeguard_policy(vc.cfg, schema_version=int(vc.goal_doc["schema_version"]))
-                hold_sg_eval: Any | None = None
-                if eff_sg_hold is not None:
-                    if not isinstance(hold_entry, dict):
-                        raise DeviceValidateError(
-                            f"REFUSED: no pending hold exists for {proposed_sha!r}",
-                            code="no_pending_hold",
-                        )
-                    if hold_id is not None and hold_entry.get("hold_id") != hold_id:
-                        raise DeviceValidateError(
-                            f"REFUSED: expected hold_id {hold_id!r} != stored {hold_entry.get('hold_id')!r}",
-                            code="hold_id_mismatch",
-                        )
-                    hold_gid = hold_entry.get("grant_id")
-                    hold_grant = (snap_hold.get("grants") or {}).get(hold_gid)
-                    if (
-                        not isinstance(hold_grant, dict)
-                        or hold_grant.get("tombstoned") is True
-                        or hold_grant.get("grant_state") != "active"
-                    ):
-                        raise DeviceValidateError(
-                            f"REFUSED: pending hold grant {hold_gid!r} is revoked or inactive",
-                            code="grant_revoked",
-                        )
-                    try:
-                        _AE.check_standing_carve_out(
-                            authoritative_diff,
-                            baseline_goal=vc.prior_goal_doc,
-                            proposed_goal=vc.goal_doc,
-                            pw_dir_resolver=_default_pw_dir_resolver,
-                            extra_state_dirs=_state_dir_extra_paths(abs_state, vc.cfg),
-                        )
-                    except _AE.EnforcementError as exc:
-                        raise _map_enforcement_error(exc) from exc
-                    try:
-                        hold_sg_eval = _get_v11_contract().evaluate_safeguards(
-                            authoritative_diff,
-                            policy=eff_sg_hold,
-                            baseline_goal=vc.prior_goal_doc,
-                            proposed_goal=vc.goal_doc,
-                            pw_dir_resolver=_default_pw_dir_resolver,
-                            extra_state_dirs=_state_dir_extra_paths(abs_state, vc.cfg),
-                        )
-                    except ValueError as exc:
-                        raise DeviceValidateError(
-                            f"REFUSED: safeguard evaluation failed closed during hold completion: {exc}",
-                            code="integrity_error",
-                        ) from exc
-                    if not hold_sg_eval.delegated_auto_apply_allowed:
-                        shown = [t.plain_english for t in hold_sg_eval.blocking[:5]]
-                        extra_n = len(hold_sg_eval.blocking) - len(shown)
-                        summary = "; ".join(shown) + (f" (+{extra_n} more)" if extra_n > 0 else "")
-                        raise DeviceValidateError(
-                            "HALTED (needs-owner): pending hold-window change now triggers current safeguards and "
-                            f"requires direct owner approval: {summary}",
-                            code="safeguard_halt_needs_owner",
-                            details={"safeguard_evaluation": hold_sg_eval.to_doc()},
-                        )
-                vc = _materialize_v11_quarantine(abs_state, release_dir, vc)
+                hold_sg_eval_box: list[Any | None] = [None]
                 # N6/E10: the evidence digest is the one of the binding the owner actually confirmed (v2 unless the stored
                 # historical binding matches the R8 v1 encoding below).
                 matched_briefing_sha = expected_briefing_sha_v2
@@ -15220,6 +15055,38 @@ def complete_hold_for_device(
                             matched_briefing_sha = expected_briefing_sha_v1
                 if vc.cfg.require_complete_display:
                     vc = dataclasses.replace(vc, display_complete_briefing_sha256=matched_briefing_sha)
+                vc_box_hold: list[_VerifiedRelease] = [vc]
+
+                def _hold_pre_commit_gate() -> None:
+                    if eff_sg_hold is not None:
+                        try:
+                            sg_ev = _get_v11_contract().evaluate_safeguards(
+                                authoritative_diff,
+                                policy=eff_sg_hold,
+                                baseline_goal=vc.prior_goal_doc,
+                                proposed_goal=vc.goal_doc,
+                                pw_dir_resolver=_default_pw_dir_resolver,
+                                extra_state_dirs=_state_dir_extra_paths(abs_state, vc.cfg),
+                            )
+                        except ValueError as exc:
+                            raise DeviceValidateError(
+                                f"REFUSED: safeguard evaluation failed closed during hold completion: {exc}",
+                                code="integrity_error",
+                            ) from exc
+                        hold_sg_eval_box[0] = sg_ev
+                        if not sg_ev.delegated_auto_apply_allowed:
+                            summary = _format_safeguard_halt_summary(sg_ev)
+                            raise DeviceValidateError(
+                                "HALTED (needs-owner): pending hold-window change now triggers current safeguards and "
+                                f"requires direct owner approval: {summary}",
+                                code="safeguard_halt_needs_owner",
+                                details={"safeguard_evaluation": sg_ev.to_doc()},
+                            )
+                    act_stack.enter_context(
+                        _acquire_output_locks((abs_proj, abs_pol), nonblocking=False, timeout_seconds=lock_timeout)
+                    )
+                    _cleanup_abandoned_staging(abs_state / "staging", exclude_name=exclude_name, nonblocking=True)
+                    vc_box_hold[0] = _materialize_v11_quarantine(abs_state, release_dir, vc_box_hold[0])
                 # R12 M2 + R8 H2: Standing hold completion NEVER performs an owner transition; preserve independent witness `pinned_owners`!
                 hold_owners_budget = _extract_owners_for_authority_pin(vc.cfg, vc.goal_doc)
                 cur_w_hold = store.anchor.read_witness() if isinstance(store.anchor, _StrictFileRollbackAnchor) else None
@@ -15256,6 +15123,7 @@ def complete_hold_for_device(
                 actuation_id_box: list[str | None] = [None]
 
                 def _actuate_verified(_approved_goal: dict[str, Any]) -> None:
+                    vc_cur = vc_box_hold[0]
                     cur_snap = store.inspect_readonly(allow_voided=False, require_private=True)
                     pa_now = cur_snap.get("pending_actuation")
                     act_id = pa_now["actuation_id"] if isinstance(pa_now, dict) else None
@@ -15263,7 +15131,7 @@ def complete_hold_for_device(
                     commit_result_box.append(
                         _commit_verified_generation_locked(
                             abs_state,
-                            vc,
+                            vc_cur,
                             current_time=decision_time,
                             projection_out=abs_proj,
                             policy_symlink=abs_pol,
@@ -15277,9 +15145,9 @@ def complete_hold_for_device(
                     # H2 + R8 H2: Standing hold completion preserves witness's independently authorized `pinned_owners` (`owners=None`)!
                     if isinstance(store.anchor, _StrictFileRollbackAnchor):
                         store.anchor.set_authority_pin(
-                            baseline_sha256=_AE.canonical_sha256(vc.goal_doc),
+                            baseline_sha256=_AE.canonical_sha256(vc_cur.goal_doc),
                             owners=None,
-                            hwm=vc.verified.next_high_water_mark.to_dict(),
+                            hwm=vc_cur.verified.next_high_water_mark.to_dict(),
                             update_hwm=True,
                             v11_tombstone_context_sha256=v11_tctx_sha_hold,
                             prior_goal_sha256=v11_prior_sha_hold,
@@ -15306,9 +15174,11 @@ def complete_hold_for_device(
                         expected_display_binding=expected_display_binding,
                         before_apply_hook=before_apply_hook,
                         before_publish_hook=before_publish_hook,
+                        pre_commit_gate=_hold_pre_commit_gate,
                     )
                 except _AE.EnforcementError as exc:
                     raise _map_enforcement_error(exc) from exc
+                hold_sg_eval = hold_sg_eval_box[0]
                 if app_res.decision == "applied":
                     _clear_prepared_generations(abs_state, actuation_id=actuation_id_box[0])
                     committed = commit_result_box[0] if commit_result_box else vc.result_base
@@ -20104,16 +19974,18 @@ def doctor_device_state(
                 busy_cfg = _load_device_config_if_present(abs_state)
             except DeviceValidateError:
                 busy_cfg = None
-            return _attach_safeguard_policy_summary(
-                {
-                    "status": "busy",
-                    "halt_status": _doctor_halt_status("busy", busy_findings),
-                    "state_dir": str(abs_state),
-                    "finding_count": len(busy_findings),
-                    "findings": busy_findings,
-                },
-                busy_cfg,
-            )
+            busy_report: dict[str, Any] = {
+                "status": "busy",
+                "halt_status": _doctor_halt_status("busy", busy_findings),
+                "state_dir": str(abs_state),
+                "finding_count": len(busy_findings),
+                "findings": busy_findings,
+            }
+            # On the busy path the active goal schema cannot be verified under the state lock, so report
+            # explicit device-config pins only (never infer automatic v11 runtime defaults from max_schema_version).
+            if busy_cfg is not None and busy_cfg.safeguard_policy is not None:
+                busy_report["safeguard_policy"] = busy_cfg.safeguard_policy.doctor_summary()
+            return busy_report
         cfg = _load_device_config(abs_state)
         hwm_path = abs_state / "hwm.json"
         if not os.path.lexists(os.fspath(hwm_path)):

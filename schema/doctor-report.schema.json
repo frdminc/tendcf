@@ -53,7 +53,7 @@
           }
         },
         "safeguard_policy": {
-          "description": "Present when a device-pinned delegated SafeguardPolicy is configured; provides a persistent indicator whenever an owner has disabled any opt-outable safeguard category (2026-12-18 ruling).",
+          "description": "Present when delegated SafeguardPolicy enforcement is active (explicitly pinned in device-config.json or active via automatic Schema v11 runtime defaults when standing grants are allowed); provides a persistent indicator whenever an owner has disabled any opt-outable safeguard category or customized limits (2026-12-18 ruling).",
           "type": "object",
           "required": [
             "enforced",
