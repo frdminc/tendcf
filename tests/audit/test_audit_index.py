@@ -4235,6 +4235,180 @@ class TestR2ReviewRegressions(unittest.TestCase):
             self.assertEqual(cli_cons[0]["consent_status"], "withdrawn")
             self.assertEqual(cli_cons[0]["consent_verification"], "digest_correlated_target_unbound")
 
+    def test_r4_in_place_external_schema_mutation_and_intact_leaf_foreign_journal_preserved(self) -> None:
+        """PR #223 Astra R4 regressions:
+        1. P1 R1-1: external non-cooperating writer mutating the existing destination DB in-place
+           (same inode) during `after_build` to `notes(42)` must be refused before retiring
+           journals or replacing, preserving `notes(42)` intact.
+        2. P1 R1-5: unrelated `0600` `-journal` dropped beside an INTACT staging/rebuild leaf
+           must never be treated as owned or deleted on failure in either `_private_staging_db`
+           or `rebuild()`, and must refuse publication if present at `after_build`.
+        """
+        with tempfile.TemporaryDirectory(prefix="tendcf-audit-r4-") as td:
+            root = Path(td)
+            os.chmod(root, 0o700)
+            src_log = root / "events.jsonl"
+            _write_chain(
+                src_log,
+                host="mac",
+                events=[
+                    (
+                        "release_decision",
+                        {
+                            "release": "rel-r4",
+                            "release_sha256": H_REL_1,
+                            "goal_sha256": H_GOAL_1,
+                            "projection_sha256": H_PROJ_1,
+                            "verdict": "pass",
+                        },
+                        "2026-12-10T10:00:00Z",
+                        10,
+                    )
+                ],
+            )
+
+            # 1. P1 R1-1: External writer ignores advisory lock and commits schema change to
+            #    notes(42) on the SAME inode during `after_build`.
+            db_mut = root / "mutated.sqlite"
+            audit_index.rebuild(db_mut, scope="device", host="mac", jsonl_files=[src_log])
+            st_before = os.lstat(db_mut)
+
+            def _mutate_dest_in_place(stage: str) -> None:
+                if stage != "after_build":
+                    return
+                ext = sqlite3.connect(str(db_mut), isolation_level=None)
+                try:
+                    ext.execute("PRAGMA foreign_keys = OFF")
+                    tables = [
+                        r[0]
+                        for r in ext.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                        ).fetchall()
+                    ]
+                    for tname in tables:
+                        ext.execute(f'DROP TABLE "{tname}"')
+                    ext.execute("CREATE TABLE notes (val INTEGER NOT NULL)")
+                    ext.execute("INSERT INTO notes (val) VALUES (42)")
+                finally:
+                    ext.close()
+
+            with self.assertRaises(audit_index.IndexFileSecurityError):
+                audit_index.rebuild(
+                    db_mut,
+                    scope="device",
+                    host="mac",
+                    jsonl_files=[src_log],
+                    _publication_hook=_mutate_dest_in_place,
+                )
+
+            st_after = os.lstat(db_mut)
+            self.assertEqual((st_after.st_dev, st_after.st_ino), (st_before.st_dev, st_before.st_ino))
+            verify_conn = sqlite3.connect(db_mut.as_uri() + "?mode=ro", uri=True)
+            try:
+                rows = verify_conn.execute("SELECT val FROM notes").fetchall()
+                self.assertEqual(rows, [(42,)])
+            finally:
+                verify_conn.close()
+
+            # 2a. P1 R1-5 (live `_private_staging_db`): intact staging leaf + unrelated `0600`
+            #     `-journal` + raised source error -> leaf removed, unrelated `-journal` preserved!
+            stage_dir = root / "stage_only"
+            stage_dir.mkdir(mode=0o700)
+            foreign_journal_path: Path | None = None
+            sentinel = b"UNRELATED-FOREIGN-JOURNAL-BYTES-LIVE"
+            with self.assertRaisesRegex(RuntimeError, "simulated-source-error"):
+                with audit_index._private_staging_db(
+                    stage_dir, "r4live", "CREATE TABLE t (x INTEGER)"
+                ):
+                    leaves = [p for p in stage_dir.iterdir() if p.name.startswith(".r4live.stage.")]
+                    self.assertEqual(len(leaves), 1)
+                    foreign_journal_path = stage_dir / f"{leaves[0].name}-journal"
+                    foreign_journal_path.write_bytes(sentinel)
+                    os.chmod(foreign_journal_path, 0o600)
+                    raise RuntimeError("simulated-source-error")
+            assert foreign_journal_path is not None
+            self.assertTrue(foreign_journal_path.exists())
+            self.assertEqual(foreign_journal_path.read_bytes(), sentinel)
+            remaining = [p.name for p in stage_dir.iterdir()]
+            self.assertEqual(remaining, [foreign_journal_path.name])
+
+            # 2b. P1 R1-5 (`rebuild()` source error): intact temp leaf + unrelated `0600`
+            #     `-journal` + second missing source file -> temp leaf removed, `-journal` preserved!
+            reb_err_dir = root / "reb_err"
+            reb_err_dir.mkdir(mode=0o700)
+            db_reb_err = reb_err_dir / "idx.sqlite"
+            audit_index.rebuild(db_reb_err, scope="device", host="mac", jsonl_files=[src_log])
+            missing_log = root / "does-not-exist.jsonl"
+            sentinel_reb = b"UNRELATED-FOREIGN-JOURNAL-BYTES-REBUILD-ERR"
+            created_reb_journal: list[Path] = []
+            orig_ingest = audit_index.AuditIndex.ingest_jsonl_file
+
+            def _inject_journal_then_ingest(self_idx: Any, path: Path) -> Any:
+                if path == missing_log:
+                    jpath = self_idx.db_path.parent / f"{self_idx.db_path.name}-journal"
+                    jpath.write_bytes(sentinel_reb)
+                    os.chmod(jpath, 0o600)
+                    created_reb_journal.append(jpath)
+                return orig_ingest(self_idx, path)
+
+            audit_index.AuditIndex.ingest_jsonl_file = _inject_journal_then_ingest  # type: ignore[method-assign]
+            try:
+                with self.assertRaises(audit_index.IndexFileSecurityError):
+                    audit_index.rebuild(
+                        db_reb_err,
+                        scope="device",
+                        host="mac",
+                        jsonl_files=[src_log, missing_log],
+                    )
+            finally:
+                audit_index.AuditIndex.ingest_jsonl_file = orig_ingest  # type: ignore[method-assign]
+
+            self.assertEqual(len(created_reb_journal), 1)
+            self.assertTrue(created_reb_journal[0].exists())
+            self.assertEqual(created_reb_journal[0].read_bytes(), sentinel_reb)
+            # No stray rebuild temp leaf remains.
+            self.assertEqual(
+                [p for p in reb_err_dir.iterdir() if ".rebuild." in p.name and not p.name.endswith("-journal")],
+                [],
+            )
+
+            # 2c. P1 R1-5 (`rebuild()` after_build): intact temp leaf + unrelated `0600` `-journal`
+            #     must refuse publication and preserve both destination and foreign `-journal`.
+            reb_pub_dir = root / "reb_pub"
+            reb_pub_dir.mkdir(mode=0o700)
+            db_reb_pub = reb_pub_dir / "idx.sqlite"
+            audit_index.rebuild(db_reb_pub, scope="device", host="mac", jsonl_files=[src_log])
+            sentinel_pub = b"UNRELATED-FOREIGN-JOURNAL-BYTES-REBUILD-PUB"
+            pub_journal: list[Path] = []
+
+            def _drop_journal_at_after_build(stage: str) -> None:
+                if stage != "after_build":
+                    return
+                temps = [
+                    p
+                    for p in reb_pub_dir.iterdir()
+                    if p.name.startswith(".idx.sqlite.rebuild.") and not p.name.endswith("-journal")
+                ]
+                self.assertEqual(len(temps), 1)
+                jp = reb_pub_dir / f"{temps[0].name}-journal"
+                jp.write_bytes(sentinel_pub)
+                os.chmod(jp, 0o600)
+                pub_journal.append(jp)
+
+            with self.assertRaises(audit_index.IndexFileSecurityError):
+                audit_index.rebuild(
+                    db_reb_pub,
+                    scope="device",
+                    host="mac",
+                    jsonl_files=[src_log],
+                    _publication_hook=_drop_journal_at_after_build,
+                )
+            self.assertEqual(len(pub_journal), 1)
+            self.assertTrue(pub_journal[0].exists())
+            self.assertEqual(pub_journal[0].read_bytes(), sentinel_pub)
+            with audit_index.AuditIndex(db_reb_pub, scope="device", host="mac", create=False, read_only=True) as ridx:
+                self.assertEqual(ridx.query_release_joins()[0]["release"], "rel-r4")
+
 
 if __name__ == "__main__":
     unittest.main()

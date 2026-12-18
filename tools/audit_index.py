@@ -1083,53 +1083,16 @@ def _leaf_matches_pin_in_dir(dir_fd: int, name: str, pin_fd: int) -> bool:
         return False
 
 
-def _record_owned_sidecars_in_dir(
-    dir_fd: int, name: str, owned: dict[str, tuple[int, int]]
-) -> None:
-    """Snapshot `(st_dev, st_ino)` of private regular sidecars belonging to a verified staging leaf."""
-    for sname in _sqlite_sidecar_names(name):
-        try:
-            st_s = os.lstat(sname, dir_fd=dir_fd)
-        except FileNotFoundError:
-            continue
-        if stat.S_ISLNK(st_s.st_mode) or not stat.S_ISREG(st_s.st_mode):
-            continue
-        if st_s.st_uid != os.geteuid() or st_s.st_nlink != 1 or (stat.S_IMODE(st_s.st_mode) & 0o6177):
-            continue
-        owned[sname] = (st_s.st_dev, st_s.st_ino)
-
-
-def _unlink_owned_sidecars_in_dir(
-    dir_fd: int, owned: Mapping[str, tuple[int, int]]
-) -> None:
-    """Unlink only previously recorded private regular sidecars whose `(st_dev, st_ino)` still match."""
-    for sname, expected_id in owned.items():
-        try:
-            st_s = os.lstat(sname, dir_fd=dir_fd)
-        except FileNotFoundError:
-            continue
-        if stat.S_ISLNK(st_s.st_mode) or not stat.S_ISREG(st_s.st_mode):
-            continue
-        if st_s.st_uid != os.geteuid() or st_s.st_nlink != 1 or (stat.S_IMODE(st_s.st_mode) & 0o6177):
-            continue
-        if (st_s.st_dev, st_s.st_ino) != expected_id:
-            continue
-        try:
-            os.unlink(sname, dir_fd=dir_fd)
-        except FileNotFoundError:
-            pass
-
-
-def _cleanup_pinned_file_and_owned_sidecars_in_dir(
+def _cleanup_pinned_file_only_in_dir(
     dir_fd: int,
     name: str,
     pin_fd: int | None,
-    owned_sidecars: Mapping[str, tuple[int, int]],
 ) -> None:
-    """Unlink a staging leaf and its owned sidecars ONLY if leaf identity still matches `pin_fd`.
+    """Unlink a staging/temp leaf ONLY if its directory entry still matches live `pin_fd`.
 
-    If leaf identity was lost (swapped decoy or unlinked), stops immediately and never unlinks
-    any sidecar file.
+    Never unlinks any sidecar (`-wal`, `-shm`, `-journal`): staging and rebuild temp DBs run
+    with non-file journal modes (`OFF` / `MEMORY`) so SQLite never creates on-disk sidecars
+    for them; any sidecar present beside them is foreign/unowned and MUST be preserved.
     """
     if pin_fd is None:
         return
@@ -1139,7 +1102,6 @@ def _cleanup_pinned_file_and_owned_sidecars_in_dir(
         os.unlink(name, dir_fd=dir_fd)
     except FileNotFoundError:
         return
-    _unlink_owned_sidecars_in_dir(dir_fd, owned_sidecars)
 
 
 def _fsync_pinned_file_in_dir(
@@ -2893,14 +2855,14 @@ class _StagingHandle:
 @contextlib.contextmanager
 def _private_staging_db(parent_dir: Path, prefix: str, schema_sql: str) -> Iterator[_StagingHandle]:
     """Create a private `0600` ephemeral SQLite staging file via `dir_fd` + `O_EXCL`, pin its inode
-    with a live read-only FD across its lifetime, and unlink only owned files on exit.
+    with a live read-only FD across its lifetime, run in `PRAGMA journal_mode = OFF` (zero on-disk
+    sidecars created), refuse any unexpected sibling sidecars, and unlink only the pinned leaf on exit.
     """
     stage_name = f".{prefix}.stage.{os.getpid()}.{secrets.token_hex(8)}"
     stage_path = parent_dir / stage_name
     conn: sqlite3.Connection | None = None
     stage_id: tuple[int, int] | None = None
     stage_pin_fd: int | None = None
-    owned_sidecars: dict[str, tuple[int, int]] = {}
     try:
         with audit_log._open_dir_fd(parent_dir, require_private=True) as dfd:
             st_parent = os.fstat(dfd)
@@ -2918,8 +2880,7 @@ def _private_staging_db(parent_dir: Path, prefix: str, schema_sql: str) -> Itera
                     assert conn is not None and stage_id is not None and stage_pin_fd is not None
                     _verify_pinned_leaf_in_dir(dfd, stage_name, stage_pin_fd, label=stage_name)
                     _verify_connected_db_identity(conn, stage_path, dfd, parent_id, stage_id)
-                    _verify_existing_sidecars_in_dir(dfd, stage_name)
-                    _record_owned_sidecars_in_dir(dfd, stage_name, owned_sidecars)
+                    _refuse_orphan_sidecars_in_dir(dfd, stage_name, stage_path)
 
                 _verify_stage()
                 conn.execute("PRAGMA journal_mode = OFF")
@@ -2929,16 +2890,12 @@ def _private_staging_db(parent_dir: Path, prefix: str, schema_sql: str) -> Itera
                 yield _StagingHandle(conn=conn, verify=_verify_stage)
             finally:
                 try:
-                    if stage_pin_fd is not None and _leaf_matches_pin_in_dir(dfd, stage_name, stage_pin_fd):
-                        _record_owned_sidecars_in_dir(dfd, stage_name, owned_sidecars)
                     if conn is not None:
                         try:
                             conn.close()
                         except Exception:  # noqa: BLE001  Best-effort close during staging cleanup.
                             pass
-                    _cleanup_pinned_file_and_owned_sidecars_in_dir(
-                        dfd, stage_name, stage_pin_fd, owned_sidecars
-                    )
+                    _cleanup_pinned_file_only_in_dir(dfd, stage_name, stage_pin_fd)
                 finally:
                     if stage_pin_fd is not None:
                         os.close(stage_pin_fd)
@@ -2967,6 +2924,7 @@ class AuditIndex:
         _stream_direct: bool = False,
         _skip_lock: bool = False,
         _keep_pin_fd: bool = False,
+        _in_memory_journal: bool = False,
     ) -> None:
         if scope not in VALID_SCOPES:
             raise IndexScopeError(f"scope must be one of {sorted(VALID_SCOPES)}, got {scope!r}")
@@ -2997,6 +2955,7 @@ class AuditIndex:
         self.pinned_src = pinned_src
         self.read_only = read_only
         self._journal_mode = journal_mode
+        self._in_memory_journal = _in_memory_journal
         self._stream_direct = _stream_direct
         self._in_read_tx = False
         self._lock_fd: int | None = None
@@ -3106,10 +3065,16 @@ class AuditIndex:
                     else:
                         conn.execute("PRAGMA foreign_keys = ON")
                         conn.execute("PRAGMA busy_timeout = 5000")
-                        conn.execute(f"PRAGMA journal_mode = {journal_mode}")
+                        if _in_memory_journal:
+                            conn.execute("PRAGMA journal_mode = MEMORY")
+                        else:
+                            conn.execute(f"PRAGMA journal_mode = {journal_mode}")
                         conn.execute("PRAGMA synchronous = FULL")
                         self._initialize_new_db()
-                        _tighten_and_verify_sidecars_in_dir(dfd, self.db_path.name)
+                        if _in_memory_journal:
+                            _refuse_orphan_sidecars_in_dir(dfd, self.db_path.name, self.db_path)
+                        else:
+                            _tighten_and_verify_sidecars_in_dir(dfd, self.db_path.name)
                         if _keep_pin_fd and create_pin_fd is not None:
                             self._pin_fd = create_pin_fd
                             create_pin_fd = None
@@ -3174,6 +3139,15 @@ class AuditIndex:
     def _require_writable(self) -> None:
         if self.read_only:
             raise IndexScopeError("cannot modify a read-only AuditIndex")
+
+    def _refuse_foreign_sidecars_if_in_memory(self) -> None:
+        if not self._in_memory_journal:
+            return
+        try:
+            with audit_log._open_dir_fd(self.db_path.parent, require_private=True) as dfd:
+                _refuse_orphan_sidecars_in_dir(dfd, self.db_path.name, self.db_path)
+        except audit_log.AuditFileSecurityError as exc:
+            raise IndexFileSecurityError(str(exc)) from exc
 
     def _verify_projection_consistency_in_tx(self) -> None:
         """Verify 1:1 row and full typed payload consistency between `audit_events`, projection tables, and `streams`."""
@@ -3612,6 +3586,7 @@ class AuditIndex:
         if self._stream_direct:
             # Used exclusively on the private throwaway temp DB inside `rebuild()`.
             results: list[IngestResult] = []
+            self._refuse_foreign_sidecars_if_in_memory()
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 for factory in stream_factories:
@@ -4071,6 +4046,7 @@ class AuditIndex:
     ) -> list[WitnessIngestResult]:
         assert self._conn is not None
         results: list[WitnessIngestResult] = []
+        self._refuse_foreign_sidecars_if_in_memory()
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             for w in witnesses:
@@ -4287,6 +4263,7 @@ class AuditIndex:
         conv_count = 0
 
         if self._stream_direct:
+            self._refuse_foreign_sidecars_if_in_memory()
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 for kind, row in _iter_validated_rows():
@@ -5492,6 +5469,7 @@ def _verify_publication_identities_in_dir(
         )
 
     _verify_pinned_leaf_in_dir(dir_fd, tmp_name, tmp_pin_fd, label=tmp_name)
+    _refuse_orphan_sidecars_in_dir(dir_fd, tmp_name, abs_db.parent / tmp_name)
 
     if old_pin_fd is None:
         try:
@@ -5536,6 +5514,12 @@ def _retire_previous_journals_in_dir(
             f"refusing to retire journals on non-SQLite file: {abs_db}"
         )
     _verify_existing_sidecars_in_dir(dir_fd, db_name)
+
+    # Reconfirm positive tendcf audit-index identity on the latest committed view BEFORE
+    # opening ?mode=rw or touching any journal/WAL sidecars (catches in-place mutations by
+    # external non-cooperating writers during rebuild).
+    _check_existing_replaceable_audit_index_in_dir(dir_fd, abs_db, keep_pin_fd=False)
+    _verify_pinned_leaf_in_dir(dir_fd, db_name, old_pin_fd, label=str(abs_db))
 
     st_parent = os.fstat(dir_fd)
     old_conn = sqlite3.connect(
@@ -5715,7 +5699,6 @@ def rebuild(
                     dfd, abs_db, keep_pin_fd=True
                 )
                 tmp_pin_fd: int | None = None
-                owned_tmp_sidecars: dict[str, tuple[int, int]] = {}
                 replaced = False
                 try:
                     try:
@@ -5729,65 +5712,61 @@ def rebuild(
                             _stream_direct=True,
                             _skip_lock=True,
                             _keep_pin_fd=True,
+                            _in_memory_journal=True,
                         ) as idx:
                             assert idx._db_id is not None and idx._conn is not None
                             assert idx._pin_fd is not None
                             tmp_pin_fd = idx._pin_fd
                             idx._pin_fd = None
                             tmp_db_id = idx._db_id
-                            try:
-                                for jpath in jsonl_files:
-                                    res = idx.ingest_jsonl_file(Path(jpath))
-                                    if res.total_verified > 0 or res.quarantine_count > 0:
-                                        streams_seen.add((res.host, res.src))
-                                    total_events += res.inserted
+                            for jpath in jsonl_files:
+                                res = idx.ingest_jsonl_file(Path(jpath))
+                                if res.total_verified > 0 or res.quarantine_count > 0:
+                                    streams_seen.add((res.host, res.src))
+                                total_events += res.inserted
 
-                                for spdir in spool_dirs:
-                                    res = idx.ingest_spool(Path(spdir))
-                                    if res.total_verified > 0 or res.quarantine_count > 0:
-                                        streams_seen.add((res.host, res.src))
-                                    total_events += res.inserted
+                            for spdir in spool_dirs:
+                                res = idx.ingest_spool(Path(spdir))
+                                if res.total_verified > 0 or res.quarantine_count > 0:
+                                    streams_seen.add((res.host, res.src))
+                                total_events += res.inserted
 
-                                for ssdir in sink_stream_dirs:
-                                    res = idx.ingest_sink_stream(
-                                        Path(ssdir), fail_on_quarantine=fail_on_quarantine
-                                    )
-                                    if res.total_verified > 0 or res.quarantine_count > 0:
-                                        streams_seen.add((res.host, res.src))
-                                    total_events += res.inserted
+                            for ssdir in sink_stream_dirs:
+                                res = idx.ingest_sink_stream(
+                                    Path(ssdir), fail_on_quarantine=fail_on_quarantine
+                                )
+                                if res.total_verified > 0 or res.quarantine_count > 0:
+                                    streams_seen.add((res.host, res.src))
+                                total_events += res.inserted
 
-                                for sroot in sink_roots:
-                                    fres = idx.ingest_sink_root(
-                                        Path(sroot), fail_on_quarantine=fail_on_quarantine
-                                    )
-                                    for sr in fres.streams:
-                                        if sr.total_verified > 0 or sr.quarantine_count > 0:
-                                            streams_seen.add((sr.host, sr.src))
-                                    total_events += fres.inserted
+                            for sroot in sink_roots:
+                                fres = idx.ingest_sink_root(
+                                    Path(sroot), fail_on_quarantine=fail_on_quarantine
+                                )
+                                for sr in fres.streams:
+                                    if sr.total_verified > 0 or sr.quarantine_count > 0:
+                                        streams_seen.add((sr.host, sr.src))
+                                total_events += fres.inserted
 
-                                for w_host, w_src, w_path, exp_key in normalized_witness_specs:
-                                    w_res = idx.ingest_approval_records_file(
-                                        w_path,
-                                        host=w_host,
-                                        src=w_src,
-                                        expected_target_key_id=exp_key,
-                                    )
-                                    witnesses_loaded += sum(item.inserted for item in w_res)
+                            for w_host, w_src, w_path, exp_key in normalized_witness_specs:
+                                w_res = idx.ingest_approval_records_file(
+                                    w_path,
+                                    host=w_host,
+                                    src=w_src,
+                                    expected_target_key_id=exp_key,
+                                )
+                                witnesses_loaded += sum(item.inserted for item in w_res)
 
-                                for rpath in report_row_files:
-                                    r_res = idx.ingest_report_rows_file(Path(rpath))
-                                    report_rows_loaded += r_res.inserted
+                            for rpath in report_row_files:
+                                r_res = idx.ingest_report_rows_file(Path(rpath))
+                                report_rows_loaded += r_res.inserted
 
-                                _verify_pinned_leaf_in_dir(dfd, tmp_name, tmp_pin_fd, label=tmp_name)
-                                _verify_connected_db_identity(idx._conn, tmp_path, dfd, parent_id, tmp_db_id)
-                            finally:
-                                if _leaf_matches_pin_in_dir(dfd, tmp_name, tmp_pin_fd):
-                                    _record_owned_sidecars_in_dir(dfd, tmp_name, owned_tmp_sidecars)
+                            _verify_pinned_leaf_in_dir(dfd, tmp_name, tmp_pin_fd, label=tmp_name)
+                            _verify_connected_db_identity(idx._conn, tmp_path, dfd, parent_id, tmp_db_id)
+                            _refuse_orphan_sidecars_in_dir(dfd, tmp_name, tmp_path)
 
                         assert tmp_pin_fd is not None
                         _fsync_pinned_file_in_dir(dfd, tmp_name, tmp_pin_fd, enforce_mode=0o600)
-                        # Clean up only owned residual temp sidecars (DELETE mode leaves none) and refuse unowned ones.
-                        _unlink_owned_sidecars_in_dir(dfd, owned_tmp_sidecars)
                         _refuse_orphan_sidecars_in_dir(dfd, tmp_name, tmp_path)
 
                         if _publication_hook is not None:
@@ -5809,7 +5788,8 @@ def rebuild(
                         if _publication_hook is not None:
                             _publication_hook("after_retire_journals")
 
-                        # Final ancestor, parent, live-pinned staging leaf, and live-pinned destination leaf check immediately before replace.
+                        # Final ancestor, parent, live-pinned staging leaf, live-pinned destination leaf,
+                        # and committed-view check immediately before replace.
                         _verify_publication_identities_in_dir(
                             dfd,
                             abs_db,
@@ -5818,6 +5798,11 @@ def rebuild(
                             tmp_pin_fd=tmp_pin_fd,
                             old_pin_fd=old_pin_fd,
                         )
+                        if old_pin_fd is not None:
+                            _check_existing_replaceable_audit_index_in_dir(
+                                dfd, abs_db, keep_pin_fd=False
+                            )
+                            _verify_pinned_leaf_in_dir(dfd, abs_db.name, old_pin_fd, label=str(abs_db))
 
                         os.replace(tmp_name, abs_db.name, src_dir_fd=dfd, dst_dir_fd=dfd)
                         replaced = True
@@ -5828,9 +5813,7 @@ def rebuild(
                         audit_log._fsync_dir_fd(dfd)
                     except BaseException:
                         if not replaced:
-                            _cleanup_pinned_file_and_owned_sidecars_in_dir(
-                                dfd, tmp_name, tmp_pin_fd, owned_tmp_sidecars
-                            )
+                            _cleanup_pinned_file_only_in_dir(dfd, tmp_name, tmp_pin_fd)
                         raise
                 finally:
                     if tmp_pin_fd is not None:
