@@ -7,11 +7,16 @@ rows `L1 / L2`:
       digest/readlink snapshots), and `apply-user` reconverges the committed generation without
       adopting live host drift or advancing to an unconsented release.
   (b) Synthetic private host values / canary tokens placed in drifted managed files, drifted
-      managed symlink targets, unmanaged extra files, and malformed device-side boundaries
-      (`device-config.json`, `pilot_allowlist`, `approval-record.json`, `rollback-anchor.json`,
-      and `user_launchagent.py` `parse_device_config` / `check_state`) are never leaked into
-      JSON reports, `propose`/`preview` briefings, stdout/stderr, serialized refusal payloads
-      (`code`, message, `details`), or device/anchor state trees.
+      managed symlink targets, unmanaged extra files, and tested malformed device-side boundaries
+      (`user_launchagent.py` `parse_device_config` / `check_state` across all malformed cases;
+      `DeviceConfig.from_bytes` on malformed `rollback_anchor_path`, `generations_root`, unknown
+      keys, non-JSON, and malformed `pilot_allowlist` payloads; `approval-record.json`; and
+      `rollback-anchor.json`) are never leaked into JSON reports, `propose`/`preview` briefings,
+      stdout/stderr, serialized refusal payloads (`code`, message, `details`), or device/anchor
+      state trees. Pre-existing `DeviceConfig.from_bytes` error messages for invalid `host_id`
+      and `created_at` (`tools/tendcf_validate.py`, `tools/tuf_release.py`) currently echo the
+      rejected input value and are tracked as explicit exceptions for a separate redaction PR
+      rather than claimed opaque here.
 
 Compiler-side `L6` redaction and malformed fleet/lock/recipe sentinels are tested separately in
 `compiler/tests/test_issue192_l6_redaction.py` and `compiler/tests/test_issue206_job_a_eligibility.py`.
@@ -437,9 +442,24 @@ class TestL1L2U2aReadOnlyDriftAndDisclosure(unittest.TestCase):
                     require_complete_display=True,
                     now=NOW,
                 )
-                iso_prop1 = _DV.propose_release(
-                    iso_state, release_source=rel1, confirmed_domains=DOMAINS, now=NOW, allow_same_fs_anchor=True
+                buf_out1, buf_err1 = io.StringIO(), io.StringIO()
+                with redirect_stdout(buf_out1), redirect_stderr(buf_err1):
+                    iso_prop1 = _DV.propose_release(
+                        iso_state, release_source=rel1, confirmed_domains=DOMAINS, now=NOW, allow_same_fs_anchor=True
+                    )
+                self.assertEqual(iso_prop1["status"], "proposed")
+                prop1_dump = (
+                    json.dumps(iso_prop1, sort_keys=True, default=str)
+                    + "\n"
+                    + buf_out1.getvalue()
+                    + "\n"
+                    + buf_err1.getvalue()
                 )
+                self.assertNotIn(DRIFT_SECRET, prop1_dump)
+                self.assertNotIn(UNMANAGED_SECRET, prop1_dump)
+                for secret_bytes in (DRIFT_SECRET.encode("utf-8"), UNMANAGED_SECRET.encode("utf-8")):
+                    self.assertFalse(_tree_contains_secret(iso_state, secret_bytes))
+                    self.assertFalse(_tree_contains_secret(iso_anchor_dir, secret_bytes))
                 _DV.accept_release(
                     iso_state,
                     release_source=rel1,
@@ -464,6 +484,9 @@ class TestL1L2U2aReadOnlyDriftAndDisclosure(unittest.TestCase):
                 )
                 self.assertNotIn(DRIFT_SECRET, prop2_dump)
                 self.assertNotIn(UNMANAGED_SECRET, prop2_dump)
+                for secret_bytes in (DRIFT_SECRET.encode("utf-8"), UNMANAGED_SECRET.encode("utf-8")):
+                    self.assertFalse(_tree_contains_secret(iso_state, secret_bytes))
+                    self.assertFalse(_tree_contains_secret(iso_anchor_dir, secret_bytes))
                 self.assertEqual(_strict_tree_snapshot(home), before_home)
 
                 # 4. Reconvergence restores committed Release 1 file + symlink (never adopts drift or Release 2) and leaks ZERO secrets
@@ -558,8 +581,11 @@ class TestL1L2U2aReadOnlyDriftAndDisclosure(unittest.TestCase):
     def test_l2_device_and_launchagent_boundaries_never_leak_synthetic_secrets(self) -> None:
         # 1. Malformed device-config.json (including pilot_allowlist fields) containing synthetic secrets ->
         # user_launchagent.parse_device_config refuses opaquely on all 8 inputs, and DeviceConfig.from_bytes
-        # refuses opaquely on malformed paths, unknown keys, non-JSON, and malformed pilot_allowlist payloads
-        # (including real PilotAllowlist.from_doc validation), checked across full serialized error surfaces.
+        # refuses opaquely on the 6 tested opaque cases (malformed paths, unknown keys, non-JSON, and
+        # malformed pilot_allowlist payloads via real PilotAllowlist.from_doc), checked across full serialized
+        # error surfaces. The remaining 2 cases (`host_id` and `created_at`) have pre-existing value-echoing
+        # errors in `tools/tendcf_validate.py` / `tools/tuf_release.py` and are tracked explicitly below as
+        # `dv_opaque=False` exceptions pending a separate redaction PR (not claimed opaque here).
         ula_bad_configs = (
             (
                 False,
