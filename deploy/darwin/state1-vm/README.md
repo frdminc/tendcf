@@ -13,6 +13,7 @@ run hermetically against a fake `tart` and `ssh`.
 | --- | --- |
 | `state1_vm.py` | the host-side driver: `resolve`, `pull`, `golden`, `check` (argv lists only) |
 | `v11_canary_pack.py` | host-side Schema v11 canary pack builder & ephemeral Ed25519 signer (`--v11-user-scope`; private keys stay on host) |
+| `wave4a_capsule_pack.py` | host-side Wave 4a (`U1`) standalone ADE capsule pack builder & ephemeral Ed25519 signer (`--wave4a-capsule`; private keys stay on host) |
 | `vmssh.py` | the SSH wrapper: argv in, remote exit status out (also a CLI) |
 | `image.json` | the pin: repository, tag `27.2`, digest, Python version, URL and sha256 |
 | `guest/prep.sh` | in-guest prep, run once as root by `golden` |
@@ -20,6 +21,7 @@ run hermetically against a fake `tart` and `ssh`.
 | `guest/bootstrap-askpass.sh` | `SSH_ASKPASS` helper for the single password login |
 | `../../../tests/darwin/test_state1_vm.py` | the driver & ssh wrapper tests, no VM needed |
 | `../../../tests/darwin/test_v11_user_scope_canary.py` | hermetic Schema v11 user-scope canary (`v1`–`v6`) tests, no VM needed |
+| `../../../tests/darwin/test_wave4a_capsule_canary.py` | hermetic Wave 4a standalone ADE capsule canary (`w1`–`w6`) tests, no VM needed |
 
 Placed under `deploy/darwin/` beside `deploy/linux/` (per-OS install and image
 material) and the tests under `tests/darwin/` beside `tests/deploy/`; the existing test
@@ -36,6 +38,7 @@ python3 state1_vm.py pull                            # ~30 GB: its own job, so l
 python3 state1_vm.py golden                          # build local VM state1-golden (add --rebuild to redo; --adopt to promote a matching committing marker)
 python3 state1_vm.py check                           # image-only check (skips steps 3-9/9a/10b/11a; add --adopt to write a missing owner marker on pass)
 python3 state1_vm.py check --v11-user-scope          # image check + non-root Schema v11 user-scope lifecycle (steps v1-v6, live across reboot)
+python3 state1_vm.py check --wave4a-capsule          # image check + non-root Wave 4a standalone ADE capsule canary (steps w1-w6, live across reboot)
 python3 state1_vm.py check --tarball FILE            # full check with a local PR 95 tarball + .sha256
 python3 state1_vm.py check --artifact-run RUN_ID     # full check downloading the PR 95 artifact via gh
 ```
@@ -363,6 +366,12 @@ Recovery.
 | v4 | Release 3 O-1/G-2/G-4/D5 briefing (`file_diffs`, `tree_diffs`, `"content not bound"`, `"will be removed (skipped if repointed)"`), generation update (`steps` -> gen3, `mcp-lazy` v2), D5 stale-link sweep (`loose` removed), `dev_path` link, H8 gen2 tree retention, `doctor` exits `0` | live (with `--v11-user-scope`) |
 | v5 | read-only `doctor` drift (`content_mismatch`) + rogue generation link (`extra_managed_link`) detection (`rc=1`, zero mutation to disk or `managed-links.tsv`), followed by `apply-user` repair back to `doctor` `rc=0` | live (with `--v11-user-scope`) |
 | v6 | post-reboot persistence after step `10`: non-root `doctor` exits `0` (`finding_count=0`), `mcp-lazy` (`admin:staff 755`, v2), `steps`, `dev-local`, `paseo-demo`, and unmanaged file all persist; removes temporary `/var/tmp/tendcf-v11-stage.*` | live (with `--v11-user-scope`) |
+| w1 | non-root Wave 4a (`U1`) standalone ADE capsule preflight & init (`admin`, zero `sudo`): signed `verify` + `apply --dry-run` against isolated scratch state dir (zero live-state or capsule mutation); live `init` pinning `N2+E4+N6` + `E1/E9` `wave4a_allowlist.json` (`N1` omitted on the single-volume VM); refuses `missing_briefing_sha256`, `briefing_sha256_mismatch`, `standing_grants_disallowed`, `display_incomplete` (both propose and correctly hashed accept), 4 zero-write `pilot_allowlist_violation` cases, and E9 allowlists at `init` | live (with `--wave4a-capsule`) |
+| w2 | `rel1` baseline consent apply (HWM `1`): helper `admin:staff 0755` (`nlink 1`), tree members `nlink 1`, `managed-links.tsv` 2 rows, legacy links removed, unmanaged neighbors untouched, `doctor rc=0 halt_status=None`; `0777` helper refused under `refuse` policy | live (with `--wave4a-capsule`) |
+| w3 | `N5` pre-activation interruption & `rel2` update: tampered `rel2` refused at staging (`blob_digest_mismatch`, zero live mutation); accept interrupted at HWM-commit boundary (`rc 73`) leaves live `rel1` + HWM `1` intact, `pending_actuation_unreconciled` halts `doctor`/`apply-user`, `reconcile -> aborted`, old record unreplayable; fresh consent (`approval_seq 3`) advances HWM to `2` (`nlink 1`, `doctor rc=0 halt_status=None`) | live (with `--wave4a-capsule`) |
+| w4 | five U1 fault fixtures + TUF expiry with read-only `doctor` `halt_status`: (1) ledger corruption -> `pilot_allowlist_violation` (`ledger_unreadable`) -> `integrity`; (2) redirected link refused, dangling link repaired -> `needs-reconverge`; (3) occupied destination refused (occupant + HWM intact); (4) `mode_mismatch` `0644` repaired, `0777` re-established under `overwrite` policy; (5) staged blob digest mismatch refused (`integrity_error`, zero live mutation, HWM `2`); (6) `tuf_expired` -> `needs-release`; final `doctor rc=0 halt_status=None` | live (with `--wave4a-capsule`) |
+| w5 | separately signed `state: "absent"` removal (`rel3`, `approval_seq 4`, HWM `3`): helper and both managed links absent, `managed-links.tsv` has `0` active rows, unmanaged neighbors byte-identical, `doctor rc=0 halt_status=None` | live (with `--wave4a-capsule`) |
+| w6 | post-reboot persistence after step `10`: non-root `doctor rc=0 halt_status=None` (HWM `3`), removal and unmanaged neighbor persist across `kern.bootsessionuuid` change, staging dir removed | live (with `--wave4a-capsule`) |
 | 11 | stop and delete the clone, always | live |
 | 11a | canary tombstone teardown (`data` + `run-once`, plist removed, `launchctl print` fails) and `org.tendcf.execd` `disable` (plist removed, `launchctl print` fails) before step 11 | live (with `--tarball` or `--artifact-run`) |
 
@@ -419,6 +428,25 @@ Items 1-3 below are wired into `state1_vm.py check` when `--tarball FILE` (with 
 
 ## Things not yet verified, and what the real runs observed (2026-11-21)
 
+- **Observed (2026-12-18, macOS 27.2, SIP & Gatekeeper enabled; `state1_vm.py check --wave4a-capsule`
+  run `20261218T052229Z-dabd`, `state1-golden`, Tart 2.43.0, Python 3.14.10; `frdminc/tendcf@e78587b`,
+  recorded at [fiefd#5 comment](https://github.com/frdminc/fiefd/issues/5#issuecomment-7831227503)):**
+  `ok: true` (`tendcf-state1-vm-summary/1`, exit `0`, 110 s; `preflight`, `1`, `2a`–`2m`, `w1`–`w5`,
+  `10`, `10a`, `w6`, `11` all passed; root CFEngine tarball steps `3`–`9a`, `10b`, `11a` intentionally
+  skipped without `--tarball`), with zero `sudo` on all capsule steps and ephemeral owner keys kept
+  strictly on the host. Verified compile-time collision proofs (`link-writer-prefix-collision`,
+  `duplicate-destination`), isolated-state signed `verify`/`apply --dry-run` (zero live mutation),
+  3-pin (`N2`+`E4`+`N6`) + `E1/E9` `wave4a_allowlist.json` `init` (`N1` omitted on the single-volume
+  VM), real-guest refusals for `missing_briefing_sha256`, `briefing_sha256_mismatch`,
+  `standing_grants_disallowed`, `display_incomplete` (both propose and correctly hashed accept), 4
+  zero-write `pilot_allowlist_violation` cases and E9 allowlists at `init`, `rel1` baseline consent
+  apply (`nlink 1`), `N5` HWM-commit boundary interruption (`rc 73` -> `pending_actuation_unreconciled`
+  -> `reconcile -> aborted` -> unreplayable old record -> fresh `approval_seq 3` `rel2` commit), all 5
+  fault fixtures + `tuf_expired` with read-only `doctor` `halt_status`, separately signed
+  `state: "absent"` removal (`rel3`, `approval_seq 4`, HWM `3`), and post-reboot persistence (`w6`,
+  `doctor rc=0`, ephemeral clone stopped and deleted). As with `--v11-user-scope`, the single-volume
+  Tart VM runs with `TENDCF_ALLOW_SIMULATED_ANCHOR=1` and lacks Touch ID hardware, so `N1`, `N3`/`E5`
+  (`H1`/`H2`), and `N4` remain gated under `U2a`/`U2b`, and `frdminc/fiefd#5` stays open for Wave 4b.
 - **Observed (2026-12-03, macOS 27.2, SIP & Gatekeeper enabled; `state1_vm.py check --v11-user-scope`
   run `20261203T083244Z-df9a`, `state1-golden`, Tart 2.42.0, Python 3.14.10; `frdminc/tendcf#156` PR D):**
   24 passed, 10 skipped (`3`–`9a`, `10b`, `11a` without `--tarball`/`--artifact-run`), 0 failed
