@@ -1,0 +1,4 @@
+#!/bin/sh
+# Representative executable script inside immutable Nix artifact-tree (synthetic fixture).
+set -eu
+printf 'nix-home-profile: ready\n'

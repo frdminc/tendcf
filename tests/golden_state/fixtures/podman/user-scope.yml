@@ -1,0 +1,114 @@
+# Representative Site Model user-scope authoring input for rootless Podman config.
+# Validates against schema/user-scope.schema.json (Schema v11 darwin-first State 1).
+
+contract_version: 1
+
+domains:
+  podman-user:
+    description: Rootless Podman client config and Quadlet unit symlinks.
+
+bundles:
+  podman-config:
+    description: Rootless Podman config files and Quadlet unit links.
+    domain: podman-user
+
+artifact_trees:
+  - name: podman-quadlets
+    domain: podman-user
+    platforms: [macos]
+    hosts: [fixture-host]
+    source_dir: quadlets
+    description: Immutable generation archive carrying Quadlet .container/.network/.volume units.
+
+files:
+  - state: present
+    domain: podman-user
+    bundle: podman-config
+    platforms: [macos]
+    hosts: [fixture-host]
+    user: operator
+    home_path: .config/containers/containers.conf
+    mode: "0644"
+    source: files/containers.conf
+    conflict_policy: refuse
+    description: Rootless Podman engine and container defaults.
+  - state: present
+    domain: podman-user
+    bundle: podman-config
+    platforms: [macos]
+    hosts: [fixture-host]
+    user: operator
+    home_path: .config/containers/storage.conf
+    mode: "0644"
+    source: files/storage.conf
+    conflict_policy: refuse
+    description: Rootless Podman overlay storage defaults.
+  - state: present
+    domain: podman-user
+    bundle: podman-config
+    platforms: [macos]
+    hosts: [fixture-host]
+    user: operator
+    home_path: .config/containers/registries.conf
+    mode: "0644"
+    source: files/registries.conf
+    conflict_policy: refuse
+    description: Rootless Podman registry resolution policy.
+  - state: present
+    domain: podman-user
+    bundle: podman-config
+    platforms: [macos]
+    hosts: [fixture-host]
+    user: operator
+    home_path: .config/containers/auth.json
+    mode: "0600"
+    source: files/auth.json
+    conflict_policy: refuse
+    description: Private-mode placeholder Podman registry auth file.
+
+symlinks:
+  - state: present
+    domain: podman-user
+    bundle: podman-config
+    platforms: [macos]
+    hosts: [fixture-host]
+    user: operator
+    home_path: .config/containers/systemd/app-cache.container
+    target:
+      tree: podman-quadlets
+      relpath: app-cache.container
+    conflict_policy: refuse
+    description: Digest-bound Quadlet container unit symlink.
+  - state: present
+    domain: podman-user
+    bundle: podman-config
+    platforms: [macos]
+    hosts: [fixture-host]
+    user: operator
+    home_path: .config/containers/systemd/app-net.network
+    target:
+      tree: podman-quadlets
+      relpath: app-net.network
+    conflict_policy: refuse
+    description: Digest-bound Quadlet network unit symlink.
+  - state: present
+    domain: podman-user
+    bundle: podman-config
+    platforms: [macos]
+    hosts: [fixture-host]
+    user: operator
+    home_path: .config/containers/systemd/app-data.volume
+    target:
+      tree: podman-quadlets
+      relpath: app-data.volume
+    conflict_policy: refuse
+    description: Digest-bound Quadlet volume unit symlink.
+
+link_writers:
+  - domain: podman-user
+    platforms: [macos]
+    hosts: [fixture-host]
+    user: operator
+    home_path: .config/containers/systemd/thirdparty-*
+    writer: third-party
+    note: Third-party container tools may write Quadlets under thirdparty-*.

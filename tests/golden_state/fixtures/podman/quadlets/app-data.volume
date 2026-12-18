@@ -1,0 +1,7 @@
+# Representative Quadlet .volume unit (synthetic fixture).
+[Unit]
+Description=Fixture rootless cache data volume
+
+[Volume]
+VolumeName=app-data
+Label=app.tendcf.fixture=podman-golden

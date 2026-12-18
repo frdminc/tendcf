@@ -1,0 +1,8 @@
+# Representative declarative git config from Nix profile tree (synthetic fixture).
+[init]
+	defaultBranch = main
+[pull]
+	ff = only
+[core]
+	autocrlf = input
+	fsmonitor = false

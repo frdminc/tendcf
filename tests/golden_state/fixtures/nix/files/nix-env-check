@@ -1,0 +1,4 @@
+#!/bin/sh
+# Representative user-scope executable helper managed by tendcf (synthetic fixture).
+set -eu
+printf 'fixture-nix-user-profile: ok\n'

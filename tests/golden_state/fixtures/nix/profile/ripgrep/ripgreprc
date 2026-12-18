@@ -1,0 +1,4 @@
+# Representative declarative ripgrep config from Nix profile tree (synthetic fixture).
+--smart-case
+--hidden
+--glob=!.git/*

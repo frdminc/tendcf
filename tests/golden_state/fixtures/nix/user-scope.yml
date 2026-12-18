@@ -1,0 +1,92 @@
+# Representative Site Model user-scope authoring input for Nix-evaluated dotfiles.
+# Validates against schema/user-scope.schema.json (Schema v11 darwin-first State 1).
+
+contract_version: 1
+
+domains:
+  nix-profile:
+    description: Declarative Nix-evaluated user-scope config files and profile symlinks.
+
+bundles:
+  nix-dotfiles:
+    description: Declarative Nix user config files and store-backed profile symlinks.
+    domain: nix-profile
+
+artifact_trees:
+  - name: nix-home-profile
+    domain: nix-profile
+    platforms: [macos]
+    hosts: [fixture-host]
+    source_dir: profile
+    description: Immutable generation archive mirroring a Nix-evaluated home profile closure.
+
+files:
+  - state: present
+    domain: nix-profile
+    bundle: nix-dotfiles
+    platforms: [macos]
+    hosts: [fixture-host]
+    user: operator
+    home_path: .config/nix/nix.conf
+    mode: "0644"
+    source: files/nix.conf
+    conflict_policy: refuse
+    description: Declarative user-scope Nix configuration.
+  - state: present
+    domain: nix-profile
+    bundle: nix-dotfiles
+    platforms: [macos]
+    hosts: [fixture-host]
+    user: operator
+    home_path: .local/bin/nix-env-check
+    mode: "0755"
+    source: files/nix-env-check
+    conflict_policy: refuse
+    description: Declarative user-scope executable verification helper.
+
+symlinks:
+  - state: present
+    domain: nix-profile
+    bundle: nix-dotfiles
+    platforms: [macos]
+    hosts: [fixture-host]
+    user: operator
+    home_path: .config/git/config
+    target:
+      tree: nix-home-profile
+      relpath: git/config
+    conflict_policy: refuse
+    description: Declarative git config symlink into immutable generation tree.
+  - state: present
+    domain: nix-profile
+    bundle: nix-dotfiles
+    platforms: [macos]
+    hosts: [fixture-host]
+    user: operator
+    home_path: .config/ripgrep/ripgreprc
+    target:
+      tree: nix-home-profile
+      relpath: ripgrep/ripgreprc
+    conflict_policy: refuse
+    description: Declarative ripgrep config symlink into immutable generation tree.
+  - state: present
+    domain: nix-profile
+    bundle: nix-dotfiles
+    platforms: [macos]
+    hosts: [fixture-host]
+    user: operator
+    home_path: .local/bin/profile-banner
+    target:
+      tree: nix-home-profile
+      relpath: bin/profile-banner
+    conflict_policy: refuse
+    description: Declarative executable symlink into immutable generation tree.
+
+link_writers:
+  - domain: nix-profile
+    platforms: [macos]
+    hosts: [fixture-host]
+    user: operator
+    home_path: .local/bin/brew-*
+    writer: homebrew
+    note: Homebrew may manage brew-* shims alongside Nix-managed helpers in .local/bin.

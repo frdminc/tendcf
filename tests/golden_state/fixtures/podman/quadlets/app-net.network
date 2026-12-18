@@ -1,0 +1,9 @@
+# Representative Quadlet .network unit (synthetic fixture).
+[Unit]
+Description=Fixture internal rootless container network
+
+[Network]
+NetworkName=app-net
+Subnet=10.89.42.0/24
+Internal=true
+DisableDNS=false
