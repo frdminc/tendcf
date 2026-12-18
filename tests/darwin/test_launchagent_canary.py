@@ -43,6 +43,8 @@ class TestLaunchAgentCanaryPackAndRecords(unittest.TestCase):
         self.assertEqual(set(LC.VALIDATOR_TOOL_FILES), set(ULA.REVIEWED_SIBLING_MANIFEST.keys()))
 
     def test_pack_builds_valid_releases_allowlist_and_host_signed_approval_roundtrip(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("PilotAllowlist roundtrip requires a non-root effective user")
         with tempfile.TemporaryDirectory(prefix="tendcf-la-pack-") as td:
             root = Path(td)
             os.chmod(root, 0o700)
