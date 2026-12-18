@@ -1,0 +1,1089 @@
+#!/usr/bin/env python3
+"""Live macOS Tart VM scheduled-LaunchAgent canary (master plan §3.1 LaunchAgent row).
+
+Exercises `deploy/darwin/user_launchagent.py` inside an ephemeral APFS CoW clone of
+`state1-golden` (never mutating `state1-golden`, `TART_NO_AUTO_PRUNE=1`, pinned Ed25519
+SSH host/client keys, guaranteed cleanup) with:
+  - A REAL second internal APFS volume inside the guest (`/Volumes/TendcfLaAnchor`)
+    so all FOUR `U2a` boolean pins (`disallow_simulated_anchor`, `disallow_standing_grants`,
+    `require_briefing_sha256`, `require_complete_display`) + `--pilot-allowlist` are active;
+  - `user_launchagent.py install --bootstrap --session-type Background --interval 60`
+    installed BEFORE any generation is committed (`u2a_ready == True`, zero findings),
+    confirming the scheduled `launchd` firing records `no_committed_generation`;
+  - Owner-consented Release 1 (`propose` -> host-side Ed25519 sign -> `accept` ->
+    `apply-user`), followed by deliberate drift of the managed file;
+  - A REAL macOS guest reboot (`kern.bootsessionuuid` changes) followed by waiting for
+    macOS `launchd` (`trigger == "scheduled"`, `ppid_is_launchd == True`,
+    `xpc_service_name_matches == True`, new `boot_epoch`) to reconverge Release 1 on its
+    own without any manual invocation;
+  - Absent-owner pending Release 2 staged via `--pending-release-dir` without owner
+    consent, confirming a scheduled `launchd` run records `preview_halt_needs_owner`
+    (`halt_status == "needs-owner"`, `state_unchanged_verified == True`,
+    `nonce_issued == False`, `touch_id_prompted == False`) with zero state/file mutation;
+  - Clean `uninstall --bootout`, proving the plist is removed and `state_dir` is intact.
+
+Private TUF and owner signing keys stay strictly on the host and never enter the guest.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import dataclasses
+import datetime
+import hashlib
+import importlib.util
+import io
+import ipaddress
+import json
+import os
+import sys
+import tarfile
+from pathlib import Path
+from typing import Any, Sequence
+
+THIS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = THIS_DIR.parents[2]
+TOOLS_DIR = REPO_ROOT / "tools"
+USER_LAUNCHAGENT_SCRIPT = REPO_ROOT / "deploy" / "darwin" / "user_launchagent.py"
+
+CANARY_HOST_ID = "mac-la-canary"
+CANARY_LABEL = "org.tendcf.user-converge"
+CANARY_ANCHOR_VOL = "TendcfLaAnchor"
+CANARY_DOMAIN = "ade-user"
+CANARY_REL_PREFIX = ".config/ade-capsule"
+CANARY_REL_FILE = ".config/ade-capsule/la-canary.txt"
+REL1_BYTES = b"tendcf-launchagent-canary-release-1\n"
+REL2_BYTES = b"tendcf-launchagent-canary-release-2\n"
+
+GUEST_USER = "admin"
+GUEST_GROUP = "staff"
+GUEST_HOME = "/Users/admin"
+GUEST_LIBEXEC = f"{GUEST_HOME}/.local/libexec/tendcf-la-canary"
+GUEST_STATE_DIR = f"{GUEST_HOME}/.local/state/tendcf-la-canary"
+GUEST_RECORD_DIR = f"{GUEST_HOME}/.local/state/tendcf-launchagent/records"
+GUEST_SHARE_DIR = f"{GUEST_HOME}/.local/share/tendcf-la-canary"
+GUEST_ANCHOR_DIR = f"/Volumes/{CANARY_ANCHOR_VOL}/tendcf-anchor"
+GUEST_ANCHOR_FILE = f"{GUEST_ANCHOR_DIR}/rollback-anchor.json"
+GUEST_DEST_FILE = f"{GUEST_HOME}/{CANARY_REL_FILE}"
+GUEST_PYTHON_CANDIDATES = (
+    "/Library/Frameworks/Python.framework/Versions/3.14/bin/python3",
+    "/Library/Frameworks/Python.framework/Versions/3.13/bin/python3",
+)
+
+# Exact reviewed sibling set from deploy/darwin/user_launchagent.py REVIEWED_SIBLING_MANIFEST
+VALIDATOR_TOOL_FILES = (
+    "tendcf_validate.py",
+    "approval_enforce.py",
+    "projector.py",
+    "tuf_release.py",
+    "v11_contract.py",
+    "v11_device_stage4.py",
+)
+
+_HOST_SEED = bytes([0x71] * 32)
+_OWNER_SEED = bytes([0x72] * 32)
+_ROOT_SEED = bytes([0x73] * 32)
+_TARGETS_SEED = bytes([0x74] * 32)
+_SNAPSHOT_SEED = bytes([0x75] * 32)
+_TIMESTAMP_SEED = bytes([0x76] * 32)
+
+
+class LaunchAgentCanaryError(RuntimeError):
+    """Fail-closed canary error."""
+
+
+def _load_mod(name: str, path: Path) -> Any:
+    existing = sys.modules.get(name)
+    if existing is not None:
+        return existing
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise LaunchAgentCanaryError(f"cannot load module {name} from {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _load_crypto_stack() -> tuple[Any, Any, Any]:
+    signer = _load_mod("_la_canary_signer", REPO_ROOT / "tests" / "approval" / "_ed25519_test_signer.py")
+    tuf = _load_mod("_la_canary_tuf", TOOLS_DIR / "tuf_release.py")
+    ae = _load_mod("_la_canary_ae", TOOLS_DIR / "approval_enforce.py")
+    return signer, tuf, ae
+
+
+def _build_tar(files: dict[str, tuple[int, bytes]], *, prefix: str = "") -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+        seen_dirs: set[str] = set()
+        for rel in sorted(files):
+            parts = rel.split("/")
+            for i in range(1, len(parts)):
+                drel = "/".join(parts[:i])
+                if drel not in seen_dirs:
+                    seen_dirs.add(drel)
+                    di = tarfile.TarInfo(name=f"{prefix}{drel}")
+                    di.type = tarfile.DIRTYPE
+                    di.mode = 0o755
+                    di.uid = 0
+                    di.gid = 0
+                    di.mtime = 0
+                    tf.addfile(di)
+            mode, data = files[rel]
+            fi = tarfile.TarInfo(name=f"{prefix}{rel}")
+            fi.type = tarfile.REGTYPE
+            fi.mode = mode
+            fi.uid = 0
+            fi.gid = 0
+            fi.mtime = 0
+            fi.size = len(data)
+            tf.addfile(fi, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def _sha256_pref(data: bytes) -> str:
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+@dataclasses.dataclass(frozen=True)
+class LaunchAgentCanaryPack:
+    host_id: str
+    host_key: str
+    owner_key: str
+    owner_seed: bytes
+    root_v1_bytes: bytes
+    pilot_allowlist_bytes: bytes
+    rel1_tar_bytes: bytes
+    rel2_tar_bytes: bytes
+    rel1_goal_sha256: str
+    rel2_goal_sha256: str
+
+
+def _make_tuf_keyring(signer: Any, tuf: Any, now: datetime.datetime) -> dict[str, Any]:
+    def mk_signer(seed: bytes) -> tuple[Any, str]:
+        pub = signer.public_key_from_seed(seed)
+        kid = "ed25519:" + pub.hex()
+        return tuf.CallbackSigner(kid, lambda msg, s=seed: signer.sign(s, msg)), kid
+
+    r1_s, r1_k = mk_signer(_ROOT_SEED)
+    r2_s, r2_k = mk_signer(bytes([0x77] * 32))
+    t_s, t_k = mk_signer(_TARGETS_SEED)
+    s_s, s_k = mk_signer(_SNAPSHOT_SEED)
+    ts_s, ts_k = mk_signer(_TIMESTAMP_SEED)
+    root_signed = {
+        "_type": "root",
+        "spec_version": tuf.TUF_SPEC_VERSION,
+        "version": 1,
+        "expires": tuf.format_utc_timestamp(now + datetime.timedelta(days=365)),
+        "consistent_snapshot": True,
+        "keys": {
+            k: {"keytype": "ed25519", "scheme": "ed25519", "keyval": {"public": k.split(":", 1)[1]}}
+            for k in (r1_k, r2_k, t_k, s_k, ts_k)
+        },
+        "roles": {
+            "root": {"keyids": [r1_k, r2_k], "threshold": 2},
+            "targets": {"keyids": [t_k], "threshold": 1},
+            "snapshot": {"keyids": [s_k], "threshold": 1},
+            "timestamp": {"keyids": [ts_k], "threshold": 1},
+        },
+    }
+    root_v1 = tuf.sign_tuf_metadata("root", root_signed, [r1_s, r2_s])
+    return {
+        "root_v1": root_v1,
+        "targets_s": t_s,
+        "snapshot_s": s_s,
+        "timestamp_s": ts_s,
+    }
+
+
+def _build_goal_doc(
+    *,
+    host_key: str,
+    owner_key: str,
+    policy_tar_bytes: bytes,
+    dest_path: str,
+    content: bytes,
+    user: str,
+    group: str,
+) -> tuple[dict[str, Any], dict[str, bytes]]:
+    bsha = _sha256_pref(content)
+    goal = {
+        "schema_version": 11,
+        "host": host_key,
+        "domains": {
+            "device-trust": {
+                "coverage": "comprehensive",
+                "entries": {
+                    "advisor-key": {
+                        owner_key: {"role": "owner", "state": "present"},
+                    },
+                    "agent": {
+                        "tendcf-agent": {
+                            "sha256": "sha256:" + "d" * 64,
+                            "state": "present",
+                            "version": "la-canary-v1.0.0",
+                        }
+                    },
+                    "policy-tree": {"tree": {"sha256": _sha256_pref(policy_tar_bytes), "state": "present"}},
+                    "supervisor": {"host": {"name": "launchd", "state": "present"}},
+                    "trust-policy": {"consent": {"local_yes_required": True, "state": "present", "tier": "consented"}},
+                },
+            },
+            "supervision": {"coverage": "deliberately-unmanaged"},
+            CANARY_DOMAIN: {
+                "coverage": "comprehensive",
+                "entries": {
+                    "file": {
+                        dest_path: {
+                            "state": "present",
+                            "bundle": CANARY_DOMAIN,
+                            "owner": user,
+                            "group": group,
+                            "mode": "0644",
+                            "conflict_policy": "overwrite",
+                            "content": {"blob": {"sha256": bsha, "size_bytes": len(content)}},
+                        }
+                    }
+                },
+            },
+        },
+    }
+    return goal, {bsha: content}
+
+
+def _build_release_tar(
+    *,
+    tuf: Any,
+    kr: dict[str, Any],
+    now: datetime.datetime,
+    version: int,
+    host_id: str,
+    policy_tar_bytes: bytes,
+    goal_doc: dict[str, Any],
+    blobs: dict[str, bytes],
+) -> bytes:
+    goal_bytes = tuf.jcs_bytes(goal_doc)
+    files: dict[str, tuple[int, bytes]] = {
+        "root.json": (0o644, kr["root_v1"]),
+        "targets/policy-tree.tar": (0o644, policy_tar_bytes),
+        f"targets/{host_id}.goal.json": (0o644, goal_bytes),
+    }
+    targets_map: dict[str, dict[str, Any]] = {
+        "targets/policy-tree.tar": {
+            "hashes": {"sha256": hashlib.sha256(policy_tar_bytes).hexdigest()},
+            "length": len(policy_tar_bytes),
+        },
+        f"targets/{host_id}.goal.json": {
+            "hashes": {"sha256": hashlib.sha256(goal_bytes).hexdigest()},
+            "length": len(goal_bytes),
+        },
+    }
+    for bsha, raw in blobs.items():
+        bhex = bsha.split(":", 1)[1]
+        tkey = f"targets/blobs/sha256-{bhex}"
+        files[tkey] = (0o644, raw)
+        targets_map[tkey] = {"hashes": {"sha256": bhex}, "length": len(raw)}
+
+    tgt_signed = {
+        "_type": "targets",
+        "spec_version": tuf.TUF_SPEC_VERSION,
+        "version": version,
+        "expires": tuf.format_utc_timestamp(now + datetime.timedelta(days=30)),
+        "custom": {
+            "release_number": version,
+            "site_repo": "https://github.com/example/tendcf-la-canary",
+            "site_private_commit": "1" * 40,
+            "site_private_tree": "2" * 40,
+            "site_lock_sha256": "sha256:" + "3" * 64,
+            "tendcf_rev": "4" * 40,
+            "tendcf_tree": "5" * 40,
+            "gate_tools_tendcf_rev": "4" * 40,
+            "plugin_set": {"in_tree": [], "out_of_tree": [], "canonical_digest": "sha256:" + "6" * 64},
+            "signer_backend": "ci-env-secret",
+            "signer_path": "job-b-ci",
+            "break_glass": False,
+            "job_a_run_id": f"la-canary-a-{version}",
+            "job_b_prime_run_id": f"la-canary-bp-{version}",
+            "ceremony_marker_id": None,
+        },
+        "targets": targets_map,
+    }
+    tgt_bytes = tuf.sign_tuf_metadata("targets", tgt_signed, [kr["targets_s"]])
+    files["targets.json"] = (0o644, tgt_bytes)
+
+    snap_signed = {
+        "_type": "snapshot",
+        "spec_version": tuf.TUF_SPEC_VERSION,
+        "version": version,
+        "expires": tuf.format_utc_timestamp(now + datetime.timedelta(days=14)),
+        "meta": {
+            "targets.json": {
+                "version": version,
+                "hashes": {"sha256": hashlib.sha256(tgt_bytes).hexdigest()},
+                "length": len(tgt_bytes),
+            }
+        },
+    }
+    snap_bytes = tuf.sign_tuf_metadata("snapshot", snap_signed, [kr["snapshot_s"]])
+    files["snapshot.json"] = (0o644, snap_bytes)
+
+    ts_signed = {
+        "_type": "timestamp",
+        "spec_version": tuf.TUF_SPEC_VERSION,
+        "version": version,
+        "expires": tuf.format_utc_timestamp(now + datetime.timedelta(days=2)),
+        "snapshot_meta": {
+            "version": version,
+            "hashes": {"sha256": hashlib.sha256(snap_bytes).hexdigest()},
+            "length": len(snap_bytes),
+        },
+    }
+    ts_bytes = tuf.sign_tuf_metadata("timestamp", ts_signed, [kr["timestamp_s"]])
+    files["timestamp.json"] = (0o644, ts_bytes)
+    return _build_tar(files)
+
+
+def build_launchagent_canary_pack(
+    *,
+    now: datetime.datetime | None = None,
+    guest_user: str = GUEST_USER,
+    guest_group: str = GUEST_GROUP,
+    guest_home: str = GUEST_HOME,
+) -> LaunchAgentCanaryPack:
+    """Build deterministic signed Release 1 & Release 2 tars + pilot allowlist on the host (keys never leave host)."""
+    signer, tuf, ae = _load_crypto_stack()
+    ts = (now or datetime.datetime.now(datetime.timezone.utc)).replace(microsecond=0)
+    host_key = "ed25519:" + signer.public_key_from_seed(_HOST_SEED).hex()
+    owner_key = "ed25519:" + signer.public_key_from_seed(_OWNER_SEED).hex()
+    kr = _make_tuf_keyring(signer, tuf, ts)
+    pol = _build_tar({"promises.cf": (0o644, b"# launchagent vm canary policy\n")}, prefix="policy/")
+    dest_file = f"{guest_home.rstrip('/')}/{CANARY_REL_FILE}"
+
+    g1, b1 = _build_goal_doc(
+        host_key=host_key,
+        owner_key=owner_key,
+        policy_tar_bytes=pol,
+        dest_path=dest_file,
+        content=REL1_BYTES,
+        user=guest_user,
+        group=guest_group,
+    )
+    g2, b2 = _build_goal_doc(
+        host_key=host_key,
+        owner_key=owner_key,
+        policy_tar_bytes=pol,
+        dest_path=dest_file,
+        content=REL2_BYTES,
+        user=guest_user,
+        group=guest_group,
+    )
+    rel1_tar = _build_release_tar(
+        tuf=tuf, kr=kr, now=ts, version=1, host_id=CANARY_HOST_ID, policy_tar_bytes=pol, goal_doc=g1, blobs=b1
+    )
+    rel2_tar = _build_release_tar(
+        tuf=tuf, kr=kr, now=ts, version=2, host_id=CANARY_HOST_ID, policy_tar_bytes=pol, goal_doc=g2, blobs=b2
+    )
+    pilot_allowlist = {
+        "host_id": CANARY_HOST_ID,
+        "owner_user": guest_user,
+        "allowed_domains": [CANARY_DOMAIN],
+        "allowed_kinds": ["artifact-tree", "file", "link-writer", "symlink"],
+        "allowed_dest_prefixes": [CANARY_REL_PREFIX],
+    }
+    return LaunchAgentCanaryPack(
+        host_id=CANARY_HOST_ID,
+        host_key=host_key,
+        owner_key=owner_key,
+        owner_seed=_OWNER_SEED,
+        root_v1_bytes=kr["root_v1"],
+        pilot_allowlist_bytes=tuf.jcs_bytes(pilot_allowlist),
+        rel1_tar_bytes=rel1_tar,
+        rel2_tar_bytes=rel2_tar,
+        rel1_goal_sha256=ae.canonical_sha256(g1),
+        rel2_goal_sha256=ae.canonical_sha256(g2),
+    )
+
+
+def sign_baseline_approval_on_host(pack: LaunchAgentCanaryPack, prop: dict[str, Any], *, seq: int = 1) -> bytes:
+    """Sign a Schema v11 per-change baseline approval record on the host using the ephemeral owner key."""
+    signer, _tuf, ae = _load_crypto_stack()
+    body: dict[str, Any] = {
+        "schema_version": 11,
+        "record_kind": "per-change",
+        "host": pack.host_key,
+        "signer": pack.owner_key,
+        "sig_alg": "ed25519",
+        "proposed_sha256": prop["proposed_sha256"],
+        "nonce": prop["nonce"],
+        "approval_seq": seq,
+        "briefing_sha256": prop["briefing_sha256"],
+        "verdict": "accept",
+        "ceremony_class": "baseline",
+    }
+    payload = ae.jcs_dumps(body)
+    sig_hex = signer.sign(_OWNER_SEED, payload).hex()
+    return ae.jcs_dumps({**body, "signature": f"ed25519-sig:{sig_hex}"})
+
+
+def parse_jsonl_records(text: str) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    for line in text.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        doc = json.loads(s)
+        if not isinstance(doc, dict):
+            raise LaunchAgentCanaryError("invocations.jsonl contains non-object row")
+        records.append(doc)
+    return records
+
+
+def _is_scheduled_launchd_record(rec: dict[str, Any], *, label: str = CANARY_LABEL) -> bool:
+    return (
+        rec.get("label") == label
+        and rec.get("trigger") == "scheduled"
+        and rec.get("xpc_service_name_matches") is True
+        and rec.get("ppid_is_launchd") is True
+        and rec.get("pins_verified") is True
+    )
+
+
+def find_pre_consent_scheduled_record(
+    records: Sequence[dict[str, Any]], *, label: str = CANARY_LABEL
+) -> dict[str, Any] | None:
+    """Find a scheduled launchd record proving zero actuation before first owner consent."""
+    for rec in records:
+        if (
+            _is_scheduled_launchd_record(rec, label=label)
+            and rec.get("event") == "no_committed_generation"
+            and rec.get("committed_generation_present") is False
+            and rec.get("actuated") is False
+            and rec.get("nonce_issued") is False
+            and rec.get("touch_id_prompted") is False
+            and rec.get("consent_method") == "none"
+        ):
+            return rec
+    return None
+
+
+def find_post_reboot_reconverge_record(
+    records: Sequence[dict[str, Any]], *, pre_boot_epoch: str, label: str = CANARY_LABEL
+) -> dict[str, Any] | None:
+    """Find a scheduled post-reboot launchd record proving apply-user reconvergence on a new boot epoch."""
+    if not pre_boot_epoch:
+        raise LaunchAgentCanaryError("pre_boot_epoch must be non-empty")
+    for rec in records:
+        be = rec.get("boot_epoch")
+        if (
+            _is_scheduled_launchd_record(rec, label=label)
+            and isinstance(be, str)
+            and bool(be)
+            and be != pre_boot_epoch
+            and rec.get("event") == "apply_user"
+            and rec.get("mode") == "apply-user"
+            and rec.get("status") == "applied"
+            and rec.get("actuated") is True
+            and rec.get("exit_code") == 0
+            and rec.get("committed_generation_present") is True
+            and rec.get("nonce_issued") is False
+            and rec.get("touch_id_prompted") is False
+            and rec.get("consent_method") == "none"
+        ):
+            return rec
+    return None
+
+
+def find_absent_owner_halt_record(
+    records: Sequence[dict[str, Any]], *, label: str = CANARY_LABEL
+) -> dict[str, Any] | None:
+    """Find a scheduled launchd record proving absent-owner pending-release preview halts at needs-owner."""
+    for rec in records:
+        if (
+            _is_scheduled_launchd_record(rec, label=label)
+            and rec.get("event") == "preview_halt_needs_owner"
+            and rec.get("mode") == "preview"
+            and rec.get("halt_status") == "needs-owner"
+            and rec.get("state_unchanged_verified") is True
+            and rec.get("nonce_issued") is False
+            and rec.get("touch_id_prompted") is False
+            and rec.get("consent_method") == "none"
+            and rec.get("exit_code") == 0
+        ):
+            return rec
+    return None
+
+
+def _upload_bytes(s1: Any, ctx: Any, target: Any, remote_path: str, payload: bytes, *, mode: int = 0o600) -> None:
+    b64 = base64.b64encode(payload).decode("ascii")
+    code = (
+        "import base64, os, pathlib, sys; "
+        "p = pathlib.Path(sys.argv[1]); "
+        "p.parent.mkdir(parents=True, exist_ok=True); "
+        "p.write_bytes(base64.b64decode(sys.stdin.read())); "
+        "os.chmod(p, int(sys.argv[2], 8))"
+    )
+    r = s1.rssh(ctx, target, ["/usr/bin/python3", "-c", code, remote_path, f"{mode:o}"], stdin=b64, timeout=60)
+    if r.rc != 0:
+        raise LaunchAgentCanaryError(f"upload failed for {remote_path} (rc {r.rc}): {r.stderr.strip()}")
+
+
+def _upload_and_extract_tar(s1: Any, ctx: Any, target: Any, dest_dir: str, tar_bytes: bytes) -> None:
+    b64 = base64.b64encode(tar_bytes).decode("ascii")
+    code = (
+        "import base64, io, os, pathlib, sys, tarfile; "
+        "d = pathlib.Path(sys.argv[1]); "
+        "d.mkdir(parents=True, exist_ok=True); os.chmod(d, 0o700); "
+        "raw = base64.b64decode(sys.stdin.read()); "
+        "tf = tarfile.open(fileobj=io.BytesIO(raw), mode='r:'); "
+        "tf.extractall(d, filter='data'); tf.close()"
+    )
+    r = s1.rssh(ctx, target, ["/usr/bin/python3", "-c", code, dest_dir], stdin=b64, timeout=60)
+    if r.rc != 0:
+        raise LaunchAgentCanaryError(f"tar upload failed for {dest_dir} (rc {r.rc}): {r.stderr.strip()}")
+
+
+def _read_guest_invocations(s1: Any, ctx: Any, target: Any) -> list[dict[str, Any]]:
+    path = f"{GUEST_RECORD_DIR}/invocations.jsonl"
+    r = s1.rssh(ctx, target, ["/bin/cat", path], timeout=30)
+    if r.rc != 0:
+        return []
+    return parse_jsonl_records(r.stdout)
+
+
+def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = None) -> dict[str, Any]:
+    """Run the full live macOS Tart VM scheduled-LaunchAgent canary against state1-golden."""
+    sys.path.insert(0, os.fspath(THIS_DIR))
+    import state1_vm as s1  # noqa: PLC0415
+    import vmssh  # noqa: PLC0415
+
+    for fname in VALIDATOR_TOOL_FILES:
+        if not (TOOLS_DIR / fname).is_file():
+            raise LaunchAgentCanaryError(f"missing validator tool file: {TOOLS_DIR / fname}")
+    if not USER_LAUNCHAGENT_SCRIPT.is_file():
+        raise LaunchAgentCanaryError(f"missing {USER_LAUNCHAGENT_SCRIPT}")
+
+    ctx = s1.Ctx(state_dir=state_dir or s1.DEFAULT_STATE_DIR)
+    image = s1.load_image(image_path or s1.IMAGE_JSON)
+    golden = image["golden_name"]
+    clone = f"state1-la-{ctx.run_id}"
+    pack = build_launchagent_canary_pack()
+    steps: list[dict[str, Any]] = []
+    vm = s1.Vm(ctx, clone)
+    cloned = False
+
+    with s1.driver_lock(ctx), s1.signals_to_exception():
+        vms = s1.local_vms(ctx)
+        if golden not in vms:
+            raise LaunchAgentCanaryError(f"{golden} does not exist; run `state1_vm.py golden` first")
+        if vms[golden].get("Running"):
+            raise LaunchAgentCanaryError(f"{golden} is running; stop it before running launchagent_canary")
+        not_ours, _owner_note = s1.check_owner_refusal(ctx, golden)
+        if not_ours:
+            raise LaunchAgentCanaryError(not_ours)
+        identity = s1.golden_usable(ctx, golden)
+        s1.assert_vm_cap(ctx)
+
+        try:
+            cloned = True
+            rc_clone = s1.clone_vm(ctx, golden, clone, 600)
+            if rc_clone.rc != 0:
+                raise LaunchAgentCanaryError(f"tart clone failed (rc {rc_clone.rc}): {rc_clone.stderr.strip()}")
+            vm.start()
+
+            def _wait_ssh() -> vmssh.Target | None:
+                ip = ctx.run(["tart", "ip", "--wait", "5", clone], timeout=40).stdout.strip()
+                try:
+                    ipaddress.ip_address(ip)
+                except ValueError:
+                    return None
+                cand = vmssh.Target(ip, ctx.state_dir / "known_hosts", identity=identity, no_agent=True)
+                probe = s1.rssh(ctx, cand, ["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"], timeout=30)
+                return cand if probe.rc == 0 and probe.stdout.strip() else None
+
+            target_box: dict[str, Any] = {}
+
+            def _ssh_ready() -> bool:
+                cand = _wait_ssh()
+                if cand is not None:
+                    target_box["t"] = cand
+                    return True
+                return False
+
+            if not s1.wait_until(ctx, _ssh_ready, 240, 5):
+                raise LaunchAgentCanaryError("cloned VM did not come up on SSH within 240s")
+            t = target_box["t"]
+
+            pre_boot_uuid = s1.rssh(ctx, t, ["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"], timeout=30).stdout.strip()
+            steps.append({"step": "boot", "status": "pass", "pre_boot_uuid_len": len(pre_boot_uuid)})
+
+            # Step la1: Create real second internal APFS volume inside the disposable guest + upload tools + 4-pin init + LaunchAgent install
+            setup_vol_py = (
+                "import os, plistlib, subprocess; "
+                "df = subprocess.check_output(['/bin/df', '-P', '/Users/admin'], text=True).splitlines()[-1].split()[0]; "
+                "info = plistlib.loads(subprocess.check_output(['/usr/sbin/diskutil', 'info', '-plist', df])); "
+                "cont = info['APFSContainerReference']; "
+                f"subprocess.check_call(['sudo', '-n', '/usr/sbin/diskutil', 'apfs', 'addVolume', cont, 'APFS', '{CANARY_ANCHOR_VOL}', '-quota', '256m']); "
+                f"subprocess.check_call(['sudo', '-n', '/usr/bin/tmutil', 'addexclusion', '-v', '/Volumes/{CANARY_ANCHOR_VOL}']); "
+                f"subprocess.check_call(['sudo', '-n', '/usr/bin/touch', '/Volumes/{CANARY_ANCHOR_VOL}/.metadata_never_index']); "
+                f"subprocess.check_call(['sudo', '-n', '/bin/mkdir', '-p', '{GUEST_ANCHOR_DIR}']); "
+                f"subprocess.check_call(['sudo', '-n', '/usr/sbin/chown', '{GUEST_USER}:{GUEST_GROUP}', '{GUEST_ANCHOR_DIR}']); "
+                f"subprocess.check_call(['sudo', '-n', '/bin/chmod', '0700', '{GUEST_ANCHOR_DIR}']); "
+                "print(cont)"
+            )
+            r_vol = s1.rssh(ctx, t, ["/usr/bin/python3", "-c", setup_vol_py], timeout=120)
+            if r_vol.rc != 0:
+                raise LaunchAgentCanaryError(f"guest APFS anchor volume setup failed: {r_vol.stderr.strip()}")
+            guest_container = r_vol.stdout.strip().splitlines()[-1]
+
+            # Find signed python.org interpreter in guest
+            find_py = (
+                "import os; "
+                f"cands = {list(GUEST_PYTHON_CANDIDATES)!r}; "
+                "found = [os.path.realpath(c) for c in cands if os.path.exists(c)]; "
+                "assert found, 'no python.org interpreter in guest'; print(found[0])"
+            )
+            r_py = s1.rssh(ctx, t, ["/usr/bin/python3", "-c", find_py], timeout=30)
+            if r_py.rc != 0:
+                raise LaunchAgentCanaryError(f"failed to resolve guest python.org interpreter: {r_py.stderr.strip()}")
+            guest_python = r_py.stdout.strip()
+
+            # Create 0700 private libexec/share dirs and upload reviewed tools + wrapper
+            r_mk = s1.rssh(
+                ctx,
+                t,
+                [
+                    "/bin/mkdir",
+                    "-p",
+                    "-m",
+                    "0700",
+                    f"{GUEST_HOME}/.local",
+                    f"{GUEST_HOME}/.local/libexec",
+                    GUEST_LIBEXEC,
+                    f"{GUEST_HOME}/.local/state",
+                    GUEST_SHARE_DIR,
+                ],
+                timeout=30,
+            )
+            if r_mk.rc != 0:
+                raise LaunchAgentCanaryError(f"guest mkdir failed: {r_mk.stderr.strip()}")
+            s1.rssh(ctx, t, ["/bin/chmod", "0700", f"{GUEST_HOME}/.local", f"{GUEST_HOME}/.local/libexec", GUEST_LIBEXEC, f"{GUEST_HOME}/.local/state", GUEST_SHARE_DIR], timeout=30)
+
+            _upload_bytes(s1, ctx, t, f"{GUEST_LIBEXEC}/user_launchagent.py", USER_LAUNCHAGENT_SCRIPT.read_bytes(), mode=0o700)
+            for fname in VALIDATOR_TOOL_FILES:
+                _upload_bytes(s1, ctx, t, f"{GUEST_LIBEXEC}/{fname}", (TOOLS_DIR / fname).read_bytes(), mode=0o600)
+            _upload_bytes(s1, ctx, t, f"{GUEST_SHARE_DIR}/root.json", pack.root_v1_bytes, mode=0o600)
+            _upload_bytes(s1, ctx, t, f"{GUEST_SHARE_DIR}/pilot-allowlist.json", pack.pilot_allowlist_bytes, mode=0o600)
+            _upload_and_extract_tar(s1, ctx, t, f"{GUEST_SHARE_DIR}/rel1", pack.rel1_tar_bytes)
+            _upload_and_extract_tar(s1, ctx, t, f"{GUEST_SHARE_DIR}/rel2", pack.rel2_tar_bytes)
+
+            # Initialize 4-pin + pilot-allowlist state_dir (NO committed generation yet!)
+            validator_remote = f"{GUEST_LIBEXEC}/tendcf_validate.py"
+            wrapper_remote = f"{GUEST_LIBEXEC}/user_launchagent.py"
+            r_init = s1.rssh(
+                ctx,
+                t,
+                [
+                    guest_python,
+                    "-I",
+                    "-S",
+                    validator_remote,
+                    "init",
+                    "--state-dir",
+                    GUEST_STATE_DIR,
+                    "--bootstrap-root",
+                    f"{GUEST_SHARE_DIR}/root.json",
+                    "--host-id",
+                    pack.host_id,
+                    "--host-key",
+                    pack.host_key,
+                    "--max-schema-version",
+                    "11",
+                    "--expected-supervisor",
+                    "launchd",
+                    "--bootstrap-owner-key",
+                    pack.owner_key,
+                    "--rollback-anchor",
+                    GUEST_ANCHOR_FILE,
+                    "--disallow-simulated-anchor",
+                    "--disallow-standing-grants",
+                    "--require-briefing-sha256",
+                    "--require-complete-display",
+                    "--pilot-allowlist",
+                    f"{GUEST_SHARE_DIR}/pilot-allowlist.json",
+                ],
+                timeout=60,
+            )
+            if r_init.rc != 0:
+                raise LaunchAgentCanaryError(f"guest 4-pin init failed: {r_init.stderr.strip()} {r_init.stdout.strip()}")
+
+            # Compute pins via `user_launchagent.py digest`
+            r_dig = s1.rssh(
+                ctx,
+                t,
+                [guest_python, "-I", "-S", wrapper_remote, "digest", "--validator-path", validator_remote],
+                timeout=60,
+            )
+            if r_dig.rc != 0:
+                raise LaunchAgentCanaryError(f"digest failed: {r_dig.stderr.strip()}")
+            dig = json.loads(r_dig.stdout)
+
+            # Install + bootstrap Background LaunchAgent BEFORE any generation is committed!
+            r_inst = s1.rssh(
+                ctx,
+                t,
+                [
+                    guest_python,
+                    "-I",
+                    "-S",
+                    wrapper_remote,
+                    "install",
+                    "--bootstrap",
+                    "--session-type",
+                    "Background",
+                    "--interval",
+                    "60",
+                    "--state-dir",
+                    GUEST_STATE_DIR,
+                    "--record-dir",
+                    GUEST_RECORD_DIR,
+                    "--validator-path",
+                    validator_remote,
+                    "--expected-validator-sha256",
+                    dig["validator_sha256"],
+                    "--expected-bundle-sha256",
+                    dig["bundle_sha256"],
+                    "--expected-python-sha256",
+                    dig["python_sha256"],
+                    "--rollback-anchor",
+                    GUEST_ANCHOR_FILE,
+                ],
+                timeout=60,
+            )
+            if r_inst.rc != 0:
+                raise LaunchAgentCanaryError(f"LaunchAgent install --bootstrap failed: {r_inst.stderr.strip()} {r_inst.stdout.strip()}")
+            inst_doc = json.loads(r_inst.stdout)
+
+            # Read-only U2a inspect check (must report u2a_ready == True, findings == [])
+            r_insp = s1.rssh(
+                ctx,
+                t,
+                [
+                    guest_python,
+                    "-I",
+                    "-S",
+                    wrapper_remote,
+                    "inspect",
+                    "--expected-validator-sha256",
+                    dig["validator_sha256"],
+                    "--expected-bundle-sha256",
+                    dig["bundle_sha256"],
+                    "--expected-wrapper-sha256",
+                    dig["wrapper_sha256"],
+                    "--expected-python-sha256",
+                    dig["python_sha256"],
+                    "--expected-plist-sha256",
+                    inst_doc["plist_sha256"],
+                ],
+                timeout=60,
+            )
+            if r_insp.rc != 0:
+                raise LaunchAgentCanaryError(f"inspect failed (rc {r_insp.rc}): {r_insp.stderr.strip()} {r_insp.stdout.strip()}")
+            insp_doc = json.loads(r_insp.stdout)
+            if not insp_doc.get("u2a_ready") or insp_doc.get("findings"):
+                raise LaunchAgentCanaryError(f"inspect not u2a_ready: {insp_doc}")
+
+            # Wait for real launchd scheduled pre-consent invocation (`no_committed_generation`)
+            pre_rec_box: dict[str, Any] = {}
+
+            def _wait_pre_consent() -> bool:
+                recs = _read_guest_invocations(s1, ctx, t)
+                hit = find_pre_consent_scheduled_record(recs)
+                if hit is not None:
+                    pre_rec_box["rec"] = hit
+                    return True
+                return False
+
+            if not s1.wait_until(ctx, _wait_pre_consent, 120, 3):
+                recs = _read_guest_invocations(s1, ctx, t)
+                raise LaunchAgentCanaryError(f"did not observe scheduled pre-consent no_committed_generation record; saw: {recs}")
+            pre_boot_epoch = pre_rec_box["rec"]["boot_epoch"]
+            steps.append(
+                {
+                    "step": "la1_u2a_install_and_pre_consent_scheduled",
+                    "status": "pass",
+                    "guest_container": guest_container,
+                    "u2a_ready": True,
+                    "trigger": pre_rec_box["rec"]["trigger"],
+                    "event": pre_rec_box["rec"]["event"],
+                }
+            )
+
+            # Step la2: Owner-consented Release 1 commit (private owner key stays on host!) + deliberate drift
+            r_prop1 = s1.rssh(
+                ctx,
+                t,
+                [
+                    guest_python,
+                    "-I",
+                    "-S",
+                    validator_remote,
+                    "propose",
+                    "--state-dir",
+                    GUEST_STATE_DIR,
+                    "--release-dir",
+                    f"{GUEST_SHARE_DIR}/rel1",
+                    "--confirm-domain",
+                    "device-trust",
+                    "--confirm-domain",
+                    CANARY_DOMAIN,
+                ],
+                timeout=60,
+            )
+            if r_prop1.rc != 0:
+                raise LaunchAgentCanaryError(f"propose rel1 failed: {r_prop1.stderr.strip()} {r_prop1.stdout.strip()}")
+            prop1 = json.loads(r_prop1.stdout)
+            rec1_bytes = sign_baseline_approval_on_host(pack, prop1, seq=1)
+            _upload_bytes(s1, ctx, t, f"{GUEST_SHARE_DIR}/approval-rel1.json", rec1_bytes, mode=0o600)
+
+            r_acc1 = s1.rssh(
+                ctx,
+                t,
+                [
+                    guest_python,
+                    "-I",
+                    "-S",
+                    validator_remote,
+                    "accept",
+                    "--state-dir",
+                    GUEST_STATE_DIR,
+                    "--release-dir",
+                    f"{GUEST_SHARE_DIR}/rel1",
+                    "--record",
+                    f"{GUEST_SHARE_DIR}/approval-rel1.json",
+                    "--confirm-domain",
+                    "device-trust",
+                    "--confirm-domain",
+                    CANARY_DOMAIN,
+                ],
+                timeout=60,
+            )
+            if r_acc1.rc != 0:
+                raise LaunchAgentCanaryError(f"accept rel1 failed: {r_acc1.stderr.strip()} {r_acc1.stdout.strip()}")
+
+            r_app1 = s1.rssh(
+                ctx,
+                t,
+                [guest_python, "-I", "-S", validator_remote, "apply-user", "--state-dir", GUEST_STATE_DIR],
+                timeout=60,
+            )
+            if r_app1.rc != 0:
+                raise LaunchAgentCanaryError(f"apply-user rel1 failed: {r_app1.stderr.strip()}")
+            r_read1 = s1.rssh(ctx, t, ["/bin/cat", GUEST_DEST_FILE], timeout=30)
+            if r_read1.rc != 0 or r_read1.stdout.encode("utf-8") != REL1_BYTES:
+                raise LaunchAgentCanaryError(f"rel1 dest bytes mismatch: {r_read1.stdout!r}")
+
+            # Deliberately delete managed file right before reboot to prove post-reboot scheduled reconvergence restores it!
+            r_rm = s1.rssh(ctx, t, ["/bin/rm", "-f", GUEST_DEST_FILE], timeout=30)
+            if r_rm.rc != 0:
+                raise LaunchAgentCanaryError("failed to remove dest file for drift check")
+            steps.append({"step": "la2_rel1_consented_and_drifted", "status": "pass"})
+
+            # Step la3: REAL guest reboot + wait for scheduler-started launchd reconvergence (NO manual run-once!)
+            s1.rssh(ctx, t, ["sudo", "-n", "shutdown", "-r", "now"], timeout=60)
+            restarts = 0
+            post_t_box: dict[str, Any] = {}
+
+            def _wait_reboot_back() -> bool:
+                nonlocal restarts
+                if not vm.alive():
+                    if restarts >= s1.VM_RESTARTS_MAX:
+                        raise LaunchAgentCanaryError("VM exited too many times during reboot")
+                    restarts += 1
+                    vm.start()
+                cand = _wait_ssh()
+                if cand is None:
+                    return False
+                cur_uuid = s1.rssh(ctx, cand, ["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"], timeout=30).stdout.strip()
+                if cur_uuid and cur_uuid != pre_boot_uuid:
+                    post_t_box["t"] = cand
+                    post_t_box["uuid"] = cur_uuid
+                    return True
+                return False
+
+            if not s1.wait_until(ctx, _wait_reboot_back, 420, 5):
+                raise LaunchAgentCanaryError("VM did not return with a new kern.bootsessionuuid after reboot")
+            t = post_t_box["t"]
+
+            post_rec_box: dict[str, Any] = {}
+
+            def _wait_post_reboot_reconverge() -> bool:
+                recs = _read_guest_invocations(s1, ctx, t)
+                hit = find_post_reboot_reconverge_record(recs, pre_boot_epoch=pre_boot_epoch)
+                if hit is not None:
+                    post_rec_box["rec"] = hit
+                    return True
+                return False
+
+            if not s1.wait_until(ctx, _wait_post_reboot_reconverge, 180, 5):
+                recs = _read_guest_invocations(s1, ctx, t)
+                raise LaunchAgentCanaryError(
+                    f"did not observe scheduled post-reboot apply_user record within 180s; saw: {recs[-5:]}"
+                )
+            r_restored = s1.rssh(ctx, t, ["/bin/cat", GUEST_DEST_FILE], timeout=30)
+            if r_restored.rc != 0 or r_restored.stdout.encode("utf-8") != REL1_BYTES:
+                raise LaunchAgentCanaryError(
+                    f"post-reboot scheduled reconvergence did not restore rel1 bytes: {r_restored.stdout!r}"
+                )
+            r_doc = s1.rssh(
+                ctx,
+                t,
+                [guest_python, "-I", "-S", validator_remote, "doctor", "--state-dir", GUEST_STATE_DIR],
+                timeout=60,
+            )
+            if r_doc.rc != 0:
+                raise LaunchAgentCanaryError(f"post-reboot doctor not clean: {r_doc.stdout} {r_doc.stderr}")
+            steps.append(
+                {
+                    "step": "la3_post_reboot_scheduled_reconverge",
+                    "status": "pass",
+                    "trigger": post_rec_box["rec"]["trigger"],
+                    "boot_epoch_changed": True,
+                    "event": post_rec_box["rec"]["event"],
+                    "actuated": post_rec_box["rec"]["actuated"],
+                }
+            )
+
+            # Step la4: Absent-owner pending Release 2 -> scheduled preview halts at `needs-owner` with ZERO writes!
+            r_hwm_before = s1.rssh(ctx, t, ["/bin/cat", f"{GUEST_STATE_DIR}/hwm.json"], timeout=30)
+            if r_hwm_before.rc != 0:
+                raise LaunchAgentCanaryError("failed to read pre-step-la4 hwm.json")
+            hwm_before = r_hwm_before.stdout
+
+            r_inst2 = s1.rssh(
+                ctx,
+                t,
+                [
+                    guest_python,
+                    "-I",
+                    "-S",
+                    wrapper_remote,
+                    "install",
+                    "--replace",
+                    "--bootstrap",
+                    "--allow-committed",
+                    "--session-type",
+                    "Background",
+                    "--interval",
+                    "60",
+                    "--state-dir",
+                    GUEST_STATE_DIR,
+                    "--record-dir",
+                    GUEST_RECORD_DIR,
+                    "--validator-path",
+                    validator_remote,
+                    "--expected-validator-sha256",
+                    dig["validator_sha256"],
+                    "--expected-bundle-sha256",
+                    dig["bundle_sha256"],
+                    "--expected-python-sha256",
+                    dig["python_sha256"],
+                    "--rollback-anchor",
+                    GUEST_ANCHOR_FILE,
+                    "--pending-release-dir",
+                    f"{GUEST_SHARE_DIR}/rel2",
+                ],
+                timeout=60,
+            )
+            if r_inst2.rc != 0:
+                raise LaunchAgentCanaryError(
+                    f"LaunchAgent install --replace with --pending-release-dir failed: {r_inst2.stderr.strip()} {r_inst2.stdout.strip()}"
+                )
+
+            halt_rec_box: dict[str, Any] = {}
+
+            def _wait_absent_owner_halt() -> bool:
+                recs = _read_guest_invocations(s1, ctx, t)
+                hit = find_absent_owner_halt_record(recs)
+                if hit is not None:
+                    halt_rec_box["rec"] = hit
+                    return True
+                return False
+
+            if not s1.wait_until(ctx, _wait_absent_owner_halt, 180, 5):
+                recs = _read_guest_invocations(s1, ctx, t)
+                raise LaunchAgentCanaryError(
+                    f"did not observe scheduled preview_halt_needs_owner record within 180s; saw: {recs[-5:]}"
+                )
+            # Confirm Release 2 was NOT applied and hwm.json did NOT advance!
+            r_still1 = s1.rssh(ctx, t, ["/bin/cat", GUEST_DEST_FILE], timeout=30)
+            if r_still1.rc != 0 or r_still1.stdout.encode("utf-8") != REL1_BYTES:
+                raise LaunchAgentCanaryError("absent-owner pending release unexpectedly modified dest file!")
+            r_hwm_after = s1.rssh(ctx, t, ["/bin/cat", f"{GUEST_STATE_DIR}/hwm.json"], timeout=30)
+            if r_hwm_after.stdout != hwm_before:
+                raise LaunchAgentCanaryError("absent-owner pending release unexpectedly mutated hwm.json!")
+            steps.append(
+                {
+                    "step": "la4_absent_owner_needs_owner_halt",
+                    "status": "pass",
+                    "trigger": halt_rec_box["rec"]["trigger"],
+                    "event": halt_rec_box["rec"]["event"],
+                    "halt_status": halt_rec_box["rec"]["halt_status"],
+                    "state_unchanged_verified": halt_rec_box["rec"]["state_unchanged_verified"],
+                    "nonce_issued": halt_rec_box["rec"]["nonce_issued"],
+                }
+            )
+
+            # Step la5: Clean uninstall --bootout leaves plist gone and state_dir intact
+            r_un = s1.rssh(
+                ctx,
+                t,
+                [guest_python, "-I", "-S", wrapper_remote, "uninstall", "--bootout"],
+                timeout=60,
+            )
+            if r_un.rc != 0:
+                raise LaunchAgentCanaryError(f"uninstall --bootout failed: {r_un.stderr.strip()}")
+            r_doc_end = s1.rssh(
+                ctx,
+                t,
+                [guest_python, "-I", "-S", validator_remote, "doctor", "--state-dir", GUEST_STATE_DIR],
+                timeout=60,
+            )
+            if r_doc_end.rc != 0:
+                raise LaunchAgentCanaryError(f"post-uninstall doctor failed: {r_doc_end.stdout} {r_doc_end.stderr}")
+            steps.append({"step": "la5_uninstall_bootout_clean", "status": "pass"})
+
+            return {
+                "status": "pass",
+                "run_id": ctx.run_id,
+                "golden": golden,
+                "clone": clone,
+                "steps": steps,
+            }
+        finally:
+            if cloned:
+                vm.stop()
+                ctx.run(["tart", "delete", clone], timeout=120)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="launchagent_canary", description=__doc__.splitlines()[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p_run = sub.add_parser("run", help="Run live macOS Tart VM scheduled-LaunchAgent canary against state1-golden")
+    p_run.add_argument("--state-dir", type=Path, default=None)
+    p_run.add_argument("--image", type=Path, default=None)
+    p_run.add_argument("--summary", type=Path, default=None)
+    args = ap.parse_args(argv)
+    if args.cmd == "run":
+        result = run_live_canary(state_dir=args.state_dir, image_path=args.image)
+        out = json.dumps(result, indent=2, sort_keys=True) + "\n"
+        if args.summary is not None:
+            args.summary.write_text(out, encoding="utf-8")
+        else:
+            sys.stdout.write(out)
+        return 0
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
