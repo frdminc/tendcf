@@ -19,7 +19,7 @@ fragment: ``extra_scan`` plus the three counters, present only when
 READ-ONLY, enforced in code: every subprocess goes through ``Env.run``, which
 refuses any argv outside ALLOWED_COMMANDS (``systemctl show|cat|list-units|
 list-unit-files``, ``systemd-analyze unit-paths``, ``dpkg-query -S``,
-``pacman -Qo --``). The filesystem is only ever ``lstat``ed, ``readlink``ed and
+``pacman -Qo --``, ``pacman -Ql``). The filesystem is only ever ``lstat``ed, ``readlink``ed and
 listed for the drop-in directories of a unit's own names (a name lookup, never
 a walk of a unit directory). One caveat is inherent in enumerating through the
 manager: ``systemctl show NAME`` makes the manager load NAME. That is a read
@@ -57,7 +57,7 @@ ALLOWED_COMMANDS = {
     "systemctl": (("show",), ("cat",), ("list-units",), ("list-unit-files",)),
     "systemd-analyze": (("unit-paths",),),
     "dpkg-query": (("-S",),),
-    "pacman": (("-Qo", "--"),),
+    "pacman": (("-Qo", "--"), ("-Ql",)),
 }
 PKG_MANAGERS = ("auto", "dpkg", "pacman")
 GENERATOR_DIR_RE = re.compile(r"^/run/systemd/generator(?:\.early|\.late)?\Z")
@@ -101,9 +101,12 @@ class Env:
         if tool == "dpkg-query" and rest[:1] == ("--admindir",):
             rest = rest[2:]
         elif tool == "pacman" and rest[:1] == ("--dbpath",):
-            if len(rest) < 2 or not rest[1] or rest[1].startswith("-"):
+            if (len(rest) < 2 or not isinstance(rest[1], str) or not rest[1]
+                    or rest[1].startswith("-") or "\x00" in rest[1]):
                 raise PermissionError("read-only classifier refuses to run %r" % (argv,))
             rest = rest[2:]
+        if tool == "pacman" and rest[:1] == ("-Ql",) and rest != ("-Ql",):
+            raise PermissionError("read-only classifier refuses to run %r" % (argv,))
         if not any(rest[:len(p)] == p for p in allowed):
             raise PermissionError("read-only classifier refuses to run %r" % (argv,))
         exe = self.which(tool)
@@ -439,12 +442,67 @@ PACMAN_PKG_RE = re.compile(r"^[a-z0-9@_+][a-z0-9@._+-]*\Z")
 PACMAN_VER_RE = re.compile(r"^[A-Za-z0-9.+_:~-]+\Z")
 PACMAN_NO_OWNER_RE = re.compile(r"^error: No package owns (/.+)\Z")
 PACMAN_CONTROL_PATHS = ("/usr/bin/pacman",)
+_PACMAN_AMBIGUOUS_SEPS = frozenset("\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
+_PACMAN_BAD_PATH_CHARS = _PACMAN_AMBIGUOUS_SEPS | frozenset("\n\x00\ufffd")
+
+
+def _validate_pacman_dbpath(dbpath):
+    """Return None if valid (or omitted), else a human-readable error reason."""
+    if dbpath is None:
+        return None
+    if not isinstance(dbpath, str) or not dbpath:
+        return "pacman dbpath must be a non-empty string"
+    if dbpath.startswith("-"):
+        return "pacman dbpath must not start with '-'"
+    if any(ch in _PACMAN_BAD_PATH_CHARS for ch in dbpath):
+        return "pacman dbpath contains forbidden control or replacement character"
+    return None
+
+
+def _validate_pacman_query_path(path):
+    if not isinstance(path, str) or not path.startswith("/"):
+        raise PacmanUnavailable("invalid non-absolute path for pacman query: %r" % (path,))
+    if any(ch in _PACMAN_BAD_PATH_CHARS for ch in path):
+        raise PacmanUnavailable("invalid control/separator character in pacman query path: %r" % (path[:200],))
+
+
+def _split_pacman_lines(text, label, allow_replacement=False):
+    """Split pacman output strictly on LF without stripping literal path whitespace.
+    Rejects NUL, ambiguous Unicode/CR line separators, blank lines, and (by default)
+    UTF-8 replacement characters from lossy decoding."""
+    if not isinstance(text, str):
+        raise PacmanUnavailable("non-string %s" % label)
+    if "\x00" in text:
+        raise PacmanUnavailable("NUL byte in %s" % label)
+    if any(ch in _PACMAN_AMBIGUOUS_SEPS for ch in text):
+        raise PacmanUnavailable("ambiguous line separator in %s" % label)
+    if not allow_replacement and "\ufffd" in text:
+        raise PacmanUnavailable("lossy UTF-8 decoding in %s" % label)
+    if not text:
+        return []
+    body = text[:-1] if text.endswith("\n") else text
+    lines = body.split("\n")
+    for line in lines:
+        if line == "":
+            raise PacmanUnavailable("unexpected blank line in %s" % label)
+    return lines
+
+
+def _run_pacman(env, argv):
+    try:
+        return env.run(argv)
+    except (OSError, ValueError) as e:
+        raise PacmanUnavailable("pacman launch failed: %s" % (e,)) from e
 
 
 def pacman_prefix(env):
+    dbpath = getattr(env, "pacman_dbpath", None)
+    err = _validate_pacman_dbpath(dbpath)
+    if err is not None:
+        raise PacmanUnavailable(err)
     argv = ["pacman"]
-    if getattr(env, "pacman_dbpath", None):
-        argv += ["--dbpath", env.pacman_dbpath]
+    if dbpath is not None:
+        argv += ["--dbpath", dbpath]
     return argv
 
 
@@ -476,69 +534,136 @@ def parse_pacman_qo_line(line):
 PACMAN_MAX_CHUNK = 100
 
 
+def query_pacman_manifest(env, wanted_paths):
+    """Cross-check queried paths against the complete installed ALPM file list
+    (`pacman -Ql`) because `pacman -Qo` stops at the first matching package for
+    regular files and symlinks. Returns {literal_path: sorted_unique_pkg_list}
+    for paths in `wanted_paths` that appear in the manifest."""
+    wanted_set = set(wanted_paths)
+    wanted_dirs = {os.path.dirname(p) for p in wanted_set}
+    rc, out, err = _run_pacman(env, pacman_prefix(env) + ["-Ql"])
+    if rc != 0:
+        raise PacmanUnavailable("pacman -Ql rc=%s: %s" % (rc, err.strip()[:200]))
+    if err:
+        raise PacmanUnavailable("unexpected pacman -Ql stderr: %s" % err.strip()[:200])
+    lines = _split_pacman_lines(out, "pacman -Ql stdout", allow_replacement=True)
+    owners_by_path = {}
+    for line in lines:
+        pkg, sep, path = line.partition(" ")
+        if sep != " " or not PACMAN_PKG_RE.match(pkg) or not path.startswith("/"):
+            raise PacmanUnavailable("malformed pacman -Ql line: %r" % line[:200])
+        if "\ufffd" in path:
+            if os.path.dirname(path) in wanted_dirs:
+                raise PacmanUnavailable("lossy UTF-8 decoding in pacman -Ql near queried path: %r" % path[:200])
+            continue
+        if path in wanted_set:
+            owners_by_path.setdefault(path, set()).add(pkg)
+    return {p: sorted(pkgs) for p, pkgs in owners_by_path.items()}
+
+
 def query_pacman(env, paths, chunk=PACMAN_MAX_CHUNK):
-    """Return {literal_path: ("owners", [pkg]) | ("unknown", why)}.
-    Raises PacmanUnavailable when pacman cannot be queried or emits malformed/error output."""
-    result = {}
+    """Return {literal_path: ("owners", [pkg]) | ("owners", []) | ("unknown", why)}.
+    Raises PacmanUnavailable when pacman cannot be queried or emits malformed/error/partial output."""
+    if isinstance(chunk, bool) or not isinstance(chunk, int) or chunk < 1:
+        raise PacmanUnavailable("invalid pacman batch size: %r" % (chunk,))
+    step = min(chunk, PACMAN_MAX_CHUNK)
     paths = list(dict.fromkeys(paths))
-    step = max(1, min(chunk, PACMAN_MAX_CHUNK))
+    if not paths:
+        return {}
+    for p in paths:
+        _validate_pacman_query_path(p)
+    prefix = pacman_prefix(env)
+    qo_owners = {}
+    qo_nomatch = set()
     for i in range(0, len(paths), step):
         batch = paths[i:i + step]
         batch_set = set(batch)
-        rc, out, err = env.run(pacman_prefix(env) + ["-Qo", "--"] + batch)
-        if rc < 0 or rc >= 124:
+        rc, out, err = _run_pacman(env, prefix + ["-Qo", "--"] + batch)
+        if isinstance(rc, bool) or not isinstance(rc, int) or rc < 0 or rc >= 124:
             raise PacmanUnavailable("pacman -Qo rc=%s: %s" % (rc, err.strip()[:200]))
         owners = {}
         nomatch = set()
-        for line in out.splitlines():
-            if not line.strip():
-                continue
+        for line in _split_pacman_lines(out, "pacman -Qo stdout"):
             path, pkg, _ver = parse_pacman_qo_line(line)
             if path not in batch_set:
                 raise PacmanUnavailable("unexpected path in pacman -Qo output: %r" % path[:200])
             if path in owners:
                 raise PacmanUnavailable("multiple pacman owners reported for %s" % path)
-            owners[path] = [pkg]
-        for line in err.splitlines():
-            s = line.strip()
-            if not s:
-                continue
-            m = PACMAN_NO_OWNER_RE.match(s)
+            owners[path] = pkg
+        for line in _split_pacman_lines(err, "pacman -Qo stderr"):
+            m = PACMAN_NO_OWNER_RE.match(line)
             if not m:
-                raise PacmanUnavailable("pacman -Qo error: %s" % s[:200])
+                raise PacmanUnavailable("pacman -Qo error: %s" % line[:200])
             miss = m.group(1)
             if miss not in batch_set:
                 raise PacmanUnavailable("unexpected unowned path in pacman -Qo stderr: %r" % miss[:200])
             if miss in nomatch:
                 raise PacmanUnavailable("duplicate unowned diagnostic in pacman -Qo stderr for %s" % miss)
             nomatch.add(miss)
+        overlap = owners.keys() & nomatch
+        if overlap:
+            raise PacmanUnavailable("contradictory pacman -Qo output for %s" % sorted(overlap)[0])
         if rc != len(nomatch):
             raise PacmanUnavailable(
                 "pacman -Qo rc=%s does not match unowned target count %d: %s"
                 % (rc, len(nomatch), err.strip()[:200])
             )
-        for p in batch:
-            if p in owners and p in nomatch:
-                raise PacmanUnavailable("contradictory pacman -Qo output for %s" % p)
-            if p in owners:
-                result[p] = ("owners", owners[p])
-            elif p in nomatch:
+        missing = [p for p in batch if p not in owners and p not in nomatch]
+        if missing:
+            raise PacmanUnavailable(
+                "pacman -Qo omitted %d requested path(s), e.g. %r" % (len(missing), missing[0][:200])
+            )
+        qo_owners.update(owners)
+        qo_nomatch.update(nomatch)
+
+    manifest = query_pacman_manifest(env, paths)
+    result = {}
+    for p in paths:
+        ql_pkgs = manifest.get(p, [])
+        if p in qo_owners:
+            qo_pkg = qo_owners[p]
+            if ql_pkgs == [qo_pkg]:
+                result[p] = ("owners", [qo_pkg])
+            elif len(ql_pkgs) > 1:
+                result[p] = (
+                    "unknown",
+                    "ambiguous pacman ownership (multiple ALPM packages list %s: %s)"
+                    % (p, ", ".join(ql_pkgs)),
+                )
+            else:
+                result[p] = (
+                    "unknown",
+                    "unverifiable pacman ownership (pacman -Qo reported %s, pacman -Ql lists %s)"
+                    % (qo_pkg, ", ".join(ql_pkgs) if ql_pkgs else "none"),
+                )
+        else:
+            if not ql_pkgs:
                 result[p] = ("owners", [])
             else:
-                result[p] = ("unknown", "no answer from pacman -Qo")
+                result[p] = (
+                    "unknown",
+                    "contradictory pacman ownership (pacman -Qo reported unowned, pacman -Ql lists %s)"
+                    % ", ".join(ql_pkgs),
+                )
     return result
 
 
 def pacman_usable(env):
     """K7 positive-control health check for the pacman/ALPM local database."""
+    err = _validate_pacman_dbpath(getattr(env, "pacman_dbpath", None))
+    if err is not None:
+        return False, err
     if env.which("pacman") is None:
         return False, "pacman not found in PATH"
     try:
         res = query_pacman(env, list(PACMAN_CONTROL_PATHS))
     except PkgDbUnavailable as e:
         return False, str(e)
-    if any(r[0] == "owners" and r[1] for r in res.values()):
-        return True, ""
+    for r in res.values():
+        if r[0] == "owners" and r[1]:
+            return True, ""
+        if r[0] == "unknown":
+            return False, r[1]
     return False, "pacman database answers no owner for pacman's own binary (empty or unreadable database)"
 
 
@@ -551,10 +676,13 @@ def select_pkg_manager(env):
     if mode not in PKG_MANAGERS:
         return None, "unsupported package manager %r (expected one of: %s)" % (
             mode, ", ".join(PKG_MANAGERS))
+    db_err = _validate_pacman_dbpath(pacman_dbpath)
+    if db_err is not None:
+        return None, db_err
     if dpkg_admindir and pacman_dbpath:
         return None, "cannot specify both dpkg admindir and pacman dbpath"
     if mode == "dpkg":
-        if pacman_dbpath:
+        if pacman_dbpath is not None:
             return None, "pacman dbpath cannot be used with pkg_manager='dpkg'"
         return "dpkg", ""
     if mode == "pacman":
@@ -563,7 +691,7 @@ def select_pkg_manager(env):
         return "pacman", ""
     if dpkg_admindir:
         return "dpkg", ""
-    if pacman_dbpath:
+    if pacman_dbpath is not None:
         return "pacman", ""
     if env.which("dpkg-query") is not None:
         return "dpkg", ""
@@ -1064,9 +1192,12 @@ def main(argv=None):
     ap.add_argument("--pacman-dbpath", help="pacman database directory (test databases; default: the host's)")
     ap.add_argument("--quiet", action="store_true", help="print only the summary row")
     a = ap.parse_args(argv)
-    if a.dpkg_admindir and a.pacman_dbpath:
+    db_err = _validate_pacman_dbpath(a.pacman_dbpath)
+    if db_err is not None:
+        ap.error("--pacman-dbpath: " + db_err)
+    if a.dpkg_admindir and a.pacman_dbpath is not None:
         ap.error("--dpkg-admindir and --pacman-dbpath are mutually exclusive")
-    if a.pkg_manager == "dpkg" and a.pacman_dbpath:
+    if a.pkg_manager == "dpkg" and a.pacman_dbpath is not None:
         ap.error("--pacman-dbpath cannot be used with --pkg-manager dpkg")
     if a.pkg_manager == "pacman" and a.dpkg_admindir:
         ap.error("--dpkg-admindir cannot be used with --pkg-manager pacman")

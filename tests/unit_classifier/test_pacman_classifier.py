@@ -57,7 +57,7 @@ class FakePacmanSystem(uc.Env):
             "/bin": ("link", "usr/bin"),
             "/usr/bin/pacman": ("file",),
         }
-        # path -> (pkgname, version)
+        # path -> (pkgname, version) or [(pkgname, version), ...]
         self.pacman_owners = {"/usr/bin/pacman": ("pacman", "7.0.0.r6.gc685ae6-2")}
         self.dpkg_owners = {"/usr/bin/dpkg-query": ["dpkg"], "/usr/bin/dpkg": ["dpkg"]}
         self.units = {}
@@ -67,7 +67,8 @@ class FakePacmanSystem(uc.Env):
         self.have_dpkg = have_dpkg
         self.have_pacman = have_pacman
         self.dpkg_broken = False
-        self.pacman_handler = None  # optional callable(paths, argv) -> (rc, out, err)
+        self.pacman_handler = None  # optional callable(paths, argv) -> (rc, out, err) for -Qo
+        self.pacman_ql_handler = None  # optional callable(argv) -> (rc, out, err) for -Ql
         self.commands = []
 
     def which(self, tool):
@@ -147,17 +148,35 @@ class FakePacmanSystem(uc.Env):
             ), ""
         raise AssertionError(a)
 
+    def _pacman_owner_records(self, path):
+        rec = self.pacman_owners.get(path)
+        if rec is None:
+            return []
+        if isinstance(rec, list):
+            return list(rec)
+        return [rec]
+
     def _pacman(self, a, full_argv):
         if a[:1] == ["--dbpath"]:
             a = a[2:]
+        if a == ["-Ql"]:
+            if self.pacman_ql_handler is not None:
+                return self.pacman_ql_handler(full_argv)
+            lines = []
+            for p in sorted(self.pacman_owners):
+                for pkg, _ver in self._pacman_owner_records(p):
+                    lines.append("%s %s" % (pkg, p))
+            return 0, "\n".join(lines) + ("\n" if lines else ""), ""
         assert a[:2] == ["-Qo", "--"], full_argv
         paths = a[2:]
         if self.pacman_handler is not None:
             return self.pacman_handler(paths, full_argv)
         out, err, rc = [], [], 0
         for p in paths:
-            if p in self.pacman_owners:
-                pkg, ver = self.pacman_owners[p]
+            recs = self._pacman_owner_records(p)
+            if recs:
+                # Real pacman -Qo stops at the first matching package for files/symlinks.
+                pkg, ver = recs[0]
                 out.append("%s is owned by %s %s" % (p, pkg, ver))
             else:
                 err.append("error: No package owns %s" % p)
@@ -564,7 +583,7 @@ class PacmanFailClosed(unittest.TestCase):
         s = self._system_with_unit_response(0, "", "")
         out = uc.classify(s, claims(pkgs=["openssh"]))
         self.assert_incomplete_no_counts(out)
-        self.assertEqual(one_unit(out, "sshd.service")["verdict"], "incomplete")
+        self.assertTrue(any("omitted" in r for r in out["incomplete"]), out["incomplete"])
 
     def test_rc0_with_unowned_stderr_is_incomplete(self):
         p = U + "/sshd.service"
@@ -610,10 +629,151 @@ class PacmanFailClosed(unittest.TestCase):
 
     def test_duplicate_unowned_stderr_line_fails_closed(self):
         p = U + "/sshd.service"
-        s = self._system_with_unit_response(2, "", "error: No package owns %s\nerror: No package owns %s\n" % (p, p))
+        s = self._system_with_unit_response(1, "", "error: No package owns %s\nerror: No package owns %s\n" % (p, p))
         out = uc.classify(s, claims(pkgs=["openssh"]))
         self.assert_incomplete_no_counts(out)
         self.assertTrue(any("duplicate unowned diagnostic" in r for r in out["incomplete"]), out["incomplete"])
+
+    def test_partial_output_whitespace_separators_and_lossy_utf8_fail_closed(self):
+        p1 = U + "/sshd.service"
+        p2 = E + "/rogue.service"
+        cases = [
+            ("partial_rc0_one_of_two", 0, "%s is owned by openssh 9.9p1-2\n" % p1, ""),
+            ("partial_rc1_one_miss_one_omitted", 1, "", "error: No package owns %s\n" % p2),
+            ("mismatched_rc2_for_one_miss", 2, "%s is owned by openssh 9.9p1-2\n" % p1, "error: No package owns %s\n" % p2),
+            ("trailing_space_miss_not_stripped", 1, "%s is owned by openssh 9.9p1-2\n" % p1,
+             "error: No package owns %s \n" % p2),
+            ("cr_line_separator_stdout", 1, "%s is owned by openssh 9.9p1-2\r\n" % p1,
+             "error: No package owns %s\n" % p2),
+            ("unicode_ls_separator_stderr", 1, "%s is owned by openssh 9.9p1-2\n" % p1,
+             "error: No package owns %s\u2028" % p2),
+            ("lossy_utf8_stdout", 1, "%s is owned by openssh 9.9p1-2\n\ufffd" % p1,
+             "error: No package owns %s\n" % p2),
+            ("lossy_utf8_stderr", 1, "%s is owned by openssh 9.9p1-2\n" % p1,
+             "error: No package owns %s\ufffd\n" % p2),
+        ]
+        for label, rc, stdout_text, stderr_text in cases:
+            with self.subTest(label=label):
+                s = FakePacmanSystem()
+                s.vendor("sshd.service", "openssh")
+                s.local("rogue.service")
+
+                def handler(paths, _argv, _rc=rc, _out=stdout_text, _err=stderr_text):
+                    if paths == ["/usr/bin/pacman"]:
+                        return 0, "/usr/bin/pacman is owned by pacman 7.0.0-1\n", ""
+                    return _rc, _out, _err
+
+                s.pacman_handler = handler
+                out = uc.classify(s, claims(pkgs=["openssh"]))
+                self.assert_incomplete_no_counts(out, label)
+
+    def test_two_unowned_paths_in_one_batch_rc2_succeeds(self):
+        s = FakePacmanSystem()
+        s.vendor("sshd.service", "openssh")
+        s.local("rogue-a.service")
+        s.local("rogue-b.service")
+        out = uc.classify(s, claims(pkgs=["openssh"]))
+        self.assertEqual(out["summary"]["extra_scan"], "complete")
+        self.assertEqual(out["summary"]["extra_entries"], 2)
+        self.assertEqual(one_unit(out, "sshd.service")["verdict"], "clean")
+        self.assertEqual(one_unit(out, "rogue-a.service")["verdict"], "extra")
+        self.assertEqual(one_unit(out, "rogue-b.service")["verdict"], "extra")
+
+    def test_shared_alpm_file_two_owners_first_match_only_in_qo_marks_incomplete(self):
+        p = U + "/sshd.service"
+        s = FakePacmanSystem()
+        s.vendor("sshd.service", "openssh")
+        s.pacman_owners[p] = [("openssh", "9.9p1-2"), ("shadow-ssh", "1.0-1")]
+        out = uc.classify(s, claims(pkgs=["openssh"]))
+        self.assert_incomplete_no_counts(out)
+        u = one_unit(out, "sshd.service")
+        self.assertEqual(u["verdict"], "incomplete")
+        self.assertIn("ambiguous pacman ownership", u["why"])
+        self.assertIn("shadow-ssh", u["why"])
+
+    def test_ql_manifest_unverifiable_contradictory_and_error_fail_closed(self):
+        p = U + "/sshd.service"
+        s1 = FakePacmanSystem()
+        s1.vendor("sshd.service", "openssh")
+        s1.pacman_ql_handler = lambda _argv: (0, "pacman /usr/bin/pacman\n", "")
+        out1 = uc.classify(s1, claims(pkgs=["openssh"]))
+        self.assert_incomplete_no_counts(out1)
+        self.assertIn("unverifiable pacman ownership", one_unit(out1, "sshd.service")["why"])
+
+        s2 = FakePacmanSystem()
+        s2.local("rogue.service")
+        s2.pacman_ql_handler = lambda _argv: (
+            0, "pacman /usr/bin/pacman\nrogue-pkg %s/rogue.service\n" % E, ""
+        )
+        out2 = uc.classify(s2, claims())
+        self.assert_incomplete_no_counts(out2)
+        self.assertIn("contradictory pacman ownership", one_unit(out2, "rogue.service")["why"])
+
+        s3 = FakePacmanSystem()
+        s3.vendor("sshd.service", "openssh")
+        s3.pacman_ql_handler = lambda _argv: (1, "", "error: failed to initialize alpm library\n")
+        out3 = uc.classify(s3, claims(pkgs=["openssh"]))
+        self.assert_incomplete_no_counts(out3)
+
+        s4 = FakePacmanSystem()
+        s4.vendor("sshd.service", "openssh")
+        s4.pacman_ql_handler = lambda _argv: (
+            0,
+            "pacman /usr/bin/pacman\nopenssh %s\ndocs /usr/share/doc/caf\ufffd.txt\n" % p,
+            "",
+        )
+        out4 = uc.classify(s4, claims(pkgs=["openssh"]))
+        self.assertEqual(out4["summary"]["extra_scan"], "complete")
+
+        s5 = FakePacmanSystem()
+        s5.vendor("sshd.service", "openssh")
+        s5.pacman_ql_handler = lambda _argv: (
+            0,
+            "pacman /usr/bin/pacman\nopenssh %s\nweird %s/caf\ufffd.service\n" % (p, U),
+            "",
+        )
+        out5 = uc.classify(s5, claims(pkgs=["openssh"]))
+        self.assert_incomplete_no_counts(out5)
+
+    def test_spawn_oserror_and_invalid_api_paths_fail_closed_to_json(self):
+        s_ctrl = FakePacmanSystem()
+        s_ctrl.vendor("sshd.service", "openssh")
+
+        def raise_on_ctrl(paths, _argv):
+            raise OSError("Exec format error")
+
+        s_ctrl.pacman_handler = raise_on_ctrl
+        out_ctrl = uc.classify(s_ctrl, claims(pkgs=["openssh"]))
+        self.assert_incomplete_no_counts(out_ctrl)
+        self.assertTrue(any("pacman launch failed" in r for r in out_ctrl["incomplete"]), out_ctrl["incomplete"])
+
+        s_batch = FakePacmanSystem()
+        s_batch.vendor("sshd.service", "openssh")
+
+        def raise_on_batch(paths, _argv):
+            if paths == ["/usr/bin/pacman"]:
+                return 0, "/usr/bin/pacman is owned by pacman 7.0.0-1\n", ""
+            raise PermissionError("pacman became non-executable")
+
+        s_batch.pacman_handler = raise_on_batch
+        out_batch = uc.classify(s_batch, claims(pkgs=["openssh"]))
+        self.assert_incomplete_no_counts(out_batch)
+        self.assertTrue(any("pacman launch failed" in r for r in out_batch["incomplete"]), out_batch["incomplete"])
+
+        for bad_db in ("-bad", "", "/tmp/db\x00evil", "/tmp/db\nevil"):
+            with self.subTest(bad_db=bad_db):
+                s_bad = FakePacmanSystem(pkg_manager="pacman", pacman_dbpath=bad_db)
+                s_bad.vendor("sshd.service", "openssh")
+                out_bad = uc.classify(s_bad, claims(pkgs=["openssh"]))
+                self.assert_incomplete_no_counts(out_bad)
+                self.assertEqual(s_bad.commands, [])
+
+        s_path = FakePacmanSystem()
+        for bad_p in ("/etc/systemd/system/a\x00b.service", "/etc/systemd/system/a\nb.service", "relative.service"):
+            with self.subTest(bad_p=bad_p):
+                with self.assertRaises(uc.PacmanUnavailable):
+                    uc.query_pacman(s_path, [bad_p])
+        self.assertEqual(s_path.commands, [])
 
 
 class PacmanHealthCheckAndBackendSelection(unittest.TestCase):
@@ -689,10 +849,12 @@ class PacmanHealthCheckAndBackendSelection(unittest.TestCase):
             ["pacman", "-U", "pkg.tar.zst"],
             ["pacman", "-Q"],
             ["pacman", "-Ql", "openssh"],
+            ["pacman", "--dbpath", "/tmp/db", "-Ql", "openssh"],
             ["pacman", "-Qo", "/usr/bin/pacman"],
             ["pacman", "-Qo", "-S", "openssh"],
             ["pacman", "--dbpath", "-Qo", "--", "/usr/bin/pacman"],
             ["pacman", "--dbpath", "", "-Qo", "--", "/usr/bin/pacman"],
+            ["pacman", "--dbpath", "/tmp/db\x00x", "-Qo", "--", "/usr/bin/pacman"],
             ["pacman", "--dbpath", "/tmp/db", "-S", "openssh"],
         ):
             with self.subTest(argv=bad):
@@ -702,6 +864,8 @@ class PacmanHealthCheckAndBackendSelection(unittest.TestCase):
         for ok in (
             ["pacman", "-Qo", "--", "/usr/bin/pacman"],
             ["pacman", "--dbpath", "/tmp/db", "-Qo", "--", "/usr/bin/pacman"],
+            ["pacman", "-Ql"],
+            ["pacman", "--dbpath", "/tmp/db", "-Ql"],
         ):
             with self.subTest(argv=ok):
                 rc, _out, _err = env.run(ok)
@@ -731,16 +895,23 @@ dbpath = None
 if len(args) >= 2 and args[0] == "--dbpath":
     dbpath = args[1]
     args = args[2:]
-if args[:2] != ["-Qo", "--"]:
+mode = None
+if args == ["-Ql"]:
+    mode = "ql"
+    paths = []
+elif args[:2] == ["-Qo", "--"]:
+    mode = "qo"
+    paths = args[2:]
+else:
     sys.stderr.write("error: invalid option\\n")
     sys.exit(2)
-paths = args[2:]
 local_dir = os.path.join(dbpath, "local") if dbpath else "/nonexistent"
 if not os.path.isdir(local_dir):
     sys.stderr.write("error: failed to initialize alpm library\\n")
     sys.stderr.write("(could not find or read directory: %s)\\n" % (dbpath or ""))
     sys.exit(1)
-index = {{}}
+first_owner = {{}}
+all_entries = []
 for entry in sorted(os.listdir(local_dir)):
     edir = os.path.join(local_dir, entry)
     if not os.path.isdir(edir):
@@ -774,11 +945,19 @@ for entry in sorted(os.listdir(local_dir)):
             if not line:
                 in_files = False
                 continue
-            if in_files and not line.endswith("/"):
-                index["/" + line] = (name, ver)
+            if in_files:
+                abs_p = "/" + line
+                all_entries.append((name, abs_p))
+                if not line.endswith("/") and abs_p not in first_owner:
+                    # Match real pacman 7.1.0 query_fileowner: first match wins.
+                    first_owner[abs_p] = (name, ver)
+if mode == "ql":
+    for name, abs_p in all_entries:
+        sys.stdout.write("%s %s\\n" % (name, abs_p))
+    sys.exit(0)
 rc = 0
 for p in paths:
-    hit = index.get(p)
+    hit = first_owner.get(p)
     if hit:
         sys.stdout.write("%s is owned by %s %s\\n" % (p, hit[0], hit[1]))
     else:
@@ -844,6 +1023,37 @@ class PacmanSyntheticAlpmDbSubprocess(unittest.TestCase):
             self.assertEqual(res[U + "/sshd.service"], ("owners", ["openssh"]))
             self.assertTrue(all(res[p] == ("owners", []) for p in unowned))
 
+    def test_real_env_run_shared_alpm_file_cross_checked_by_ql(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bindir = os.path.join(tmp, "bin")
+            dbpath = os.path.join(tmp, "alpm-db")
+            os.mkdir(bindir)
+            self._make_fake_pacman(bindir)
+            write_alpm_package(dbpath, "pacman", "7.1.0-1", ["/usr/bin/pacman"])
+            write_alpm_package(dbpath, "openssh", "9.9p1-2", [U + "/sshd.service"])
+            write_alpm_package(dbpath, "shadow-ssh", "1.0-1", [U + "/sshd.service"])
+
+            env = uc.Env(path=bindir, pkg_manager="pacman", pacman_dbpath=dbpath)
+            rc, out, err = env.run(["pacman", "--dbpath", dbpath, "-Qo", "--", U + "/sshd.service"])
+            self.assertEqual((rc, err), (0, ""))
+            self.assertEqual(out.strip(), "%s is owned by openssh 9.9p1-2" % (U + "/sshd.service"))
+
+            res = uc.query_pacman(env, [U + "/sshd.service"])
+            self.assertEqual(res[U + "/sshd.service"][0], "unknown")
+            self.assertIn("openssh", res[U + "/sshd.service"][1])
+            self.assertIn("shadow-ssh", res[U + "/sshd.service"][1])
+
+    def test_real_env_run_unexecutable_pacman_translates_oserror(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bindir = os.path.join(tmp, "bin")
+            os.mkdir(bindir)
+            bad_exec = "#!/nonexistent-tendcf-interpreter-path\n"
+            self._make_fake_pacman(bindir, script_text=bad_exec)
+            env = uc.Env(path=bindir, pkg_manager="pacman")
+            ok, why = uc.pacman_usable(env)
+            self.assertFalse(ok)
+            self.assertIn("pacman launch failed", why)
+
     def test_real_env_run_fails_closed_on_missing_or_empty_alpm_db(self):
         with tempfile.TemporaryDirectory() as tmp:
             bindir = os.path.join(tmp, "bin")
@@ -890,6 +1100,9 @@ class PacmanSyntheticAlpmDbSubprocess(unittest.TestCase):
             ["--claims-json", claims_json, "--pkg-manager", "dpkg", "--pacman-dbpath", "/tmp/p"],
             ["--claims-json", claims_json, "--pkg-manager", "pacman", "--dpkg-admindir", "/tmp/d"],
             ["--claims-json", claims_json, "--pkg-manager", "rpm"],
+            ["--claims-json", claims_json, "--pkg-manager", "pacman", "--pacman-dbpath=-bad"],
+            ["--claims-json", claims_json, "--pkg-manager", "pacman", "--pacman-dbpath", ""],
+            ["--claims-json", claims_json, "--pkg-manager", "pacman", "--pacman-dbpath", "/tmp/a\x00b"],
         ):
             with self.subTest(args=bad_args):
                 with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:

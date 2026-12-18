@@ -128,16 +128,26 @@ schema (`schema_version` stays unchanged).
      `--pkg-manager dpkg|pacman|auto` (plus `--pacman-dbpath` for synthetic
      local ALPM databases in tests). If `dpkg-query` is present with a broken
      database, `auto` fails closed rather than falling back to `pacman`.
-   - Enforces a read-only subprocess allowlist (`pacman -Qo -- <paths>`, with
-     optional leading `--dbpath <dir>`): `--` is required before path arguments
-     so mutating or query-mode flags cannot be smuggled.
+   - Enforces a read-only subprocess allowlist (`pacman -Qo -- <paths>` and
+     exact `pacman -Ql`, with optional leading `--dbpath <dir>`): `--` is
+     required before path arguments on `-Qo` and `-Ql` takes no extra arguments
+     so mutating or unintended query flags cannot be smuggled.
+   - **Exact exit-code and complete-manifest cross-check:** batches `-Qo` to at
+     most 100 paths (keeping pacman's per-miss exit count strictly below
+     timeout `124`, not-found `127`, signal `>= 128`, and 8-bit wraparound),
+     requires `rc` to equal the exact count of distinct confirmed misses with
+     one answer per requested path, and cross-checks ownership against the full
+     installed file manifest (`pacman -Ql`) so shared/multi-owner ALPM files
+     (where `-Qo` stops at the first package match) and unverifiable answers
+     always fail closed to `incomplete`.
    - **K7 positive-control DB health check:** before classifying units, probes
-     `pacman -Qo -- /usr/bin/pacman` and requires a valid package owner. Missing
-     binaries, empty/unreadable ALPM databases, `error: failed to initialize
-     alpm library`, permission errors, timeouts, unexpected stderr lines,
-     malformed stdout lines, and duplicate/multi-owner lines all fail closed to
-     `extra_scan: "incomplete"` with counts omitted — a broken `pacman` is never
-     treated as "unowned".
+     `pacman -Qo -- /usr/bin/pacman` corroborated by `pacman -Ql` and requires
+     a valid single package owner. Missing binaries, spawn failures, invalid
+     `--pacman-dbpath` values, empty/unreadable ALPM databases, `error: failed
+     to initialize alpm library`, permission errors, timeouts, unexpected stderr
+     lines, malformed stdout lines, lossy UTF-8 / ambiguous line separators, and
+     duplicate/multi-owner records all fail closed to `extra_scan: "incomplete"`
+     with counts omitted — a broken `pacman` is never treated as "unowned".
    - **Verdict parity:** vendor units owned by declared `unit-package` entries,
      undeclared packages (`extra`), unowned `/etc/systemd/system/` units
      (`extra` unless claimed), local drop-in overrides or masks over
