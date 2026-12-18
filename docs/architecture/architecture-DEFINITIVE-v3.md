@@ -1379,26 +1379,42 @@ CFEngine + `tendcf-validate` (D45, below).
        `touchIDAuthenticationAllowableReuseDuration = 0`,
        `localizedFallbackTitle = ""` and strict biometric-only policy: no
        passcode, Apple Watch or `userPresence` fallback;
-     - strict JCS parse, canonical byte-equality and `briefing_sha256`
-       verified over the actual briefing bytes (`N2`) before the prompt;
-       in strict per-change pilot mode (`disallow_standing_grants: true`),
-       `standing-*` records are refused (`E4`) by the helper **and** on the
-       device, in the device-pinned production entry point and validator
-       (a helper that merely declines to sign is not the control). In
-       Design A delegated pilot mode (item 9 below), the owner uses local
-       Touch ID `tendcf-owner-sign` to explicitly enroll or revoke a
-       distinct, revocable AI `covered-signer` key via `v11`
-       `standing-enrollment` / revocation, and to sign safeguard opt-out
-       updates, `R1`/`R7` changes, and safeguard-halted escalations; the
-       owner helper never signs as the AI `covered-signer` key;
+     - strict JCS parse and canonical byte-equality before the prompt,
+       separated by record type (no schema change):
+       - **per-change accepts (`accept`):** verify `briefing_sha256` over
+         the actual complete briefing bytes (`N2`, `tools/tendcf_validate.py:13634–13646`)
+         and bind host, release, and single-use `nonce`; applies to every
+         per-change pilot accept (including `ordinary` in strict mode,
+         `R1`/`R7` changes, and safeguard-halted escalations);
+       - **strict per-change pilot mode (`disallow_standing_grants: true`):**
+         `standing-*` records are refused (`E4`) by the helper **and** on
+         the device, in the device-pinned production entry point and
+         validator (a helper that merely declines to sign is not the
+         control);
+       - **Design A delegated governance ceremonies (item 9 below):** the
+         owner uses local Touch ID `tendcf-owner-sign` over a trusted
+         display to sign `standing-enrollment` (distinct, revocable AI
+         `covered-signer` key; binds canonical grant payload, baseline
+         generation, grant ID, and `nonce` — `schema/approval-record.schema.json:250–265`
+         forbids `briefing_sha256`), `revocation` (binds canonical
+         revocation payload and grant ID — `:279–287` forbids `nonce` and
+         `briefing_sha256`), and `safeguard-policy-update` (binds host,
+         signer, algorithm, `safeguard-nonce`, canonical `SafeguardPolicy`,
+         and `r9_disclosure_sha256` when disabling R9 categories —
+         `tools/v11_contract.py:2331–2344` excludes `briefing_sha256`).
+         The owner helper never signs as the AI `covered-signer` key;
      - **binding to the frozen transaction:** a digest over
        caller-supplied bytes is not enough. The helper checks the pinned
        host and the pinned signer, shows the trusted, complete,
-       non-truncated change display (`N6`/`E10`), puts transaction-specific
-       context (host, release, nonce) in the prompt, and signs exactly the
-       frozen canonical bytes it displayed. The device independently
-       recomputes the binding for every pilot accept. The helper and its
-       launch path must stay outside proposer and agent control:
+       non-truncated display on its own surface (`N6`/`E10` change display
+       for `accept`; full canonical governance payload for enrollment,
+       revocation, or safeguard update), puts record-appropriate context in
+       the prompt (host, release, and `nonce` for `accept`; host, grant
+       ID/generation, and applicable `nonce` / `safeguard-nonce` / R9
+       disclosure for governance records), and signs exactly the frozen
+       canonical bytes it displayed. The device independently recomputes
+       the binding for every pilot accept and governance update. The helper
+       and its launch path must stay outside proposer and agent control:
        **required behavior, not yet shown.** Evidence pending (`N3`): (i)
        the helper's install path and its write permissions lie outside
        every agent-writable directory; (ii) a negative test shows the
@@ -1534,23 +1550,21 @@ CFEngine + `tendcf-validate` (D45, below).
      drift. That path has no TUF expiry
      check, so if TUF metadata expires during a long absence it still
      converges that generation (consistent with `§9.6`).
-     *Required behavior, pending:* periodic, unattended scheduling of
-     that call by the user LaunchAgent while the Mac is awake. No shipped
-     periodic caller provides it today (the Darwin VM harness invokes
-     `apply-user` explicitly, `deploy/darwin/state1-vm/state1_vm.py`);
-     the evidence is the installed job and its invocation record, pending
-     `U1`/`U2`. *Status update (2026-12-13, `master` `4c7def0`):* still true:
-     no installer, plist or `launchctl` call for a periodic user-scope
-     `apply-user` exists under `tools/`, `compiler/`, `deploy/` or `policy/`
-     (`deploy/darwin/tendcf-install.sh:10,48–49` writes only the VM-only root
-     LaunchDaemons `org.tendcf.execd` and `org.tendcf.audit-shipper`, labels
-     at `:91–94`, shipper bootstrap `:2665–2669`; `policy/tendcf_services.cf`
-     `tendcf_services_apply` `:1111`, plist rendering `:1968–1997`, renders
-     only declared `service` plists, which `E1` excludes from the `U2` pilot,
-     and `tendcf_ensure_user_launchagents` `:974` only creates the
-     `~/Library/LaunchAgents` directory; the Wave 4a canary,
-     `deploy/darwin/state1-vm/state1_vm.py --wave4a-capsule` `:7725`, invokes
-     `apply-user` explicitly, `:4114`, `:4122`). The installed-job evidence is therefore listed
+     *Required behavior, shipped in VM and pending on real host:* periodic,
+     unattended scheduling of that call by the user LaunchAgent while the
+     Mac is awake. *Status update (2026-12-18, `master` `10f5bf9`):* the
+     periodic user `LaunchAgent` wrapper (`deploy/darwin/user_launchagent.py`)
+     has shipped (PRs `#212`, `#229`, `#238`) and passed its live macOS Tart
+     VM scheduled canary (PR `#246`, run `20261218T222323Z-4451`, cited in
+     `master-implementation-plan-2026-12-10.md` `§3.1` LaunchAgent row);
+     real-host `U2a` installation/inspection and `U2b` scheduled invocation
+     records remain pending. *(Historical 2026-12-13 note at `4c7def0`:*
+     prior to `#212`, no installer, plist or `launchctl` call for a periodic
+     user-scope `apply-user` existed under `tools/`, `compiler/`, `deploy/`
+     or `policy/` — `deploy/darwin/tendcf-install.sh` wrote only the VM-only
+     root LaunchDaemons, `policy/tendcf_services.cf` rendered only declared
+     `service` plists excluded by `E1`, and the Wave 4a VM harness invoked
+     `apply-user` explicitly.) The installed-job evidence is therefore listed
      in `master-implementation-plan-2026-12-10.md` `§3.1` (row `LaunchAgent`)
      as a `U2a` pre-first-write item plus a `U2b` observed-invocation item,
      so unattended scheduling cannot be skipped when that checklist is ticked.
