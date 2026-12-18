@@ -115,6 +115,16 @@ class Env:
         env = {"LC_ALL": "C", "LANG": "C", "SYSTEMD_COLORS": "0",
                "SYSTEMD_PAGER": "", "PATH": self.path}
         try:
+            if tool == "pacman":
+                # Capture raw bytes so CPython text-mode universal newlines cannot
+                # silently fold CR/CRLF into LF before strict pacman line validation.
+                r = subprocess.run([exe] + list(argv[1:]), capture_output=True,
+                                   env=env, timeout=self.timeout, check=False)
+                return (
+                    r.returncode,
+                    r.stdout.decode("utf-8", errors="replace"),
+                    r.stderr.decode("utf-8", errors="replace"),
+                )
             r = subprocess.run([exe] + list(argv[1:]), capture_output=True, text=True,
                                errors="replace", env=env, timeout=self.timeout, check=False)
         except subprocess.TimeoutExpired:
@@ -537,28 +547,58 @@ PACMAN_MAX_CHUNK = 100
 def query_pacman_manifest(env, wanted_paths):
     """Cross-check queried paths against the complete installed ALPM file list
     (`pacman -Ql`) because `pacman -Qo` stops at the first matching package for
-    regular files and symlinks. Returns {literal_path: sorted_unique_pkg_list}
-    for paths in `wanted_paths` that appear in the manifest."""
-    wanted_set = set(wanted_paths)
-    wanted_dirs = {os.path.dirname(p) for p in wanted_set}
+    regular files and symlinks. Canonicalizes parent directories while preserving
+    final symlinks so usrmerge aliases (`/lib/...` vs `/usr/lib/...`) cannot hide
+    a second owning package. Always verifies the positive-control binary in each
+    manifest and rejects duplicate records for queried/control paths.
+    Returns {canonical_parent_path: sorted_unique_pkg_list}."""
+    dir_cache = {}
+
+    def canon_cached(path):
+        parent = os.path.dirname(path)
+        cparent = dir_cache.get(parent)
+        if cparent is None:
+            cparent = env.realpath(parent)
+            dir_cache[parent] = cparent
+        return os.path.join(cparent, os.path.basename(path))
+
+    wanted_canon = {canon_cached(p) for p in wanted_paths}
+    control_canon = {canon_cached(p) for p in PACMAN_CONTROL_PATHS}
+    tracked_canon = wanted_canon | control_canon
+    tracked_dirs = {os.path.dirname(cp) for cp in tracked_canon}
     rc, out, err = _run_pacman(env, pacman_prefix(env) + ["-Ql"])
     if rc != 0:
         raise PacmanUnavailable("pacman -Ql rc=%s: %s" % (rc, err.strip()[:200]))
     if err:
         raise PacmanUnavailable("unexpected pacman -Ql stderr: %s" % err.strip()[:200])
     lines = _split_pacman_lines(out, "pacman -Ql stdout", allow_replacement=True)
-    owners_by_path = {}
+    owners_by_canon = {}
     for line in lines:
         pkg, sep, path = line.partition(" ")
         if sep != " " or not PACMAN_PKG_RE.match(pkg) or not path.startswith("/"):
             raise PacmanUnavailable("malformed pacman -Ql line: %r" % line[:200])
-        if "\ufffd" in path:
-            if os.path.dirname(path) in wanted_dirs:
+        if path.endswith("/"):
+            if "\ufffd" in path and os.path.dirname(canon_cached(path.rstrip("/") or "/")) in tracked_dirs:
                 raise PacmanUnavailable("lossy UTF-8 decoding in pacman -Ql near queried path: %r" % path[:200])
             continue
-        if path in wanted_set:
-            owners_by_path.setdefault(path, set()).add(pkg)
-    return {p: sorted(pkgs) for p, pkgs in owners_by_path.items()}
+        cpath = canon_cached(path)
+        if "\ufffd" in path:
+            if os.path.dirname(cpath) in tracked_dirs:
+                raise PacmanUnavailable("lossy UTF-8 decoding in pacman -Ql near queried path: %r" % path[:200])
+            continue
+        if cpath in tracked_canon:
+            pkgs = owners_by_canon.setdefault(cpath, [])
+            if pkg in pkgs:
+                raise PacmanUnavailable("duplicate pacman -Ql record for %s (%s)" % (cpath, pkg))
+            pkgs.append(pkg)
+    control_owners = [owners_by_canon.get(cp, []) for cp in sorted(control_canon)]
+    if any(len(pkgs) > 1 for pkgs in control_owners):
+        raise PacmanUnavailable("ambiguous pacman -Ql control ownership for %s" % (PACMAN_CONTROL_PATHS[0],))
+    if not any(len(pkgs) == 1 for pkgs in control_owners):
+        raise PacmanUnavailable(
+            "pacman -Ql manifest reports no owner for positive-control binary %s" % (PACMAN_CONTROL_PATHS[0],)
+        )
+    return {cp: sorted(pkgs) for cp, pkgs in owners_by_canon.items()}
 
 
 def query_pacman(env, paths, chunk=PACMAN_MAX_CHUNK):
@@ -619,7 +659,7 @@ def query_pacman(env, paths, chunk=PACMAN_MAX_CHUNK):
     manifest = query_pacman_manifest(env, paths)
     result = {}
     for p in paths:
-        ql_pkgs = manifest.get(p, [])
+        ql_pkgs = manifest.get(canon_path(env, p), [])
         if p in qo_owners:
             qo_pkg = qo_owners[p]
             if ql_pkgs == [qo_pkg]:

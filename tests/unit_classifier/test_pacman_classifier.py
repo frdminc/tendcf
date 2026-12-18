@@ -735,6 +735,76 @@ class PacmanFailClosed(unittest.TestCase):
         out5 = uc.classify(s5, claims(pkgs=["openssh"]))
         self.assert_incomplete_no_counts(out5)
 
+    def test_ql_symlinked_parent_alias_catches_second_owner_and_preserves_final_link(self):
+        # /lib -> usr/lib: -Qo reports only declared 'openssh' for /usr/lib/systemd/system/sshd.service,
+        # while -Ql lists 'openssh' under /usr/lib/... and 'shadow-ssh' under /lib/...
+        s = FakePacmanSystem()
+        s.vendor("sshd.service", "openssh")
+        s.pacman_ql_handler = lambda _argv: (
+            0,
+            "pacman /usr/bin/pacman\n"
+            "openssh /usr/lib/systemd/system/sshd.service\n"
+            "shadow-ssh /lib/systemd/system/sshd.service\n",
+            "",
+        )
+        out = uc.classify(s, claims(pkgs=["openssh"]))
+        self.assert_incomplete_no_counts(out)
+        u = one_unit(out, "sshd.service")
+        self.assertEqual(u["verdict"], "incomplete")
+        self.assertIn("ambiguous pacman ownership", u["why"])
+        self.assertIn("shadow-ssh", u["why"])
+
+        # Final leaf symlink is NOT resolved when matching -Ql: an alias link under /usr/lib/...
+        # pointing to sshd.service matches its own path, not its target's path.
+        s2 = FakePacmanSystem()
+        s2.vendor("sshd.service", "openssh")
+        s2._put(U + "/ssh.service", ("link", "sshd.service"), pkg="openssh")
+        s2.units["sshd.service"]["Names"] = "sshd.service ssh.service"
+        s2.pacman_ql_handler = lambda _argv: (
+            0,
+            "pacman /usr/bin/pacman\n"
+            "openssh /usr/lib/systemd/system/sshd.service\n"
+            "openssh /lib/systemd/system/ssh.service\n",
+            "",
+        )
+        out2 = uc.classify(s2, claims(pkgs=["openssh"]))
+        self.assertEqual(out2["summary"]["extra_scan"], "complete")
+        self.assertEqual(one_unit(out2, "sshd.service")["verdict"], "clean")
+
+    def test_ql_empty_second_manifest_and_duplicate_queried_records_fail_closed(self):
+        # Case 1: K7 control passes, then scan's -Ql returns rc=0 empty while -Qo only has misses.
+        s1 = FakePacmanSystem()
+        s1.local("rogue.service")
+        ql_calls = {"n": 0}
+
+        def ql_empty_second(_argv):
+            ql_calls["n"] += 1
+            if ql_calls["n"] == 1:
+                return 0, "pacman /usr/bin/pacman\n", ""
+            return 0, "", ""
+
+        s1.pacman_ql_handler = ql_empty_second
+        out1 = uc.classify(s1, claims())
+        self.assert_incomplete_no_counts(out1)
+        self.assertTrue(any("positive-control" in r for r in out1["incomplete"]), out1["incomplete"])
+
+        # Case 2: Duplicate (pkg, path) record in -Ql (including via /lib vs /usr/lib alias).
+        for label, ql_out in (
+            ("exact_duplicate",
+             "pacman /usr/bin/pacman\nopenssh /usr/lib/systemd/system/sshd.service\n"
+             "openssh /usr/lib/systemd/system/sshd.service\n"),
+            ("alias_duplicate",
+             "pacman /usr/bin/pacman\nopenssh /usr/lib/systemd/system/sshd.service\n"
+             "openssh /lib/systemd/system/sshd.service\n"),
+        ):
+            with self.subTest(label=label):
+                s2 = FakePacmanSystem()
+                s2.vendor("sshd.service", "openssh")
+                s2.pacman_ql_handler = lambda _argv, _o=ql_out: (0, _o, "")
+                out2 = uc.classify(s2, claims(pkgs=["openssh"]))
+                self.assert_incomplete_no_counts(out2, label)
+                self.assertTrue(any("duplicate pacman -Ql record" in r for r in out2["incomplete"]), out2["incomplete"])
+
     def test_spawn_oserror_and_invalid_api_paths_fail_closed_to_json(self):
         s_ctrl = FakePacmanSystem()
         s_ctrl.vendor("sshd.service", "openssh")
@@ -1053,6 +1123,40 @@ class PacmanSyntheticAlpmDbSubprocess(unittest.TestCase):
             ok, why = uc.pacman_usable(env)
             self.assertFalse(ok)
             self.assertIn("pacman launch failed", why)
+
+    def test_real_env_run_rejects_raw_crlf_cr_and_invalid_utf8_in_qo_and_ql(self):
+        # Proves real Env.run captures raw bytes for pacman (no Python text-mode CR/CRLF folding).
+        p = U + "/sshd.service"
+        cases = [
+            ("qo_stdout_crlf",
+             "if args[:2] == ['-Qo', '--']: sys.stdout.buffer.write(b'%s is owned by openssh 9.9p1-2\\r\\n'); sys.exit(0)\n"
+             "sys.stdout.buffer.write(b'pacman /usr/bin/pacman\\nopenssh %s\\n'); sys.exit(0)\n" % (p, p)),
+            ("qo_stderr_crlf",
+             "if args[:2] == ['-Qo', '--']: sys.stderr.buffer.write(b'error: No package owns %s\\r\\n'); sys.exit(1)\n"
+             "sys.stdout.buffer.write(b'pacman /usr/bin/pacman\\n'); sys.exit(0)\n" % p),
+            ("qo_stdout_bad_utf8",
+             "if args[:2] == ['-Qo', '--']: sys.stdout.buffer.write(b'%s is owned by openssh 9.9p1-2\\xff\\n'); sys.exit(0)\n"
+             "sys.stdout.buffer.write(b'pacman /usr/bin/pacman\\nopenssh %s\\n'); sys.exit(0)\n" % (p, p)),
+            ("qo_stderr_bad_utf8",
+             "if args[:2] == ['-Qo', '--']: sys.stderr.buffer.write(b'error: No package owns %s\\xff\\n'); sys.exit(1)\n"
+             "sys.stdout.buffer.write(b'pacman /usr/bin/pacman\\n'); sys.exit(0)\n" % p),
+            ("ql_stdout_crlf",
+             "if args[:2] == ['-Qo', '--']: sys.stdout.buffer.write(b'%s is owned by openssh 9.9p1-2\\n'); sys.exit(0)\n"
+             "sys.stdout.buffer.write(b'pacman /usr/bin/pacman\\r\\nopenssh %s\\n'); sys.exit(0)\n" % (p, p)),
+            ("ql_stdout_bad_utf8_in_unit_dir",
+             "if args[:2] == ['-Qo', '--']: sys.stdout.buffer.write(b'%s is owned by openssh 9.9p1-2\\n'); sys.exit(0)\n"
+             "sys.stdout.buffer.write(b'pacman /usr/bin/pacman\\nopenssh %s\\nweird %s/bad\\xff.service\\n'); sys.exit(0)\n"
+             % (p, p, U)),
+        ]
+        for label, body_tail in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                bindir = os.path.join(tmp, "bin")
+                os.mkdir(bindir)
+                script = "#!%s\nimport sys\nargs = sys.argv[1:]\n%s" % (sys.executable, body_tail)
+                self._make_fake_pacman(bindir, script_text=script)
+                env = uc.Env(path=bindir, pkg_manager="pacman")
+                with self.assertRaises(uc.PacmanUnavailable):
+                    uc.query_pacman(env, [p])
 
     def test_real_env_run_fails_closed_on_missing_or_empty_alpm_db(self):
         with tempfile.TemporaryDirectory() as tmp:

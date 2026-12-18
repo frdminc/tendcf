@@ -137,17 +137,24 @@ schema (`schema_version` stays unchanged).
      timeout `124`, not-found `127`, signal `>= 128`, and 8-bit wraparound),
      requires `rc` to equal the exact count of distinct confirmed misses with
      one answer per requested path, and cross-checks ownership against the full
-     installed file manifest (`pacman -Ql`) so shared/multi-owner ALPM files
-     (where `-Qo` stops at the first package match) and unverifiable answers
-     always fail closed to `incomplete`.
+     installed file manifest (`pacman -Ql`, matching canonical parent paths
+     while preserving final symlinks and requiring the positive-control binary
+     in every scan manifest) so shared/multi-owner ALPM files (including
+     `/lib` vs `/usr/lib` aliases where `-Qo` stops at the first match),
+     duplicate manifest records, and unverifiable answers all fail closed to
+     `incomplete`.
    - **K7 positive-control DB health check:** before classifying units, probes
      `pacman -Qo -- /usr/bin/pacman` corroborated by `pacman -Ql` and requires
-     a valid single package owner. Missing binaries, spawn failures, invalid
-     `--pacman-dbpath` values, empty/unreadable ALPM databases, `error: failed
-     to initialize alpm library`, permission errors, timeouts, unexpected stderr
-     lines, malformed stdout lines, lossy UTF-8 / ambiguous line separators, and
-     duplicate/multi-owner records all fail closed to `extra_scan: "incomplete"`
-     with counts omitted — a broken `pacman` is never treated as "unowned".
+     a valid single package owner. Invalid CLI `--pacman-dbpath` values exit 2
+     via `argparse`; invalid API `pacman_dbpath` values, missing binaries,
+     spawn failures, empty/unreadable ALPM databases, `error: failed to
+     initialize alpm library`, permission errors, timeouts, unexpected stderr
+     lines, malformed stdout lines, ambiguous line separators (captured from
+     raw bytes without text-mode CR/CRLF folding), lossy UTF-8 decoding in
+     `-Qo` or near queried/control directories in `-Ql` (unrelated non-UTF-8
+     paths elsewhere in `-Ql` are tolerated), and duplicate/multi-owner records
+     all fail closed to `extra_scan: "incomplete"` with counts omitted — a
+     broken `pacman` is never treated as "unowned".
    - **Verdict parity:** vendor units owned by declared `unit-package` entries,
      undeclared packages (`extra`), unowned `/etc/systemd/system/` units
      (`extra` unless claimed), local drop-in overrides or masks over
