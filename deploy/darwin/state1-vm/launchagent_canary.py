@@ -669,6 +669,10 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
             if r_mk.rc != 0:
                 raise LaunchAgentCanaryError(f"guest mkdir failed: {r_mk.stderr.strip()}")
             s1.rssh(ctx, t, ["/bin/chmod", "0700", f"{GUEST_HOME}/.local", f"{GUEST_HOME}/.local/libexec", GUEST_LIBEXEC, f"{GUEST_HOME}/.local/state", GUEST_SHARE_DIR], timeout=30)
+            # Pre-create ~/.config (0755) matching a real user home so R20/H3 does not refuse creating a privileged-ancestor parent.
+            r_cfg = s1.rssh(ctx, t, ["/bin/mkdir", "-p", "-m", "0755", f"{GUEST_HOME}/.config"], timeout=30)
+            if r_cfg.rc != 0:
+                raise LaunchAgentCanaryError(f"guest mkdir .config failed: {r_cfg.stderr.strip()}")
 
             _upload_bytes(s1, ctx, t, f"{GUEST_LIBEXEC}/user_launchagent.py", USER_LAUNCHAGENT_SCRIPT.read_bytes(), mode=0o700)
             for fname in VALIDATOR_TOOL_FILES:
