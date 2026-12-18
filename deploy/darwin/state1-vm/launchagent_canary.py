@@ -467,18 +467,22 @@ def find_pre_consent_scheduled_record(
     return None
 
 
+def _valid_boot_epoch(val: Any) -> bool:
+    return (type(val) is int and val > 0) or (isinstance(val, str) and bool(val))
+
+
 def find_post_reboot_reconverge_record(
-    records: Sequence[dict[str, Any]], *, pre_boot_epoch: str, label: str = CANARY_LABEL
+    records: Sequence[dict[str, Any]], *, pre_boot_epoch: int | str, label: str = CANARY_LABEL
 ) -> dict[str, Any] | None:
     """Find a scheduled post-reboot launchd record proving apply-user reconvergence on a new boot epoch."""
-    if not pre_boot_epoch:
-        raise LaunchAgentCanaryError("pre_boot_epoch must be non-empty")
+    if not _valid_boot_epoch(pre_boot_epoch):
+        raise LaunchAgentCanaryError("pre_boot_epoch must be a positive int or non-empty str")
     for rec in records:
         be = rec.get("boot_epoch")
         if (
             _is_scheduled_launchd_record(rec, label=label)
-            and isinstance(be, str)
-            and bool(be)
+            and _valid_boot_epoch(be)
+            and type(be) is type(pre_boot_epoch)
             and be != pre_boot_epoch
             and rec.get("event") == "apply_user"
             and rec.get("mode") == "apply-user"

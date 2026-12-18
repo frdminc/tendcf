@@ -147,6 +147,10 @@ class TestLaunchAgentCanaryPackAndRecords(unittest.TestCase):
         }
         self.assertIsNotNone(LC.find_post_reboot_reconverge_record([post_ok], pre_boot_epoch="boot-1"))
         self.assertIsNone(LC.find_post_reboot_reconverge_record([post_ok], pre_boot_epoch="boot-2"))
+        post_ok_int = {**post_ok, "boot_epoch": 1797607607}
+        self.assertIsNotNone(LC.find_post_reboot_reconverge_record([post_ok_int], pre_boot_epoch=1797607581))
+        self.assertIsNone(LC.find_post_reboot_reconverge_record([post_ok_int], pre_boot_epoch=1797607607))
+        self.assertIsNone(LC.find_post_reboot_reconverge_record([{**post_ok, "boot_epoch": True}], pre_boot_epoch=1797607581))
         self.assertIsNone(LC.find_post_reboot_reconverge_record([{**post_ok, "trigger": "manual"}], pre_boot_epoch="boot-1"))
         self.assertIsNone(LC.find_post_reboot_reconverge_record([{**post_ok, "xpc_service_name_matches": False}], pre_boot_epoch="boot-1"))
         self.assertIsNone(LC.find_post_reboot_reconverge_record([{**post_ok, "pins_verified": False}], pre_boot_epoch="boot-1"))
