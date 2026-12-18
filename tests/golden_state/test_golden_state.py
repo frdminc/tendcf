@@ -847,11 +847,14 @@ class TestGoldenStateComparatorDiscriminators(unittest.TestCase):
         target = root / "target"
         for d in (store, golden, target):
             d.mkdir(mode=0o755)
+            os.chmod(d, 0o755)
         (store / "unit-a.container").write_bytes(b"[Container]\nImage=example/a:1\n")
         (store / "unit-b.container").write_bytes(b"[Container]\nImage=example/a:1\n")
         for base in (golden, target):
             cfg = base / ".config" / "containers"
             cfg.mkdir(parents=True, mode=0o755)
+            os.chmod(base / ".config", 0o755)
+            os.chmod(cfg, 0o755)
             (cfg / "containers.conf").write_bytes(b"netns = \"pasta\"\n")
             os.chmod(cfg / "containers.conf", 0o644)
             (cfg / "auth.json").write_bytes(b"{\"auths\":{}}\n")
