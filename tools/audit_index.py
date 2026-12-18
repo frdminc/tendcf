@@ -2271,7 +2271,7 @@ def _private_staging_db(parent_dir: Path, prefix: str, schema_sql: str) -> Itera
         if conn is not None:
             try:
                 conn.close()
-            except Exception:
+            except Exception:  # noqa: BLE001  Best-effort close during staging cleanup.
                 pass
         try:
             with audit_log._open_dir_fd(parent_dir, require_private=True) as dfd:
@@ -2280,7 +2280,7 @@ def _private_staging_db(parent_dir: Path, prefix: str, schema_sql: str) -> Itera
                         os.unlink(cand, dir_fd=dfd)
                     except FileNotFoundError:
                         pass
-        except Exception:
+        except Exception:  # noqa: BLE001  Best-effort unlink if private dir_fd reopen fails.
             for cand_path in (stage_path, *(Path(f"{stage_path}{s}") for s in ("-wal", "-shm", "-journal"))):
                 try:
                     os.unlink(cand_path)
@@ -2402,7 +2402,7 @@ class AuditIndex:
                             continue
                         raise IndexFileSecurityError(
                             f"refusing unexpected orphan SQLite sidecar {sname} beside new database {self.db_path}"
-                        )
+                        ) from None
                     st_db = _create_exclusive_private_file_in_dir(dfd, self.db_path.name, mode=0o600)
                     audit_log._fsync_dir_fd(dfd)
                     hdr = b""

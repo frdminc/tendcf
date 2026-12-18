@@ -2197,7 +2197,7 @@ class TestR2ReviewRegressions(unittest.TestCase):
                 try:
                     with audit_index.AuditIndex(db, scope="device", host="mac") as widx:
                         widx.ingest_jsonl_file(ext_log)
-                except BaseException as exc:
+                except BaseException as exc:  # noqa: BLE001  Capture worker failures for the parent test.
                     writer_error.append(exc)
                 finally:
                     writer_finished.set()
@@ -2218,7 +2218,7 @@ class TestR2ReviewRegressions(unittest.TestCase):
                         jsonl_files=[prefix_log],
                         _publication_hook=_hook,
                     )
-                except BaseException as exc:
+                except BaseException as exc:  # noqa: BLE001  Capture worker failures for the parent test.
                     t_reb_err.append(exc)
 
             t_reb = threading.Thread(target=_reb_thread)
@@ -2811,7 +2811,7 @@ class TestR2ReviewRegressions(unittest.TestCase):
                             ts="2026-12-10T10:00:02Z",
                             mono_ms=200,
                         )
-                    except BaseException as exc:
+                    except BaseException as exc:  # noqa: BLE001  Capture worker failures for the parent test.
                         append_err.append(exc)
                     finally:
                         append_done.set()
