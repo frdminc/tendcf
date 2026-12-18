@@ -1700,8 +1700,15 @@ class TestIsolatedCLI(unittest.TestCase):
             status = json.loads(p_st.stdout)
             self.assertEqual(status[0]["last_seq"], 3)
 
-            # Delete and rebuild via CLI.
-            db_path.unlink()
+            # Delete (DB + any WAL/SHM/journal sidecars) and rebuild via CLI.
+            for p in (
+                db_path,
+                Path(f"{db_path}-wal"),
+                Path(f"{db_path}-shm"),
+                Path(f"{db_path}-journal"),
+            ):
+                if p.exists():
+                    p.unlink()
             p_reb = subprocess.run(
                 [
                     *cmd_base,
@@ -1877,6 +1884,64 @@ class TestR2ReviewRegressions(unittest.TestCase):
             with self.assertRaises(audit_index.IndexVerificationError):
                 audit_index.rebuild(root / "empty.sqlite3", scope="fleet")
             self.assertFalse((root / "empty.sqlite3").exists())
+
+            # 1h. Absent DB with pre-existing private orphan `-journal` / `-wal` files MUST be refused
+            #     without unlinking or modifying a single byte (R2 Finding #1).
+            absent_db = root / "absent_idx.sqlite3"
+            orphan_journal = Path(f"{absent_db}-journal")
+            orphan_journal.write_bytes(b"precious private notes in -journal\n")
+            os.chmod(orphan_journal, 0o600)
+            with self.assertRaises(audit_index.IndexFileSecurityError):
+                audit_index.rebuild(absent_db, scope="fleet", jsonl_files=[jsonl])
+            self.assertEqual(orphan_journal.read_bytes(), b"precious private notes in -journal\n")
+            self.assertFalse(absent_db.exists())
+            self.assertFalse((root / f".{absent_db.name}.lock").exists())
+
+            orphan_wal = Path(f"{absent_db}-wal")
+            orphan_wal.write_bytes(b"precious private notes in -wal\n")
+            os.chmod(orphan_wal, 0o600)
+            with self.assertRaises(audit_index.IndexFileSecurityError):
+                audit_index.rebuild(absent_db, scope="fleet", jsonl_files=[jsonl])
+            self.assertEqual(orphan_journal.read_bytes(), b"precious private notes in -journal\n")
+            self.assertEqual(orphan_wal.read_bytes(), b"precious private notes in -wal\n")
+            self.assertFalse(absent_db.exists())
+
+            # 1i. Unrelated SQLite DB with a dummy `index_meta(scope, schema_version)` table MUST be
+            #     refused preserving exact bytes (positive audit-index identification required).
+            dummy_meta_db = root / "dummy_meta.sqlite3"
+            dc = sqlite3.connect(str(dummy_meta_db))
+            dc.execute("CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            dc.executemany(
+                "INSERT INTO index_meta (key, value) VALUES (?, ?)",
+                [
+                    ("schema_version", "1"),
+                    ("scope", "fleet"),
+                    ("pinned_host", ""),
+                    ("pinned_src", ""),
+                ],
+            )
+            dc.execute("CREATE TABLE user_secrets (note TEXT)")
+            dc.execute("INSERT INTO user_secrets VALUES ('do not delete')")
+            dc.commit()
+            dc.close()
+            os.chmod(dummy_meta_db, 0o600)
+            orig_dummy_bytes = dummy_meta_db.read_bytes()
+            with self.assertRaises(audit_index.IndexFileSecurityError):
+                audit_index.rebuild(dummy_meta_db, scope="fleet", jsonl_files=[jsonl])
+            self.assertEqual(dummy_meta_db.read_bytes(), orig_dummy_bytes)
+
+            # Even with all 11 table names present, inconsistent metadata (fleet + non-empty pin) is refused.
+            bad_pin_db = root / "bad_pin_meta.sqlite3"
+            with audit_index.AuditIndex(bad_pin_db, scope="fleet", journal_mode="DELETE") as bidx:
+                bidx.ingest_jsonl_file(jsonl)
+            bc = sqlite3.connect(str(bad_pin_db))
+            bc.execute("UPDATE index_meta SET value = 'mac' WHERE key = 'pinned_host'")
+            bc.commit()
+            bc.close()
+            orig_bad_pin = bad_pin_db.read_bytes()
+            with self.assertRaises(audit_index.IndexFileSecurityError):
+                audit_index.rebuild(bad_pin_db, scope="fleet", jsonl_files=[jsonl])
+            self.assertEqual(bad_pin_db.read_bytes(), orig_bad_pin)
 
     # Finding #2 (P1): Strict v11 approval-record schema enforcement & honest digest vs signature/target binding.
     def test_approval_witness_strict_v11_contract_and_negative_cases_both_orders(self) -> None:
@@ -2446,12 +2511,12 @@ class TestR2ReviewRegressions(unittest.TestCase):
                     committed = False
                     orig_conflicts = reader._conflicting_release_stamps
 
-                    def _interleaved_conflicts() -> set[tuple[str, str, str]]:
+                    def _interleaved_conflicts(*args: Any, **kwargs: Any) -> set[tuple[str, str, str]]:
                         nonlocal committed
                         if not committed:
                             writer.ingest_jsonl_file(p2)
                             committed = True
-                        return orig_conflicts()
+                        return orig_conflicts(*args, **kwargs)
 
                     with mock.patch.object(reader, "_conflicting_release_stamps", side_effect=_interleaved_conflicts):
                         joins = reader.query_release_joins()
@@ -2853,6 +2918,15 @@ class TestR2ReviewRegressions(unittest.TestCase):
                 ["query-joins", "--db", str(db), "--mode", "promise", "--goal-sha256", H_GOAL_1],
                 ["status", "--db", str(db), "--limit", "-1"],
                 ["status", "--db", str(db), "--offset", "-5"],
+                ["status", "--db", str(db), "--scope", "fleet", "--pinned-host", "mac"],
+                ["status", "--db", str(db), "--pinned-host", "mac"],
+                ["status", "--db", str(db), "--scope", "fleet", "--pinned-src", "tendcf"],
+                ["query-joins", "--db", str(db), "--scope", "fleet", "--pinned-host", "mac"],
+                ["query-joins", "--db", str(db), "--pinned-host", "mac"],
+                ["query-joins", "--db", str(db), "--scope", "fleet", "--pinned-src", "tendcf"],
+                ["query-joins", "--db", str(db), "--mode", "promise", "--outcome-limit", "5"],
+                ["query-joins", "--db", str(db), "--mode", "unlinked", "--outcome-limit", "5"],
+                ["query-joins", "--db", str(db), "--mode", "release", "--outcome-limit", "-1"],
                 ["rebuild", "--db", str(root / "no_inputs.sqlite3")],
             ]
             for extra_args in bad_cli_invocations:
@@ -2864,6 +2938,7 @@ class TestR2ReviewRegressions(unittest.TestCase):
                         check=False,
                     )
                     self.assertNotEqual(proc.returncode, 0)
+                    self.assertEqual(proc.stdout, "")
                     self.assertIn("audit-index: error:", proc.stderr)
                     self.assertNotIn("Traceback", proc.stderr)
 
@@ -2925,6 +3000,645 @@ class TestR2ReviewRegressions(unittest.TestCase):
             self.assertNotEqual(p_ovf.returncode, 0)
             self.assertIn("audit-index: error:", p_ovf.stderr)
             self.assertNotIn("Traceback", p_ovf.stderr)
+
+    # R2 Finding #2 (P2 · R1-4): Failed/busy WAL checkpoint aborts BEFORE sidecar unlink, preserving WAL commits.
+    def test_rebuild_aborts_before_sidecar_unlink_on_busy_or_failed_wal_checkpoint(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            p1 = root / "v1.jsonl"
+            p2 = root / "v2.jsonl"
+            _write_chain(p1, host="mac", events=self._sample_events()[:1])
+            _write_chain(p2, host="mac", events=self._sample_events())
+
+            def _make_db_with_real_uncheckpointed_wal(
+                db_path: Path, *, keep_reader_open: bool
+            ) -> sqlite3.Connection | None:
+                # 1. Create WAL DB with seq 1 cleanly checkpointed in main file.
+                with audit_index.AuditIndex(db_path, scope="device", host="mac", journal_mode="WAL") as idx:
+                    idx.ingest_jsonl_file(p1)
+                # 2. Hold an active raw SQLite read transaction pinning the WAL snapshot at seq 1.
+                pinner = sqlite3.connect(str(db_path), isolation_level=None)
+                pinner.execute("BEGIN DEFERRED")
+                self.assertEqual(pinner.execute("SELECT MAX(seq) FROM audit_events").fetchone()[0], 1)
+                # 3. Commit seq 2 via AuditIndex while pinner blocks WAL truncation/checkpointing!
+                with audit_index.AuditIndex(db_path, scope="device", host="mac", journal_mode="WAL") as idx:
+                    res = idx.ingest_jsonl_file(p2)
+                    self.assertEqual((res.inserted, res.last_seq), (1, 2))
+                wal_file = Path(f"{db_path}-wal")
+                self.assertTrue(wal_file.exists() and wal_file.stat().st_size > 0)
+                # Confirm seq 2 is genuinely ONLY in `-wal` (not yet in the main DB file!).
+                imm = sqlite3.connect(db_path.as_uri() + "?mode=ro&immutable=1", uri=True)
+                try:
+                    self.assertEqual(imm.execute("SELECT MAX(seq) FROM audit_events").fetchone()[0], 1)
+                finally:
+                    imm.close()
+                if keep_reader_open:
+                    return pinner
+                # Snapshot the exact crash-like `(db, -wal, -shm)` files while pinner still holds snapshot.
+                snap_db = root / f"snap_{db_path.name}"
+                for suffix in ("", "-wal", "-shm"):
+                    src_f = Path(f"{db_path}{suffix}")
+                    if src_f.exists():
+                        dst_f = Path(f"{snap_db}{suffix}")
+                        dst_f.write_bytes(src_f.read_bytes())
+                        os.chmod(dst_f, 0o600)
+                pinner.close()
+                # Copy crash snapshot back onto db_path (zero open connections, real uncheckpointed WAL!).
+                for suffix in ("", "-wal", "-shm"):
+                    dst_f = Path(f"{db_path}{suffix}")
+                    src_f = Path(f"{snap_db}{suffix}")
+                    if src_f.exists():
+                        dst_f.write_bytes(src_f.read_bytes())
+                        os.chmod(dst_f, 0o600)
+                        src_f.unlink()
+                return None
+
+            # 2a. Real concurrent raw SQLite reader causes `PRAGMA wal_checkpoint(TRUNCATE)` busy=1 -> abort!
+            db_busy = root / "busy.sqlite3"
+            pinner = _make_db_with_real_uncheckpointed_wal(db_busy, keep_reader_open=True)
+            assert pinner is not None
+            try:
+                wal_before = Path(f"{db_busy}-wal").read_bytes()
+                with mock.patch.object(audit_index, "_RETIRE_BUSY_TIMEOUT_MS", 100):
+                    with self.assertRaises(audit_index.IndexConflictError):
+                        audit_index.rebuild(db_busy, scope="device", host="mac", jsonl_files=[p1])
+                # Sidecar MUST still exist intact; rebuild aborted BEFORE manual unlink!
+                self.assertTrue(Path(f"{db_busy}-wal").exists())
+                self.assertEqual(Path(f"{db_busy}-wal").read_bytes(), wal_before)
+            finally:
+                pinner.close()
+            # Reopening old generation recovers ALL committed WAL rows (seq 2 intact)!
+            with audit_index.AuditIndex(db_busy, scope="device", host="mac", create=False, read_only=True) as chk:
+                self.assertEqual(chk.query_fleet_status()[0]["last_seq"], 2)
+
+            # 2b. Simulated sqlite3.DatabaseError during checkpoint MUST NOT be swallowed or delete `-wal`.
+            db_err = root / "dberr.sqlite3"
+            _make_db_with_real_uncheckpointed_wal(db_err, keep_reader_open=False)
+            wal_err_before = Path(f"{db_err}-wal").read_bytes()
+            real_connect = sqlite3.connect
+
+            class _FailingCheckpointConn:
+                def __init__(self, inner: sqlite3.Connection) -> None:
+                    self._inner = inner
+
+                def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+                    if "wal_checkpoint" in sql:
+                        raise sqlite3.DatabaseError("simulated WAL recovery I/O error")
+                    return self._inner.execute(sql, *args, **kwargs)
+
+                def close(self) -> None:
+                    self._inner.close()
+
+                def __getattr__(self, name: str) -> Any:
+                    return getattr(self._inner, name)
+
+            def _inject_dberr_connect(database: str, *args: Any, **kwargs: Any) -> Any:
+                conn = real_connect(database, *args, **kwargs)
+                if db_err.name in str(database) and "mode=rw" in str(database):
+                    return _FailingCheckpointConn(conn)
+                return conn
+
+            with mock.patch.object(sqlite3, "connect", side_effect=_inject_dberr_connect):
+                with self.assertRaises(audit_index.IndexVerificationError):
+                    audit_index.rebuild(db_err, scope="device", host="mac", jsonl_files=[p1])
+            self.assertTrue(Path(f"{db_err}-wal").exists())
+            self.assertEqual(Path(f"{db_err}-wal").read_bytes(), wal_err_before)
+            with audit_index.AuditIndex(db_err, scope="device", host="mac", create=False, read_only=True) as chk:
+                self.assertEqual(chk.query_fleet_status()[0]["last_seq"], 2)
+
+            # 2c. Simulated `PRAGMA journal_mode = DELETE` returning "wal" (failed detach) aborts before unlink.
+            db_nodetach = root / "nodetach.sqlite3"
+            _make_db_with_real_uncheckpointed_wal(db_nodetach, keep_reader_open=False)
+
+            class _NonDetachingConn:
+                def __init__(self, inner: sqlite3.Connection) -> None:
+                    self._inner = inner
+
+                def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+                    if "journal_mode = DELETE" in sql:
+                        return self._inner.execute("SELECT 'wal'")
+                    return self._inner.execute(sql, *args, **kwargs)
+
+                def close(self) -> None:
+                    self._inner.close()
+
+                def __getattr__(self, name: str) -> Any:
+                    return getattr(self._inner, name)
+
+            def _inject_nodetach_connect(database: str, *args: Any, **kwargs: Any) -> Any:
+                conn = real_connect(database, *args, **kwargs)
+                if db_nodetach.name in str(database) and "mode=rw" in str(database):
+                    return _NonDetachingConn(conn)
+                return conn
+
+            with (
+                mock.patch.object(sqlite3, "connect", side_effect=_inject_nodetach_connect),
+                mock.patch.object(
+                    audit_index,
+                    "_unlink_verified_private_sidecars_in_dir",
+                    wraps=audit_index._unlink_verified_private_sidecars_in_dir,
+                ) as unlink_spy,
+            ):
+                with self.assertRaises(audit_index.IndexConflictError):
+                    audit_index.rebuild(db_nodetach, scope="device", host="mac", jsonl_files=[p1])
+                self.assertTrue(
+                    all(c.args[1] != db_nodetach.name for c in unlink_spy.call_args_list),
+                    msg=f"unexpected sidecar unlink on destination: {unlink_spy.call_args_list}",
+                )
+            # Manual sidecar unlink did NOT run; old DB generation was NOT replaced and stays intact!
+            with audit_index.AuditIndex(db_nodetach, scope="device", host="mac", create=False, read_only=True) as chk:
+                self.assertEqual(chk.query_fleet_status()[0]["last_seq"], 2)
+
+            # 2d. Crash-snapshot DB with real uncheckpointed WAL commits interrupted after_retire_journals:
+            #     WAL commits are checkpointed cleanly into old main DB before `-wal` is retired!
+            db_int = root / "real_wal_int.sqlite3"
+            _make_db_with_real_uncheckpointed_wal(db_int, keep_reader_open=False)
+            with self.assertRaises(RuntimeError):
+                audit_index.rebuild(
+                    db_int,
+                    scope="device",
+                    host="mac",
+                    jsonl_files=[p1],
+                    _publication_hook=lambda st: (_ for _ in ()).throw(RuntimeError("crash"))
+                    if st == "after_retire_journals"
+                    else None,
+                )
+            for suffix in ("-wal", "-shm", "-journal"):
+                self.assertFalse(Path(f"{db_int}{suffix}").exists())
+            with audit_index.AuditIndex(db_int, scope="device", host="mac", create=False, read_only=True) as chk:
+                self.assertEqual(chk.query_fleet_status()[0]["last_seq"], 2)
+
+    # R2 Finding #3 (P2 · R1-5): Staging and publication leaf swaps refused without corrupting destination.
+    def test_staging_and_publication_leaf_swaps_refused_preserving_destination(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            p1 = root / "v1.jsonl"
+            p2 = root / "v2.jsonl"
+            _write_chain(p1, host="mac", events=self._sample_events()[:1])
+            _write_chain(p2, host="mac", events=self._sample_events())
+
+            # 3a. Swap staging DB leaf between exclusive create and sqlite3.connect during live ingest.
+            db_stage = root / "stage_swap.sqlite3"
+            with audit_index.AuditIndex(db_stage, scope="device", host="mac") as idx:
+                idx.ingest_jsonl_file(p1)
+                decoy_stage = root / "decoy_stage.sqlite3"
+                decoy_stage.write_bytes(b"")
+                os.chmod(decoy_stage, 0o600)
+                swapped_stage_path: list[Path] = []
+                real_connect = sqlite3.connect
+
+                def _swap_stage_connect(database: str, *args: Any, **kwargs: Any) -> sqlite3.Connection:
+                    db_s = str(database)
+                    if ".stage." in db_s:
+                        # Extract path from file:// URI before '?'.
+                        raw_p = Path(db_s.split("?", 1)[0].removeprefix("file://"))
+                        os.replace(decoy_stage, raw_p)
+                        swapped_stage_path.append(raw_p)
+                    return real_connect(database, *args, **kwargs)
+
+                with mock.patch.object(sqlite3, "connect", side_effect=_swap_stage_connect):
+                    with self.assertRaises(audit_index.IndexFileSecurityError):
+                        idx.ingest_jsonl_file(p2)
+
+                # Live DB still has only seq 1, and swapped decoy leaf was NOT unlinked by cleanup!
+                self.assertEqual(idx.query_fleet_status()[0]["last_seq"], 1)
+                self.assertEqual(len(swapped_stage_path), 1)
+                self.assertTrue(swapped_stage_path[0].exists())
+                swapped_stage_path[0].unlink()
+
+            # 3b. Swap rebuild staging temp file inside `after_build` hook -> refused, destination intact!
+            db_pub_tmp = root / "pub_tmp_swap.sqlite3"
+            audit_index.rebuild(db_pub_tmp, scope="device", host="mac", jsonl_files=[p1])
+            orig_st = os.lstat(db_pub_tmp)
+            decoy_pub = root / "decoy_pub.sqlite3"
+            audit_index.rebuild(decoy_pub, scope="device", host="mac", jsonl_files=[p2])
+            decoy_st = os.lstat(decoy_pub)
+            swapped_tmp: list[Path] = []
+
+            def _swap_tmp_hook(stage: str) -> None:
+                if stage == "after_build":
+                    tmps = [f for f in root.iterdir() if f.name.startswith(f".{db_pub_tmp.name}.rebuild.")]
+                    self.assertEqual(len(tmps), 1)
+                    os.replace(decoy_pub, tmps[0])
+                    swapped_tmp.append(tmps[0])
+
+            with self.assertRaises(audit_index.IndexFileSecurityError):
+                audit_index.rebuild(
+                    db_pub_tmp,
+                    scope="device",
+                    host="mac",
+                    jsonl_files=[p2],
+                    _publication_hook=_swap_tmp_hook,
+                )
+            cur_st = os.lstat(db_pub_tmp)
+            self.assertEqual((cur_st.st_dev, cur_st.st_ino), (orig_st.st_dev, orig_st.st_ino))
+            with audit_index.AuditIndex(db_pub_tmp, scope="device", host="mac", create=False, read_only=True) as chk:
+                self.assertEqual(chk.query_fleet_status()[0]["last_seq"], 1)
+            # Cleanup MUST NOT unlink the swapped decoy whose inode didn't match tmp_db_id.
+            self.assertEqual(len(swapped_tmp), 1)
+            self.assertTrue(swapped_tmp[0].exists())
+            self.assertEqual(
+                (os.lstat(swapped_tmp[0]).st_dev, os.lstat(swapped_tmp[0]).st_ino),
+                (decoy_st.st_dev, decoy_st.st_ino),
+            )
+            swapped_tmp[0].unlink()
+
+            # 3c. Swap destination leaf inside `after_build` hook -> refused, swapped destination preserved!
+            db_pub_dst = root / "pub_dst_swap.sqlite3"
+            audit_index.rebuild(db_pub_dst, scope="device", host="mac", jsonl_files=[p1])
+            alt_dst = root / "alt_dst.sqlite3"
+            audit_index.rebuild(alt_dst, scope="device", host="mac", jsonl_files=[p2])
+            alt_st = os.lstat(alt_dst)
+
+            def _swap_dst_hook(stage: str) -> None:
+                if stage == "after_build":
+                    os.replace(alt_dst, db_pub_dst)
+
+            with self.assertRaises(audit_index.IndexFileSecurityError):
+                audit_index.rebuild(
+                    db_pub_dst,
+                    scope="device",
+                    host="mac",
+                    jsonl_files=[p1],
+                    _publication_hook=_swap_dst_hook,
+                )
+            dst_after = os.lstat(db_pub_dst)
+            self.assertEqual((dst_after.st_dev, dst_after.st_ino), (alt_st.st_dev, alt_st.st_ino))
+            with audit_index.AuditIndex(db_pub_dst, scope="device", host="mac", create=False, read_only=True) as chk:
+                self.assertEqual(chk.query_fleet_status()[0]["last_seq"], 2)
+
+            # 3d. Absent destination suddenly appears during `after_build` -> refused preserving new file!
+            db_new_race = root / "new_race.sqlite3"
+
+            def _appear_dst_hook(stage: str) -> None:
+                if stage == "after_build":
+                    db_new_race.write_bytes(b"unexpected-concurrent-file\n")
+                    os.chmod(db_new_race, 0o600)
+
+            with self.assertRaises(audit_index.IndexFileSecurityError):
+                audit_index.rebuild(
+                    db_new_race,
+                    scope="device",
+                    host="mac",
+                    jsonl_files=[p1],
+                    _publication_hook=_appear_dst_hook,
+                )
+            self.assertEqual(db_new_race.read_bytes(), b"unexpected-concurrent-file\n")
+
+    # R2 Finding #4 (P2 · New): Zero file descriptor leak across repeated staging/ingest/rebuild cycles.
+    def test_no_file_descriptor_leak_across_repeated_ingest_and_rebuild_cycles(self) -> None:
+        def _count_open_fds() -> int:
+            for fd_dir in ("/proc/self/fd", "/dev/fd"):
+                if os.path.isdir(fd_dir):
+                    return len(os.listdir(fd_dir))
+            probe = os.dup(0)
+            os.close(probe)
+            return probe
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            p = root / "mac.jsonl"
+            _write_chain(p, host="mac", events=self._sample_events())
+            rr = root / "report.jsonl"
+            rr.write_text(
+                json.dumps(
+                    {
+                        "row_type": "device_convergence",
+                        "device": "mac",
+                        "recorded_at": "2026-12-10T10:00:05Z",
+                        "release": "release-1.0.0",
+                        "converged_release": "release-1.0.0",
+                        "converged_at": "2026-12-10T10:00:05Z",
+                        "complete": True,
+                        "schema_ceiling": 11,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            db = root / "fd_check.sqlite3"
+
+            # Warm up 1 cycle to stabilize any lazy runtime state.
+            with audit_index.AuditIndex(db, scope="device", host="mac") as idx:
+                idx.ingest_jsonl_file(p)
+                idx.ingest_report_rows_file(rr)
+            audit_index.rebuild(db, scope="device", host="mac", jsonl_files=[p], report_row_files=[rr])
+
+            baseline = _count_open_fds()
+            for i in range(20):
+                with audit_index.AuditIndex(db, scope="device", host="mac") as idx:
+                    idx.ingest_jsonl_file(p)
+                    idx.ingest_report_rows_file(rr)
+                audit_index.rebuild(db, scope="device", host="mac", jsonl_files=[p], report_row_files=[rr])
+                # Also exercise brand-new DB exclusive creation & deletion.
+                fresh = root / f"fresh_{i}.sqlite3"
+                with audit_index.AuditIndex(fresh, scope="device", host="mac") as fidx:
+                    fidx.ingest_jsonl_file(p)
+                fresh.unlink()
+                for suffix in ("-wal", "-shm", "-journal"):
+                    sc = Path(f"{fresh}{suffix}")
+                    if sc.exists():
+                        sc.unlink()
+
+            after = _count_open_fds()
+            self.assertEqual(after, baseline, msg=f"FD count grew from {baseline} to {after} across 20 cycles")
+
+    # R2 Finding #5 (P2 · R1-7): Missing projection rows with intact tables detected on open, replay, and query.
+    def test_missing_projection_row_detected_on_open_replay_and_query(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            p = root / "mac.jsonl"
+            _write_chain(p, host="mac", events=self._sample_events())
+
+            # 5a. Delete a `promise_outcomes` row with all tables & `audit_events` intact -> open refuses!
+            db_open = root / "missing_proj_open.sqlite3"
+            with audit_index.AuditIndex(db_open, scope="device", host="mac", journal_mode="DELETE") as idx:
+                idx.ingest_jsonl_file(p)
+            c = sqlite3.connect(str(db_open))
+            c.execute("DELETE FROM promise_outcomes WHERE host = 'mac' AND seq = 2")
+            c.commit()
+            c.close()
+            before_bytes = db_open.read_bytes()
+            for ro_flag, cr_flag in ((True, False), (False, False), (False, True)):
+                with self.assertRaises(audit_index.IndexVerificationError) as ctx:
+                    audit_index.AuditIndex(
+                        db_open, scope="device", host="mac", create=cr_flag, read_only=ro_flag
+                    )
+                self.assertIn("rebuild required", str(ctx.exception))
+            self.assertEqual(db_open.read_bytes(), before_bytes)
+
+            # 5b. Tamper projection row while AuditIndex is ALREADY open -> duplicate replay detects it!
+            db_replay = root / "missing_proj_replay.sqlite3"
+            with audit_index.AuditIndex(db_replay, scope="device", host="mac", journal_mode="WAL") as idx:
+                idx.ingest_jsonl_file(p)
+                c2 = sqlite3.connect(str(db_replay))
+                c2.execute("DELETE FROM promise_outcomes WHERE host = 'mac' AND seq = 2")
+                c2.commit()
+                c2.close()
+                with self.assertRaises(audit_index.IndexVerificationError) as ctx:
+                    idx.ingest_jsonl_file(p)
+                self.assertIn("rebuild required", str(ctx.exception))
+
+            # 5c. Tamper projection row while read-only AuditIndex is ALREADY open -> query detects via data_version!
+            db_query = root / "missing_proj_query.sqlite3"
+            with audit_index.AuditIndex(db_query, scope="device", host="mac", journal_mode="WAL") as widx:
+                widx.ingest_jsonl_file(p)
+            with audit_index.AuditIndex(
+                db_query, scope="device", host="mac", create=False, read_only=True
+            ) as reader:
+                self.assertEqual(reader.query_release_joins()[0]["promise_summary"]["total"], 1)
+                c3 = sqlite3.connect(str(db_query))
+                c3.execute("DELETE FROM promise_outcomes WHERE host = 'mac' AND seq = 2")
+                c3.commit()
+                c3.close()
+                with self.assertRaises(audit_index.IndexVerificationError) as ctx:
+                    reader.query_release_joins()
+                self.assertIn("rebuild required", str(ctx.exception))
+
+            # 5d. Rebuild cleanly repairs the damaged audit index and restores full queryability!
+            audit_index.rebuild(db_open, scope="device", host="mac", jsonl_files=[p])
+            with audit_index.AuditIndex(
+                db_open, scope="device", host="mac", create=False, read_only=True
+            ) as fixed:
+                self.assertEqual(fixed.query_release_joins()[0]["promise_summary"]["total"], 1)
+
+    # R2 Finding #6 (P2 · R1-9): Bounded conflict pagination, nested outcome cap, & unlocked sink pin verification.
+    def test_bounded_conflict_pagination_nested_outcome_limit_and_unlocked_sink_pins(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Build a 5-host fleet where each host has 3 conflicting release stamps (15 total conflicts)
+            # plus host-01 has a release with 20 promise_outcome rows.
+            jsonl_paths: list[Path] = []
+            for h_idx in range(1, 6):
+                h_name = f"host-{h_idx:02d}"
+                evs: list[tuple[str, dict[str, Any], str, int]] = []
+                mono = 10
+                for c_idx in range(1, 4):
+                    rel_name = f"release-conf-{c_idx}"
+                    evs.append(
+                        (
+                            "release_decision",
+                            {
+                                "release": rel_name,
+                                "release_sha256": f"sha256:{h_idx:02d}{c_idx:02d}" + "a" * 60,
+                                "goal_sha256": H_GOAL_1,
+                                "projection_sha256": H_PROJ_1,
+                                "verdict": "pass",
+                            },
+                            f"2026-12-10T10:{c_idx:02d}:01Z",
+                            mono,
+                        )
+                    )
+                    mono += 10
+                    evs.append(
+                        (
+                            "release_decision",
+                            {
+                                "release": rel_name,
+                                "release_sha256": f"sha256:{h_idx:02d}{c_idx:02d}" + "b" * 60,
+                                "goal_sha256": H_GOAL_2,
+                                "projection_sha256": H_PROJ_2,
+                                "verdict": "pass",
+                            },
+                            f"2026-12-10T10:{c_idx:02d}:02Z",
+                            mono,
+                        )
+                    )
+                    mono += 10
+                if h_idx == 1:
+                    evs.append(
+                        (
+                            "release_decision",
+                            {
+                                "release": "release-many",
+                                "release_sha256": H_REL_1,
+                                "goal_sha256": H_GOAL_1,
+                                "projection_sha256": H_PROJ_1,
+                                "verdict": "pass",
+                            },
+                            "2026-12-10T11:00:00Z",
+                            mono,
+                        )
+                    )
+                    mono += 10
+                    for po_i in range(1, 21):
+                        evs.append(
+                            (
+                                "promise_outcome",
+                                {
+                                    "release": "release-many",
+                                    "domain": "linux-systemd-services",
+                                    "bundle": "edge",
+                                    "entry": f"unit-{po_i:02d}.service",
+                                    "mode": "enforce",
+                                    "outcome": "repaired" if po_i % 2 == 0 else "success",
+                                },
+                                f"2026-12-10T11:00:{po_i:02d}Z",
+                                mono,
+                            )
+                        )
+                        mono += 10
+                jp = root / f"{h_name}.jsonl"
+                _write_chain(jp, host=h_name, events=evs)
+                jsonl_paths.append(jp)
+
+            db = root / "fleet_bounds.sqlite3"
+            audit_index.rebuild(db, scope="fleet", jsonl_files=jsonl_paths)
+
+            with audit_index.AuditIndex(db, scope="fleet", create=False, read_only=True) as idx:
+                # 6a. Single-host page only checks conflicts for keys on that page (never fleet-wide scan).
+                seen_keys: list[set[tuple[str, str, str]] | None] = []
+                orig_conflicts = idx._conflicting_release_stamps
+
+                def _spy_conflicts(*args: Any, **kwargs: Any) -> set[tuple[str, str, str]]:
+                    seen_keys.append(set(kwargs["keys"]) if kwargs.get("keys") is not None else None)
+                    return orig_conflicts(*args, **kwargs)
+
+                with mock.patch.object(idx, "_conflicting_release_stamps", side_effect=_spy_conflicts):
+                    page_h3 = idx.query_release_joins(host="host-03", limit=1, offset=0)
+                self.assertEqual(len(page_h3), 1)
+                self.assertTrue(page_h3[0]["release_digest_conflict"])
+                self.assertEqual(seen_keys, [{("host-03", "tendcf", "release-conf-1")}])
+
+                # 6b. SQL-filtered and SQL-paginated `ambiguous_release_stamps` across 5 hosts (15 conflicts).
+                unl_h3 = idx.query_unlinked_events(host="host-03", limit=2, offset=1)
+                self.assertEqual(
+                    [(c["host"], c["release"]) for c in unl_h3["ambiguous_release_stamps"]],
+                    [("host-03", "release-conf-2"), ("host-03", "release-conf-3")],
+                )
+                unl_fleet_page = idx.query_unlinked_events(limit=3, offset=4)
+                self.assertEqual(
+                    [(c["host"], c["release"]) for c in unl_fleet_page["ambiguous_release_stamps"]],
+                    [
+                        ("host-02", "release-conf-2"),
+                        ("host-02", "release-conf-3"),
+                        ("host-03", "release-conf-1"),
+                    ],
+                )
+
+                # 6c. Bounded nested outcome history per release with exact SQL promise_summary.
+                rel_cap = idx.query_release_joins(host="host-01", release="release-many", outcome_limit=5)
+                self.assertEqual(len(rel_cap), 1)
+                self.assertEqual(len(rel_cap[0]["promise_outcomes"]), 5)
+                self.assertTrue(rel_cap[0]["promise_outcomes_truncated"])
+                self.assertEqual(rel_cap[0]["promise_outcomes_limit"], 5)
+                self.assertEqual(rel_cap[0]["promise_summary"]["total"], 20)
+                self.assertEqual(rel_cap[0]["promise_summary"]["by_outcome"], {"repaired": 10, "success": 10})
+
+                rel_zero = idx.query_release_joins(host="host-01", release="release-many", outcome_limit=0)
+                self.assertEqual(rel_zero[0]["promise_outcomes"], [])
+                self.assertTrue(rel_zero[0]["promise_outcomes_truncated"])
+                self.assertEqual(rel_zero[0]["promise_summary"]["total"], 20)
+
+                rel_full = idx.query_release_joins(host="host-01", release="release-many", outcome_limit=20)
+                self.assertEqual(len(rel_full[0]["promise_outcomes"]), 20)
+                self.assertFalse(rel_full[0]["promise_outcomes_truncated"])
+
+            # CLI `--outcome-limit` works on `--mode release`.
+            cmd_base = [sys.executable, "-I", "-S", str(AUDIT_INDEX_TOOL)]
+            p_lim = subprocess.run(
+                [
+                    *cmd_base,
+                    "query-joins",
+                    "--db",
+                    str(db),
+                    "--mode",
+                    "release",
+                    "--host",
+                    "host-01",
+                    "--release",
+                    "release-many",
+                    "--outcome-limit",
+                    "4",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_lim.returncode, 0, msg=p_lim.stderr)
+            cli_rel = json.loads(p_lim.stdout)
+            self.assertEqual(len(cli_rel[0]["promise_outcomes"]), 4)
+            self.assertTrue(cli_rel[0]["promise_outcomes_truncated"])
+            self.assertEqual(cli_rel[0]["promise_summary"]["total"], 20)
+
+            # 6d. Sink `recovered_partials/` pin validation runs AFTER `.sink.lock` release (concurrent ingest unblocked).
+            sink_root = root / "sink_pins"
+            sink = audit_log.AuditSink(sink_root, expected_host="mac", expected_src="tendcf")
+            ev_day1 = root / "day1.jsonl"
+            ev_day2 = root / "day2.jsonl"
+            _write_chain(ev_day1, host="mac", events=self._sample_events()[:1])
+            _write_chain(ev_day2, host="mac", events=self._sample_events())
+            day1_line = ev_day1.read_bytes()
+            day2_only_line = ev_day2.read_bytes().splitlines(keepends=True)[1]
+
+            # Ingest seq 1 on day 1, then simulate a crash-truncated partial tail on day 1 so
+            # AuditSink creates a real `recovered_partials/` pin file on the next ingest!
+            r_d1 = sink.ingest_batch(day1_line, receive_ts="2026-12-10T10:00:00Z")
+            self.assertEqual(r_d1.accepted, 1)
+            day1_file = sink.stream_dir / "2026-12-10.jsonl"
+            with open(day1_file, "ab") as fh:
+                fh.write(b'{"partial_crash_tail": true')  # no trailing newline!
+            # Next ingest recovers the partial line, writes a pin file in recovered_partials/, and appends seq 2 on day 2.
+            r_d2 = sink.ingest_batch(day2_only_line, receive_ts="2026-12-11T10:00:00Z")
+            self.assertEqual(r_d2.accepted, 1)
+            rp_dir = sink.stream_dir / audit_log.RECOVERED_PARTIALS_DIR
+            self.assertTrue(rp_dir.is_dir() and len(list(rp_dir.iterdir())) >= 1)
+
+            # Prove `.sink.lock` is released BEFORE pin validation & streaming by running a concurrent sink ingest!
+            ev_day3 = root / "day3.jsonl"
+            _write_chain(
+                ev_day3,
+                host="mac",
+                events=[
+                    *self._sample_events(),
+                    (
+                        "heartbeat",
+                        {
+                            "running_release": "release-1.0.0",
+                            "goal_sha256": H_GOAL_1,
+                            "projection_sha256": H_PROJ_1,
+                            "converged": True,
+                        },
+                        "2026-12-12T10:00:03Z",
+                        300,
+                    ),
+                ],
+            )
+            day3_only_line = ev_day3.read_bytes().splitlines(keepends=True)[2]
+            sink_append_done = threading.Event()
+            sink_append_err: list[BaseException] = []
+
+            def _concurrent_sink_ingest() -> None:
+                def _worker() -> None:
+                    try:
+                        sink.ingest_batch(day3_only_line, receive_ts="2026-12-12T10:00:00Z")
+                    except BaseException as exc:  # noqa: BLE001  Capture worker failures for the parent test.
+                        sink_append_err.append(exc)
+                    finally:
+                        sink_append_done.set()
+
+                t = threading.Thread(target=_worker)
+                t.start()
+                self.assertTrue(sink_append_done.wait(timeout=3.0))
+                t.join(timeout=3.0)
+
+            sink_db = root / "sink_pins.sqlite3"
+            with audit_index.AuditIndex(sink_db, scope="device", host="mac") as sidx:
+                ing1 = sidx.ingest_sink_stream(
+                    sink.stream_dir, _after_lock_release_hook=_concurrent_sink_ingest
+                )
+                self.assertEqual(sink_append_err, [])
+                self.assertEqual((ing1.inserted, ing1.last_seq), (2, 2))
+                # Second ingest picks up seq 3 appended concurrently on day 3.
+                ing2 = sidx.ingest_sink_stream(sink.stream_dir)
+                self.assertEqual((ing2.inserted, ing2.duplicates, ing2.last_seq), (1, 2, 3))
+
+            # Tampering with a recovered_partials pin file is still detected fail-closed!
+            pin_file = next(rp_dir.iterdir())
+            pin_file.write_bytes(b'{"corrupt": true}\n')
+            with audit_index.AuditIndex(root / "sink_pins_bad.sqlite3", scope="device", host="mac") as bidx:
+                with self.assertRaises(audit_index.IndexVerificationError):
+                    bidx.ingest_sink_stream(sink.stream_dir)
 
 
 if __name__ == "__main__":
