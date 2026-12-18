@@ -122,6 +122,19 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _has_group_or_world_writable_ancestor(path: str) -> bool:
+    """Independent os.lstat check for a group/world-writable ancestor directory (never trusts _open_chain)."""
+    cur = os.path.dirname(path)
+    while True:
+        st = os.lstat(cur)
+        if stat.S_IMODE(st.st_mode) & 0o022:
+            return True
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return False
+        cur = parent
+
+
 class Fixture:
     """A synthetic account home, state dir, stub validator bundle and a fake interpreter, all under one private root."""
 
@@ -156,7 +169,9 @@ class Fixture:
             # suite (including real `libSystem` ACL checks) runs natively on macOS.
             try:
                 fd, _st = ula._open_chain(real_py, leaf_flags=ula._FILE_FLAGS, what="interpreter")
-            except ula.LaunchAgentError:
+            except ula.LaunchAgentError as exc:
+                if not (sys.platform == "darwin" and exc.code == "path_unsafe" and _has_group_or_world_writable_ancestor(real_py)):
+                    raise
                 import shlex
 
                 self.python = self.bindir + "/python3"
@@ -699,12 +714,41 @@ class IsolatedInterpreter(Base):
             self.assertEqual((proc.returncode, proc.stderr), (0, ""))
             self.assertEqual(json.loads(proc.stdout)["validator_sha256"], self.fx.pins()["validator"])
         else:
-            # Host `sys.executable` lives under a group-writable dev dir (e.g. Homebrew Cellar 0775):
-            # the wrapper still boots cleanly under `-I -S` and emits its structured fail-closed JSON.
+            # Host `sys.executable` lives under an independently confirmed group/world-writable
+            # Darwin dev dir (e.g. Homebrew Cellar 0775): the wrapper still boots cleanly under
+            # `-I -S` and emits its structured fail-closed JSON identifying the interpreter.
             self.assertEqual(proc.returncode, 1, proc.stdout)
-            self.assertEqual(json.loads(proc.stderr)["code"], "path_unsafe")
+            err_doc = json.loads(proc.stderr)
+            self.assertEqual(err_doc["code"], "path_unsafe")
+            self.assertIn("python interpreter", err_doc.get("error", ""))
         proc = subprocess.run(cmd[:4] + ["run-once", "--help"], capture_output=True, text=True, env={}, timeout=60)
         self.assertEqual(proc.returncode, 0)
+
+    def test_fixture_does_not_mask_false_open_chain_rejection_on_safe_interpreter(self) -> None:
+        """A false _open_chain refusal on a safe interpreter (or non-path_unsafe refusal) must fail setup."""
+        with (
+            mock.patch.object(ula, "_open_chain", side_effect=ula.LaunchAgentError("path_unsafe", "false reject")),
+            mock.patch("sys.platform", "linux"),
+            self.assertRaises(ula.LaunchAgentError) as cm_linux,
+        ):
+            Fixture(self)
+        self.assertEqual(cm_linux.exception.code, "path_unsafe")
+        with (
+            mock.patch.object(ula, "_open_chain", side_effect=ula.LaunchAgentError("path_unsafe", "false reject")),
+            mock.patch("sys.platform", "darwin"),
+            mock.patch.object(sys.modules[__name__], "_has_group_or_world_writable_ancestor", return_value=False),
+            self.assertRaises(ula.LaunchAgentError) as cm_safe_darwin,
+        ):
+            Fixture(self)
+        self.assertEqual(cm_safe_darwin.exception.code, "path_unsafe")
+        with (
+            mock.patch.object(ula, "_open_chain", side_effect=ula.LaunchAgentError("acl_unsafe", "bad acl")),
+            mock.patch("sys.platform", "darwin"),
+            mock.patch.object(sys.modules[__name__], "_has_group_or_world_writable_ancestor", return_value=True),
+            self.assertRaises(ula.LaunchAgentError) as cm_other_code,
+        ):
+            Fixture(self)
+        self.assertEqual(cm_other_code.exception.code, "acl_unsafe")
 
 
 class U2bRunOnce(Base):
