@@ -10,8 +10,9 @@ Verifies:
 2. Proposed Schema v12 Android `profile` contract (`target_user` in
    `owner | work | private`; `work_profile_owner` in `island | insular | none`;
    `work` requires `island | insular`; `owner`/`private` requires `none`;
-   DPC/MDM fields rejected; `profile` required on `runit` present services,
-   forbidden on tombstones and on `launchd`/`systemd`/`nixos` hosts).
+   DPC/MDM fields rejected; `profile` required on `runit` present services and
+   `runit` `state: "absent"` tombstones with stale body fields forbidden, and
+   forbidden on `launchd`/`systemd`/`nixos` hosts for both present and absent).
 3. Proposed Schema v12 `device-trust/agent` identifier contract (`runit`
    requires both `tendcf-validate` and `tendcf-agent`; off-Android hosts
    require `tendcf-validate` only; `R1` carve-out preserved; Branch A2 P-256
@@ -290,13 +291,44 @@ def validate_v12_goal_contract(goal_doc: dict[str, Any]) -> list[tuple[str, str]
                     )
                 state = svc.get("state")
                 if state == "absent":
-                    if set(svc.keys()) != {"state"}:
-                        errors.append(
-                            (
-                                "tombstone_unexpected_fields",
-                                f"{dom_name}/service/{svc_id!r} tombstone must carry only 'state'",
+                    if sup_name == "runit":
+                        if "profile" not in svc:
+                            errors.append(
+                                (
+                                    "missing_android_profile",
+                                    f"{dom_name}/service/{svc_id!r} tombstone on runit requires explicit profile",
+                                )
                             )
+                        else:
+                            errors.extend(validate_v12_android_profile(svc["profile"]))
+                        extra = sorted(
+                            set(svc.keys()) - {"state", "profile"} - FORBIDDEN_DPC_MDM_FIELDS
                         )
+                        if extra:
+                            errors.append(
+                                (
+                                    "tombstone_unexpected_fields",
+                                    f"{dom_name}/service/{svc_id!r} runit tombstone allows only 'state' and 'profile'; unexpected {extra}",
+                                )
+                            )
+                    else:
+                        if "profile" in svc:
+                            errors.append(
+                                (
+                                    "profile_forbidden_for_supervisor",
+                                    f"{dom_name}/service/{svc_id!r} tombstone forbids Android profile on {sup_name}",
+                                )
+                            )
+                        extra = sorted(
+                            set(svc.keys()) - {"state", "profile"} - FORBIDDEN_DPC_MDM_FIELDS
+                        )
+                        if extra:
+                            errors.append(
+                                (
+                                    "tombstone_unexpected_fields",
+                                    f"{dom_name}/service/{svc_id!r} tombstone must carry only 'state'; unexpected {extra}",
+                                )
+                            )
                     continue
                 if state != "present":
                     errors.append(("invalid_service_state", f"{dom_name}/service/{svc_id!r} bad state {state!r}"))
@@ -729,7 +761,7 @@ class V12AndroidProfileContractTests(unittest.TestCase):
                 errs = validate_v12_goal_contract(goal)
                 self.assertIn("forbidden_dpc_or_mdm_field", [code for code, _ in errs])
 
-    def test_profile_required_on_runit_present_service_and_forbidden_on_tombstone(self) -> None:
+    def test_profile_required_on_runit_present_service(self) -> None:
         goal_missing = _sample_v12_android_goal()
         del goal_missing["domains"]["android-termux-services"]["entries"]["service"][
             "com.tendcf.android.sync"
@@ -737,29 +769,179 @@ class V12AndroidProfileContractTests(unittest.TestCase):
         errs = validate_v12_goal_contract(goal_missing)
         self.assertIn("missing_android_profile", [code for code, _ in errs])
 
-        goal_tombstone = _sample_v12_android_goal()
-        goal_tombstone["domains"]["android-termux-services"]["entries"]["service"][
-            "com.tendcf.android.old"
-        ] = {"state": "absent"}
-        self.assertEqual(validate_v12_goal_contract(goal_tombstone), [])
+    def test_profile_targeted_absent_tombstones_accepted_on_runit(self) -> None:
+        valid_pairs = (
+            ("owner", "none"),
+            ("private", "none"),
+            ("work", "island"),
+            ("work", "insular"),
+        )
+        for target_user, owner_app in valid_pairs:
+            tombstone = {
+                "state": "absent",
+                "profile": {
+                    "target_user": target_user,
+                    "work_profile_owner": owner_app,
+                },
+            }
+            with self.subTest(
+                mode="with_present_sibling",
+                target_user=target_user,
+                work_profile_owner=owner_app,
+            ):
+                goal = _sample_v12_android_goal()
+                goal["domains"]["android-termux-services"]["entries"]["service"][
+                    "com.tendcf.android.old"
+                ] = copy.deepcopy(tombstone)
+                self.assertEqual(validate_v12_goal_contract(goal), [])
 
-        goal_bad_tombstone = copy.deepcopy(goal_tombstone)
-        goal_bad_tombstone["domains"]["android-termux-services"]["entries"]["service"][
+            with self.subTest(
+                mode="first_adoption_tombstone_only",
+                target_user=target_user,
+                work_profile_owner=owner_app,
+            ):
+                goal = _sample_v12_android_goal()
+                goal["domains"]["android-termux-services"]["entries"]["service"] = {
+                    "com.tendcf.android.old": copy.deepcopy(tombstone)
+                }
+                self.assertEqual(validate_v12_goal_contract(goal), [])
+
+    def test_runit_absent_tombstone_rejects_missing_profile_stale_body_and_invalid_profile(
+        self,
+    ) -> None:
+        # Missing profile on runit tombstone is rejected (cannot target --user N)
+        for mode in ("with_present_sibling", "first_adoption_tombstone_only"):
+            with self.subTest(case="missing_profile", mode=mode):
+                goal = _sample_v12_android_goal()
+                if mode == "first_adoption_tombstone_only":
+                    goal["domains"]["android-termux-services"]["entries"]["service"] = {
+                        "com.tendcf.android.old": {"state": "absent"}
+                    }
+                else:
+                    goal["domains"]["android-termux-services"]["entries"]["service"][
+                        "com.tendcf.android.old"
+                    ] = {"state": "absent"}
+                errs = validate_v12_goal_contract(goal)
+                self.assertIn("missing_android_profile", [code for code, _ in errs])
+
+        # Stale present-only body fields remain forbidden on profile-bearing runit tombstones
+        base_goal = _sample_v12_android_goal()
+        base_goal["domains"]["android-termux-services"]["entries"]["service"][
             "com.tendcf.android.old"
-        ]["profile"] = {"target_user": "owner", "work_profile_owner": "none"}
-        errs = validate_v12_goal_contract(goal_bad_tombstone)
-        self.assertIn("tombstone_unexpected_fields", [code for code, _ in errs])
+        ] = {
+            "state": "absent",
+            "profile": {"target_user": "work", "work_profile_owner": "island"},
+        }
+        self.assertEqual(validate_v12_goal_contract(base_goal), [])
+
+        stale_fields: dict[str, Any] = {
+            "bundle": "phone-sync",
+            "command": ["/data/data/com.termux/files/usr/bin/true"],
+            "run_as": "u0_a200",
+            "working_dir": "/data/data/com.termux/files/home",
+            "unit": {"runit": {"enabled": True}},
+            "env": {"FOO": "BAR"},
+        }
+        for stale_key, stale_val in stale_fields.items():
+            with self.subTest(case="stale_body_field", key=stale_key):
+                bad_goal = copy.deepcopy(base_goal)
+                bad_goal["domains"]["android-termux-services"]["entries"]["service"][
+                    "com.tendcf.android.old"
+                ][stale_key] = stale_val
+                errs = validate_v12_goal_contract(bad_goal)
+                self.assertIn("tombstone_unexpected_fields", [code for code, _ in errs])
+
+        # Invalid profile values on runit tombstones are rejected
+        bad_profiles: list[tuple[Any, str]] = [
+            ({"target_user": "work", "work_profile_owner": "none"}, "invalid_work_profile_owner"),
+            (
+                {"target_user": "owner", "work_profile_owner": "island"},
+                "unexpected_work_profile_owner",
+            ),
+            (
+                {"target_user": "private", "work_profile_owner": "insular"},
+                "unexpected_work_profile_owner",
+            ),
+            ({"target_user": "guest", "work_profile_owner": "none"}, "invalid_target_user"),
+            ({"target_user": "work"}, "missing_profile_field"),
+            ("work", "invalid_profile_type"),
+            (
+                {"target_user": "work", "work_profile_owner": "island", "dpc": True},
+                "forbidden_dpc_or_mdm_field",
+            ),
+        ]
+        for bad_prof, expected_code in bad_profiles:
+            with self.subTest(case="invalid_tombstone_profile", profile=bad_prof):
+                bad_goal = copy.deepcopy(base_goal)
+                bad_goal["domains"]["android-termux-services"]["entries"]["service"][
+                    "com.tendcf.android.old"
+                ]["profile"] = bad_prof
+                errs = validate_v12_goal_contract(bad_goal)
+                self.assertIn(expected_code, [code for code, _ in errs])
+
+        # DPC/MDM fields directly on a runit tombstone are rejected
+        bad_dpc_goal = copy.deepcopy(base_goal)
+        bad_dpc_goal["domains"]["android-termux-services"]["entries"]["service"][
+            "com.tendcf.android.old"
+        ]["android_user_id"] = 10
+        errs = validate_v12_goal_contract(bad_dpc_goal)
+        self.assertIn("forbidden_dpc_or_mdm_field", [code for code, _ in errs])
 
     def test_profile_forbidden_on_non_runit_supervisors(self) -> None:
-        goal = _sample_v12_launchd_goal()
-        self.assertEqual(validate_v12_goal_contract(goal), [])
+        for sup in ("launchd", "systemd"):
+            with self.subTest(supervisor=sup):
+                goal = _sample_v12_launchd_goal()
+                if sup == "systemd":
+                    goal["domains"]["device-trust"]["entries"]["supervisor"]["host"]["name"] = (
+                        "systemd"
+                    )
+                    goal["domains"]["supervision"]["entries"]["service"]["com.tendcf.caddy.main"][
+                        "unit"
+                    ] = {
+                        "systemd": {
+                            "enabled": True,
+                            "restart": "on-failure",
+                            "wanted_by": "multi-user.target",
+                        }
+                    }
+                self.assertEqual(validate_v12_goal_contract(goal), [])
 
-        goal["domains"]["supervision"]["entries"]["service"]["com.tendcf.caddy.main"]["profile"] = {
-            "target_user": "owner",
-            "work_profile_owner": "none",
-        }
-        errs = validate_v12_goal_contract(goal)
-        self.assertIn("profile_forbidden_for_supervisor", [code for code, _ in errs])
+                # Off-Android tombstones remain single-field {"state": "absent"}
+                goal_tombstone = copy.deepcopy(goal)
+                goal_tombstone["domains"]["supervision"]["entries"]["service"][
+                    "com.tendcf.caddy.old"
+                ] = {"state": "absent"}
+                self.assertEqual(validate_v12_goal_contract(goal_tombstone), [])
+
+                # Profile forbidden on off-Android present service
+                bad_present = copy.deepcopy(goal)
+                bad_present["domains"]["supervision"]["entries"]["service"][
+                    "com.tendcf.caddy.main"
+                ]["profile"] = {
+                    "target_user": "owner",
+                    "work_profile_owner": "none",
+                }
+                errs = validate_v12_goal_contract(bad_present)
+                self.assertIn("profile_forbidden_for_supervisor", [code for code, _ in errs])
+
+                # Profile forbidden on off-Android absent tombstone
+                bad_tombstone = copy.deepcopy(goal_tombstone)
+                bad_tombstone["domains"]["supervision"]["entries"]["service"][
+                    "com.tendcf.caddy.old"
+                ]["profile"] = {
+                    "target_user": "owner",
+                    "work_profile_owner": "none",
+                }
+                errs = validate_v12_goal_contract(bad_tombstone)
+                self.assertIn("profile_forbidden_for_supervisor", [code for code, _ in errs])
+
+                # Stale body fields forbidden on off-Android absent tombstone
+                bad_stale = copy.deepcopy(goal_tombstone)
+                bad_stale["domains"]["supervision"]["entries"]["service"][
+                    "com.tendcf.caddy.old"
+                ]["bundle"] = "caddy"
+                errs = validate_v12_goal_contract(bad_stale)
+                self.assertIn("tombstone_unexpected_fields", [code for code, _ in errs])
 
     def test_v11_user_scope_kinds_remain_forbidden_on_runit_in_v12(self) -> None:
         for darwin_kind in sorted(DARWIN_ONLY_USER_SCOPE_KINDS):

@@ -81,6 +81,15 @@ One host per phone (one host Ed25519 key, one baseline, one review). Each Androi
         }
       }
     ]
+  },
+  "android_service_absent": {
+    "type": "object",
+    "properties": {
+      "state": { "const": "absent" },
+      "profile": { "$ref": "#/$defs/android_profile" }
+    },
+    "required": ["state", "profile"],
+    "additionalProperties": false
   }
 }
 ```
@@ -94,8 +103,8 @@ One host per phone (one host Ed25519 key, one baseline, one review). Each Androi
 | `private` | `"none"` | `"island"`, `"insular"`, any other value | `ShizukuPlus` `--user N` when unlocked; `not_kept` when locked/unreachable |
 
 **Supervisor scoping in `goal-file.schema.json` top-level `allOf`:**
-- **`runit` hosts (Android/Termux):** every `state: "present"` `service` entry MUST include both `unit.runit` and `profile` (`$ref: "#/$defs/android_profile"`). Tombstones (`{"state": "absent"}`) keep the single-field tombstone shape (no stale body). `artifact-tree`, `file`, `symlink`, and `link-writer` remain `false` (darwin-first `launchd`-only until a later bump).
-- **`launchd`, `systemd`, `nixos` hosts:** `profile` is structurally forbidden (`"profile": false`) on `service_present` so Android profile metadata cannot appear on macOS or Linux goal files.
+- **`runit` hosts (Android/Termux):** every `service` entry MUST include `profile` (`$ref: "#/$defs/android_profile"`), whether `state: "present"` (which also requires `unit.runit`) or `state: "absent"` (`$ref: "#/$defs/android_service_absent"`, exact keys `{"state", "profile"}`, `additionalProperties: false`). Preserving `profile` on Android removal tombstones upholds the convergent-removal contract (`schema/goal-file.schema.json#/$defs/absent`, reconciliation §6; parallel to `advisor-key` tombstones preserving `role`): every convergence run — including first-adoption tombstones and repeated runs after prior baseline history is gone — can unambiguously target `--user N` / the work-profile owner app from the signed goal file alone and report `not_kept` when that target profile is unreachable, while still rejecting stale present-only body fields (`bundle`, `command`, `run_as`, `working_dir`, `unit`, `env`). Bare single-field `{"state": "absent"}` tombstones are structurally refused on `runit`. Moving an existing service id between profiles (`owner` <-> `work` <-> `private`) is a two-step change (one entry per id): (1) tombstone the id with the old `profile` and converge until removed there, then (2) re-add the id as `state: "present"` under the new `profile`. `artifact-tree`, `file`, `symlink`, and `link-writer` remain `false` (darwin-first `launchd`-only until a later bump).
+- **`launchd`, `systemd`, `nixos` hosts:** `profile` is structurally forbidden (`"profile": false`) on **both** `state: "present"` and `state: "absent"` `service` entries (off-Android tombstones remain the single-field `{"state": "absent"}` via `#/$defs/absent`), so Android profile metadata cannot appear anywhere on macOS or Linux goal files.
 - **Closed object (anti-DPC/MDM guard):** `additionalProperties: false` structurally refuses any DPC, MDM, numeric Android UID, or device-owner fields (`dpc`, `mdm`, `device_owner`, `profile_owner`, `dpc_component`, `mdm_enrollment`, `android_user_id`, etc.).
 
 **Existing Site Model & fixture compatibility:**
@@ -118,7 +127,7 @@ Both entries remain inside `device-trust/agent`, so any update to either validat
 
 ### 2.4 Unreachable-profile outcome contract (`B3 sub 1`, `B3 sub 3`, `X-android-05`)
 
-When a target Android user/profile cannot be reached — because a work profile is paused/stopped, its owner app (`island` / `insular`) refuses shell access (`DISALLOW_DEBUGGING_FEATURES`), Private Space is locked, or `ShizukuPlus` has not resumed after a cold reboot (`privilege-unavailable`) — actuation MUST fail closed:
+When a target Android user/profile named on a `state: "present"` or `state: "absent"` promise cannot be reached — because a work profile is paused/stopped, its owner app (`island` / `insular`) refuses shell access (`DISALLOW_DEBUGGING_FEATURES`), Private Space is locked, or `ShizukuPlus` has not resumed after a cold reboot (`privilege-unavailable`) — actuation MUST fail closed:
 
 - **CFEngine / device promise outcome:** report **`not_kept`** (never silently skipped, never omitted, never falsely `kept`).
 - **v1 `report-row` / `audit-envelope` mapping ([`../../schema/common.schema.json`](../../schema/common.schema.json), [`audit-android-push.md`](audit-android-push.md) §3):**
@@ -196,7 +205,7 @@ Per `Smaller 1` (2026-11-14), `R1`–`R10` (2026-11-20), and [`../agents/android
 
 1. **Prep-PR zero-schema-edit boundary:** live `schema/goal-file.schema.json`, `schema/goal-diff.schema.json`, and `schema/approval-record.schema.json` remain at `schema_version: const 11`; `schema/services.schema.json` remains at `contract_version: const 4` with `termux.service_name`; `plugins/supervisors/runit/renderer.py` remains fail-closed (`RENDERED is False`).
 2. **Existing `android-termux-services` fixture compatibility:** [`../../examples/services.yml`](../../examples/services.yml) and [`../../examples/report-rows.yml`](../../examples/report-rows.yml) preserve the `android-termux-services` domain (`not-yet-migrated`) cleanly.
-3. **`v12` `profile` positive & negative matrix:** accepts `(owner, none)`, `(private, none)`, `(work, island)`, and `(work, insular)` on `runit` present services; rejects `(work, none)`, `(owner, island)`, `(owner, insular)`, `(private, island)`, `(private, insular)`, missing/unknown fields, non-string/control-char values, DPC/MDM fields (`dpc`, `mdm`, `device_owner`, `profile_owner`, `mdm_enrollment`, `android_user_id`), `profile` on `launchd`/`systemd`/`nixos` hosts, and stale `profile` on `state: "absent"` tombstones.
+3. **`v12` `profile` positive & negative matrix:** accepts `(owner, none)`, `(private, none)`, `(work, island)`, and `(work, insular)` on both `runit` `state: "present"` services and `runit` `state: "absent"` profile-scoped tombstones; rejects `(work, none)`, `(owner, island)`, `(owner, insular)`, `(private, island)`, `(private, insular)`, missing/unknown fields, non-string/control-char values, DPC/MDM fields (`dpc`, `mdm`, `device_owner`, `profile_owner`, `mdm_enrollment`, `android_user_id`), missing `profile` on `runit` present services or `runit` `state: "absent"` tombstones, stale body fields on `runit` tombstones, and `profile` on `launchd`/`systemd`/`nixos` hosts (both present services and tombstones).
 4. **`v12` `device-trust/agent` & `R1` carve-out:** requires `{"tendcf-validate", "tendcf-agent"}` on `runit` hosts and `{"tendcf-validate"}` alone on `launchd`/`systemd`/`nixos` hosts; rejects unknown agent keys, missing halves on Android, or `tendcf-agent` on off-Android hosts; verifies `agent` hunks stay on the `R1` standing-grant carve-out.
 5. **Unreachable-profile `not_kept` outcome mapping:** proves paused/locked/shell-refused profiles and post-reboot `privilege-unavailable` states map to CFEngine `not_kept` and v1 `promise_outcome` `error` (never `kept`, `success`, `repaired`, `compliant`, or `n-a`), forcing `device_convergence.complete = False`.
 6. **Live `v11` fail-closed ceiling dispatch & monotonic `v12 > v11`:** feeds a canonical JCS `schema_version: 12` Android goal file directly into live [`../../tools/tendcf_validate.py`](../../tools/tendcf_validate.py) (`validate_device_goal_file`) and verifies it refuses with `code == "version_above_ceiling"` and `exit_code == 3`; verifies `v11 -> v12` is strictly monotonic while `v11 -> v10`, `v11 -> v11`, and `v12 -> v11` are refused.
