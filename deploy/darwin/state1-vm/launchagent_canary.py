@@ -37,6 +37,7 @@ import io
 import ipaddress
 import json
 import os
+import re
 import sys
 import tarfile
 from pathlib import Path
@@ -449,12 +450,36 @@ def _is_scheduled_launchd_record(rec: dict[str, Any], *, label: str = CANARY_LAB
     )
 
 
+def _valid_boot_epoch(val: Any) -> bool:
+    return (type(val) is int and val > 0) or (isinstance(val, str) and bool(val))
+
+
+def parse_sysctl_boottime(raw: str) -> int:
+    """Parse macOS `sysctl -n kern.boottime` output (`{ sec = <int>, usec = ... }`) into positive Unix seconds."""
+    m = re.search(r"\bsec\s*=\s*(\d+)\b", raw)
+    if not m:
+        raise LaunchAgentCanaryError(f"cannot parse kern.boottime sec from {raw!r}")
+    val = int(m.group(1))
+    if val <= 0:
+        raise LaunchAgentCanaryError(f"non-positive kern.boottime sec: {val}")
+    return val
+
+
 def find_pre_consent_scheduled_record(
-    records: Sequence[dict[str, Any]], *, label: str = CANARY_LABEL
+    records: Sequence[dict[str, Any]],
+    *,
+    label: str = CANARY_LABEL,
+    expected_boot_epoch: int | str | None = None,
+    strict: bool = True,
 ) -> dict[str, Any] | None:
-    """Find a scheduled launchd record proving zero actuation before first owner consent."""
+    """Find a fresh scheduled launchd record proving zero actuation before first owner consent.
+
+    When `strict=True`, any contradictory or contract-violating row in `records` raises `LaunchAgentCanaryError`
+    so a later good tick can never mask an earlier violation.
+    """
+    matched: dict[str, Any] | None = None
     for rec in records:
-        if (
+        ok = (
             _is_scheduled_launchd_record(rec, label=label)
             and rec.get("event") == "no_committed_generation"
             and rec.get("committed_generation_present") is False
@@ -462,28 +487,47 @@ def find_pre_consent_scheduled_record(
             and rec.get("nonce_issued") is False
             and rec.get("touch_id_prompted") is False
             and rec.get("consent_method") == "none"
-        ):
-            return rec
-    return None
-
-
-def _valid_boot_epoch(val: Any) -> bool:
-    return (type(val) is int and val > 0) or (isinstance(val, str) and bool(val))
+            and (
+                expected_boot_epoch is None
+                or (type(rec.get("boot_epoch")) is type(expected_boot_epoch) and rec.get("boot_epoch") == expected_boot_epoch)
+            )
+        )
+        if not ok:
+            if strict:
+                raise LaunchAgentCanaryError(f"contradictory pre-consent invocation record: {rec!r}")
+            continue
+        if matched is None:
+            matched = rec
+    return matched
 
 
 def find_post_reboot_reconverge_record(
-    records: Sequence[dict[str, Any]], *, pre_boot_epoch: int | str, label: str = CANARY_LABEL
+    records: Sequence[dict[str, Any]],
+    *,
+    pre_boot_epoch: int | str,
+    expected_boot_epoch: int | str | None = None,
+    expected_generation: str | None = None,
+    label: str = CANARY_LABEL,
+    strict: bool = True,
 ) -> dict[str, Any] | None:
-    """Find a scheduled post-reboot launchd record proving apply-user reconvergence on a new boot epoch."""
+    """Find a fresh scheduled post-reboot launchd record proving apply-user reconvergence on the new boot epoch."""
     if not _valid_boot_epoch(pre_boot_epoch):
         raise LaunchAgentCanaryError("pre_boot_epoch must be a positive int or non-empty str")
+    if expected_boot_epoch is not None and not _valid_boot_epoch(expected_boot_epoch):
+        raise LaunchAgentCanaryError("expected_boot_epoch must be a positive int or non-empty str")
+    matched: dict[str, Any] | None = None
     for rec in records:
         be = rec.get("boot_epoch")
-        if (
+        ok = (
             _is_scheduled_launchd_record(rec, label=label)
             and _valid_boot_epoch(be)
             and type(be) is type(pre_boot_epoch)
             and be != pre_boot_epoch
+            and (
+                expected_boot_epoch is None
+                or (type(be) is type(expected_boot_epoch) and be == expected_boot_epoch)
+            )
+            and (expected_generation is None or rec.get("generation_id") == expected_generation)
             and rec.get("event") == "apply_user"
             and rec.get("mode") == "apply-user"
             and rec.get("status") == "applied"
@@ -493,18 +537,55 @@ def find_post_reboot_reconverge_record(
             and rec.get("nonce_issued") is False
             and rec.get("touch_id_prompted") is False
             and rec.get("consent_method") == "none"
-        ):
-            return rec
-    return None
+        )
+        if not ok:
+            if strict:
+                raise LaunchAgentCanaryError(f"contradictory post-reboot invocation record: {rec!r}")
+            continue
+        if matched is None:
+            matched = rec
+    return matched
 
 
 def find_absent_owner_halt_record(
-    records: Sequence[dict[str, Any]], *, label: str = CANARY_LABEL
+    records: Sequence[dict[str, Any]],
+    *,
+    label: str = CANARY_LABEL,
+    expected_boot_epoch: int | str | None = None,
+    expected_generation: str | None = None,
+    strict: bool = True,
 ) -> dict[str, Any] | None:
-    """Find a scheduled launchd record proving absent-owner pending-release preview halts at needs-owner."""
+    """Find a fresh scheduled launchd record proving absent-owner pending-release preview halts at needs-owner.
+
+    On a committed device with `--pending-release-dir`, each scheduled tick legitimately executes Step A
+    (`apply_user` on the committed generation) immediately before Step B (`preview_halt_needs_owner`).
+    When `strict=True`, valid Step A `apply_user` rows for the expected boot/generation are permitted while
+    ANY contradictory `apply_user` or `preview` row (such as `preview_contract_violation`, `nonce_issued=True`,
+    or wrong `boot_epoch`) raises `LaunchAgentCanaryError`.
+    """
+    matched: dict[str, Any] | None = None
     for rec in records:
-        if (
+        be = rec.get("boot_epoch")
+        boot_ok = expected_boot_epoch is None or (type(be) is type(expected_boot_epoch) and be == expected_boot_epoch)
+        step_a_ok = (
             _is_scheduled_launchd_record(rec, label=label)
+            and boot_ok
+            and rec.get("event") == "apply_user"
+            and rec.get("mode") == "apply-user"
+            and rec.get("status") == "applied"
+            and rec.get("actuated") is True
+            and rec.get("exit_code") == 0
+            and rec.get("committed_generation_present") is True
+            and (expected_generation is None or rec.get("generation_id") == expected_generation)
+            and rec.get("nonce_issued") is False
+            and rec.get("touch_id_prompted") is False
+            and rec.get("consent_method") == "none"
+        )
+        if step_a_ok:
+            continue
+        ok = (
+            _is_scheduled_launchd_record(rec, label=label)
+            and boot_ok
             and rec.get("event") == "preview_halt_needs_owner"
             and rec.get("mode") == "preview"
             and rec.get("halt_status") == "needs-owner"
@@ -513,9 +594,53 @@ def find_absent_owner_halt_record(
             and rec.get("touch_id_prompted") is False
             and rec.get("consent_method") == "none"
             and rec.get("exit_code") == 0
-        ):
-            return rec
-    return None
+        )
+        if not ok:
+            if strict:
+                raise LaunchAgentCanaryError(f"contradictory absent-owner preview invocation record: {rec!r}")
+            continue
+        if matched is None:
+            matched = rec
+    return matched
+
+
+def _guest_file_sha256_size(s1: Any, ctx: Any, target: Any, remote_path: str) -> tuple[int, str]:
+    """Read exact raw file byte length and SHA-256 inside the guest (immune to SSH text-mode CRLF folding)."""
+    code = (
+        "import hashlib, pathlib, sys; "
+        "b = pathlib.Path(sys.argv[1]).read_bytes(); "
+        "print(len(b), hashlib.sha256(b).hexdigest())"
+    )
+    r = s1.rssh(ctx, target, ["/usr/bin/python3", "-c", code, remote_path], timeout=30)
+    if r.rc != 0:
+        raise LaunchAgentCanaryError(f"failed to hash guest file {remote_path} (rc {r.rc}): {r.stderr.strip()}")
+    parts = r.stdout.strip().split()
+    if len(parts) != 2 or not parts[0].isdigit() or len(parts[1]) != 64:
+        raise LaunchAgentCanaryError(f"unexpected guest hash output for {remote_path}: {r.stdout!r}")
+    return int(parts[0]), parts[1]
+
+
+def _guest_path_exists(s1: Any, ctx: Any, target: Any, remote_path: str) -> bool:
+    code = "import os, sys; print('1' if os.path.lexists(sys.argv[1]) else '0')"
+    r = s1.rssh(ctx, target, ["/usr/bin/python3", "-c", code, remote_path], timeout=30)
+    if r.rc != 0 or r.stdout.strip() not in ("0", "1"):
+        raise LaunchAgentCanaryError(f"failed to probe guest path {remote_path} (rc {r.rc}): {r.stdout!r} {r.stderr!r}")
+    return r.stdout.strip() == "1"
+
+
+def _read_guest_boot_identity(s1: Any, ctx: Any, target: Any) -> tuple[str, int]:
+    """Read guest `(kern.bootsessionuuid, kern.boottime_sec)` with explicit rc checks."""
+    r_uuid = s1.rssh(ctx, target, ["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"], timeout=30)
+    if r_uuid.rc != 0 or not r_uuid.stdout.strip():
+        raise LaunchAgentCanaryError(
+            f"failed to read kern.bootsessionuuid (rc {r_uuid.rc}): {r_uuid.stdout!r} {r_uuid.stderr!r}"
+        )
+    r_bt = s1.rssh(ctx, target, ["/usr/sbin/sysctl", "-n", "kern.boottime"], timeout=30)
+    if r_bt.rc != 0 or not r_bt.stdout.strip():
+        raise LaunchAgentCanaryError(
+            f"failed to read kern.boottime (rc {r_bt.rc}): {r_bt.stdout!r} {r_bt.stderr!r}"
+        )
+    return r_uuid.stdout.strip(), parse_sysctl_boottime(r_bt.stdout)
 
 
 def _upload_bytes(s1: Any, ctx: Any, target: Any, remote_path: str, payload: bytes, *, mode: int = 0o600) -> None:
@@ -587,10 +712,13 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
             raise LaunchAgentCanaryError(not_ours)
         identity = s1.golden_usable(ctx, golden)
         s1.assert_vm_cap(ctx)
+        if clone in vms:
+            raise LaunchAgentCanaryError(f"clone VM {clone!r} already exists; refusing to overwrite or delete unrelated VM")
 
         try:
-            cloned = True
             rc_clone = s1.clone_vm(ctx, golden, clone, 600)
+            if rc_clone.rc == 0 or clone in s1.local_vms(ctx):
+                cloned = True
             if rc_clone.rc != 0:
                 raise LaunchAgentCanaryError(f"tart clone failed (rc {rc_clone.rc}): {rc_clone.stderr.strip()}")
             vm.start()
@@ -618,8 +746,15 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
                 raise LaunchAgentCanaryError("cloned VM did not come up on SSH within 240s")
             t = target_box["t"]
 
-            pre_boot_uuid = s1.rssh(ctx, t, ["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"], timeout=30).stdout.strip()
-            steps.append({"step": "boot", "status": "pass", "pre_boot_uuid_len": len(pre_boot_uuid)})
+            pre_boot_uuid, pre_boot_epoch_sys = _read_guest_boot_identity(s1, ctx, t)
+            steps.append(
+                {
+                    "step": "boot",
+                    "status": "pass",
+                    "pre_boot_uuid_len": len(pre_boot_uuid),
+                    "pre_boot_epoch": pre_boot_epoch_sys,
+                }
+            )
 
             # Step la1: Create real second internal APFS volume inside the disposable guest + upload tools + 4-pin init + LaunchAgent install
             setup_vol_py = (
@@ -803,18 +938,19 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
                 raise LaunchAgentCanaryError(f"inspect not u2a_ready: {insp_doc}")
 
             # Wait for real launchd scheduled pre-consent invocation (`no_committed_generation`)
+            la1_cursor = 0
             pre_rec_box: dict[str, Any] = {}
 
             def _wait_pre_consent() -> bool:
-                recs = _read_guest_invocations(s1, ctx, t)
-                hit = find_pre_consent_scheduled_record(recs)
+                recs = _read_guest_invocations(s1, ctx, t)[la1_cursor:]
+                hit = find_pre_consent_scheduled_record(recs, expected_boot_epoch=pre_boot_epoch_sys, strict=True)
                 if hit is not None:
                     pre_rec_box["rec"] = hit
                     return True
                 return False
 
             if not s1.wait_until(ctx, _wait_pre_consent, 120, 3):
-                recs = _read_guest_invocations(s1, ctx, t)
+                recs = _read_guest_invocations(s1, ctx, t)[la1_cursor:]
                 raise LaunchAgentCanaryError(f"did not observe scheduled pre-consent no_committed_generation record; saw: {recs}")
             pre_boot_epoch = pre_rec_box["rec"]["boot_epoch"]
             steps.append(
@@ -891,15 +1027,28 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
             )
             if r_app1.rc != 0:
                 raise LaunchAgentCanaryError(f"apply-user rel1 failed: {r_app1.stderr.strip()}")
-            r_read1 = s1.rssh(ctx, t, ["/bin/cat", GUEST_DEST_FILE], timeout=30)
-            if r_read1.rc != 0 or r_read1.stdout.encode("utf-8") != REL1_BYTES:
-                raise LaunchAgentCanaryError(f"rel1 dest bytes mismatch: {r_read1.stdout!r}")
+            app1_doc = json.loads(r_app1.stdout)
+            rel1_generation = app1_doc.get("generation")
+            if not isinstance(rel1_generation, str) or not rel1_generation:
+                raise LaunchAgentCanaryError(f"apply-user rel1 missing generation id: {app1_doc!r}")
+            expected_rel1_digest = (len(REL1_BYTES), hashlib.sha256(REL1_BYTES).hexdigest())
+            if _guest_file_sha256_size(s1, ctx, t, GUEST_DEST_FILE) != expected_rel1_digest:
+                raise LaunchAgentCanaryError("rel1 dest raw digest mismatch after apply-user")
+
+            # Unload ONLY the in-memory pre-consent job (leaving the installed plist untouched on disk) BEFORE
+            # deleting GUEST_DEST_FILE so a pre-reboot 60s tick cannot repair the file before shutdown.
+            r_pre_uid = s1.rssh(ctx, t, ["/usr/bin/id", "-u"], timeout=30)
+            if r_pre_uid.rc != 0 or not r_pre_uid.stdout.strip().isdigit():
+                raise LaunchAgentCanaryError(f"failed to resolve pre-reboot uid: {r_pre_uid.stdout!r}")
+            s1.rssh(ctx, t, ["/bin/launchctl", "bootout", f"user/{r_pre_uid.stdout.strip()}/{CANARY_LABEL}"], timeout=30)
 
             # Deliberately delete managed file right before reboot to prove post-reboot scheduled reconvergence restores it!
             r_rm = s1.rssh(ctx, t, ["/bin/rm", "-f", GUEST_DEST_FILE], timeout=30)
             if r_rm.rc != 0:
                 raise LaunchAgentCanaryError("failed to remove dest file for drift check")
-            steps.append({"step": "la2_rel1_consented_and_drifted", "status": "pass"})
+            if _guest_path_exists(s1, ctx, t, GUEST_DEST_FILE):
+                raise LaunchAgentCanaryError("dest file still present after rm -f before reboot")
+            steps.append({"step": "la2_rel1_consented_and_drifted", "status": "pass", "generation": rel1_generation})
 
             # Step la3: REAL guest reboot + wait for scheduler-started launchd reconvergence (NO manual run-once!)
             s1.rssh(ctx, t, ["sudo", "-n", "shutdown", "-r", "now"], timeout=60)
@@ -916,7 +1065,10 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
                 cand = _wait_ssh()
                 if cand is None:
                     return False
-                cur_uuid = s1.rssh(ctx, cand, ["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"], timeout=30).stdout.strip()
+                r_u = s1.rssh(ctx, cand, ["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"], timeout=30)
+                if r_u.rc != 0:
+                    return False
+                cur_uuid = r_u.stdout.strip()
                 if cur_uuid and cur_uuid != pre_boot_uuid:
                     post_t_box["t"] = cand
                     post_t_box["uuid"] = cur_uuid
@@ -926,6 +1078,15 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
             if not s1.wait_until(ctx, _wait_reboot_back, 420, 5):
                 raise LaunchAgentCanaryError("VM did not return with a new kern.bootsessionuuid after reboot")
             t = post_t_box["t"]
+            post_boot_uuid, post_boot_epoch_sys = _read_guest_boot_identity(s1, ctx, t)
+            if post_boot_uuid == pre_boot_uuid or post_boot_epoch_sys == pre_boot_epoch_sys:
+                raise LaunchAgentCanaryError(
+                    f"reboot identity did not advance: uuid={post_boot_uuid!r} epoch={post_boot_epoch_sys!r}"
+                )
+
+            # Prove ENOENT on the NEW boot BEFORE bootstrapping the LaunchAgent so a pre-reboot tick cannot mask a no-op!
+            if _guest_path_exists(s1, ctx, t, GUEST_DEST_FILE):
+                raise LaunchAgentCanaryError("managed file already existed on new boot before LaunchAgent bootstrap")
 
             # `state1-golden` runs headlessly with `admin`'s console password rotated and `/etc/kcpassword`
             # invalidated (`deploy/darwin/state1-vm/README.md`), so no Aqua `gui/501` session starts on boot
@@ -936,6 +1097,8 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
             if r_uid.rc != 0 or not r_uid.stdout.strip().isdigit():
                 raise LaunchAgentCanaryError(f"failed to resolve post-reboot uid: {r_uid.stdout!r} {r_uid.stderr!r}")
             guest_uid = r_uid.stdout.strip()
+            la3_cursor = len(_read_guest_invocations(s1, ctx, t))
+            plist_remote = f"{GUEST_HOME}/Library/LaunchAgents/{CANARY_LABEL}.plist"
             r_reboot_bs = s1.rssh(
                 ctx,
                 t,
@@ -943,7 +1106,7 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
                     "/bin/launchctl",
                     "bootstrap",
                     f"user/{guest_uid}",
-                    f"{GUEST_HOME}/Library/LaunchAgents/{CANARY_LABEL}.plist",
+                    plist_remote,
                 ],
                 timeout=30,
             )
@@ -956,15 +1119,21 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
             post_rec_box: dict[str, Any] = {}
 
             def _wait_post_reboot_reconverge() -> bool:
-                recs = _read_guest_invocations(s1, ctx, t)
-                hit = find_post_reboot_reconverge_record(recs, pre_boot_epoch=pre_boot_epoch)
+                recs = _read_guest_invocations(s1, ctx, t)[la3_cursor:]
+                hit = find_post_reboot_reconverge_record(
+                    recs,
+                    pre_boot_epoch=pre_boot_epoch,
+                    expected_boot_epoch=post_boot_epoch_sys,
+                    expected_generation=rel1_generation,
+                    strict=True,
+                )
                 if hit is not None:
                     post_rec_box["rec"] = hit
                     return True
                 return False
 
             if not s1.wait_until(ctx, _wait_post_reboot_reconverge, 120, 5):
-                recs = _read_guest_invocations(s1, ctx, t)
+                recs = _read_guest_invocations(s1, ctx, t)[la3_cursor:]
                 err_log = s1.rssh(ctx, t, ["/bin/cat", f"{GUEST_RECORD_DIR}/launchd.err.log"], timeout=15).stdout[-1000:]
                 out_log = s1.rssh(ctx, t, ["/bin/cat", f"{GUEST_RECORD_DIR}/launchd.out.log"], timeout=15).stdout[-500:]
                 lc_user = s1.rssh(ctx, t, ["/bin/launchctl", "print", f"user/{guest_uid}/{CANARY_LABEL}"], timeout=15)
@@ -976,11 +1145,8 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
                     f"lc_user_rc={lc_user.rc} lc_user={lc_user.stdout[:400]!r} lc_user_err={lc_user.stderr[:200]!r} "
                     f"lc_dom_has_label={CANARY_LABEL in lc_dom.stdout} vol={vol_ls.stdout.strip()!r} vol_err={vol_ls.stderr.strip()!r}"
                 )
-            r_restored = s1.rssh(ctx, t, ["/bin/cat", GUEST_DEST_FILE], timeout=30)
-            if r_restored.rc != 0 or r_restored.stdout.encode("utf-8") != REL1_BYTES:
-                raise LaunchAgentCanaryError(
-                    f"post-reboot scheduled reconvergence did not restore rel1 bytes: {r_restored.stdout!r}"
-                )
+            if _guest_file_sha256_size(s1, ctx, t, GUEST_DEST_FILE) != expected_rel1_digest:
+                raise LaunchAgentCanaryError("post-reboot scheduled reconvergence did not restore exact rel1 bytes")
             r_doc = s1.rssh(
                 ctx,
                 t,
@@ -996,16 +1162,14 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
                     "trigger": post_rec_box["rec"]["trigger"],
                     "boot_epoch_changed": True,
                     "headless_post_reboot_rebootstrap": True,
+                    "generation": rel1_generation,
                     "event": post_rec_box["rec"]["event"],
                     "actuated": post_rec_box["rec"]["actuated"],
                 }
             )
 
             # Step la4: Absent-owner pending Release 2 -> scheduled preview halts at `needs-owner` with ZERO writes!
-            r_hwm_before = s1.rssh(ctx, t, ["/bin/cat", f"{GUEST_STATE_DIR}/hwm.json"], timeout=30)
-            if r_hwm_before.rc != 0:
-                raise LaunchAgentCanaryError("failed to read pre-step-la4 hwm.json")
-            hwm_before = r_hwm_before.stdout
+            hwm_before_digest = _guest_file_sha256_size(s1, ctx, t, f"{GUEST_STATE_DIR}/hwm.json")
 
             r_bo4 = s1.rssh(
                 ctx,
@@ -1016,6 +1180,7 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
             if r_bo4.rc != 0:
                 raise LaunchAgentCanaryError(f"pre-la4 uninstall --bootout failed: {r_bo4.stderr.strip()} {r_bo4.stdout.strip()}")
 
+            la4_cursor = len(_read_guest_invocations(s1, ctx, t))
             r_inst2 = s1.rssh(
                 ctx,
                 t,
@@ -1058,26 +1223,29 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
             halt_rec_box: dict[str, Any] = {}
 
             def _wait_absent_owner_halt() -> bool:
-                recs = _read_guest_invocations(s1, ctx, t)
-                hit = find_absent_owner_halt_record(recs)
+                recs = _read_guest_invocations(s1, ctx, t)[la4_cursor:]
+                hit = find_absent_owner_halt_record(
+                    recs,
+                    expected_boot_epoch=post_boot_epoch_sys,
+                    expected_generation=rel1_generation,
+                    strict=True,
+                )
                 if hit is not None:
                     halt_rec_box["rec"] = hit
                     return True
                 return False
 
             if not s1.wait_until(ctx, _wait_absent_owner_halt, 180, 5):
-                recs = _read_guest_invocations(s1, ctx, t)
+                recs = _read_guest_invocations(s1, ctx, t)[la4_cursor:]
                 err_log = s1.rssh(ctx, t, ["/bin/cat", f"{GUEST_RECORD_DIR}/launchd.err.log"], timeout=15).stdout[-1000:]
                 raise LaunchAgentCanaryError(
                     f"did not observe scheduled preview_halt_needs_owner record within 180s; "
                     f"saw={recs[-3:]} err_log={err_log!r}"
                 )
-            # Confirm Release 2 was NOT applied and hwm.json did NOT advance!
-            r_still1 = s1.rssh(ctx, t, ["/bin/cat", GUEST_DEST_FILE], timeout=30)
-            if r_still1.rc != 0 or r_still1.stdout.encode("utf-8") != REL1_BYTES:
+            # Confirm Release 2 was NOT applied and hwm.json did NOT advance (raw byte SHA-256 + rc checks)!
+            if _guest_file_sha256_size(s1, ctx, t, GUEST_DEST_FILE) != expected_rel1_digest:
                 raise LaunchAgentCanaryError("absent-owner pending release unexpectedly modified dest file!")
-            r_hwm_after = s1.rssh(ctx, t, ["/bin/cat", f"{GUEST_STATE_DIR}/hwm.json"], timeout=30)
-            if r_hwm_after.stdout != hwm_before:
+            if _guest_file_sha256_size(s1, ctx, t, f"{GUEST_STATE_DIR}/hwm.json") != hwm_before_digest:
                 raise LaunchAgentCanaryError("absent-owner pending release unexpectedly mutated hwm.json!")
             steps.append(
                 {
@@ -1091,7 +1259,7 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
                 }
             )
 
-            # Step la5: Clean uninstall --bootout leaves plist gone and state_dir intact
+            # Step la5: Clean uninstall --bootout leaves plist gone, job unloaded, and state_dir intact
             r_un = s1.rssh(
                 ctx,
                 t,
@@ -1100,6 +1268,14 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
             )
             if r_un.rc != 0:
                 raise LaunchAgentCanaryError(f"uninstall --bootout failed: {r_un.stderr.strip()}")
+            un_doc = json.loads(r_un.stdout)
+            if un_doc.get("plist_removed") is not True:
+                raise LaunchAgentCanaryError(f"uninstall did not report plist_removed=true: {un_doc!r}")
+            if _guest_path_exists(s1, ctx, t, plist_remote):
+                raise LaunchAgentCanaryError(f"plist still exists on disk after uninstall: {plist_remote}")
+            r_lc_gone = s1.rssh(ctx, t, ["/bin/launchctl", "print", f"user/{guest_uid}/{CANARY_LABEL}"], timeout=30)
+            if r_lc_gone.rc == 0:
+                raise LaunchAgentCanaryError(f"launchd job {CANARY_LABEL} still loaded after uninstall --bootout")
             r_doc_end = s1.rssh(
                 ctx,
                 t,
@@ -1108,7 +1284,7 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
             )
             if r_doc_end.rc != 0:
                 raise LaunchAgentCanaryError(f"post-uninstall doctor failed: {r_doc_end.stdout} {r_doc_end.stderr}")
-            steps.append({"step": "la5_uninstall_bootout_clean", "status": "pass"})
+            steps.append({"step": "la5_uninstall_bootout_clean", "status": "pass", "plist_removed": True, "job_absent": True})
 
             return {
                 "status": "pass",

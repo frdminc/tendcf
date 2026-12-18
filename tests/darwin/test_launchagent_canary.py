@@ -132,10 +132,15 @@ class TestLaunchAgentCanaryPackAndRecords(unittest.TestCase):
             "consent_method": "none",
         }
         pre_ok = {**base, "event": "no_committed_generation", "committed_generation_present": False, "actuated": False}
-        self.assertIsNotNone(LC.find_pre_consent_scheduled_record([pre_ok]))
-        self.assertIsNone(LC.find_pre_consent_scheduled_record([{**pre_ok, "trigger": "manual"}]))
-        self.assertIsNone(LC.find_pre_consent_scheduled_record([{**pre_ok, "ppid_is_launchd": False}]))
-        self.assertIsNone(LC.find_pre_consent_scheduled_record([{**pre_ok, "actuated": True}]))
+        self.assertIsNotNone(LC.find_pre_consent_scheduled_record([pre_ok], expected_boot_epoch="boot-1"))
+        self.assertIsNone(LC.find_pre_consent_scheduled_record([{**pre_ok, "trigger": "manual"}], strict=False))
+        self.assertIsNone(LC.find_pre_consent_scheduled_record([{**pre_ok, "ppid_is_launchd": False}], strict=False))
+        self.assertIsNone(LC.find_pre_consent_scheduled_record([{**pre_ok, "actuated": True}], strict=False))
+        # Strict mode rejects contradictory / failed-then-good rows and boot_epoch mismatches!
+        with self.assertRaises(LC.LaunchAgentCanaryError):
+            LC.find_pre_consent_scheduled_record([{**pre_ok, "actuated": True}, pre_ok], strict=True)
+        with self.assertRaises(LC.LaunchAgentCanaryError):
+            LC.find_pre_consent_scheduled_record([pre_ok], expected_boot_epoch="boot-other", strict=True)
 
         post_ok = {
             **base,
@@ -143,20 +148,42 @@ class TestLaunchAgentCanaryPackAndRecords(unittest.TestCase):
             "event": "apply_user",
             "mode": "apply-user",
             "status": "applied",
+            "generation_id": "gen-0001",
             "actuated": True,
             "exit_code": 0,
             "committed_generation_present": True,
         }
-        self.assertIsNotNone(LC.find_post_reboot_reconverge_record([post_ok], pre_boot_epoch="boot-1"))
-        self.assertIsNone(LC.find_post_reboot_reconverge_record([post_ok], pre_boot_epoch="boot-2"))
+        self.assertIsNotNone(
+            LC.find_post_reboot_reconverge_record(
+                [post_ok], pre_boot_epoch="boot-1", expected_boot_epoch="boot-2", expected_generation="gen-0001"
+            )
+        )
+        self.assertIsNone(LC.find_post_reboot_reconverge_record([post_ok], pre_boot_epoch="boot-2", strict=False))
         post_ok_int = {**post_ok, "boot_epoch": 1797607607}
-        self.assertIsNotNone(LC.find_post_reboot_reconverge_record([post_ok_int], pre_boot_epoch=1797607581))
-        self.assertIsNone(LC.find_post_reboot_reconverge_record([post_ok_int], pre_boot_epoch=1797607607))
-        self.assertIsNone(LC.find_post_reboot_reconverge_record([{**post_ok, "boot_epoch": True}], pre_boot_epoch=1797607581))
-        self.assertIsNone(LC.find_post_reboot_reconverge_record([{**post_ok, "trigger": "manual"}], pre_boot_epoch="boot-1"))
-        self.assertIsNone(LC.find_post_reboot_reconverge_record([{**post_ok, "xpc_service_name_matches": False}], pre_boot_epoch="boot-1"))
-        self.assertIsNone(LC.find_post_reboot_reconverge_record([{**post_ok, "pins_verified": False}], pre_boot_epoch="boot-1"))
-        self.assertIsNone(LC.find_post_reboot_reconverge_record([{**post_ok, "exit_code": 1}], pre_boot_epoch="boot-1"))
+        self.assertIsNotNone(
+            LC.find_post_reboot_reconverge_record(
+                [post_ok_int], pre_boot_epoch=1797607581, expected_boot_epoch=1797607607, expected_generation="gen-0001"
+            )
+        )
+        self.assertIsNone(LC.find_post_reboot_reconverge_record([post_ok_int], pre_boot_epoch=1797607607, strict=False))
+        self.assertIsNone(LC.find_post_reboot_reconverge_record([{**post_ok, "boot_epoch": True}], pre_boot_epoch=1797607581, strict=False))
+        self.assertIsNone(LC.find_post_reboot_reconverge_record([{**post_ok, "trigger": "manual"}], pre_boot_epoch="boot-1", strict=False))
+        self.assertIsNone(LC.find_post_reboot_reconverge_record([{**post_ok, "xpc_service_name_matches": False}], pre_boot_epoch="boot-1", strict=False))
+        self.assertIsNone(LC.find_post_reboot_reconverge_record([{**post_ok, "pins_verified": False}], pre_boot_epoch="boot-1", strict=False))
+        self.assertIsNone(LC.find_post_reboot_reconverge_record([{**post_ok, "exit_code": 1}], pre_boot_epoch="boot-1", strict=False))
+        # Strict mode rejects stale pre-reboot row, wrong generation, wrong boot_epoch, and failed-then-good!
+        with self.assertRaises(LC.LaunchAgentCanaryError):
+            LC.find_post_reboot_reconverge_record(
+                [{**post_ok, "generation_id": "gen-stale"}], pre_boot_epoch="boot-1", expected_generation="gen-0001", strict=True
+            )
+        with self.assertRaises(LC.LaunchAgentCanaryError):
+            LC.find_post_reboot_reconverge_record(
+                [{**post_ok, "exit_code": 1}, post_ok], pre_boot_epoch="boot-1", expected_generation="gen-0001", strict=True
+            )
+        with self.assertRaises(LC.LaunchAgentCanaryError):
+            LC.find_post_reboot_reconverge_record(
+                [post_ok], pre_boot_epoch="boot-1", expected_boot_epoch="boot-3", strict=True
+            )
 
         halt_ok = {
             **base,
@@ -167,11 +194,25 @@ class TestLaunchAgentCanaryPackAndRecords(unittest.TestCase):
             "state_unchanged_verified": True,
             "exit_code": 0,
         }
-        self.assertIsNotNone(LC.find_absent_owner_halt_record([halt_ok]))
-        self.assertIsNone(LC.find_absent_owner_halt_record([{**halt_ok, "nonce_issued": True}]))
-        self.assertIsNone(LC.find_absent_owner_halt_record([{**halt_ok, "state_unchanged_verified": False}]))
-        self.assertIsNone(LC.find_absent_owner_halt_record([{**halt_ok, "touch_id_prompted": True}]))
-        self.assertIsNone(LC.find_absent_owner_halt_record([{**halt_ok, "trigger": "manual"}]))
+        self.assertIsNotNone(LC.find_absent_owner_halt_record([post_ok, halt_ok], expected_boot_epoch="boot-2", expected_generation="gen-0001"))
+        self.assertIsNone(LC.find_absent_owner_halt_record([{**halt_ok, "nonce_issued": True}], strict=False))
+        self.assertIsNone(LC.find_absent_owner_halt_record([{**halt_ok, "state_unchanged_verified": False}], strict=False))
+        self.assertIsNone(LC.find_absent_owner_halt_record([{**halt_ok, "touch_id_prompted": True}], strict=False))
+        self.assertIsNone(LC.find_absent_owner_halt_record([{**halt_ok, "trigger": "manual"}], strict=False))
+        # Strict mode rejects failed-then-good (earlier contract violation masked by later good tick) and stale boot_epoch!
+        with self.assertRaises(LC.LaunchAgentCanaryError):
+            LC.find_absent_owner_halt_record([{**halt_ok, "nonce_issued": True}, halt_ok], expected_boot_epoch="boot-2", strict=True)
+        with self.assertRaises(LC.LaunchAgentCanaryError):
+            LC.find_absent_owner_halt_record([halt_ok], expected_boot_epoch="boot-1", strict=True)
+
+    def test_parse_sysctl_boottime(self) -> None:
+        self.assertEqual(
+            LC.parse_sysctl_boottime("{ sec = 1797607581, usec = 123456 } Fri Dec 18 15:26:21 2026\n"),
+            1797607581,
+        )
+        for bad in ("", "sec = 0", "no-sec-here"):
+            with self.assertRaises(LC.LaunchAgentCanaryError):
+                LC.parse_sysctl_boottime(bad)
 
 
 if __name__ == "__main__":
