@@ -17,6 +17,7 @@ Covers:
 
 from __future__ import annotations
 
+import concurrent.futures
 import datetime
 import hashlib
 import importlib.util
@@ -28,6 +29,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from typing import Any, Sequence
@@ -1295,6 +1297,401 @@ class TestPeerPullCLI(unittest.TestCase, _ReleaseFixtureMixin):
         r_fail = json.loads(p_fail.stdout)
         self.assertEqual(r_fail["status"], "failed")
         self.assertFalse((self.base / "cli-stage-fail").exists())
+
+
+class TestMetadataRefreshAndStagingConcurrency(unittest.TestCase, _ReleaseFixtureMixin):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self._init_keys()
+
+    def test_online_metadata_refresh_stages_when_targets_match_committed_floor(self) -> None:
+        # Build v1 mirror and seed device committed read-only HWM at v1.
+        m_v1 = self.base / "mirror-v1"
+        v1 = self._build_signed_mirror(m_v1, release_version=1, now=NOW)
+        m_refreshed = self.base / "mirror-refreshed"
+        self._build_signed_mirror(m_refreshed, release_version=1, now=NOW)
+        # Ensure m_refreshed starts byte-identical to m_v1.
+        for fname in ("timestamp.json", "snapshot.json", "targets.json"):
+            (m_refreshed / fname).write_bytes((m_v1 / fname).read_bytes())
+
+        live_state = self.base / "live-state"
+        live_state.mkdir(mode=0o700)
+        device_hwm_path = live_state / "hwm.json"
+        hwm_v1_bytes = TUF.jcs_bytes(v1.next_high_water_mark.to_dict())
+        device_hwm_path.write_bytes(hwm_v1_bytes)
+
+        # Publisher refreshes ONLY timestamp.json (v1 -> v2; snapshot & targets stay v1).
+        pub_hwm_path = self.base / "pub-hwm.json"
+        pub_hwm_path.write_bytes(hwm_v1_bytes)
+        t_refresh1 = NOW + datetime.timedelta(hours=4)
+        ref1 = TUF.refresh_online_metadata(
+            trusted_root_bytes=self.root_v1_bytes,
+            release_dir=m_refreshed,
+            hwm_path=pub_hwm_path,
+            timestamp_signers=[self.ts_s],
+            now=t_refresh1,
+        )
+        self.assertEqual(ref1.targets.version, 1)
+        self.assertEqual(ref1.snapshot_version, 1)
+        self.assertEqual(ref1.timestamp_version, 2)
+
+        staging_dir = self.base / "staging-refresh"
+        res_ts = PEER_PULL.pull_from_peers(
+            [PEER_PULL.DirectoryPeerSource("peer-refresh", m_refreshed)],
+            trusted_root_bytes=self.root_v1_bytes,
+            host_id=self.host_id,
+            expected_host_key=self.host_kid,
+            staging_dir=staging_dir,
+            hwm_path=device_hwm_path,
+            now_utc=t_refresh1,
+        )
+        self.assertEqual(res_ts.status, "staged")
+        self.assertIsNotNone(res_ts.staged_dir)
+        self.assertTrue(res_ts.delivery_only)
+        self.assertEqual(res_ts.release_version, 1)
+        self.assertEqual(res_ts.root_version, 1)
+        self.assertEqual(res_ts.snapshot_version, 1)
+        self.assertEqual(res_ts.timestamp_version, 2)
+        # D50: durable HWM on device remains completely untouched (validator owns HWM advancement).
+        self.assertEqual(device_hwm_path.read_bytes(), hwm_v1_bytes)
+        self.assertEqual(os.listdir(live_state), ["hwm.json"])
+
+        # Independent TUF verification of staged metadata refresh passes against v1 floor!
+        staged_ts_path = Path(res_ts.staged_dir)  # type: ignore[arg-type]
+        checked_ts = TUF.verify_tuf_release(
+            trusted_root_bytes=self.root_v1_bytes,
+            timestamp_bytes=(staged_ts_path / "timestamp.json").read_bytes(),
+            snapshot_bytes=(staged_ts_path / "snapshot.json").read_bytes(),
+            targets_bytes=(staged_ts_path / "targets.json").read_bytes(),
+            release_dir=staged_ts_path,
+            target_paths=sorted(res_ts.target_digests.keys()),
+            high_water_mark=v1.next_high_water_mark,
+            now=t_refresh1,
+        )
+        self.assertEqual(checked_ts.timestamp_version, 2)
+        self.assertEqual(checked_ts.targets.version, 1)
+
+        # Idempotent re-pull of the same refreshed candidate returns up-to-date pointing at staged_dir.
+        res_ts_again = PEER_PULL.pull_from_peers(
+            [PEER_PULL.DirectoryPeerSource("peer-refresh", m_refreshed)],
+            trusted_root_bytes=self.root_v1_bytes,
+            host_id=self.host_id,
+            expected_host_key=self.host_kid,
+            staging_dir=staging_dir,
+            hwm_path=device_hwm_path,
+            now_utc=t_refresh1,
+        )
+        self.assertEqual(res_ts_again.status, "up-to-date")
+        self.assertEqual(res_ts_again.staged_dir, res_ts.staged_dir)
+        self.assertEqual(res_ts_again.timestamp_version, 2)
+
+        # Now publisher refreshes BOTH snapshot (v1 -> v2) and timestamp (v2 -> v3) while targets stay v1.
+        t_refresh2 = NOW + datetime.timedelta(hours=5)
+        ref2 = TUF.refresh_online_metadata(
+            trusted_root_bytes=self.root_v1_bytes,
+            release_dir=m_refreshed,
+            hwm_path=pub_hwm_path,
+            timestamp_signers=[self.ts_s],
+            snapshot_signers=[self.snap_s],
+            now=t_refresh2,
+        )
+        self.assertEqual(ref2.targets.version, 1)
+        self.assertEqual(ref2.snapshot_version, 2)
+        self.assertEqual(ref2.timestamp_version, 3)
+
+        res_snap = PEER_PULL.pull_from_peers(
+            [PEER_PULL.DirectoryPeerSource("peer-refresh", m_refreshed)],
+            trusted_root_bytes=self.root_v1_bytes,
+            host_id=self.host_id,
+            expected_host_key=self.host_kid,
+            staging_dir=staging_dir,
+            hwm_path=device_hwm_path,
+            now_utc=t_refresh2,
+        )
+        self.assertEqual(res_snap.status, "staged")
+        self.assertEqual(res_snap.release_version, 1)
+        self.assertEqual(res_snap.snapshot_version, 2)
+        self.assertEqual(res_snap.timestamp_version, 3)
+        self.assertEqual(device_hwm_path.read_bytes(), hwm_v1_bytes)
+        cand_entries = os.listdir(staging_dir / "candidates")
+        self.assertEqual(len(cand_entries), 1)
+        self.assertFalse(any(e.startswith(".tmp-") for e in cand_entries))
+
+        # Multi-peer: Peer 1 matches committed v1 floor, Peer 2 carries refreshed metadata -> stages Peer 2!
+        res_multi = PEER_PULL.pull_from_peers(
+            [
+                PEER_PULL.DirectoryPeerSource("peer-committed-v1", m_v1),
+                PEER_PULL.DirectoryPeerSource("peer-refreshed-v1", m_refreshed),
+            ],
+            trusted_root_bytes=self.root_v1_bytes,
+            host_id=self.host_id,
+            expected_host_key=self.host_kid,
+            staging_dir=self.base / "staging-multi-refresh",
+            hwm_path=device_hwm_path,
+            now_utc=t_refresh2,
+        )
+        self.assertEqual(res_multi.status, "staged")
+        self.assertEqual(res_multi.peer_id, "peer-refreshed-v1")
+        self.assertEqual(res_multi.timestamp_version, 3)
+        self.assertEqual(res_multi.attempts[0].outcome, "up-to-date")
+        self.assertEqual(res_multi.attempts[1].outcome, "staged")
+
+        # Once durable HWM catches up to ref2, re-pulling into an unused staging dir is up-to-date (no write).
+        hwm_ref2_path = self.base / "hwm-ref2.json"
+        hwm_ref2_path.write_bytes(TUF.jcs_bytes(ref2.next_high_water_mark.to_dict()))
+        unused_stage = self.base / "staging-unused-after-commit"
+        res_caught_up = PEER_PULL.pull_from_peers(
+            [PEER_PULL.DirectoryPeerSource("peer-refreshed-v1", m_refreshed)],
+            trusted_root_bytes=self.root_v1_bytes,
+            host_id=self.host_id,
+            expected_host_key=self.host_kid,
+            staging_dir=unused_stage,
+            hwm_path=hwm_ref2_path,
+            now_utc=t_refresh2,
+        )
+        self.assertEqual(res_caught_up.status, "up-to-date")
+        self.assertIsNone(res_caught_up.staged_dir)
+        self.assertFalse(unused_stage.exists())
+
+    def test_root_rotation_with_unchanged_targets_stages_against_committed_floor(self) -> None:
+        m_rot = self.base / "mirror-root-rot"
+        v1 = self._build_signed_mirror(m_rot, release_version=1, now=NOW)
+        hwm_v1_path = self.base / "device-hwm-v1.json"
+        hwm_v1_bytes = TUF.jcs_bytes(v1.next_high_water_mark.to_dict())
+        hwm_v1_path.write_bytes(hwm_v1_bytes)
+
+        # Rotate offline root keys (v1 -> v2) while keeping online keys and targets/snapshot/timestamp unchanged!
+        new_r1, new_rid1, _ = _fresh_ed25519()
+        new_r2, new_rid2, _ = _fresh_ed25519()
+        root_v2 = TUF.build_root_metadata(
+            version=2,
+            expires=NOW + datetime.timedelta(days=365),
+            roles={
+                "root": TUF.TufRoleSpec(keyids=(new_rid1, new_rid2), threshold=2),
+                "targets": TUF.TufRoleSpec(keyids=(self.tgt_id,), threshold=1),
+                "snapshot": TUF.TufRoleSpec(keyids=(self.snap_id,), threshold=1),
+                "timestamp": TUF.TufRoleSpec(keyids=(self.ts_id,), threshold=1),
+            },
+            signers=[self.root_s1, self.root_s2, new_r1, new_r2],
+        )
+        (m_rot / "2.root.json").write_bytes(root_v2)
+
+        staging_dir = self.base / "staging-root-rot"
+        res = PEER_PULL.pull_from_peers(
+            [PEER_PULL.DirectoryPeerSource("peer-root-rot", m_rot)],
+            trusted_root_bytes=self.root_v1_bytes,
+            host_id=self.host_id,
+            expected_host_key=self.host_kid,
+            staging_dir=staging_dir,
+            hwm_path=hwm_v1_path,
+            now_utc=NOW,
+        )
+        self.assertEqual(res.status, "staged")
+        self.assertIsNotNone(res.staged_dir)
+        self.assertEqual(res.root_version, 2)
+        self.assertEqual(res.release_version, 1)
+        self.assertEqual(res.snapshot_version, 1)
+        self.assertEqual(res.timestamp_version, 1)
+        staged_path = Path(res.staged_dir)  # type: ignore[arg-type]
+        self.assertTrue((staged_path / "2.root.json").is_file())
+        self.assertEqual(hwm_v1_path.read_bytes(), hwm_v1_bytes)
+
+        checked = TUF.verify_tuf_release(
+            trusted_root_bytes=self.root_v1_bytes,
+            timestamp_bytes=(staged_path / "timestamp.json").read_bytes(),
+            snapshot_bytes=(staged_path / "snapshot.json").read_bytes(),
+            targets_bytes=(staged_path / "targets.json").read_bytes(),
+            release_dir=staged_path,
+            target_paths=sorted(res.target_digests.keys()),
+            root_updates=[(staged_path / "2.root.json").read_bytes()],
+            high_water_mark=v1.next_high_water_mark,
+            now=NOW,
+        )
+        self.assertEqual(checked.root.version, 2)
+
+        # Re-pull of the same rotated candidate is idempotent up-to-date.
+        res_again = PEER_PULL.pull_from_peers(
+            [PEER_PULL.DirectoryPeerSource("peer-root-rot", m_rot)],
+            trusted_root_bytes=self.root_v1_bytes,
+            host_id=self.host_id,
+            expected_host_key=self.host_kid,
+            staging_dir=staging_dir,
+            hwm_path=hwm_v1_path,
+            now_utc=NOW,
+        )
+        self.assertEqual(res_again.status, "up-to-date")
+        self.assertEqual(res_again.staged_dir, res.staged_dir)
+
+    def test_concurrent_pulls_serialized_across_self_check_promotion_and_pruning(self) -> None:
+        m_v1 = self.base / "conc-v1"
+        v1 = self._build_signed_mirror(m_v1, release_version=1, now=NOW)
+        m_v2 = self.base / "conc-v2"
+        self._build_signed_mirror(m_v2, release_version=2, previous_hwm=v1.next_high_water_mark, now=NOW)
+
+        # Case 1: Two concurrent pulls of the SAME release sharing a staging_dir.
+        # Pause Pull 1 at its staged candidate self-check; verify Pull 2 blocks on the staging lock
+        # instead of deleting Pull 1's active `.tmp-stage-*` directory.
+        staging_same = self.base / "staging-conc-same"
+        orig_verify = PEER_PULL._TUF.verify_tuf_release
+        entered_self_check = threading.Event()
+        release_self_check = threading.Event()
+        paused_tmp_dirs: list[Path] = []
+        hook_lock = threading.Lock()
+        did_pause = False
+
+        def _pausing_verify(*args: Any, **kwargs: Any) -> Any:
+            nonlocal did_pause
+            rel_dir = kwargs.get("release_dir")
+            should_pause = False
+            if rel_dir is not None:
+                with hook_lock:
+                    if not did_pause:
+                        did_pause = True
+                        should_pause = True
+                        paused_tmp_dirs.append(Path(rel_dir))
+            if should_pause:
+                entered_self_check.set()
+                release_self_check.wait(timeout=10.0)
+            return orig_verify(*args, **kwargs)
+
+        def _worker(tag: str, mirror: Path, target_stage: Path) -> Any:
+            return PEER_PULL.pull_from_peers(
+                [PEER_PULL.DirectoryPeerSource(f"peer-{tag}", mirror)],
+                trusted_root_bytes=self.root_v1_bytes,
+                host_id=self.host_id,
+                expected_host_key=self.host_kid,
+                staging_dir=target_stage,
+                now_utc=NOW,
+            )
+
+        PEER_PULL._TUF.verify_tuf_release = _pausing_verify
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                f1 = pool.submit(_worker, "p1", m_v1, staging_same)
+                self.assertTrue(entered_self_check.wait(timeout=10.0), "Pull 1 did not reach staged self-check")
+
+                f2 = pool.submit(_worker, "p2", m_v1, staging_same)
+                # Pull 2 must block on the staging flock while Pull 1 holds the lock at its self-check.
+                _done, not_done = concurrent.futures.wait([f2], timeout=0.25)
+                self.assertIn(f2, not_done, "Pull 2 completed while Pull 1 still held staging lock")
+                self.assertEqual(len(paused_tmp_dirs), 1)
+                self.assertTrue(paused_tmp_dirs[0].is_dir(), "Pull 1 active .tmp-stage-* dir was deleted concurrently")
+
+                release_self_check.set()
+                res_p1 = f1.result(timeout=10.0)
+                res_p2 = f2.result(timeout=10.0)
+        finally:
+            release_self_check.set()
+            PEER_PULL._TUF.verify_tuf_release = orig_verify
+
+        self.assertEqual(res_p1.status, "staged")
+        self.assertEqual(res_p2.status, "up-to-date")
+        self.assertEqual(res_p2.staged_dir, res_p1.staged_dir)
+        self.assertEqual(stat.S_IMODE(os.lstat(staging_same / PEER_PULL.STAGING_LOCK_NAME).st_mode), 0o600)
+        cand_same = os.listdir(staging_same / "candidates")
+        self.assertEqual(len(cand_same), 1)
+        self.assertFalse(any(e.startswith(".tmp-") for e in cand_same))
+
+        # Case 2: Concurrent pulls of DIFFERENT releases (v1 paused at self-check, v2 racing).
+        staging_diff = self.base / "staging-conc-diff"
+        entered_self_check = threading.Event()
+        release_self_check = threading.Event()
+        paused_tmp_dirs = []
+        did_pause = False
+
+        PEER_PULL._TUF.verify_tuf_release = _pausing_verify
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                f1 = pool.submit(_worker, "v1", m_v1, staging_diff)
+                self.assertTrue(entered_self_check.wait(timeout=10.0), "v1 pull did not reach staged self-check")
+
+                f2 = pool.submit(_worker, "v2", m_v2, staging_diff)
+                _done, not_done = concurrent.futures.wait([f2], timeout=0.25)
+                self.assertIn(f2, not_done, "v2 pull bypassed staging lock while v1 was in self-check")
+                self.assertTrue(paused_tmp_dirs[0].is_dir())
+
+                release_self_check.set()
+                res_v1 = f1.result(timeout=10.0)
+                res_v2 = f2.result(timeout=10.0)
+        finally:
+            release_self_check.set()
+            PEER_PULL._TUF.verify_tuf_release = orig_verify
+
+        self.assertEqual(res_v1.status, "staged")
+        self.assertEqual(res_v2.status, "staged")
+        self.assertEqual(res_v2.release_version, 2)
+        receipt_final = json.loads((staging_diff / PEER_PULL.CANDIDATE_RECEIPT_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(receipt_final["release_version"], 2)
+        final_latest = (staging_diff / PEER_PULL.LATEST_LINK_NAME).resolve()
+        self.assertEqual(final_latest, Path(res_v2.staged_dir).resolve())
+        cand_diff = os.listdir(staging_diff / "candidates")
+        self.assertEqual(len(cand_diff), 1)
+        self.assertFalse(any(e.startswith(".tmp-") for e in cand_diff))
+
+    def test_concurrent_cli_subprocesses_and_symlink_lock_refusal(self) -> None:
+        mirror = self.base / "proc-mirror"
+        self._build_signed_mirror(mirror, release_version=1, now=NOW)
+        root_path = self.base / "trusted-root.json"
+        root_path.write_bytes(self.root_v1_bytes)
+        staging_dir = self.base / "proc-shared-staging"
+        now_str = TUF.format_utc_timestamp(NOW)
+
+        cmd = [
+            sys.executable,
+            "-I",
+            "-S",
+            "-W",
+            "error",
+            str(REPO / "tools" / "peer_pull.py"),
+            "pull",
+            "--host-id",
+            self.host_id,
+            "--host-key",
+            self.host_kid,
+            "--root",
+            str(root_path),
+            "--staging-dir",
+            str(staging_dir),
+            "--peer",
+            f"peer-shared={mirror}",
+            "--now",
+            now_str,
+            "--json",
+        ]
+        p1 = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        p2 = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        out1, err1 = p1.communicate(timeout=30)
+        out2, err2 = p2.communicate(timeout=30)
+        self.assertEqual(p1.returncode, 0, err1)
+        self.assertEqual(p2.returncode, 0, err2)
+
+        r1 = json.loads(out1)
+        r2 = json.loads(out2)
+        self.assertEqual({r1["status"], r2["status"]}, {"staged", "up-to-date"})
+        self.assertEqual(r1["staged_dir"], r2["staged_dir"])
+        cand_entries = os.listdir(staging_dir / "candidates")
+        self.assertEqual(len(cand_entries), 1)
+        self.assertFalse(any(e.startswith(".tmp-") for e in cand_entries))
+
+        # Symlink planted at staging_dir/.staging.lock must fail closed with staging_error!
+        sym_stage = self.base / "symlink-lock-stage"
+        sym_stage.mkdir(mode=0o700)
+        outside_target = self.base / "outside-victim.txt"
+        outside_target.write_bytes(b"untouched")
+        os.symlink(outside_target, sym_stage / PEER_PULL.STAGING_LOCK_NAME)
+        with self.assertRaises(PEER_PULL.PeerPullError) as ctx:
+            PEER_PULL.pull_from_peers(
+                [PEER_PULL.DirectoryPeerSource("peer-sym-lock", mirror)],
+                trusted_root_bytes=self.root_v1_bytes,
+                host_id=self.host_id,
+                expected_host_key=self.host_kid,
+                staging_dir=sym_stage,
+                now_utc=NOW,
+            )
+        self.assertEqual(ctx.exception.code, "staging_error")
+        self.assertEqual(outside_target.read_bytes(), b"untouched")
 
 
 if __name__ == "__main__":

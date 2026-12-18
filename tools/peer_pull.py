@@ -32,9 +32,11 @@ Implements the Stage 9 peer-pull delivery and content-check handshake boundary:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import datetime
 import errno
+import fcntl
 import hmac
 import importlib.util
 import io
@@ -48,7 +50,7 @@ import sys
 import tarfile
 import tempfile
 from pathlib import Path
-from typing import Any, Mapping, Protocol, Sequence
+from typing import Any, Iterator, Mapping, Protocol, Sequence
 
 
 # ---------------------------------------------------------------------------
@@ -92,6 +94,7 @@ RECEIPT_SCHEMA_VERSION = 1
 CANDIDATE_RECEIPT_NAME = "pull-receipt.json"
 CANDIDATES_SUBDIR_NAME = "candidates"
 LATEST_LINK_NAME = "latest"
+STAGING_LOCK_NAME = ".staging.lock"
 
 DEFAULT_MAX_BUNDLE_BYTES = 64 * 1024 * 1024
 HARD_MAX_BUNDLE_BYTES = 256 * 1024 * 1024
@@ -1260,15 +1263,168 @@ def _ensure_private_dir(path: Path) -> None:
     try:
         st = os.lstat(os.fspath(path))
     except FileNotFoundError:
-        os.mkdir(os.fspath(path), 0o700)
-        os.chmod(os.fspath(path), 0o700)
-        return
+        try:
+            os.mkdir(os.fspath(path), 0o700)
+        except FileExistsError:
+            try:
+                st = os.lstat(os.fspath(path))
+            except OSError as exc:
+                raise PeerPullError("staging_error", "unable to inspect staging directory") from exc
+        except OSError as exc:
+            raise PeerPullError("staging_error", "unable to create staging directory") from exc
+        else:
+            try:
+                os.chmod(os.fspath(path), 0o700)
+            except OSError as exc:
+                raise PeerPullError("staging_error", "unable to secure staging directory permissions") from exc
+            return
+    except OSError as exc:
+        raise PeerPullError("staging_error", "unable to inspect staging directory") from exc
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         raise PeerPullError("staging_error", "staging directory path is not a regular directory")
     if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
         raise PeerPullError("staging_error", "staging directory owner mismatch")
     if st.st_mode & 0o077:
         raise PeerPullError("staging_error", "staging directory permissions are not private 0o700")
+
+
+@contextlib.contextmanager
+def _lock_staging_dir(
+    staging_dir: Path,
+    *,
+    shared: bool = False,
+    create: bool = True,
+) -> Iterator[bool]:
+    """Serialize candidate checks, staging, promotion, receipt publication, and pruning via `flock`.
+
+    When `create=False`, never creates `staging_dir` or `.staging.lock`; yields `False` if either
+    is absent so read-only up-to-date checks leave a nonexistent or empty staging path untouched.
+    """
+    if create:
+        parent = staging_dir.parent
+        if not parent.exists():
+            try:
+                parent.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise PeerPullError("staging_error", "unable to create staging parent directory") from exc
+        _ensure_private_dir(staging_dir)
+
+    try:
+        s_dfd = os.open(os.fspath(staging_dir), _O_DIR_NOFOLLOW)
+    except FileNotFoundError as exc:
+        if not create:
+            yield False
+            return
+        raise PeerPullError("staging_error", "staging directory disappeared before locking") from exc
+    except OSError as exc:
+        if not create and exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            yield False
+            return
+        raise PeerPullError("staging_error", "cannot open staging directory for locking") from exc
+
+    lock_fd: int | None = None
+    try:
+        st_dir = os.fstat(s_dfd)
+        if not stat.S_ISDIR(st_dir.st_mode):
+            if not create:
+                yield False
+                return
+            raise PeerPullError("staging_error", "staging directory path is not a regular directory")
+        if hasattr(os, "geteuid") and st_dir.st_uid != os.geteuid():
+            if not create:
+                yield False
+                return
+            raise PeerPullError("staging_error", "staging directory owner mismatch")
+        if st_dir.st_mode & 0o077:
+            if not create:
+                yield False
+                return
+            raise PeerPullError("staging_error", "staging directory permissions are not private 0o700")
+
+        if create:
+            lock_flags = (
+                os.O_CREAT
+                | os.O_RDWR
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            try:
+                lock_fd = os.open(STAGING_LOCK_NAME, lock_flags, 0o600, dir_fd=s_dfd)
+            except OSError as exc:
+                raise PeerPullError("staging_error", "cannot open staging lock file") from exc
+        else:
+            lock_flags = (
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            try:
+                lock_fd = os.open(STAGING_LOCK_NAME, lock_flags, dir_fd=s_dfd)
+            except FileNotFoundError:
+                yield False
+                return
+            except OSError as exc:
+                raise PeerPullError("staging_error", "cannot open existing staging lock file") from exc
+    finally:
+        os.close(s_dfd)
+
+    try:
+        st_lock = os.fstat(lock_fd)
+        if not stat.S_ISREG(st_lock.st_mode) or st_lock.st_nlink != 1:
+            raise PeerPullError("staging_error", "staging lock must be a single-link regular file")
+        if hasattr(os, "geteuid") and st_lock.st_uid != os.geteuid():
+            raise PeerPullError("staging_error", "staging lock owner mismatch")
+        if st_lock.st_mode & 0o077:
+            raise PeerPullError("staging_error", "staging lock permissions are not private 0o600")
+        lock_op = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+        try:
+            fcntl.flock(lock_fd, lock_op)
+        except OSError as exc:
+            raise PeerPullError("staging_error", "failed to acquire staging directory flock") from exc
+        try:
+            yield True
+        finally:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        os.close(lock_fd)
+
+
+def _existing_receipt_path(staging_dir: Path) -> str | None:
+    receipt_p = staging_dir / CANDIDATE_RECEIPT_NAME
+    try:
+        st = os.lstat(os.fspath(receipt_p))
+    except OSError:
+        return None
+    return os.fspath(receipt_p) if stat.S_ISREG(st.st_mode) else None
+
+
+def _bundle_matches_committed_hwm(bundle: VerifiedBundle, hwm: Any) -> bool:
+    """Return True iff every verified TUF metadata role (root, timestamp, snapshot, targets) matches `hwm`."""
+    return (
+        bundle.root_version == hwm.root_version
+        and hmac.compare_digest(bundle.root_sha256, hwm.root_sha256)
+        and bundle.timestamp_version == hwm.timestamp_version
+        and hmac.compare_digest(bundle.timestamp_sha256, hwm.timestamp_sha256)
+        and bundle.snapshot_version == hwm.snapshot_version
+        and hmac.compare_digest(bundle.snapshot_sha256, hwm.snapshot_sha256)
+        and bundle.targets_version == hwm.targets_version
+        and hmac.compare_digest(bundle.targets_sha256, hwm.targets_sha256)
+    )
+
+
+def _up_to_date_rank(bundle: VerifiedBundle, staged_dir: str | None) -> tuple[int, int, int, int, int]:
+    return (
+        bundle.targets_version,
+        bundle.root_version,
+        bundle.snapshot_version,
+        bundle.timestamp_version,
+        1 if staged_dir is not None else 0,
+    )
 
 
 def _check_existing_staged_candidate(staging_dir: Path, bundle: VerifiedBundle) -> str | None:
@@ -1348,139 +1504,143 @@ def _stage_verified_bundle(
     revoked_versions: Sequence[int],
     now_dt: datetime.datetime,
     prior_attempts: Sequence[PeerAttempt],
+    _lock_held: bool = False,
 ) -> PullResult:
     """Atomically stage verified candidate into `staging_dir` (`0o700` dirs, `0o600` files, `fsync`)."""
-    parent = staging_dir.parent
-    if not parent.exists():
-        parent.mkdir(parents=True, exist_ok=True)
-    _ensure_private_dir(staging_dir)
-    candidates_dir = staging_dir / CANDIDATES_SUBDIR_NAME
-    _ensure_private_dir(candidates_dir)
+    lock_cm = contextlib.nullcontext(True) if _lock_held else _lock_staging_dir(staging_dir, shared=False, create=True)
+    with lock_cm:
+        parent = staging_dir.parent
+        if not parent.exists():
+            parent.mkdir(parents=True, exist_ok=True)
+        _ensure_private_dir(staging_dir)
+        candidates_dir = staging_dir / CANDIDATES_SUBDIR_NAME
+        _ensure_private_dir(candidates_dir)
 
-    tmp_dir = Path(tempfile.mkdtemp(prefix=".tmp-stage-", dir=os.fspath(candidates_dir)))
-    promoted = False
-    try:
-        os.chmod(os.fspath(tmp_dir), 0o700)
-        created_dirs: list[Path] = [tmp_dir]
-
-        for rel_path in sorted(bundle.files.keys()):
-            parts = _validate_bundle_rel_path(rel_path)
-            cur = tmp_dir
-            for comp in parts[:-1]:
-                cur = cur / comp
-                if not cur.exists():
-                    os.mkdir(os.fspath(cur), 0o700)
-                    os.chmod(os.fspath(cur), 0o700)
-                    created_dirs.append(cur)
-            _TUF.atomic_write_bytes(cur / parts[-1], bundle.files[rel_path], mode=0o600)
-
-        # Final zero-TOCTOU cryptographic self-check directly against the staged files on disk!
-        root_updates = [
-            bundle.files[n]
-            for n in sorted(
-                (k for k in bundle.files if ROOT_UPDATE_NAME_RE.match(k) is not None),
-                key=lambda k: int(k.split(".", 1)[0]),
-            )
-        ]
-        all_targets = sorted(bundle.target_digests.keys())
+        tmp_dir = Path(tempfile.mkdtemp(prefix=".tmp-stage-", dir=os.fspath(candidates_dir)))
+        promoted = False
         try:
-            _TUF.verify_tuf_release(
-                trusted_root_bytes=trusted_root_bytes,
-                timestamp_bytes=bundle.files["timestamp.json"],
-                snapshot_bytes=bundle.files["snapshot.json"],
-                targets_bytes=bundle.files["targets.json"],
-                release_dir=tmp_dir,
-                target_paths=all_targets,
-                root_updates=root_updates,
-                high_water_mark=local_floor.hwm,
-                revoked_versions=revoked_versions,
-                allow_expired_online_metadata=False,
-                now=now_dt,
-            )
-        except _TUF.TufReleaseError as exc:
-            raise _classify_tuf_error(exc, stage="staged candidate self-check") from exc
+            os.chmod(os.fspath(tmp_dir), 0o700)
+            created_dirs: list[Path] = [tmp_dir]
 
-        for d in reversed(created_dirs):
-            _fsync_dir_path(d)
+            for rel_path in sorted(bundle.files.keys()):
+                parts = _validate_bundle_rel_path(rel_path)
+                cur = tmp_dir
+                for comp in parts[:-1]:
+                    cur = cur / comp
+                    if not cur.exists():
+                        os.mkdir(os.fspath(cur), 0o700)
+                        os.chmod(os.fspath(cur), 0o700)
+                        created_dirs.append(cur)
+                _TUF.atomic_write_bytes(cur / parts[-1], bundle.files[rel_path], mode=0o600)
 
-        cand_name = f"v{bundle.targets_version}-{bundle.targets_sha256[:16]}"
-        final_cand_dir = candidates_dir / cand_name
-        if final_cand_dir.exists():
-            cand_name = (
-                f"v{bundle.targets_version}-{bundle.targets_sha256[:16]}"
-                f"-ts{bundle.timestamp_version}-{bundle.timestamp_sha256[:8]}"
-            )
-            final_cand_dir = candidates_dir / cand_name
-        if final_cand_dir.exists():
-            cand_name = f"{cand_name}-{secrets.token_hex(4)}"
-            final_cand_dir = candidates_dir / cand_name
-
-        os.rename(os.fspath(tmp_dir), os.fspath(final_cand_dir))
-        promoted = True
-        _fsync_dir_path(candidates_dir)
-
-        tmp_link = staging_dir / f".{LATEST_LINK_NAME}.tmp-{os.getpid()}-{secrets.token_hex(6)}"
-        try:
-            os.symlink(f"{CANDIDATES_SUBDIR_NAME}/{cand_name}", os.fspath(tmp_link))
-            os.replace(os.fspath(tmp_link), os.fspath(staging_dir / LATEST_LINK_NAME))
-        except BaseException:
+            # Final zero-TOCTOU cryptographic self-check directly against the staged files on disk!
+            root_updates = [
+                bundle.files[n]
+                for n in sorted(
+                    (k for k in bundle.files if ROOT_UPDATE_NAME_RE.match(k) is not None),
+                    key=lambda k: int(k.split(".", 1)[0]),
+                )
+            ]
+            all_targets = sorted(bundle.target_digests.keys())
             try:
-                os.unlink(os.fspath(tmp_link))
-            except OSError:
-                pass
-            raise
+                _TUF.verify_tuf_release(
+                    trusted_root_bytes=trusted_root_bytes,
+                    timestamp_bytes=bundle.files["timestamp.json"],
+                    snapshot_bytes=bundle.files["snapshot.json"],
+                    targets_bytes=bundle.files["targets.json"],
+                    release_dir=tmp_dir,
+                    target_paths=all_targets,
+                    root_updates=root_updates,
+                    high_water_mark=local_floor.hwm,
+                    revoked_versions=revoked_versions,
+                    allow_expired_online_metadata=False,
+                    now=now_dt,
+                )
+            except _TUF.TufReleaseError as exc:
+                raise _classify_tuf_error(exc, stage="staged candidate self-check") from exc
 
-        receipt_path = staging_dir / CANDIDATE_RECEIPT_NAME
-        final_attempts = tuple(prior_attempts) + (
-            PeerAttempt(
+            for d in reversed(created_dirs):
+                _fsync_dir_path(d)
+
+            cand_name = f"v{bundle.targets_version}-{bundle.targets_sha256[:16]}"
+            final_cand_dir = candidates_dir / cand_name
+            if os.path.lexists(os.fspath(final_cand_dir)):
+                cand_name = (
+                    f"v{bundle.targets_version}-{bundle.targets_sha256[:16]}"
+                    f"-ts{bundle.timestamp_version}-{bundle.timestamp_sha256[:8]}"
+                )
+                final_cand_dir = candidates_dir / cand_name
+            if os.path.lexists(os.fspath(final_cand_dir)):
+                cand_name = f"{cand_name}-{secrets.token_hex(4)}"
+                final_cand_dir = candidates_dir / cand_name
+
+            os.rename(os.fspath(tmp_dir), os.fspath(final_cand_dir))
+            promoted = True
+            _fsync_dir_path(candidates_dir)
+
+            tmp_link = staging_dir / f".{LATEST_LINK_NAME}.tmp-{os.getpid()}-{secrets.token_hex(6)}"
+            try:
+                os.symlink(f"{CANDIDATES_SUBDIR_NAME}/{cand_name}", os.fspath(tmp_link))
+                os.replace(os.fspath(tmp_link), os.fspath(staging_dir / LATEST_LINK_NAME))
+            except BaseException:
+                try:
+                    os.unlink(os.fspath(tmp_link))
+                except OSError:
+                    pass
+                raise
+
+            receipt_path = staging_dir / CANDIDATE_RECEIPT_NAME
+            final_attempts = tuple(prior_attempts) + (
+                PeerAttempt(
+                    peer_id=bundle.peer_id,
+                    outcome="staged",
+                    code="staged",
+                    reason=f"verified and staged release v{bundle.release_version} from peer {bundle.peer_id}",
+                    bytes_fetched=bundle.bytes_fetched,
+                    files_fetched=bundle.files_fetched,
+                ),
+            )
+            result = PullResult(
+                status="staged",
+                host_id=bundle.host_id,
+                host_key=bundle.host_key,
                 peer_id=bundle.peer_id,
-                outcome="staged",
-                code="staged",
-                reason=f"verified and staged release v{bundle.release_version} from peer {bundle.peer_id}",
-                bytes_fetched=bundle.bytes_fetched,
-                files_fetched=bundle.files_fetched,
-            ),
-        )
-        result = PullResult(
-            status="staged",
-            host_id=bundle.host_id,
-            host_key=bundle.host_key,
-            peer_id=bundle.peer_id,
-            staged_dir=os.fspath(final_cand_dir),
-            receipt_path=os.fspath(receipt_path),
-            release_version=bundle.release_version,
-            root_version=bundle.root_version,
-            snapshot_version=bundle.snapshot_version,
-            timestamp_version=bundle.timestamp_version,
-            metadata_digests=bundle.metadata_digests(),
-            target_digests=dict(bundle.target_digests),
-            goal_target_path=bundle.goal_target_path,
-            required_content_targets=bundle.required_content_targets,
-            verified_at=bundle.verified_at,
-            attempts=final_attempts,
-            delivery_only=True,
-        )
-        _TUF.atomic_write_bytes(receipt_path, _TUF.jcs_bytes(result.to_dict()), mode=0o600)
-        _fsync_dir_path(staging_dir)
+                staged_dir=os.fspath(final_cand_dir),
+                receipt_path=os.fspath(receipt_path),
+                release_version=bundle.release_version,
+                root_version=bundle.root_version,
+                snapshot_version=bundle.snapshot_version,
+                timestamp_version=bundle.timestamp_version,
+                metadata_digests=bundle.metadata_digests(),
+                target_digests=dict(bundle.target_digests),
+                goal_target_path=bundle.goal_target_path,
+                required_content_targets=bundle.required_content_targets,
+                verified_at=bundle.verified_at,
+                attempts=final_attempts,
+                delivery_only=True,
+            )
+            _TUF.atomic_write_bytes(receipt_path, _TUF.jcs_bytes(result.to_dict()), mode=0o600)
+            _fsync_dir_path(staging_dir)
 
-        # Prune superseded candidate dirs so staging holds only the latest verified candidate.
-        for entry in os.listdir(os.fspath(candidates_dir)):
-            if entry == cand_name:
-                continue
-            victim = candidates_dir / entry
-            try:
-                vst = os.lstat(os.fspath(victim))
-                if stat.S_ISDIR(vst.st_mode) and not stat.S_ISLNK(vst.st_mode):
-                    shutil.rmtree(os.fspath(victim), ignore_errors=True)
-                else:
-                    os.unlink(os.fspath(victim))
-            except OSError:
-                pass
-        _fsync_dir_path(candidates_dir)
-        return result
-    finally:
-        if not promoted and tmp_dir.exists():
-            shutil.rmtree(os.fspath(tmp_dir), ignore_errors=True)
+            # Prune superseded candidate dirs under the exclusive staging lock so concurrent pulls
+            # can never delete each other's active `.tmp-stage-*` or promoted candidate dirs.
+            for entry in os.listdir(os.fspath(candidates_dir)):
+                if entry == cand_name:
+                    continue
+                victim = candidates_dir / entry
+                try:
+                    vst = os.lstat(os.fspath(victim))
+                    if stat.S_ISDIR(vst.st_mode) and not stat.S_ISLNK(vst.st_mode):
+                        shutil.rmtree(os.fspath(victim), ignore_errors=True)
+                    else:
+                        os.unlink(os.fspath(victim))
+                except OSError:
+                    pass
+            _fsync_dir_path(candidates_dir)
+            return result
+        finally:
+            if not promoted and tmp_dir.exists():
+                shutil.rmtree(os.fspath(tmp_dir), ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1520,10 +1680,11 @@ def pull_from_peers(
         if local_floor is not None
         else LocalStateFloor.from_hwm_path(hwm_path)
     )
-    _assert_safe_staging_dir(Path(staging_dir), hwm_path=hwm_path)
+    staging_path = Path(staging_dir)
+    _assert_safe_staging_dir(staging_path, hwm_path=hwm_path)
 
     attempts: list[PeerAttempt] = []
-    best_up_to_date: tuple[VerifiedBundle, str | None] | None = None
+    best_up_to_date: tuple[VerifiedBundle, str | None, str | None] | None = None
 
     for idx, peer in enumerate(peers):
         fallback_peer_id = f"peer-{idx + 1}"
@@ -1560,13 +1721,13 @@ def pull_from_peers(
             )
             continue
 
-        # Check 1: Already committed at local read-only HWM floor?
-        if (
-            eff_floor.hwm is not None
-            and bundle.targets_version == eff_floor.hwm.targets_version
-            and hmac.compare_digest(bundle.targets_sha256, eff_floor.hwm.targets_sha256)
-        ):
-            existing_staged = _check_existing_staged_candidate(Path(staging_dir), bundle)
+        # Check 1: Already committed at local read-only HWM floor across ALL verified metadata roles?
+        # Metadata refreshes (newer timestamp/snapshot or rotated root with unchanged targets) must
+        # still be staged so `tendcf_validate.refresh_metadata_for_device()` can advance durable state.
+        if eff_floor.hwm is not None and _bundle_matches_committed_hwm(bundle, eff_floor.hwm):
+            with _lock_staging_dir(staging_path, shared=True, create=False):
+                existing_staged = _check_existing_staged_candidate(staging_path, bundle)
+                existing_receipt = _existing_receipt_path(staging_path)
             attempts.append(
                 PeerAttempt(
                     peer_id=bundle.peer_id,
@@ -1577,43 +1738,49 @@ def pull_from_peers(
                     files_fetched=bundle.files_fetched,
                 )
             )
-            if best_up_to_date is None:
-                best_up_to_date = (bundle, existing_staged)
-            # Keep scanning later peers in case a subsequent peer has a strictly newer release.
+            if best_up_to_date is None or _up_to_date_rank(bundle, existing_staged) > _up_to_date_rank(
+                best_up_to_date[0], best_up_to_date[1]
+            ):
+                best_up_to_date = (bundle, existing_staged, existing_receipt)
+            # Keep scanning later peers in case a subsequent peer has newer metadata or a newer release.
             continue
 
-        # Check 2: Already staged identically & intact in staging_dir?
-        existing_staged = _check_existing_staged_candidate(Path(staging_dir), bundle)
-        if existing_staged is not None:
-            attempts.append(
-                PeerAttempt(
-                    peer_id=bundle.peer_id,
-                    outcome="up-to-date",
-                    code="up_to_date",
-                    reason=f"release v{bundle.release_version} already staged and verified",
-                    bytes_fetched=bundle.bytes_fetched,
-                    files_fetched=bundle.files_fetched,
+        # Check 2 + Stage: serialize candidate checks, staging, promotion, receipt publication, and
+        # pruning under a staging-local exclusive flock so concurrent pulls cannot invalidate each other.
+        with _lock_staging_dir(staging_path, shared=False, create=True):
+            existing_staged = _check_existing_staged_candidate(staging_path, bundle)
+            if existing_staged is not None:
+                existing_receipt = _existing_receipt_path(staging_path)
+                attempts.append(
+                    PeerAttempt(
+                        peer_id=bundle.peer_id,
+                        outcome="up-to-date",
+                        code="up_to_date",
+                        reason=f"release v{bundle.release_version} already staged and verified",
+                        bytes_fetched=bundle.bytes_fetched,
+                        files_fetched=bundle.files_fetched,
+                    )
                 )
-            )
-            if best_up_to_date is None:
-                best_up_to_date = (bundle, existing_staged)
-            continue
+                if best_up_to_date is None or _up_to_date_rank(bundle, existing_staged) > _up_to_date_rank(
+                    best_up_to_date[0], best_up_to_date[1]
+                ):
+                    best_up_to_date = (bundle, existing_staged, existing_receipt)
+                continue
 
-        # Fresh verified release -> stage atomically into private staging_dir!
-        return _stage_verified_bundle(
-            staging_dir=Path(staging_dir),
-            bundle=bundle,
-            trusted_root_bytes=trusted_root_bytes,
-            local_floor=eff_floor,
-            revoked_versions=revoked_versions,
-            now_dt=now_dt,
-            prior_attempts=attempts,
-        )
+            # Fresh verified release or metadata refresh -> stage atomically into private staging_dir!
+            return _stage_verified_bundle(
+                staging_dir=staging_path,
+                bundle=bundle,
+                trusted_root_bytes=trusted_root_bytes,
+                local_floor=eff_floor,
+                revoked_versions=revoked_versions,
+                now_dt=now_dt,
+                prior_attempts=attempts,
+                _lock_held=True,
+            )
 
     if best_up_to_date is not None:
-        bundle, existing_staged = best_up_to_date
-        receipt_p = Path(staging_dir) / CANDIDATE_RECEIPT_NAME
-        existing_receipt = os.fspath(receipt_p) if receipt_p.is_file() and not receipt_p.is_symlink() else None
+        bundle, existing_staged, existing_receipt = best_up_to_date
         return PullResult(
             status="up-to-date",
             host_id=bundle.host_id,
