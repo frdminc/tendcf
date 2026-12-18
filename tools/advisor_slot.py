@@ -1605,9 +1605,10 @@ class AdvisorSlotClient:
         """Consult the local advisor slot and verify the signed response fail-closed."""
         if not isinstance(offer, AdmissionOffer):
             raise TypeError("offer must be an AdmissionOffer")
-        now_dt = _coerce_now_utc(now_utc)
+        explicit_now_dt = _coerce_now_utc(now_utc) if now_utc is not None else None
+        start_now_dt = explicit_now_dt if explicit_now_dt is not None else _coerce_now_utc(None)
         offer_expires_dt = _parse_utc(offer.expires_utc, field="offer.expires_utc")
-        if now_dt >= offer_expires_dt:
+        if start_now_dt >= offer_expires_dt:
             return _failure_verdict(
                 offer,
                 reason_code="advisor_invalid_response",
@@ -1655,7 +1656,7 @@ class AdvisorSlotClient:
             raw_response,
             offer,
             self._key_registry,
-            now_utc=now_dt,
+            now_utc=explicit_now_dt,
             max_response_bytes=self._max_response_bytes,
             verified_restrictive_revocation=verified_restrictive_revocation,
         )
@@ -1763,7 +1764,7 @@ def _cmd_consult_socket(args: argparse.Namespace) -> int:
             from_goal_file=bool(args.keys_from_goal_file),
             host_id=offer.host_id,
         )
-        now_dt = _coerce_now_utc(args.now_utc)
+        explicit_now_dt = _coerce_now_utc(args.now_utc) if args.now_utc is not None else None
         transport = UnixSocketAdvisorTransport(
             Path(args.socket),
             require_dir_mode_0700=not bool(args.allow_non_0700_dir),
@@ -1780,7 +1781,7 @@ def _cmd_consult_socket(args: argparse.Namespace) -> int:
 
     verdict = client.consult(
         offer,
-        now_utc=now_dt,
+        now_utc=explicit_now_dt,
         verified_restrictive_revocation=bool(args.verified_restrictive_revocation),
     )
     print(json.dumps(verdict.to_dict(), sort_keys=True, indent=2))

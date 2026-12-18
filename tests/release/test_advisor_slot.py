@@ -1395,6 +1395,190 @@ class AdvisorSlotTestCase(unittest.TestCase):
         )
         self.assertEqual(r_err.returncode, 2)
 
+        # 5) consult-socket invalid --now-utc -> exit 2
+        r_sock_err = subprocess.run(
+            [
+                *cli,
+                "consult-socket",
+                "--socket",
+                str(sock_path),
+                "--offer",
+                str(offer_path),
+                "--keys",
+                str(keys_path),
+                "--now-utc",
+                "not-a-timestamp",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(r_sock_err.returncode, 2)
+
+    def test_consult_refreshes_verification_clock_when_now_utc_omitted(self) -> None:
+        orig_coerce = ADVISOR_SLOT._coerce_now_utc
+        self.addCleanup(setattr, ADVISOR_SLOT, "_coerce_now_utc", orig_coerce)
+
+        clock = [datetime.datetime(2026, 12, 18, 12, 5, 0, tzinfo=datetime.timezone.utc)]
+
+        def _fake_coerce(now_utc: datetime.datetime | str | None) -> datetime.datetime:
+            if now_utc is None:
+                return clock[0]
+            return orig_coerce(now_utc)
+
+        ADVISOR_SLOT._coerce_now_utc = _fake_coerce
+
+        # 1) Advisor responds in a later UTC second -> accepted when now_utc is omitted.
+        def _respond_later_second(_offer_bytes: bytes) -> bytes:
+            clock[0] = datetime.datetime(2026, 12, 18, 12, 5, 2, tzinfo=datetime.timezone.utc)
+            return _make_signed_response_bytes(
+                self.offer,
+                seed=self.advisor_seed,
+                signer_id=self.advisor_key_id,
+                verdict="accept",
+                issued_utc="2026-12-18T12:05:02Z",
+                expires_utc=self.expires_utc,
+            )
+
+        client_later = ADVISOR_SLOT.AdvisorSlotClient(
+            ADVISOR_SLOT.CallableAdvisorTransport(_respond_later_second),
+            self.registry,
+        )
+        v_later = client_later.consult(self.offer)
+        self.assertEqual(v_later.decision, "accept", msg=v_later.detail)
+        self.assertEqual(v_later.reason_code, "advisor_accepted")
+
+        # 2) Response expires during transport wait -> denied against refreshed clock.
+        clock[0] = datetime.datetime(2026, 12, 18, 12, 5, 0, tzinfo=datetime.timezone.utc)
+
+        def _respond_expired_during_wait(_offer_bytes: bytes) -> bytes:
+            clock[0] = datetime.datetime(2026, 12, 18, 12, 5, 3, tzinfo=datetime.timezone.utc)
+            return _make_signed_response_bytes(
+                self.offer,
+                seed=self.advisor_seed,
+                signer_id=self.advisor_key_id,
+                verdict="accept",
+                issued_utc="2026-12-18T12:05:00Z",
+                expires_utc="2026-12-18T12:05:02Z",
+            )
+
+        client_expired = ADVISOR_SLOT.AdvisorSlotClient(
+            ADVISOR_SLOT.CallableAdvisorTransport(_respond_expired_during_wait),
+            self.registry,
+        )
+        v_expired = client_expired.consult(self.offer)
+        self.assertEqual(v_expired.decision, "deny")
+        self.assertEqual(v_expired.reason_code, "advisor_invalid_response")
+        self.assertIn("expired", v_expired.detail)
+
+        # 3) Offer expires during transport wait -> denied against refreshed clock.
+        clock[0] = datetime.datetime(2026, 12, 18, 12, 14, 59, tzinfo=datetime.timezone.utc)
+
+        def _respond_offer_expired_during_wait(_offer_bytes: bytes) -> bytes:
+            clock[0] = datetime.datetime(2026, 12, 18, 12, 15, 1, tzinfo=datetime.timezone.utc)
+            return _make_signed_response_bytes(
+                self.offer,
+                seed=self.advisor_seed,
+                signer_id=self.advisor_key_id,
+                verdict="accept",
+                issued_utc="2026-12-18T12:14:59Z",
+                expires_utc=self.expires_utc,
+            )
+
+        client_offer_exp = ADVISOR_SLOT.AdvisorSlotClient(
+            ADVISOR_SLOT.CallableAdvisorTransport(_respond_offer_expired_during_wait),
+            self.registry,
+        )
+        v_offer_exp = client_offer_exp.consult(self.offer)
+        self.assertEqual(v_offer_exp.decision, "deny")
+        self.assertEqual(v_offer_exp.reason_code, "advisor_invalid_response")
+        self.assertIn("expired", v_offer_exp.detail)
+
+        # 4) Explicit now_utc stays deterministic and is NOT refreshed after transport wait.
+        clock[0] = datetime.datetime(2026, 12, 18, 12, 5, 0, tzinfo=datetime.timezone.utc)
+        v_explicit = client_later.consult(self.offer, now_utc="2026-12-18T12:05:00Z")
+        self.assertEqual(v_explicit.decision, "deny")
+        self.assertEqual(v_explicit.reason_code, "advisor_invalid_response")
+        self.assertIn("future", v_explicit.detail)
+
+    def test_cli_consult_socket_omitted_now_utc_refreshes_clock_after_response(self) -> None:
+        td = self._make_temp_socket_dir()
+        offer_path = td / "live-offer.json"
+        keys_path = td / "keys.json"
+        sock_path = td / "live.sock"
+
+        t_start = datetime.datetime.now(datetime.timezone.utc)
+        offer_exp = (t_start + datetime.timedelta(seconds=120)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        live_offer = ADVISOR_SLOT.AdmissionOffer.from_device_artifacts(
+            baseline_goal=self.baseline_goal,
+            proposed_goal=self.proposed_goal,
+            goal_diff=self.goal_diff,
+            host_id=self.host_id,
+            expires_utc=offer_exp,
+            operation_kind="install",
+            briefing_bytes=self.briefing_bytes,
+            require_briefing=True,
+        )
+        offer_path.write_bytes(live_offer.to_wire_bytes())
+        keys_path.write_text(
+            json.dumps(
+                {
+                    "keys": [
+                        {
+                            "key_id": self.advisor_key_id,
+                            "role": "advisor",
+                            "state": "present",
+                            "host_id": self.host_id,
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        def _next_second_handler(_raw: bytes, _conn: socket.socket) -> bytes:
+            received_sec = int(time.time())
+            while int(time.time()) <= received_sec:
+                time.sleep(0.05)
+            sign_dt = datetime.datetime.now(datetime.timezone.utc)
+            return _make_signed_response_bytes(
+                live_offer,
+                seed=self.advisor_seed,
+                signer_id=self.advisor_key_id,
+                verdict="accept",
+                issued_utc=sign_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                expires_utc=(sign_dt + datetime.timedelta(seconds=60)).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                ),
+            )
+
+        server = _EphemeralUnixAdvisorServer(sock_path, _next_second_handler)
+        server.start()
+        self.addCleanup(server.close)
+
+        cli = [sys.executable, "-I", "-S", "-W", "error", str(REPO_ROOT / "tools" / "advisor_slot.py")]
+        r_live = subprocess.run(
+            [
+                *cli,
+                "consult-socket",
+                "--socket",
+                str(sock_path),
+                "--offer",
+                str(offer_path),
+                "--keys",
+                str(keys_path),
+                "--require-briefing",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(r_live.returncode, 0, msg=f"stdout={r_live.stdout}\nstderr={r_live.stderr}")
+        out_live = json.loads(r_live.stdout)
+        self.assertEqual(out_live["decision"], "accept")
+        self.assertEqual(out_live["reason_code"], "advisor_accepted")
+        self.assertFalse(out_live["authorizes_apply"])
+
 
 if __name__ == "__main__":
     unittest.main()
