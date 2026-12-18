@@ -170,6 +170,7 @@ DEVICE_CONFIG_KEYS = frozenset(
         "require_briefing_sha256",
         "require_complete_display",
         "pilot_allowlist",
+        "safeguard_policy",
     }
 )
 DEVICE_CONFIG_REQUIRED = frozenset({"schema_version", "host_id", "host_key", "max_schema_version", "created_at"})
@@ -227,6 +228,29 @@ HOME_PRIVILEGED_RELPATHS_FOLDED = (
     ".cargo",
     "agents.md",
     "claude.md",
+)
+# Parity constants mirroring `tools/v11_contract.py` (`SafeguardPolicy` / 2026-12-18 delegated-decisions Design A).
+SAFEGUARD_TRUST_OR_POLICY = "trust_or_policy_boundary"
+SAFEGUARD_DESTRUCTIVE = "destructive_delete_or_overwrite"
+SAFEGUARD_PRIVILEGE_SURFACE = "privilege_or_persistence_surface"
+SAFEGUARD_MASS_BLAST_RADIUS = "mass_blast_radius"
+SAFEGUARD_NON_OPTOUTABLE_CATEGORIES = frozenset({SAFEGUARD_TRUST_OR_POLICY})
+SAFEGUARD_OPTOUTABLE_CATEGORIES = (
+    SAFEGUARD_DESTRUCTIVE,
+    SAFEGUARD_MASS_BLAST_RADIUS,
+    SAFEGUARD_PRIVILEGE_SURFACE,
+)
+SAFEGUARD_R9_CATEGORIES = frozenset({SAFEGUARD_DESTRUCTIVE, SAFEGUARD_PRIVILEGE_SURFACE})
+SAFEGUARD_DEFAULT_MAX_CHANGED_ENTRIES = 10
+SAFEGUARD_DEFAULT_MAX_CHANGED_DOMAINS = 2
+SAFEGUARD_MAX_CHANGED_ENTRIES_CAP = 1000
+SAFEGUARD_MAX_CHANGED_DOMAINS_CAP = 64
+SAFEGUARD_MAX_POLICY_BYTES = 4096
+SAFEGUARD_POLICY_KEYS = (
+    "disabled_categories",
+    "max_changed_domains",
+    "max_changed_entries",
+    "r9_disclosure_acknowledged",
 )
 # Exact mirror of `tools/v11_contract.py` `UNICODE_14_SAFE_RANGES` (tested for equality in test_user_launchagent.py).
 UNICODE_14_SAFE_RANGES: Tuple[Tuple[int, int], ...] = (
@@ -1476,6 +1500,13 @@ def parse_device_config(raw: bytes) -> Dict[str, Any]:
         if msv < 11:
             raise _bad_config("pins pilot_allowlist below schema 11")
         _validate_pilot_allowlist_doc(doc["pilot_allowlist"], expected_host_id=host_id)
+    if "safeguard_policy" in doc:
+        if msv < 11:
+            raise _bad_config("pins safeguard_policy below schema 11")
+        _validate_safeguard_policy_doc(
+            doc["safeguard_policy"],
+            disallow_standing_grants=doc.get("disallow_standing_grants") is True,
+        )
     created = doc["created_at"]
     if not isinstance(created, str) or not UTC_TS_RE.match(created):
         raise _bad_config("has an invalid created_at")
@@ -1658,6 +1689,55 @@ def _pilot_allowlist_canonical_bytes(pa: Dict[str, Any]) -> bytes:
     return json.dumps(pa_canonical_doc, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
 
 
+def _safeguard_policy_canonical_bytes(sp: Dict[str, Any]) -> bytes:
+    """Canonical serialized bytes matching `v11_contract.SafeguardPolicy.canonical_bytes()`."""
+    return json.dumps(
+        {
+            "disabled_categories": list(sp["disabled_categories"]),
+            "max_changed_domains": sp["max_changed_domains"],
+            "max_changed_entries": sp["max_changed_entries"],
+            "r9_disclosure_acknowledged": sp["r9_disclosure_acknowledged"],
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("ascii")
+
+
+def _validate_safeguard_policy_doc(sp: Any, *, disallow_standing_grants: bool) -> None:
+    """Validate `device-config.safeguard_policy` in parity with `v11_contract.SafeguardPolicy.from_doc`."""
+    if not isinstance(sp, dict) or set(sp) != set(SAFEGUARD_POLICY_KEYS):
+        raise _bad_config("has an invalid safeguard_policy key set")
+    disabled = sp["disabled_categories"]
+    if not isinstance(disabled, list) or not all(isinstance(c, str) for c in disabled):
+        raise _bad_config("has a malformed safeguard_policy.disabled_categories")
+    if disabled != sorted(set(disabled)):
+        raise _bad_config("has unsorted or duplicate entries in safeguard_policy.disabled_categories")
+    for cat in disabled:
+        if cat in SAFEGUARD_NON_OPTOUTABLE_CATEGORIES:
+            raise _bad_config("attempts to disable non-opt-outable R1/R7 safeguard category %s" % cat)
+        if cat not in SAFEGUARD_OPTOUTABLE_CATEGORIES:
+            raise _bad_config("has an unknown safeguard_policy category")
+    max_entries = sp["max_changed_entries"]
+    if isinstance(max_entries, bool) or not isinstance(max_entries, int) or not 1 <= max_entries <= SAFEGUARD_MAX_CHANGED_ENTRIES_CAP:
+        raise _bad_config("has an out-of-range safeguard_policy.max_changed_entries")
+    max_domains = sp["max_changed_domains"]
+    if isinstance(max_domains, bool) or not isinstance(max_domains, int) or not 1 <= max_domains <= SAFEGUARD_MAX_CHANGED_DOMAINS_CAP:
+        raise _bad_config("has an out-of-range safeguard_policy.max_changed_domains")
+    r9_ack = sp["r9_disclosure_acknowledged"]
+    if type(r9_ack) is not bool:
+        raise _bad_config("has a non-boolean safeguard_policy.r9_disclosure_acknowledged")
+    r9_disabled = any(cat in SAFEGUARD_R9_CATEGORIES for cat in disabled)
+    if r9_disabled and not r9_ack:
+        raise _bad_config("disables an R9 safeguard category without r9_disclosure_acknowledged=true")
+    if not r9_disabled and r9_ack:
+        raise _bad_config("sets r9_disclosure_acknowledged=true while no R9 safeguard category is disabled")
+    if len(_safeguard_policy_canonical_bytes(sp)) > SAFEGUARD_MAX_POLICY_BYTES:
+        raise _bad_config("exceeds safeguard_policy byte limit")
+    if disallow_standing_grants and disabled:
+        raise _bad_config("disables safeguard categories while disallow_standing_grants is true")
+
+
 def _committed_markers_fd(fd: int) -> List[str]:
     """Names of committed-generation markers present in a pinned state dir: `current`, `hwm.json`, a non-empty `gen/`."""
     found: List[str] = []
@@ -1703,6 +1783,12 @@ def check_state(state_dir: str) -> Tuple[Dict[str, Any], List[Dict[str, str]]]:
         findings.append({"code": "state_dir_unsafe", "detail": _detail(exc)})
         facts["committed_generation_present"] = None
         facts["pins"] = {n: False for n in PIN_NAMES}
+        facts["consent_mode"] = None
+        facts["safeguard_policy_present"] = False
+        facts["safeguard_policy_sha256"] = None
+        facts["safeguard_policy_opt_out_active"] = False
+        facts["safeguard_policy_disabled_categories"] = []
+        facts["safeguard_policy_r9_disclosure_active"] = False
         return facts, findings
 
     try:
@@ -1722,8 +1808,37 @@ def check_state(state_dir: str) -> Tuple[Dict[str, Any], List[Dict[str, str]]]:
             findings.append({"code": "device_config_invalid" if exc.code == "device_config_invalid" else "device_config_unreadable", "detail": _detail(exc)})
         pins = {n: cfg.get(n) is True for n in PIN_NAMES}
         facts["pins"] = pins
+        sp = cfg.get("safeguard_policy")
+        if isinstance(sp, dict):
+            sp_canonical = _safeguard_policy_canonical_bytes(sp)
+            sp_disabled = list(sp.get("disabled_categories", ()))
+            facts["safeguard_policy_present"] = True
+            facts["safeguard_policy_sha256"] = _sha256(sp_canonical)
+            facts["safeguard_policy_opt_out_active"] = bool(sp_disabled)
+            facts["safeguard_policy_disabled_categories"] = sp_disabled
+            facts["safeguard_policy_r9_disclosure_active"] = any(c in SAFEGUARD_R9_CATEGORIES for c in sp_disabled)
+        else:
+            facts["safeguard_policy_present"] = False
+            facts["safeguard_policy_sha256"] = None
+            facts["safeguard_policy_opt_out_active"] = False
+            facts["safeguard_policy_disabled_categories"] = []
+            facts["safeguard_policy_r9_disclosure_active"] = False
+        if pins["disallow_standing_grants"]:
+            facts["consent_mode"] = "strict_per_change"
+        elif facts["safeguard_policy_present"]:
+            facts["consent_mode"] = "delegated_safeguards"
+        else:
+            facts["consent_mode"] = None
         for n in PIN_NAMES:
-            if not pins[n]:
+            if n == "disallow_standing_grants":
+                if not pins[n] and not facts["safeguard_policy_present"]:
+                    findings.append(
+                        {
+                            "code": "pin_disallow_standing_grants_missing",
+                            "detail": "device-config.json must pin disallow_standing_grants=true (strict per-change) or pin safeguard_policy (delegated AI mode)",
+                        }
+                    )
+            elif not pins[n]:
                 findings.append({"code": "pin_%s_missing" % n, "detail": "device-config.json does not pin %s to true" % n})
         pa = cfg.get("pilot_allowlist")
         if isinstance(pa, dict):
@@ -2670,6 +2785,12 @@ def inspect_job(
             if dev is None or ino is None or not STATE_ID_RE.match(expected_state_id) or expected_state_id != "%d:%d" % (dev, ino):
                 findings.append({"code": "expected_state_id_mismatch", "detail": "operator-supplied state dir identity is malformed or differs from the installed state dir"})
         report["pins"] = state_facts["pins"]
+        report["consent_mode"] = state_facts.get("consent_mode")
+        report["safeguard_policy_present"] = state_facts.get("safeguard_policy_present", False)
+        report["safeguard_policy_sha256"] = state_facts.get("safeguard_policy_sha256")
+        report["safeguard_policy_opt_out_active"] = state_facts.get("safeguard_policy_opt_out_active", False)
+        report["safeguard_policy_disabled_categories"] = state_facts.get("safeguard_policy_disabled_categories", [])
+        report["safeguard_policy_r9_disclosure_active"] = state_facts.get("safeguard_policy_r9_disclosure_active", False)
         report["pilot_allowlist_present"] = state_facts.get("pilot_allowlist_present", False)
         report["pilot_allowlist_sha256"] = state_facts.get("pilot_allowlist_sha256")
         report["pilot_allowlist_owner_user"] = state_facts.get("pilot_allowlist_owner_user")
@@ -2685,6 +2806,12 @@ def inspect_job(
     else:
         report["committed_generation_present"] = None
         report["pins"] = {n: False for n in PIN_NAMES}
+        report["consent_mode"] = None
+        report["safeguard_policy_present"] = False
+        report["safeguard_policy_sha256"] = None
+        report["safeguard_policy_opt_out_active"] = False
+        report["safeguard_policy_disabled_categories"] = []
+        report["safeguard_policy_r9_disclosure_active"] = False
         report["pilot_allowlist_present"] = False
         report["pilot_allowlist_sha256"] = None
         report["pilot_allowlist_owner_user"] = None
@@ -3361,6 +3488,8 @@ def _install_locked(args: argparse.Namespace, p: JobParams, home: str, la_dir: s
                 "state_dir_dev": audit_state.get("dev"),
                 "state_dir_ino": audit_state.get("ino"),
                 "pins": report["pins"],
+                "consent_mode": report["consent_mode"],
+                "safeguard_policy_opt_out_active": report["safeguard_policy_opt_out_active"],
                 "launchagents_dir_override": args.launchagents_dir is not None,
             }
             writer.write(record)

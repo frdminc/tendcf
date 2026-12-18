@@ -45,12 +45,19 @@ Existing [`architecture-DEFINITIVE-v3.md`](docs/architecture/architecture-DEFINI
    `tendcf-Eval`, redacted `adopt`, Wave 5 CAA) and `later` items.
 
 Hold at every stage: (a) never weaken silently (`INCONCLUSIVE` checks never
-pass); (b) synthesized/repaired edits never use covered signers or
-self-approval; (c) schema versions only rise monotonically (D1 `v12+` next);
-(d) automated test suites and disposable-VM harness runs (`v11_canary_pack.py`
-targeting a disposable guest) may use `TENDCF_ALLOW_SIMULATED_ANCHOR` or
-ephemeral test keys, which never run against real operator hosts; (e) follow
-Standing Rule 3 review tiers.
+pass); (b) delegated AI decisions use only an owner-enrolled AI `covered-signer`
+key under Schema `v11` standing-enrollment (`Design A`, operator rulings
+2026-12-18, `fiefd` `docs/06` §6 row 19 / `map §12` erratum item 9) subject to
+the device-enforced default-on plain-English `SafeguardPolicy`, while
+governance (enrolling/widening grants, turning safeguards off) and `R1`/`R7`
+(`device-trust`, `policy-tree`, schema bumps, validator state paths) remain
+permanently owner-authenticated and are never AI self-approved (synthesized or
+repaired edits outside an enrolled standing grant never self-approve);
+(c) schema versions only rise monotonically (D1 `v12+` next); (d) automated
+test suites and disposable-VM harness runs (`v11_canary_pack.py` targeting a
+disposable guest) may use `TENDCF_ALLOW_SIMULATED_ANCHOR` or ephemeral test
+keys, which never run against real operator hosts; (e) follow Standing Rule 3
+review tiers.
 
 ## How these instructions are laid out (2026-12-09)
 

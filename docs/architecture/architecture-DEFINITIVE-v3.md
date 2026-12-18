@@ -1592,6 +1592,54 @@ CFEngine + `tendcf-validate` (D45, below).
      positive pilot destination allowlist and the two-frontier review of
      this change; neither is waived (the allowlist is still `E1`/`E9`
      work, tracked in `master-implementation-plan-2026-12-10.md` `§3.1`).
+  9. **Delegated AI decisions & default-on safeguards (`Design A`,
+     operator rulings, 2026-12-18, `/steps`, `fiefd` `docs/06` §6 row 19
+     / PR `#31`).** The operator ruled that the user decides everything,
+     including delegating decisions to an AI, with default-on plain-English
+     safeguards for clearly destructive or privileged changes that the
+     user can turn off per category. Four rulings govern:
+     - **Timing ("Add it to the pilot now"):** Delegated AI decisions and
+       default-on safeguards are folded into the `U2` pilot now, relaxing
+       the strict `E4` `disallow_standing_grants` ban for delegated pilot
+       devices (strict per-change mode with `disallow_standing_grants: true`
+       remains supported).
+     - **Design (`Design A`, no schema bump — `schema_version` stays `11`;
+       core validator merged in PR `#248`, `10f5bf9`):**
+       An owner explicitly enrolls a distinct AI `covered-signer` key via
+       existing Schema `v11` `standing-enrollment` / `standing-application`;
+       the device validator enforces a default-on plain-English
+       `SafeguardPolicy` over four categories
+       (`destructive_delete_or_overwrite`,
+       `privilege_or_persistence_surface`, `trust_or_policy_boundary`,
+       `mass_blast_radius`), halting triggered delegated applications as
+       `safeguard_halt_needs_owner` with zero durable state writes (or
+       `safeguard_halt_needs_owner_expiry_recorded` when a sibling expired
+       grant's `last_seen_utc` watermark must be durably recorded first,
+       leaving sequence, holds, and actuation state untouched) until the
+       owner approves directly; unsigned initial opt-outs at `init` are
+       refused (`signed_opt_out_required`); per-category opt-out is
+       owner-signed against a single-use `safeguard-nonce` with a
+       persistent `doctor` indicator (`schema/doctor-report.schema.json`).
+     - **True default-on runtime enforcement (operator ruling, 2026-12-18,
+       Option (a)):** On any Schema `v11` device where standing grants are
+       allowed (`not disallow_standing_grants`), the validator enforces
+       `SafeguardPolicy()` defaults automatically at runtime even when
+       `safeguard_policy` is omitted from `device-config.json` (leaving
+       `device-config.json` untouched and always emitting the `doctor`
+       `safeguard_policy` indicator). On the `U2` pilot `LaunchAgent`
+       (`deploy/darwin/user_launchagent.py`), `device-config.json` must
+       explicitly pin either `disallow_standing_grants: true` (strict
+       per-change) or `safeguard_policy` (delegated mode) so accidental
+       removal of `disallow_standing_grants` still fails closed.
+     - **Permanent owner-authenticated floor ("Keep that floor"):**
+       Governance (enrolling or widening standing grants, changing or
+       disabling safeguards) and `R1`/`R7` (`trust_or_policy_boundary`:
+       `device-trust`, `policy-tree`, schema bumps, validator state paths)
+       stay permanently owner-authenticated and can never be disabled or AI
+       self-approved. Disabling `destructive_delete_or_overwrite` or
+       `privilege_or_persistence_surface` requires explicit
+       `r9_disclosure_acknowledged: true` and matching `r9_disclosure_sha256`
+       acknowledging the R9 same-UID/root disclosure.
 
 **Android (adapter #2).** Same Site Model vocabulary. Runtime: Termux +
 tendcf-agent (Kotlin, D45) + Shizuku-class helper + CFEngine. Agent owns
