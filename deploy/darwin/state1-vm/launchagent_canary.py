@@ -745,7 +745,7 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
                     "install",
                     "--bootstrap",
                     "--session-type",
-                    "Aqua",
+                    "Background",
                     "--interval",
                     "60",
                     "--state-dir",
@@ -923,6 +923,32 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
                 raise LaunchAgentCanaryError("VM did not return with a new kern.bootsessionuuid after reboot")
             t = post_t_box["t"]
 
+            # `state1-golden` runs headlessly with `admin`'s console password rotated and `/etc/kcpassword`
+            # invalidated (`deploy/darwin/state1-vm/README.md`), so no Aqua `gui/501` session starts on boot
+            # and macOS `launchd` does not auto-load `~/Library/LaunchAgents/*.plist` into `user/501` over SSH.
+            # Re-bootstrap ONLY the already-installed plist into `user/501` (NEVER invoke `run-once` or
+            # `apply-user`), then verify `launchd` itself schedules and executes the post-reboot reconvergence.
+            r_uid = s1.rssh(ctx, t, ["/usr/bin/id", "-u"], timeout=30)
+            if r_uid.rc != 0 or not r_uid.stdout.strip().isdigit():
+                raise LaunchAgentCanaryError(f"failed to resolve post-reboot uid: {r_uid.stdout!r} {r_uid.stderr!r}")
+            guest_uid = r_uid.stdout.strip()
+            r_reboot_bs = s1.rssh(
+                ctx,
+                t,
+                [
+                    "/bin/launchctl",
+                    "bootstrap",
+                    f"user/{guest_uid}",
+                    f"{GUEST_HOME}/Library/LaunchAgents/{CANARY_LABEL}.plist",
+                ],
+                timeout=30,
+            )
+            if r_reboot_bs.rc != 0:
+                raise LaunchAgentCanaryError(
+                    f"post-reboot launchctl bootstrap user/{guest_uid} failed: "
+                    f"{r_reboot_bs.stderr.strip()} {r_reboot_bs.stdout.strip()}"
+                )
+
             post_rec_box: dict[str, Any] = {}
 
             def _wait_post_reboot_reconverge() -> bool:
@@ -933,16 +959,18 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
                     return True
                 return False
 
-            if not s1.wait_until(ctx, _wait_post_reboot_reconverge, 180, 5):
+            if not s1.wait_until(ctx, _wait_post_reboot_reconverge, 120, 5):
                 recs = _read_guest_invocations(s1, ctx, t)
                 err_log = s1.rssh(ctx, t, ["/bin/cat", f"{GUEST_RECORD_DIR}/launchd.err.log"], timeout=15).stdout[-1000:]
                 out_log = s1.rssh(ctx, t, ["/bin/cat", f"{GUEST_RECORD_DIR}/launchd.out.log"], timeout=15).stdout[-500:]
-                lc_gui = s1.rssh(ctx, t, ["/bin/launchctl", "print", f"gui/501/{CANARY_LABEL}"], timeout=15)
+                lc_user = s1.rssh(ctx, t, ["/bin/launchctl", "print", f"user/{guest_uid}/{CANARY_LABEL}"], timeout=15)
+                lc_dom = s1.rssh(ctx, t, ["/bin/launchctl", "print", f"user/{guest_uid}"], timeout=15)
                 vol_ls = s1.rssh(ctx, t, ["/bin/ls", "-ld", os.path.dirname(GUEST_ANCHOR_DIR), GUEST_ANCHOR_DIR], timeout=15)
                 raise LaunchAgentCanaryError(
-                    f"did not observe scheduled post-reboot apply_user record within 180s; "
+                    f"did not observe scheduled post-reboot apply_user record within 120s; "
                     f"saw={recs[-3:]} err_log={err_log!r} out_log={out_log!r} "
-                    f"lc_gui_rc={lc_gui.rc} lc_gui={lc_gui.stdout[:400]!r} vol={vol_ls.stdout.strip()!r}"
+                    f"lc_user_rc={lc_user.rc} lc_user={lc_user.stdout[:400]!r} lc_user_err={lc_user.stderr[:200]!r} "
+                    f"lc_dom_has_label={CANARY_LABEL in lc_dom.stdout} vol={vol_ls.stdout.strip()!r} vol_err={vol_ls.stderr.strip()!r}"
                 )
             r_restored = s1.rssh(ctx, t, ["/bin/cat", GUEST_DEST_FILE], timeout=30)
             if r_restored.rc != 0 or r_restored.stdout.encode("utf-8") != REL1_BYTES:
@@ -963,6 +991,7 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
                     "status": "pass",
                     "trigger": post_rec_box["rec"]["trigger"],
                     "boot_epoch_changed": True,
+                    "headless_post_reboot_rebootstrap": True,
                     "event": post_rec_box["rec"]["event"],
                     "actuated": post_rec_box["rec"]["actuated"],
                 }
@@ -987,7 +1016,7 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
                     "--bootstrap",
                     "--allow-committed",
                     "--session-type",
-                    "Aqua",
+                    "Background",
                     "--interval",
                     "60",
                     "--state-dir",
