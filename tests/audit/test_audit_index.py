@@ -4409,6 +4409,246 @@ class TestR2ReviewRegressions(unittest.TestCase):
             with audit_index.AuditIndex(db_reb_pub, scope="device", host="mac", create=False, read_only=True) as ridx:
                 self.assertEqual(ridx.query_release_joins()[0]["release"], "rel-r4")
 
+    def test_r5_post_retirement_sidecars_probe_temp_swap_and_constructor_journal_refusal(self) -> None:
+        """R5 regressions: post-retirement dest sidecars (existing & absent), temp swap during final probe, and constructor foreign -journal checks + cleanup."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            os.chmod(root, 0o700)
+            src_log = root / "events.jsonl"
+            _write_chain(
+                src_log,
+                host="mac",
+                events=[
+                    (
+                        "release_decision",
+                        {
+                            "release": "rel-r5",
+                            "release_sha256": H_REL_1,
+                            "goal_sha256": H_GOAL_1,
+                            "projection_sha256": H_PROJ_1,
+                            "verdict": "pass",
+                        },
+                        "2026-12-10T10:00:00Z",
+                        10,
+                    )
+                ],
+            )
+
+            # 1a. R1-1 (existing dest): external writer commits valid `device` WAL at after_retire_journals
+            #     and exits before the final probe. Rebuilding to `fleet` must refuse so SQLite never replays
+            #     the stale `device` WAL over a newly published `fleet` main DB.
+            dir_wal = root / "post_retire_wal"
+            dir_wal.mkdir(mode=0o700)
+            db_wal = dir_wal / "idx.sqlite"
+            audit_index.rebuild(db_wal, scope="device", host="mac", jsonl_files=[src_log])
+
+            def _external_wal_writer(stage: str) -> None:
+                if stage != "after_retire_journals":
+                    return
+                ext = sqlite3.connect(str(db_wal), isolation_level=None)
+                try:
+                    ext.execute("PRAGMA journal_mode = WAL")
+                    ext.execute("PRAGMA wal_autocheckpoint = 0")
+                    ext.execute("BEGIN IMMEDIATE")
+                    ext.execute("UPDATE index_meta SET value = 'device' WHERE key = 'scope'")
+                    ext.execute("COMMIT")
+                    # Close while keeping a non-empty -wal file by reopening in WAL + skipping truncate
+                    # (sqlite3 may checkpoint on clean last close; write explicit WAL bytes if checkpointed).
+                finally:
+                    ext.close()
+                wal_path = Path(f"{db_wal}-wal")
+                if not wal_path.exists():
+                    # Guarantee a real WAL file exists post-retirement even if SQLite auto-checkpointed on close.
+                    ext2 = sqlite3.connect(str(db_wal), isolation_level=None)
+                    ext2.execute("PRAGMA journal_mode = WAL")
+                    ext2.execute("PRAGMA wal_autocheckpoint = 0")
+                    ext2.execute("BEGIN IMMEDIATE")
+                    ext2.execute("UPDATE index_meta SET value = 'device' WHERE key = 'scope'")
+                    ext2.execute("COMMIT")
+                    wal_bytes = wal_path.read_bytes()
+                    ext2.close()
+                    wal_path.write_bytes(wal_bytes)
+                    os.chmod(wal_path, 0o600)
+
+            with self.assertRaises(audit_index.IndexFileSecurityError):
+                audit_index.rebuild(
+                    db_wal,
+                    scope="fleet",
+                    jsonl_files=[src_log],
+                    _publication_hook=_external_wal_writer,
+                )
+            self.assertTrue(Path(f"{db_wal}-wal").exists())
+            with audit_index.AuditIndex(db_wal, scope="device", host="mac", create=False, read_only=True) as chk:
+                self.assertEqual(chk.scope, "device")
+
+            # 1b. R1-1 (absent dest): sidecar planted at after_retire_journals beside an absent destination
+            #     must be refused before os.replace, leaving destination absent and sidecar untouched.
+            dir_abs = root / "post_retire_absent"
+            dir_abs.mkdir(mode=0o700)
+            db_abs = dir_abs / "new.sqlite"
+            abs_wal = Path(f"{db_abs}-wal")
+            abs_wal_sentinel = b"FOREIGN-DEST-WAL-ABSENT"
+
+            def _plant_absent_dest_wal(stage: str) -> None:
+                if stage == "after_retire_journals":
+                    abs_wal.write_bytes(abs_wal_sentinel)
+                    os.chmod(abs_wal, 0o600)
+
+            with self.assertRaises(audit_index.IndexFileSecurityError):
+                audit_index.rebuild(
+                    db_abs,
+                    scope="fleet",
+                    jsonl_files=[src_log],
+                    _publication_hook=_plant_absent_dest_wal,
+                )
+            self.assertFalse(db_abs.exists())
+            self.assertTrue(abs_wal.exists())
+            self.assertEqual(abs_wal.read_bytes(), abs_wal_sentinel)
+
+            # 2. Publication regression: swapping the temp leaf during the final destination probe
+            #    must refuse before os.replace, never publish UNRELATED bytes, and leave the decoy untouched.
+            dir_swap = root / "swap_during_probe"
+            dir_swap.mkdir(mode=0o700)
+            db_swap = dir_swap / "idx.sqlite"
+            audit_index.rebuild(db_swap, scope="device", host="mac", jsonl_files=[src_log])
+            orig_bytes = db_swap.read_bytes()
+            swapped_decoy_paths: list[Path] = []
+            probe_calls = 0
+            orig_probe = audit_index._check_existing_replaceable_audit_index_in_dir
+
+            def _swap_temp_on_final_probe(dir_fd: int, abs_db: Path, *, keep_pin_fd: bool) -> Any:
+                nonlocal probe_calls
+                probe_calls += 1
+                res = orig_probe(dir_fd, abs_db, keep_pin_fd=keep_pin_fd)
+                # Call 1 = pre-lock check, Call 2 = initial exclusive check, Call 3 = journal retire, Call 4 = final pre-replace probe.
+                if not keep_pin_fd and probe_calls >= 4:
+                    temps = [
+                        p
+                        for p in dir_swap.iterdir()
+                        if p.name.startswith(".idx.sqlite.rebuild.") and not p.name.endswith("-journal")
+                    ]
+                    self.assertEqual(len(temps), 1)
+                    decoy = dir_swap / "decoy.tmp"
+                    decoy.write_bytes(b"UNRELATED")
+                    os.chmod(decoy, 0o600)
+                    os.replace(decoy, temps[0])
+                    swapped_decoy_paths.append(temps[0])
+                return res
+
+            with mock.patch.object(
+                audit_index,
+                "_check_existing_replaceable_audit_index_in_dir",
+                side_effect=_swap_temp_on_final_probe,
+            ):
+                with self.assertRaises(audit_index.IndexFileSecurityError):
+                    audit_index.rebuild(db_swap, scope="fleet", jsonl_files=[src_log])
+
+            self.assertEqual(len(swapped_decoy_paths), 1)
+            self.assertEqual(db_swap.read_bytes(), orig_bytes)
+            self.assertTrue(swapped_decoy_paths[0].exists())
+            self.assertEqual(swapped_decoy_paths[0].read_bytes(), b"UNRELATED")
+
+            # 3a. R1-5 (before sqlite3.connect): foreign 0600 -journal planted immediately after
+            #     temp leaf creation must be refused, preserved byte-for-byte, and temp leaf cleaned up.
+            dir_jopen = root / "journal_before_open"
+            dir_jopen.mkdir(mode=0o700)
+            db_jopen = dir_jopen / "idx.sqlite"
+            jopen_sentinel = b"FOREIGN-0600-JOURNAL-BEFORE-OPEN"
+            jopen_paths: list[Path] = []
+            orig_create = audit_index._create_exclusive_private_file_pinned_in_dir
+
+            def _plant_after_create(dir_fd: int, name: str, *, mode: int = 0o600) -> tuple[int, os.stat_result]:
+                res = orig_create(dir_fd, name, mode=mode)
+                if ".rebuild." in name:
+                    jp = dir_jopen / f"{name}-journal"
+                    jp.write_bytes(jopen_sentinel)
+                    os.chmod(jp, 0o600)
+                    jopen_paths.append(jp)
+                return res
+
+            with mock.patch.object(
+                audit_index,
+                "_create_exclusive_private_file_pinned_in_dir",
+                side_effect=_plant_after_create,
+            ):
+                with self.assertRaises(audit_index.IndexFileSecurityError):
+                    audit_index.rebuild(db_jopen, scope="fleet", jsonl_files=[src_log])
+
+            self.assertEqual(len(jopen_paths), 1)
+            self.assertTrue(jopen_paths[0].exists())
+            self.assertEqual(jopen_paths[0].read_bytes(), jopen_sentinel)
+            self.assertEqual(
+                [p for p in dir_jopen.iterdir() if ".rebuild." in p.name and not p.name.endswith("-journal")],
+                [],
+            )
+
+            # 3b. R1-5 (before DDL): foreign 0600 -journal planted right before _initialize_new_db
+            #     must be refused, preserved byte-for-byte, and pinned temp leaf cleaned up.
+            dir_jddl = root / "journal_before_ddl"
+            dir_jddl.mkdir(mode=0o700)
+            db_jddl = dir_jddl / "idx.sqlite"
+            jddl_sentinel = b"FOREIGN-0600-JOURNAL-BEFORE-DDL"
+            jddl_paths: list[Path] = []
+            orig_init_new = audit_index.AuditIndex._initialize_new_db
+
+            def _plant_before_ddl(self_idx: Any) -> None:
+                jp = self_idx.db_path.parent / f"{self_idx.db_path.name}-journal"
+                jp.write_bytes(jddl_sentinel)
+                os.chmod(jp, 0o600)
+                jddl_paths.append(jp)
+                orig_init_new(self_idx)
+
+            audit_index.AuditIndex._initialize_new_db = _plant_before_ddl  # type: ignore[method-assign]
+            try:
+                with self.assertRaises(audit_index.IndexFileSecurityError):
+                    audit_index.rebuild(db_jddl, scope="fleet", jsonl_files=[src_log])
+            finally:
+                audit_index.AuditIndex._initialize_new_db = orig_init_new  # type: ignore[method-assign]
+
+            self.assertEqual(len(jddl_paths), 1)
+            self.assertTrue(jddl_paths[0].exists())
+            self.assertEqual(jddl_paths[0].read_bytes(), jddl_sentinel)
+            self.assertEqual(
+                [p for p in dir_jddl.iterdir() if ".rebuild." in p.name and not p.name.endswith("-journal")],
+                [],
+            )
+
+            # 3c. R1-5 (between DDL and BEGIN IMMEDIATE): foreign 0600 -journal planted after
+            #     executescript and before BEGIN IMMEDIATE must be refused, preserved byte-for-byte,
+            #     and pinned temp leaf cleaned up.
+            dir_jbegin = root / "journal_before_begin"
+            dir_jbegin.mkdir(mode=0o700)
+            db_jbegin = dir_jbegin / "idx.sqlite"
+            jbegin_sentinel = b"FOREIGN-0600-JOURNAL-BEFORE-BEGIN"
+            jbegin_paths: list[Path] = []
+            check_calls = 0
+            orig_refuse_j = audit_index.AuditIndex._refuse_unexpected_journal_on_new_db
+
+            def _plant_before_begin(self_idx: Any) -> None:
+                nonlocal check_calls
+                check_calls += 1
+                if check_calls == 2:
+                    jp = self_idx.db_path.parent / f"{self_idx.db_path.name}-journal"
+                    jp.write_bytes(jbegin_sentinel)
+                    os.chmod(jp, 0o600)
+                    jbegin_paths.append(jp)
+                orig_refuse_j(self_idx)
+
+            audit_index.AuditIndex._refuse_unexpected_journal_on_new_db = _plant_before_begin  # type: ignore[method-assign]
+            try:
+                with self.assertRaises(audit_index.IndexFileSecurityError):
+                    audit_index.rebuild(db_jbegin, scope="fleet", jsonl_files=[src_log])
+            finally:
+                audit_index.AuditIndex._refuse_unexpected_journal_on_new_db = orig_refuse_j  # type: ignore[method-assign]
+
+            self.assertEqual(len(jbegin_paths), 1)
+            self.assertTrue(jbegin_paths[0].exists())
+            self.assertEqual(jbegin_paths[0].read_bytes(), jbegin_sentinel)
+            self.assertEqual(
+                [p for p in dir_jbegin.iterdir() if ".rebuild." in p.name and not p.name.endswith("-journal")],
+                [],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

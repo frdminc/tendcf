@@ -2873,6 +2873,7 @@ def _private_staging_db(parent_dir: Path, prefix: str, schema_sql: str) -> Itera
                     dfd, stage_name, mode=0o600
                 )
                 stage_id = (st_stage.st_dev, st_stage.st_ino)
+                _refuse_orphan_sidecars_in_dir(dfd, stage_name, stage_path)
                 conn = sqlite3.connect(stage_path.as_uri() + "?mode=rw", uri=True, isolation_level=None)
                 conn.row_factory = sqlite3.Row
 
@@ -2885,6 +2886,7 @@ def _private_staging_db(parent_dir: Path, prefix: str, schema_sql: str) -> Itera
                 _verify_stage()
                 conn.execute("PRAGMA journal_mode = OFF")
                 conn.execute("PRAGMA synchronous = OFF")
+                _verify_stage()
                 conn.executescript(schema_sql)
                 _verify_stage()
                 yield _StagingHandle(conn=conn, verify=_verify_stage)
@@ -3008,6 +3010,7 @@ class AuditIndex:
                 st_parent = os.fstat(dfd)
                 parent_id = (st_parent.st_dev, st_parent.st_ino)
                 create_pin_fd: int | None = None
+                init_succeeded = False
                 try:
                     try:
                         st_db, hdr = _read_existing_db_header_in_dir(dfd, self.db_path.name)
@@ -3040,6 +3043,7 @@ class AuditIndex:
                         _verify_existing_sidecars_in_dir(dfd, self.db_path.name)
                         uri = self.db_path.as_uri() + ("?mode=ro" if read_only else "?mode=rw")
                     else:
+                        _refuse_orphan_sidecars_in_dir(dfd, self.db_path.name, self.db_path)
                         uri = self.db_path.as_uri() + "?mode=rw"
 
                     conn = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=5.0)
@@ -3062,14 +3066,18 @@ class AuditIndex:
                                 conn.execute(f"PRAGMA journal_mode = {journal_mode}")
                             conn.execute("PRAGMA synchronous = FULL")
                             _tighten_and_verify_sidecars_in_dir(dfd, self.db_path.name)
+                        init_succeeded = True
                     else:
                         conn.execute("PRAGMA foreign_keys = ON")
                         conn.execute("PRAGMA busy_timeout = 5000")
+                        _refuse_orphan_sidecars_in_dir(dfd, self.db_path.name, self.db_path)
                         if _in_memory_journal:
                             conn.execute("PRAGMA journal_mode = MEMORY")
                         else:
                             conn.execute(f"PRAGMA journal_mode = {journal_mode}")
                         conn.execute("PRAGMA synchronous = FULL")
+                        if _in_memory_journal:
+                            _refuse_orphan_sidecars_in_dir(dfd, self.db_path.name, self.db_path)
                         self._initialize_new_db()
                         if _in_memory_journal:
                             _refuse_orphan_sidecars_in_dir(dfd, self.db_path.name, self.db_path)
@@ -3078,9 +3086,19 @@ class AuditIndex:
                         if _keep_pin_fd and create_pin_fd is not None:
                             self._pin_fd = create_pin_fd
                             create_pin_fd = None
+                        init_succeeded = True
                 finally:
                     if create_pin_fd is not None:
-                        os.close(create_pin_fd)
+                        try:
+                            if not init_succeeded:
+                                if self._conn is not None:
+                                    try:
+                                        self._conn.close()
+                                    finally:
+                                        self._conn = None
+                                _cleanup_pinned_file_only_in_dir(dfd, self.db_path.name, create_pin_fd)
+                        finally:
+                            os.close(create_pin_fd)
             if held_ex_for_create and self._lock_fd is not None:
                 fcntl.flock(self._lock_fd, fcntl.LOCK_SH)
         except audit_log.AuditFileSecurityError as exc:
@@ -3264,9 +3282,28 @@ class AuditIndex:
                 f"damaged SQLite index during projection consistency check (rebuild required): {exc}"
             ) from exc
 
+    def _refuse_unexpected_journal_on_new_db(self) -> None:
+        if self._in_memory_journal:
+            self._refuse_foreign_sidecars_if_in_memory()
+            return
+        try:
+            with audit_log._open_dir_fd(self.db_path.parent, require_private=True) as dfd:
+                jname = self.db_path.name + "-journal"
+                try:
+                    os.lstat(jname, dir_fd=dfd)
+                except FileNotFoundError:
+                    return
+                raise IndexFileSecurityError(
+                    f"refusing to open or initialize SQLite index beside unexpected foreign journal {self.db_path.parent / jname}"
+                )
+        except audit_log.AuditFileSecurityError as exc:
+            raise IndexFileSecurityError(str(exc)) from exc
+
     def _initialize_new_db(self) -> None:
         assert self._conn is not None
+        self._refuse_unexpected_journal_on_new_db()
         self._conn.executescript(_SCHEMA_SQL)
+        self._refuse_unexpected_journal_on_new_db()
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             meta = {
@@ -5452,6 +5489,7 @@ def _verify_publication_identities_in_dir(
     tmp_name: str,
     tmp_pin_fd: int,
     old_pin_fd: int | None,
+    refuse_dest_sidecars: bool = False,
 ) -> None:
     """Verify ancestor, parent, live-pinned staging leaf, and live-pinned destination leaf identities."""
     try:
@@ -5482,6 +5520,9 @@ def _verify_publication_identities_in_dir(
             )
     else:
         _verify_pinned_leaf_in_dir(dir_fd, abs_db.name, old_pin_fd, label=str(abs_db))
+
+    if refuse_dest_sidecars:
+        _refuse_orphan_sidecars_in_dir(dir_fd, abs_db.name, abs_db)
 
 
 def _retire_previous_journals_in_dir(
@@ -5789,7 +5830,9 @@ def rebuild(
                             _publication_hook("after_retire_journals")
 
                         # Final ancestor, parent, live-pinned staging leaf, live-pinned destination leaf,
-                        # and committed-view check immediately before replace.
+                        # post-retirement destination sidecar refusal, and committed-view check immediately
+                        # before replace (repeating parent, both pins, and temp/dest sidecar checks after
+                        # the committed-view probe so no swap window opens before os.replace).
                         _verify_publication_identities_in_dir(
                             dfd,
                             abs_db,
@@ -5797,12 +5840,21 @@ def rebuild(
                             tmp_name=tmp_name,
                             tmp_pin_fd=tmp_pin_fd,
                             old_pin_fd=old_pin_fd,
+                            refuse_dest_sidecars=True,
                         )
                         if old_pin_fd is not None:
                             _check_existing_replaceable_audit_index_in_dir(
                                 dfd, abs_db, keep_pin_fd=False
                             )
-                            _verify_pinned_leaf_in_dir(dfd, abs_db.name, old_pin_fd, label=str(abs_db))
+                            _verify_publication_identities_in_dir(
+                                dfd,
+                                abs_db,
+                                parent_id=parent_id,
+                                tmp_name=tmp_name,
+                                tmp_pin_fd=tmp_pin_fd,
+                                old_pin_fd=old_pin_fd,
+                                refuse_dest_sidecars=True,
+                            )
 
                         os.replace(tmp_name, abs_db.name, src_dir_fd=dfd, dst_dir_fd=dfd)
                         replaced = True
