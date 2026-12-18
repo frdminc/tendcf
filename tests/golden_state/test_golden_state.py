@@ -1181,6 +1181,23 @@ class TestGoldenStateComparatorDiscriminators(unittest.TestCase):
                     verify_symlink_target_content=True,
                 )
 
+            # 1c. Trailing `/` or `/.` on a regular file target is unreachable (ENOTDIR) and must not normalize away.
+            for label, suffix in (("trailing_slash", "/"), ("trailing_slash_dot", "/.")):
+                with self.subTest(suffix=label):
+                    g_suf = root / f"g_{label}"
+                    t_suf = root / f"t_{label}"
+                    for d in (g_suf, t_suf):
+                        d.mkdir(mode=0o755)
+                        os.symlink(os.fspath(store / "real.txt") + suffix, os.fspath(d / "broken_suf"))
+                    with self.assertRaises(_GS.GoldenStateError):
+                        _GS.compare_trees(
+                            g_suf,
+                            t_suf,
+                            golden_symlink_prefix_map={os.fspath(store): "<STORE>"},
+                            target_symlink_prefix_map={os.fspath(store): "<STORE>"},
+                            verify_symlink_target_content=True,
+                        )
+
             # 2. Symlink resolving outside allowed store roots fails closed.
             t_esc = root / "t_esc"
             t_esc.mkdir(mode=0o755)
@@ -1338,6 +1355,35 @@ class TestGoldenStateComparatorDiscriminators(unittest.TestCase):
                     _GS.capture_golden_tree(
                         tree4,
                         symlink_prefix_map={os.fspath(store4): "<STORE>"},
+                        verify_symlink_target_content=True,
+                    )
+
+            # 6. Simulate external store ancestor rename (`store5/sub` replaced with another `sub` + different bytes)
+            # during payload read: pinned parent_fd stays attached to old `sub`, so raw-target post-stat must catch it.
+            store5 = root / "store5"
+            sub5 = store5 / "sub"
+            sub5.mkdir(parents=True, mode=0o755)
+            (sub5 / "payload.txt").write_bytes(b"original-bytes\n")
+            tree5 = root / "tree5"
+            tree5.mkdir(mode=0o755)
+            os.symlink(os.fspath(sub5 / "payload.txt"), os.fspath(tree5 / "p.link"))
+            real_read = os.read
+            swapped_ext = {"done": False}
+
+            def swap_external_store_dir_during_read(fd, n):
+                data = real_read(fd, n)
+                if not swapped_ext["done"] and data == b"original-bytes\n":
+                    swapped_ext["done"] = True
+                    os.rename(os.fspath(sub5), os.fspath(store5 / "sub.old"))
+                    sub5.mkdir(mode=0o755)
+                    (sub5 / "payload.txt").write_bytes(b"replaced-bytes\n")
+                return data
+
+            with mock.patch("os.read", side_effect=swap_external_store_dir_during_read):
+                with self.assertRaises(_GS.GoldenStateError):
+                    _GS.capture_golden_tree(
+                        tree5,
+                        symlink_prefix_map={os.fspath(store5): "<STORE>"},
                         verify_symlink_target_content=True,
                     )
 

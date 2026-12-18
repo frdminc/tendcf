@@ -514,23 +514,34 @@ def _open_pinned_relative(
 
 
 def _inspect_dereferenced_symlink_target(
+    link_parent_fd: int,
     parent_real_path: Path,
     raw_target: str,
     rel: str,
     *,
     pinned_allowed_roots: Sequence[tuple[Path, int]] | None = None,
 ) -> tuple[str, str | None]:
-    """Verify and hash a symlink's resolved target fail-closed via strict resolution
-    and pinned dir_fd traversal from allowed target roots.
+    """Verify and hash a symlink's resolved target fail-closed via unmodified raw-target
+    stat relative to `link_parent_fd`, strict resolution, pinned dir_fd traversal from
+    allowed target roots, and post-read raw-target identity recheck.
 
     Returns ``("regular", "sha256:<hex>")`` for regular targets and ``("dir", None)``
-    for intentional directory targets. Dangling (including ``missing/../real``),
-    unreadable, special-file, or out-of-store targets raise ``GoldenStateError`` /
-    ``UnsupportedFileTypeError``.
+    for intentional directory targets. Dangling (including ``missing/../real``,
+    ``real/``, and ``real/.``), unreadable, special-file, out-of-store, or swapped
+    targets raise ``GoldenStateError`` / ``UnsupportedFileTypeError``.
     """
-    candidate = Path(raw_target) if os.path.isabs(raw_target) else (parent_real_path / raw_target)
     try:
-        resolved = Path(os.path.realpath(os.fspath(candidate), strict=True))
+        pre_raw_st = os.stat(raw_target, dir_fd=link_parent_fd, follow_symlinks=True)
+    except OSError as exc:
+        raise GoldenStateError(
+            f"symlink {rel} -> {raw_target!r} is dangling or unreachable: {exc}"
+        ) from exc
+
+    str_candidate = (
+        raw_target if os.path.isabs(raw_target) else os.path.join(os.fspath(parent_real_path), raw_target)
+    )
+    try:
+        resolved = Path(os.path.realpath(str_candidate, strict=True))
     except OSError as exc:
         raise GoldenStateError(
             f"symlink {rel} -> {raw_target!r} is dangling or unreachable: {exc}"
@@ -565,9 +576,15 @@ def _inspect_dereferenced_symlink_target(
         # Determine leaf kind from pinned traversal of parent directory first.
         if not rel_parts:
             leaf_st = os.fstat(base_fd)
-            if stat.S_ISDIR(leaf_st.st_mode):
-                return "dir", None
-            raise GoldenStateError(f"symlink {rel} resolved root is not a directory")
+            if not stat.S_ISDIR(leaf_st.st_mode) or not _same_inode_meta(pre_raw_st, leaf_st):
+                raise GoldenStateError(f"symlink {rel} resolved root identity mismatch")
+            try:
+                post_raw_st = os.stat(raw_target, dir_fd=link_parent_fd, follow_symlinks=True)
+            except OSError as exc:
+                raise GoldenStateError(f"symlink {rel} target disappeared during verification: {exc}") from exc
+            if not _same_inode_meta(leaf_st, post_raw_st):
+                raise GoldenStateError(f"symlink {rel} directory target replaced during verification")
+            return "dir", None
 
         # Peek at leaf type via pinned traversal before opening.
         parent_fd = base_fd
@@ -590,11 +607,19 @@ def _inspect_dereferenced_symlink_target(
                 raise GoldenStateError(f"symlink {rel} target {resolved} is unreachable: {exc}") from exc
             if stat.S_ISLNK(leaf_lstat.st_mode):
                 raise GoldenStateError(f"symlink {rel} target {resolved} became a symlink during inspection")
+            if not _same_inode_meta(pre_raw_st, leaf_lstat):
+                raise GoldenStateError(f"symlink {rel} target identity changed between stat and pinned traversal")
             if stat.S_ISDIR(leaf_lstat.st_mode):
                 dfd, fst = _open_pinned_relative(parent_fd, (rel_parts[-1],), rel_label=rel, want_dir=True)
                 os.close(dfd)
                 if not _same_inode_meta(leaf_lstat, fst):
                     raise GoldenStateError(f"concurrent modification on symlink directory target for {rel}")
+                try:
+                    post_raw_st = os.stat(raw_target, dir_fd=link_parent_fd, follow_symlinks=True)
+                except OSError as exc:
+                    raise GoldenStateError(f"symlink {rel} directory target disappeared: {exc}") from exc
+                if not _same_inode_meta(fst, post_raw_st):
+                    raise GoldenStateError(f"symlink {rel} directory target or ancestor replaced during verification")
                 return "dir", None
             if not stat.S_ISREG(leaf_lstat.st_mode):
                 raise UnsupportedFileTypeError(
@@ -622,10 +647,16 @@ def _inspect_dereferenced_symlink_target(
                     raise GoldenStateError(f"concurrent modification reading symlink target for {rel}")
                 try:
                     post_leaf_st = os.lstat(rel_parts[-1], dir_fd=parent_fd)
+                    post_raw_st = os.stat(raw_target, dir_fd=link_parent_fd, follow_symlinks=True)
                 except OSError as exc:
                     raise GoldenStateError(f"symlink target {rel} disappeared during read: {exc}") from exc
-                if not _same_inode_meta(fst2, post_leaf_st):
-                    raise GoldenStateError(f"symlink target {rel} replaced during read")
+                if (
+                    not _same_inode_meta(fst2, post_leaf_st)
+                    or not _same_inode_meta(fst2, post_raw_st)
+                    or post_raw_st.st_size != fst2.st_size
+                    or post_raw_st.st_mtime_ns != fst2.st_mtime_ns
+                ):
+                    raise GoldenStateError(f"symlink target {rel} or its ancestor was replaced during read")
                 return "regular", "sha256:" + digest.hexdigest()
             finally:
                 os.close(fd)
@@ -819,6 +850,7 @@ def capture_golden_tree(
                 target_sha: str | None = None
                 if verify_symlink_target_content:
                     target_kind, target_sha = _inspect_dereferenced_symlink_target(
+                        cur_fd,
                         cur_path,
                         raw_target,
                         rel,
