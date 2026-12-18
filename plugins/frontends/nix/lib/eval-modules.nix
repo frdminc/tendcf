@@ -9,11 +9,18 @@ let
     if path == [ ] then "<root>"
     else builtins.concatStringsSep "." path;
 
+  describeList = lst:
+    if builtins.all (e: builtins.isString e || builtins.isInt e || builtins.isBool e || e == null) lst then
+      builtins.toJSON lst
+    else
+      "list (length ${builtins.toString (builtins.length lst)})";
+
   describeValue = v:
     if v == null then "null"
     else if builtins.isBool v then (if v then "true (bool)" else "false (bool)")
     else if builtins.isInt v then "${builtins.toString v} (int)"
     else if builtins.isString v then "\"${v}\" (string)"
+    else if builtins.isList v then describeList v
     else builtins.typeOf v;
 
   isTagged = tag: v:
@@ -208,6 +215,11 @@ let
         && builtins.match pattern v != null;
     };
 
+    strChecked = { name ? "strChecked", description, check }: mkScalarType {
+      inherit name description;
+      check = v: builtins.isString v && check v;
+    };
+
     enum = values:
       let
         rendered = builtins.concatStringsSep ", " (builtins.map describeValue values);
@@ -291,6 +303,54 @@ let
           if builtins.length res >= 1 then res
           else builtins.throw "option '${showPath path}' must be a non-empty list";
       };
+
+    atomicListOf = elemType: {
+      name = "atomicListOf ${elemType.name}";
+      description = "atomic list of ${elemType.description}";
+      check = v: builtins.isList v && builtins.all elemType.check v;
+      merge = path: defs:
+        let
+          checkedLists = builtins.map (d:
+            if builtins.isList d.value then
+              builtins.genList (i:
+                elemType.merge (path ++ [ "[${builtins.toString i}]" ]) [
+                  { priority = d.priority; value = builtins.elemAt d.value i; }
+                ]
+              ) (builtins.length d.value)
+            else
+              builtins.throw "option '${showPath path}' expects list of ${elemType.description}, got ${describeValue d.value}"
+          ) defs;
+          first = builtins.head checkedLists;
+          allEqual = builtins.all (v: v == first) checkedLists;
+        in
+        if allEqual then first
+        else
+          let
+            other = builtins.head (builtins.filter (v: v != first) checkedLists);
+          in
+          builtins.throw "conflicting definitions for option '${showPath path}': ${describeValue first} vs ${describeValue other}";
+    };
+
+    nonEmptyAtomicListOf = elemType:
+      let base = atomicListOf elemType; in {
+        name = "nonEmptyAtomicListOf ${elemType.name}";
+        description = "non-empty atomic list of ${elemType.description}";
+        check = v: base.check v && builtins.length v >= 1;
+        merge = path: defs:
+          let
+            nonEmptyDefs = builtins.map (d:
+              if !(builtins.isList d.value) then
+                builtins.throw "option '${showPath path}' expects non-empty list of ${elemType.description}, got ${describeValue d.value}"
+              else if builtins.length d.value < 1 then
+                builtins.throw "option '${showPath path}' must be a non-empty list"
+              else
+                d
+            ) defs;
+          in
+          base.merge path nonEmptyDefs;
+      };
+
+    nonEmptyArgv = nonEmptyAtomicListOf str;
 
     uniqueListOf = elemType:
       let base = listOf elemType; in {

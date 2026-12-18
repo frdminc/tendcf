@@ -17,7 +17,21 @@ let
   launchdPrefixPattern = "[a-z][a-z0-9]*(\\.[A-Za-z0-9][A-Za-z0-9_-]*)+\\.\\*";
   systemdUnitPattern = "[A-Za-z0-9@._-]+\\.(service|timer|socket)";
   termuxServiceNamePattern = "[A-Za-z0-9._-]+";
-  tokenPattern = "(service|port|path|class|package|device|network|secret):[^ \t\r\n]+";
+  # Union of Python `re` `\s` (29 code points) and ECMA-262 `\s` (+U+FEFF) so
+  # `token` matches `schema/common.schema.json#/$defs/token` (`[^\s]+`) without
+  # relying on locale-dependent POSIX ERE bracket expressions.
+  whitespaceChars = builtins.fromJSON ''[
+    "\u0009", "\u000a", "\u000b", "\u000c", "\u000d",
+    "\u001c", "\u001d", "\u001e", "\u001f", "\u0020",
+    "\u0085", "\u00a0", "\u1680",
+    "\u2000", "\u2001", "\u2002", "\u2003", "\u2004", "\u2005",
+    "\u2006", "\u2007", "\u2008", "\u2009", "\u200a",
+    "\u2028", "\u2029", "\u202f", "\u205f", "\u3000", "\ufeff"
+  ]'';
+  whitespaceEmpty = builtins.map (_: "") whitespaceChars;
+  hasWhitespace = s: builtins.replaceStrings whitespaceChars whitespaceEmpty s != s;
+
+  tokenPrefixPattern = "(service|port|path|class|package|device|network|secret):.+";
   interlockArg0Pattern = "/[A-Za-z0-9._+@:=,/-]+";
   interlockArgPattern = "[A-Za-z0-9._+@:=,/-]+";
 
@@ -50,10 +64,13 @@ let
   systemdUnit = types.strMatching systemdUnitPattern;
   termuxServiceName = types.strMatching termuxServiceNamePattern;
 
-  token = types.strMatchingBounded {
-    pattern = tokenPattern;
-    maxLength = 200;
-    description = "capability token (<kind>:<name>, <= 200 chars, no whitespace)";
+  token = types.strChecked {
+    name = "token";
+    description = "capability token (<kind>:<name>, <= 200 chars, no ASCII or Unicode whitespace)";
+    check = v:
+      builtins.stringLength v <= 200
+      && !(hasWhitespace v)
+      && builtins.match tokenPrefixPattern v != null;
   };
 
   envMap = types.attrsOfChecked {
@@ -68,7 +85,7 @@ let
     let
       arg0Check = v: builtins.isString v && builtins.match interlockArg0Pattern v != null;
       argCheck = v: builtins.isString v && builtins.match interlockArgPattern v != null;
-      base = types.nonEmptyListOf types.str;
+      base = types.nonEmptyArgv;
     in
     {
       name = "interlockArgv";

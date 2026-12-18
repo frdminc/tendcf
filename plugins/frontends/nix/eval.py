@@ -32,9 +32,11 @@ Hardening enforced before launching `nix-instantiate`:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
+import posixpath
 import re
 import secrets
 import selectors
@@ -46,10 +48,10 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 PLUGIN_KIND = "frontend"
 PLUGIN_NAME = "nix"
@@ -90,6 +92,130 @@ NIX_MODULE_OUTPUTS: Mapping[str, str] = {
 _NIX_RELPATH_SEGMENT = re.compile(r"^[A-Za-z0-9._+-]+\Z")
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_DIR_OPEN_FLAGS = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC
+_FILE_READ_FLAGS = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
+_FILE_CREATE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC
+
+MAX_STAGED_TREE_ENTRIES = 10_000
+MAX_STAGED_TREE_BYTES = 64 * 1024 * 1024
+MAX_STAGED_TREE_DEPTH = 64
+
+# D46(9b) static pilot Nix subset rules (mirrors `compiler/tendcf/nix_subset.py`
+# in pure stdlib so `eval.py` remains standalone and `python3 -I -S` safe).
+_SUBSET_MAX_CLOSURE_FILES = 512
+_SUBSET_MAX_NESTING = 200
+_SUBSET_DENIED_NAMES = frozenset(
+    {
+        "fetchurl",
+        "fetchTarball",
+        "fetchGit",
+        "fetchTree",
+        "fetchMercurial",
+        "fetchClosure",
+        "fetchzip",
+        "fetchFromGitHub",
+        "fetchFromGitLab",
+        "getFlake",
+        "importNative",
+        "exec",
+        "storePath",
+        "findFile",
+        "nixPath",
+        "scopedImport",
+        "derivation",
+        "derivationStrict",
+        "import",
+    }
+)
+_SUBSET_ALLOWED_BUILTINS = frozenset(
+    {
+        "add",
+        "sub",
+        "mul",
+        "div",
+        "lessThan",
+        "ceil",
+        "floor",
+        "bitAnd",
+        "bitOr",
+        "bitXor",
+        "all",
+        "any",
+        "concatLists",
+        "concatMap",
+        "elem",
+        "elemAt",
+        "filter",
+        "foldl'",
+        "genList",
+        "genericClosure",
+        "groupBy",
+        "head",
+        "tail",
+        "length",
+        "map",
+        "partition",
+        "sort",
+        "zipAttrsWith",
+        "attrNames",
+        "attrValues",
+        "catAttrs",
+        "functionArgs",
+        "getAttr",
+        "hasAttr",
+        "intersectAttrs",
+        "listToAttrs",
+        "mapAttrs",
+        "removeAttrs",
+        "baseNameOf",
+        "dirOf",
+        "compareVersions",
+        "concatStringsSep",
+        "hashString",
+        "match",
+        "parseDrvName",
+        "replaceStrings",
+        "split",
+        "splitVersion",
+        "stringLength",
+        "substring",
+        "toString",
+        "fromJSON",
+        "fromTOML",
+        "toJSON",
+        "isAttrs",
+        "isBool",
+        "isFloat",
+        "isFunction",
+        "isInt",
+        "isList",
+        "isNull",
+        "isPath",
+        "isString",
+        "typeOf",
+        "seq",
+        "deepSeq",
+        "tryEval",
+        "throw",
+        "readFile",
+    }
+)
+_SUBSET_ALLOWED_DUNDER = frozenset(
+    {"__functor", "__toString", "__structuredAttrs", "__ignoreNulls"}
+)
+_SUBSET_PATHCH = r"[a-zA-Z0-9._+\-]"
+_SUBSET_PATH_RE = re.compile(rf"{_SUBSET_PATHCH}*(?:/{_SUBSET_PATHCH}+)+/?")
+_SUBSET_DYNPATH_RE = re.compile(rf"(?:{_SUBSET_PATHCH}*/)+(?=\$\{{)")
+_SUBSET_SPATH_RE = re.compile(rf"<{_SUBSET_PATHCH}+(?:/{_SUBSET_PATHCH}+)*>")
+_SUBSET_URI_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+\-.]*:[a-zA-Z0-9%/?:@&=+$,\-_.!~*']+")
+_SUBSET_ID_RE = re.compile(r"[a-zA-Z_][a-zA-Z0-9_'\-]*")
+_SUBSET_NUM_RE = re.compile(r"[0-9]+(?:\.[0-9]*)?(?:[eE][+\-]?[0-9]+)?")
+_SUBSET_EXPR_START_KEYWORDS = frozenset({"in", "then", "else", "if", "with", "assert"})
+_SUBSET_EXPR_END_PUNCT = frozenset({")", "]", "}"})
+_SUBSET_OPENERS = {"(": ")", "[": "]", "{": "}", "${": "}"}
+_SUBSET_CLOSERS = frozenset({")", "]", "}"})
 
 
 class NixEvalError(Exception):
@@ -1031,18 +1157,97 @@ def eval_nix_file(
         ) from None
 
 
-def _read_regular_file_nofollow(path: Path, *, max_bytes: int = MAX_STDOUT_BYTES) -> bytes:
-    """Read a regular non-symlink file strictly via `O_NOFOLLOW`, rejecting special files."""
+class StagedNixModuleTree(NamedTuple):
+    """Verified, digest-bound staged snapshot of the Nix module library and recipe tree."""
+
+    staging_root: Path
+    entry_nix: Path
+    tree_sha256: str
+    files: Mapping[str, str]
+    dirs: frozenset[str]
+    root_dev: int
+    root_ino: int
+    parent_dev: int
+    parent_ino: int
+
+
+def _open_dir_nofollow(
+    path_or_name: Path | str,
+    *,
+    dir_fd: int | None = None,
+    label: str = "directory",
+) -> int:
+    """Open a directory strictly via `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`."""
     try:
-        fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK)
+        if dir_fd is None:
+            fd = os.open(path_or_name, _DIR_OPEN_FLAGS)
+        else:
+            fd = os.open(path_or_name, _DIR_OPEN_FLAGS, dir_fd=dir_fd)
     except OSError as exc:
-        raise NixEvalError(f"cannot open file {path}: {exc}") from exc
+        raise NixEvalError(
+            f"cannot open {label} {path_or_name} without following symlinks: {exc}"
+        ) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise NixEvalError(f"{label} must be a real directory: {path_or_name}")
+    except BaseException:
+        with suppress(OSError):
+            os.close(fd)
+        raise
+    return fd
+
+
+def _open_pinned_dir(path: Path, *, label: str) -> tuple[int, Path, os.stat_result]:
+    """Pin `path` to an open directory descriptor, refusing symlinks and concurrent swaps."""
+    try:
+        st_lstat = os.lstat(path)
+    except OSError as exc:
+        raise NixEvalError(f"cannot inspect {label} {path}: {exc}") from exc
+    if stat.S_ISLNK(st_lstat.st_mode) or not stat.S_ISDIR(st_lstat.st_mode):
+        raise NixEvalError(f"{label} must be a real non-symlink directory: {path}")
+
+    fd = _open_dir_nofollow(path, label=label)
+    try:
+        st_fd = os.fstat(fd)
+        if (st_fd.st_dev, st_fd.st_ino) != (st_lstat.st_dev, st_lstat.st_ino):
+            raise NixEvalError(f"{label} changed while opening: {path}")
+        try:
+            resolved = path.resolve(strict=True)
+            st_resolved = os.lstat(resolved)
+        except (OSError, RuntimeError) as exc:
+            raise NixEvalError(f"cannot resolve {label} {path}: {exc}") from exc
+        if (st_resolved.st_dev, st_resolved.st_ino) != (st_fd.st_dev, st_fd.st_ino):
+            raise NixEvalError(f"{label} identity changed during resolution: {path}")
+        return fd, resolved, st_fd
+    except BaseException:
+        with suppress(OSError):
+            os.close(fd)
+        raise
+
+
+def _read_regular_file_nofollow(
+    path_or_name: Path | str,
+    *,
+    dir_fd: int | None = None,
+    max_bytes: int = MAX_STDOUT_BYTES,
+    label: str | None = None,
+) -> bytes:
+    """Read a regular non-symlink file strictly via `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`."""
+    shown = label if label is not None else str(path_or_name)
+    try:
+        if dir_fd is None:
+            fd = os.open(path_or_name, _FILE_READ_FLAGS)
+        else:
+            fd = os.open(path_or_name, _FILE_READ_FLAGS, dir_fd=dir_fd)
+    except OSError as exc:
+        raise NixEvalError(f"cannot open file {shown}: {exc}") from exc
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            raise NixEvalError(f"expected a regular file (not symlink/special): {path}")
+            raise NixEvalError(f"expected a regular file (not symlink/special): {shown}")
         if st.st_size > max_bytes:
-            raise NixEvalError(f"file exceeds size cap ({max_bytes} bytes): {path}")
+            raise NixEvalError(f"file exceeds size cap ({max_bytes} bytes): {shown}")
         chunks: list[bytes] = []
         total = 0
         while True:
@@ -1051,7 +1256,7 @@ def _read_regular_file_nofollow(path: Path, *, max_bytes: int = MAX_STDOUT_BYTES
                 break
             total += len(chunk)
             if total > max_bytes:
-                raise NixEvalError(f"file exceeds size cap ({max_bytes} bytes): {path}")
+                raise NixEvalError(f"file exceeds size cap ({max_bytes} bytes): {shown}")
             chunks.append(chunk)
         return b"".join(chunks)
     finally:
@@ -1059,23 +1264,133 @@ def _read_regular_file_nofollow(path: Path, *, max_bytes: int = MAX_STDOUT_BYTES
             os.close(fd)
 
 
-def nix_module_lib_dir() -> Path:
-    """Return the verified in-tree directory holding the pure-Nix module library."""
+def _write_exclusive_file_nofollow(
+    dst_dir_fd: int,
+    name: str,
+    data: bytes,
+    *,
+    mode: int = 0o600,
+    label: str | None = None,
+) -> str:
+    """Create a new owner-only file exclusively via `dir_fd` and return its `sha256:` digest."""
+    shown = label if label is not None else name
+    try:
+        fd = os.open(name, _FILE_CREATE_FLAGS, mode, dir_fd=dst_dir_fd)
+    except OSError as exc:
+        raise NixEvalError(f"cannot exclusively create staged file {shown}: {exc}") from exc
+    try:
+        os.fchmod(fd, mode)
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise NixEvalError(f"short write while staging file {shown}")
+            view = view[written:]
+    finally:
+        with suppress(OSError):
+            os.close(fd)
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def _mkdir_exclusive_open(
+    parent_fd: int,
+    name: str,
+    *,
+    mode: int = 0o700,
+    label: str | None = None,
+) -> int:
+    """Create a new private subdirectory exclusively via `parent_fd` and return its pinned fd."""
+    shown = label if label is not None else name
+    try:
+        os.mkdir(name, mode, dir_fd=parent_fd)
+    except OSError as exc:
+        raise NixEvalError(f"cannot exclusively create staged directory {shown}: {exc}") from exc
+    child_fd = _open_dir_nofollow(name, dir_fd=parent_fd, label=f"staged directory {shown}")
+    try:
+        os.fchmod(child_fd, mode)
+    except BaseException:
+        with suppress(OSError):
+            os.close(child_fd)
+        raise
+    return child_fd
+
+
+def _open_subdir_nofollow(
+    root_fd: int,
+    segments: Sequence[str],
+    *,
+    label: str,
+) -> int:
+    """Walk `segments` from `root_fd` using `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, returning a new fd."""
+    cur = os.dup(root_fd)
+    try:
+        for seg in segments:
+            if seg in ("", ".", "..") or "/" in seg or "\x00" in seg:
+                raise NixEvalError(f"unsafe relative directory segment {seg!r} in {label}")
+            nxt = _open_dir_nofollow(seg, dir_fd=cur, label=f"{label}/{seg}")
+            os.close(cur)
+            cur = nxt
+        return cur
+    except BaseException:
+        with suppress(OSError):
+            os.close(cur)
+        raise
+
+
+def _verify_pinned_lib_files(lib_fd: int, lib_dir: Path) -> None:
+    """Verify every `NIX_MODULE_LIB_FILES` entry via pinned `lib_fd` without reopening by pathname."""
+    for rel in NIX_MODULE_LIB_FILES:
+        parts = rel.split("/")
+        if not parts or any(p in ("", ".", "..") or "\x00" in p for p in parts):
+            raise NixEvalError(f"invalid Nix module library relative path: {rel!r}")
+        parent_fd = _open_subdir_nofollow(lib_fd, parts[:-1], label=f"Nix module library ({lib_dir})")
+        try:
+            file_fd = -1
+            try:
+                file_fd = os.open(parts[-1], _FILE_READ_FLAGS, dir_fd=parent_fd)
+                st = os.fstat(file_fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise NixEvalError(
+                        f"Nix module library entry must be a regular non-symlink file: {rel}"
+                    )
+                if st.st_size > MAX_STDOUT_BYTES:
+                    raise NixEvalError(
+                        f"Nix module library file exceeds size cap ({MAX_STDOUT_BYTES} bytes): {rel}"
+                    )
+            except OSError as exc:
+                raise NixEvalError(
+                    f"cannot open Nix module library file {rel} without following symlinks: {exc}"
+                ) from exc
+            finally:
+                if file_fd >= 0:
+                    with suppress(OSError):
+                        os.close(file_fd)
+        finally:
+            with suppress(OSError):
+                os.close(parent_fd)
+
+
+def _open_nix_module_lib_dir() -> tuple[int, Path, os.stat_result]:
+    """Pin and verify the in-tree pure-Nix module library directory, returning `(fd, resolved, stat)`."""
     plugin_file = Path(os.path.realpath(__file__))
     lib_dir = plugin_file.parent
+    lib_fd, resolved_dir, st_dir = _open_pinned_dir(
+        lib_dir, label="Nix module library directory"
+    )
     try:
-        st_dir = os.lstat(lib_dir)
-    except OSError as exc:
-        raise NixEvalError(f"cannot inspect Nix module library directory {lib_dir}: {exc}") from exc
-    if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode):
-        raise NixEvalError(f"Nix module library directory must be a real directory: {lib_dir}")
-    resolved_dir = lib_dir.resolve(strict=True)
-    for rel in NIX_MODULE_LIB_FILES:
-        target = resolved_dir / rel
-        _reject_symlink_components_within(resolved_dir, target)
-        resolved = target.resolve(strict=True)
-        if not resolved.is_relative_to(resolved_dir):
-            raise NixEvalError(f"Nix module library file escapes plugin directory: {rel}")
+        _verify_pinned_lib_files(lib_fd, resolved_dir)
+        return lib_fd, resolved_dir, st_dir
+    except BaseException:
+        with suppress(OSError):
+            os.close(lib_fd)
+        raise
+
+
+def nix_module_lib_dir() -> Path:
+    """Return the verified in-tree directory holding the pure-Nix module library."""
+    lib_fd, resolved_dir, _ = _open_nix_module_lib_dir()
+    with suppress(OSError):
+        os.close(lib_fd)
     return resolved_dir
 
 
@@ -1084,45 +1399,233 @@ def _paths_overlap(a: Path, b: Path) -> bool:
     return a == b or a.is_relative_to(b) or b.is_relative_to(a)
 
 
-def _copy_confined_tree(src_root: Path, dst_root: Path) -> None:
-    """Copy a regular-file tree strictly under `src_root` into `dst_root`, refusing symlinks."""
-    resolved_src = src_root.resolve(strict=True)
-    resolved_dst = dst_root.resolve(strict=False)
-    if _paths_overlap(resolved_src, resolved_dst):
-        raise NixEvalError(
-            f"staging destination {resolved_dst} must not overlap recipe directory {resolved_src}"
-        )
-    dst_root.mkdir(parents=True, mode=0o700, exist_ok=True)
-    os.chmod(dst_root, 0o700)
-    stack: list[tuple[Path, Path]] = [(src_root, dst_root)]
-    while stack:
-        cur_src, cur_dst = stack.pop()
+def _compute_staged_tree_digest(
+    files: Mapping[str, str], dirs: set[str] | frozenset[str]
+) -> str:
+    """Compute a deterministic SHA-256 tree digest over exact staged file digests and directories."""
+    payload = json.dumps(
+        {
+            "dirs": sorted(dirs),
+            "files": {k: files[k] for k in sorted(files)},
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+    return "sha256:" + hashlib.sha256(payload).hexdigest()
+
+
+def _copy_confined_tree_fd(
+    src_root_fd: int,
+    dst_root_fd: int,
+    *,
+    rel_prefix: str,
+    staged_files: dict[str, str],
+    staged_dirs: set[str],
+    counters: dict[str, int],
+    depth: int = 0,
+) -> None:
+    """Copy a regular-file tree strictly via pinned directory descriptors, refusing symlinks/specials."""
+    if depth > MAX_STAGED_TREE_DEPTH:
+        raise NixEvalError("staged Nix module tree exceeds maximum directory depth")
+
+    dup_fd = os.dup(src_root_fd)
+    names: list[str] = []
+    try:
+        with os.scandir(dup_fd) as it:
+            for entry in it:
+                name = entry.name
+                counters["entries"] += 1
+                if counters["entries"] > MAX_STAGED_TREE_ENTRIES:
+                    raise NixEvalError("staged Nix module tree exceeds maximum entry count")
+                if "/" in name or "\x00" in name or name in (".", ".."):
+                    raise NixEvalError(f"unsafe entry name inside staged Nix module tree: {name!r}")
+                try:
+                    name.encode("utf-8")
+                except UnicodeEncodeError:
+                    raise NixEvalError(
+                        f"non-UTF-8 entry name inside staged Nix module tree: {name!r}"
+                    ) from None
+                names.append(name)
+    except OSError as exc:
+        raise NixEvalError(f"cannot list staged source directory {rel_prefix or '.'}: {exc}") from exc
+    finally:
+        with suppress(OSError):
+            os.close(dup_fd)
+
+    for name in sorted(names):
+        rel = f"{rel_prefix}/{name}" if rel_prefix else name
         try:
-            entries = sorted(os.listdir(cur_src))
+            st = os.lstat(name, dir_fd=src_root_fd)
         except OSError as exc:
-            raise NixEvalError(f"cannot list recipe directory {cur_src}: {exc}") from exc
-        for name in entries:
-            src_entry = cur_src / name
-            dst_entry = cur_dst / name
+            raise NixEvalError(f"cannot inspect recipe entry {rel}: {exc}") from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise NixEvalError(f"symlink forbidden inside staged Nix module tree: {rel}")
+        if stat.S_ISDIR(st.st_mode):
+            sub_src_fd = _open_dir_nofollow(name, dir_fd=src_root_fd, label=f"recipe directory {rel}")
             try:
-                st = os.lstat(src_entry)
+                sub_dst_fd = _mkdir_exclusive_open(dst_root_fd, name, mode=0o700, label=rel)
+                try:
+                    staged_dirs.add(rel)
+                    _copy_confined_tree_fd(
+                        sub_src_fd,
+                        sub_dst_fd,
+                        rel_prefix=rel,
+                        staged_files=staged_files,
+                        staged_dirs=staged_dirs,
+                        counters=counters,
+                        depth=depth + 1,
+                    )
+                finally:
+                    with suppress(OSError):
+                        os.close(sub_dst_fd)
+            finally:
+                with suppress(OSError):
+                    os.close(sub_src_fd)
+        elif stat.S_ISREG(st.st_mode):
+            data = _read_regular_file_nofollow(name, dir_fd=src_root_fd, label=rel)
+            counters["bytes"] += len(data)
+            if counters["bytes"] > MAX_STAGED_TREE_BYTES:
+                raise NixEvalError("staged Nix module tree exceeds maximum byte size")
+            staged_files[rel] = _write_exclusive_file_nofollow(
+                dst_root_fd, name, data, mode=0o600, label=rel
+            )
+        else:
+            raise NixEvalError(f"non-regular file forbidden inside staged Nix module tree: {rel}")
+
+
+def _copy_pinned_lib_files(
+    lib_src_fd: int,
+    lib_dst_fd: int,
+    *,
+    staged_files: dict[str, str],
+    staged_dirs: set[str],
+    counters: dict[str, int],
+) -> None:
+    """Copy `NIX_MODULE_LIB_FILES` via pinned fds with exclusive `0700`/`0600` creation."""
+    src_dir_fds: dict[tuple[str, ...], int] = {(): os.dup(lib_src_fd)}
+    dst_dir_fds: dict[tuple[str, ...], int] = {(): os.dup(lib_dst_fd)}
+    try:
+        for rel in NIX_MODULE_LIB_FILES:
+            parts = tuple(rel.split("/"))
+            dir_parts = parts[:-1]
+            leaf = parts[-1]
+            cur_prefix: tuple[str, ...] = ()
+            for seg in dir_parts:
+                next_prefix = (*cur_prefix, seg)
+                if next_prefix not in src_dir_fds:
+                    src_dir_fds[next_prefix] = _open_dir_nofollow(
+                        seg,
+                        dir_fd=src_dir_fds[cur_prefix],
+                        label=f"Nix module library/{'/'.join(next_prefix)}",
+                    )
+                if next_prefix not in dst_dir_fds:
+                    staged_rel_dir = f"tendcf-nix/{'/'.join(next_prefix)}"
+                    dst_dir_fds[next_prefix] = _mkdir_exclusive_open(
+                        dst_dir_fds[cur_prefix], seg, mode=0o700, label=staged_rel_dir
+                    )
+                    staged_dirs.add(staged_rel_dir)
+                cur_prefix = next_prefix
+
+            staged_rel = f"tendcf-nix/{rel}"
+            counters["entries"] += 1
+            if counters["entries"] > MAX_STAGED_TREE_ENTRIES:
+                raise NixEvalError("staged Nix module tree exceeds maximum entry count")
+            data = _read_regular_file_nofollow(
+                leaf, dir_fd=src_dir_fds[dir_parts], label=staged_rel
+            )
+            counters["bytes"] += len(data)
+            if counters["bytes"] > MAX_STAGED_TREE_BYTES:
+                raise NixEvalError("staged Nix module tree exceeds maximum byte size")
+            staged_files[staged_rel] = _write_exclusive_file_nofollow(
+                dst_dir_fds[dir_parts], leaf, data, mode=0o600, label=staged_rel
+            )
+    finally:
+        for fd in src_dir_fds.values():
+            with suppress(OSError):
+                os.close(fd)
+        for fd in dst_dir_fds.values():
+            with suppress(OSError):
+                os.close(fd)
+
+
+def _open_pinned_recipe_dir(
+    module_file: Path | str,
+    *,
+    recipe_dir: Path | str | None = None,
+) -> tuple[int, Path, str, os.stat_result]:
+    """Pin the recipe directory fd and verify `module_file` strictly via `dir_fd`."""
+    raw_file = module_file if isinstance(module_file, str) else str(module_file)
+    if not raw_file.strip() or "\x00" in raw_file:
+        raise NixEvalError("Nix recipe path must not be empty or contain NUL bytes")
+    candidate = Path(raw_file)
+    if ".." in candidate.parts:
+        raise NixEvalError(f"Nix recipe path must not contain '..' traversal segments: {candidate}")
+
+    if recipe_dir is not None:
+        raw_dir = recipe_dir if isinstance(recipe_dir, str) else str(recipe_dir)
+        if not raw_dir.strip() or "\x00" in raw_dir:
+            raise NixEvalError("recipe_dir must not be empty or contain NUL bytes")
+        dir_candidate = Path(raw_dir)
+        if ".." in dir_candidate.parts:
+            raise NixEvalError(f"recipe_dir must not contain '..' traversal segments: {dir_candidate}")
+        dir_label = "recipe_dir"
+    else:
+        dir_candidate = candidate.parent
+        dir_label = "Nix recipe parent directory"
+
+    dir_fd, allowed_dir, dir_st = _open_pinned_dir(dir_candidate, label=dir_label)
+    try:
+        allowed_str = str(allowed_dir)
+        if "=" in allowed_str or ":" in allowed_str:
+            raise NixEvalError(
+                f"recipe directory {allowed_dir} contains '=' or ':' which is forbidden "
+                "in nix-instantiate -I (prefix=path / search-path delimiter injection)"
+            )
+
+        logical_dir = Path(os.path.abspath(str(dir_candidate)))
+        logical_file = Path(os.path.abspath(str(candidate)))
+        if logical_file.is_relative_to(logical_dir) and logical_file != logical_dir:
+            rel_path = logical_file.relative_to(logical_dir)
+        else:
+            _reject_symlink_components_within(allowed_dir, candidate)
+            try:
+                resolved_file = candidate.resolve(strict=True)
+            except (OSError, RuntimeError) as exc:
+                raise NixEvalError(f"cannot resolve Nix recipe {candidate}: {exc}") from exc
+            if not resolved_file.is_relative_to(allowed_dir) or resolved_file == allowed_dir:
+                raise NixEvalError(
+                    f"Nix recipe {candidate} resolves to {resolved_file}, outside allowed directory {allowed_dir}"
+                )
+            rel_path = resolved_file.relative_to(allowed_dir)
+
+        rel_entry = _validate_nix_relpath(rel_path.as_posix())
+        parts = rel_entry.split("/")
+        parent_fd = _open_subdir_nofollow(dir_fd, parts[:-1], label=f"recipe directory {allowed_dir}")
+        try:
+            entry_fd = -1
+            try:
+                entry_fd = os.open(parts[-1], _FILE_READ_FLAGS, dir_fd=parent_fd)
+                st_entry = os.fstat(entry_fd)
+                if not stat.S_ISREG(st_entry.st_mode):
+                    raise NixEvalError(f"Nix recipe must be a regular non-symlink file: {candidate}")
             except OSError as exc:
-                raise NixEvalError(f"cannot inspect recipe entry {src_entry}: {exc}") from exc
-            if stat.S_ISLNK(st.st_mode):
                 raise NixEvalError(
-                    f"symlink forbidden inside staged Nix module tree: {src_entry}"
-                )
-            if stat.S_ISDIR(st.st_mode):
-                dst_entry.mkdir(mode=0o700)
-                os.chmod(dst_entry, 0o700)
-                stack.append((src_entry, dst_entry))
-            elif stat.S_ISREG(st.st_mode):
-                data = _read_regular_file_nofollow(src_entry)
-                dst_entry.write_bytes(data)
-            else:
-                raise NixEvalError(
-                    f"non-regular file forbidden inside staged Nix module tree: {src_entry}"
-                )
+                    f"cannot open Nix recipe {candidate} without following symlinks: {exc}"
+                ) from exc
+            finally:
+                if entry_fd >= 0:
+                    with suppress(OSError):
+                        os.close(entry_fd)
+        finally:
+            with suppress(OSError):
+                os.close(parent_fd)
+
+        return dir_fd, allowed_dir, rel_entry, dir_st
+    except BaseException:
+        with suppress(OSError):
+            os.close(dir_fd)
+        raise
 
 
 def _validate_nix_relpath(rel_posix: str) -> str:
@@ -1135,6 +1638,643 @@ def _validate_nix_relpath(rel_posix: str) -> str:
     return "/".join(parts)
 
 
+# --- D46(9b) static pilot Nix subset scanner (standalone pure-stdlib) ----------------------------
+
+
+class _SubsetError(ValueError):
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+class _SubsetTok(NamedTuple):
+    kind: str
+    text: str = ""
+
+
+def _subset_lex_string(
+    src: str, i: int, out_contexts: list[list[_SubsetTok]], depth: int
+) -> tuple[int, bool]:
+    n = len(src)
+    i += 1
+    interpolated = False
+    while i < n:
+        c = src[i]
+        if c == "\\":
+            i += 2
+        elif c == '"':
+            return i + 1, interpolated
+        elif c == "$" and src.startswith("${", i):
+            interpolated = True
+            i = _subset_lex_expr(src, i + 2, out_contexts, depth + 1, until_brace=True)
+        else:
+            i += 1
+    raise _SubsetError("recipe_lex_error")
+
+
+def _subset_lex_indented(
+    src: str, i: int, out_contexts: list[list[_SubsetTok]], depth: int
+) -> tuple[int, bool]:
+    n = len(src)
+    i += 2
+    interpolated = False
+    while i < n:
+        if src.startswith("''", i):
+            nxt = src[i + 2 : i + 3]
+            if nxt in ("$", "'"):
+                i += 3
+            elif nxt == "\\":
+                i += 4
+            else:
+                return i + 2, interpolated
+        elif src.startswith("${", i):
+            interpolated = True
+            i = _subset_lex_expr(src, i + 2, out_contexts, depth + 1, until_brace=True)
+        else:
+            i += 1
+    raise _SubsetError("recipe_lex_error")
+
+
+def _subset_lex_expr(
+    src: str, i: int, out_contexts: list[list[_SubsetTok]], depth: int, *, until_brace: bool
+) -> int:
+    if depth > _SUBSET_MAX_NESTING:
+        raise _SubsetError("recipe_lex_error")
+    toks: list[_SubsetTok] = []
+    out_contexts.append(toks)
+    n = len(src)
+    braces = 0
+    while i < n:
+        c = src[i]
+        if c in " \t\r\n":
+            i += 1
+        elif c == "#":
+            j = src.find("\n", i)
+            i = n if j < 0 else j + 1
+        elif src.startswith("/*", i):
+            j = src.find("*/", i + 2)
+            if j < 0:
+                raise _SubsetError("recipe_lex_error")
+            i = j + 2
+        elif c == '"':
+            i, interp = _subset_lex_string(src, i, out_contexts, depth)
+            toks.append(_SubsetTok("istr" if interp else "str"))
+        elif src.startswith("''", i):
+            i, interp = _subset_lex_indented(src, i, out_contexts, depth)
+            toks.append(_SubsetTok("istr" if interp else "str"))
+        elif src.startswith("${", i):
+            toks.append(_SubsetTok("punct", "${"))
+            i = _subset_lex_expr(src, i + 2, out_contexts, depth + 1, until_brace=True)
+            toks.append(_SubsetTok("punct", "}"))
+        elif (c == "/" or c in "._+-" or c.isalnum()) and _SUBSET_DYNPATH_RE.match(src, i):
+            raise _SubsetError("recipe_dynamic_construct")
+        elif c == "<":
+            if _SUBSET_SPATH_RE.match(src, i):
+                raise _SubsetError("foreign_recipe_source")
+            toks.append(_SubsetTok("punct", "<"))
+            i += 1
+        elif c == "~":
+            raise _SubsetError("recipe_path_escape")
+        elif c == "{":
+            braces += 1
+            toks.append(_SubsetTok("punct", "{"))
+            i += 1
+        elif c == "}":
+            if braces == 0:
+                if until_brace:
+                    return i + 1
+                raise _SubsetError("recipe_lex_error")
+            braces -= 1
+            toks.append(_SubsetTok("punct", "}"))
+            i += 1
+        elif c in "[]();:,=@?!+*|&>":
+            toks.append(_SubsetTok("punct", c))
+            i += 1
+        elif src.startswith("...", i):
+            toks.append(_SubsetTok("punct", "..."))
+            i += 3
+        elif c == "." and not _SUBSET_PATH_RE.match(src, i):
+            toks.append(_SubsetTok("punct", "."))
+            i += 1
+        elif c == "/" and not src.startswith("//", i) and _SUBSET_PATH_RE.match(src, i) is None:
+            toks.append(_SubsetTok("punct", "/"))
+            i += 1
+        elif c == "/" and src.startswith("//", i):
+            toks.append(_SubsetTok("punct", "//"))
+            i += 2
+        elif c == "/":
+            raise _SubsetError("recipe_path_escape")
+        elif c == "-" and not _SUBSET_PATH_RE.match(src, i) and not _SUBSET_ID_RE.match(src, i):
+            toks.append(_SubsetTok("punct", "-"))
+            i += 1
+        else:
+            m_path = _SUBSET_PATH_RE.match(src, i)
+            if m_path and (c.isalnum() or c in "._+-"):
+                text = m_path.group(0)
+                end = m_path.end()
+                if src.startswith("${", end):
+                    raise _SubsetError("recipe_dynamic_construct")
+                toks.append(_SubsetTok("path", text))
+                i = end
+                continue
+            if _SUBSET_URI_RE.match(src, i):
+                raise _SubsetError("foreign_recipe_source")
+            m_id = _SUBSET_ID_RE.match(src, i)
+            if m_id:
+                toks.append(_SubsetTok("id", m_id.group(0)))
+                i = m_id.end()
+                continue
+            m_num = _SUBSET_NUM_RE.match(src, i)
+            if m_num:
+                toks.append(_SubsetTok("num", m_num.group(0)))
+                i = m_num.end()
+                continue
+            raise _SubsetError("recipe_lex_error")
+    if until_brace:
+        raise _SubsetError("recipe_lex_error")
+    return i
+
+
+def _subset_normalise(importer_dir: str, literal: str) -> str:
+    if literal.startswith("/"):
+        raise _SubsetError("recipe_path_escape")
+    joined = (
+        posixpath.normpath(posixpath.join(importer_dir, literal))
+        if importer_dir
+        else posixpath.normpath(literal)
+    )
+    if joined == ".." or joined.startswith("../") or joined.startswith("/"):
+        raise _SubsetError("recipe_path_escape")
+    return "" if joined == "." else joined
+
+
+def _subset_static_operand(toks: list[_SubsetTok], start: int) -> str | None:
+    n = len(toks)
+    if start < n and toks[start].kind == "path":
+        return toks[start].text
+    if (
+        start + 2 < n
+        and toks[start] == _SubsetTok("punct", "(")
+        and toks[start + 1].kind == "path"
+        and toks[start + 2] == _SubsetTok("punct", ")")
+    ):
+        return toks[start + 1].text
+    return None
+
+
+def _subset_callee_start(prev: _SubsetTok | None) -> bool:
+    if prev is None:
+        return True
+    if prev.kind == "punct":
+        return prev.text not in _SUBSET_EXPR_END_PUNCT
+    return prev.kind == "id" and prev.text in _SUBSET_EXPR_START_KEYWORDS
+
+
+def _subset_innermost_brackets(toks: list[_SubsetTok]) -> list[str]:
+    stack: list[str] = []
+    out: list[str] = []
+    for tok in toks:
+        if tok.kind == "punct" and tok.text in _SUBSET_CLOSERS:
+            out.append(stack[-1] if stack else "")
+            if stack:
+                stack.pop()
+            continue
+        out.append(stack[-1] if stack else "")
+        if tok.kind == "punct" and tok.text in _SUBSET_OPENERS:
+            stack.append(tok.text)
+    return out
+
+
+def _subset_check_context(
+    toks: list[_SubsetTok], importer_dir: str, imports: list[str], reads: list[str]
+) -> None:
+    n = len(toks)
+    enclosing = _subset_innermost_brackets(toks)
+    for idx, tok in enumerate(toks):
+        nxt = toks[idx + 1] if idx + 1 < n else None
+        prev = toks[idx - 1] if idx > 0 else None
+        if tok.kind == "istr" and prev in (_SubsetTok("punct", "."), _SubsetTok("punct", "?")):
+            raise _SubsetError("recipe_dynamic_construct")
+        if tok == _SubsetTok("punct", "${"):
+            if prev not in (_SubsetTok("punct", "{"), _SubsetTok("punct", ";")):
+                raise _SubsetError("recipe_dynamic_construct")
+            continue
+        if tok.kind == "path":
+            _subset_normalise(importer_dir, tok.text)
+            continue
+        if tok.kind != "id":
+            continue
+        name = tok.text
+        if prev == _SubsetTok("punct", "."):
+            continue
+        if name == "builtins":
+            after = toks[idx + 2] if idx + 2 < n else None
+            if nxt != _SubsetTok("punct", ".") or after is None or after.kind != "id":
+                raise _SubsetError("recipe_dynamic_construct")
+            if after.text in _SUBSET_DENIED_NAMES or after.text == "builtins":
+                raise _SubsetError("foreign_recipe_source")
+            if after.text not in _SUBSET_ALLOWED_BUILTINS:
+                raise _SubsetError("recipe_builtin_not_allowed")
+            if after.text == "readFile":
+                if enclosing[idx] == "[" or not _subset_callee_start(prev):
+                    raise _SubsetError("recipe_dynamic_construct")
+                target = _subset_static_operand(toks, idx + 3)
+                if target is None:
+                    raise _SubsetError("recipe_dynamic_construct")
+                reads.append(_subset_normalise(importer_dir, target))
+            continue
+        if name.startswith("__") and name not in _SUBSET_ALLOWED_DUNDER:
+            raise _SubsetError("foreign_recipe_source")
+        if name == "import":
+            if nxt == _SubsetTok("punct", "="):
+                continue
+            if enclosing[idx] == "[" or not _subset_callee_start(prev):
+                raise _SubsetError("recipe_dynamic_construct")
+            target = _subset_static_operand(toks, idx + 1)
+            if target is None:
+                raise _SubsetError("recipe_dynamic_construct")
+            imports.append(_subset_normalise(importer_dir, target))
+            continue
+        if name in _SUBSET_DENIED_NAMES:
+            if nxt == _SubsetTok("punct", "="):
+                continue
+            raise _SubsetError("foreign_recipe_source")
+
+
+def _scan_staged_nix_subset(
+    entry: str,
+    staged_bytes: Mapping[str, bytes],
+    staged_dirs: frozenset[str],
+) -> dict[str, bytes]:
+    """Validate the static import closure of `entry` over the exact staged bytes (`D46 (9b)`)."""
+    closure: dict[str, bytes] = {}
+    pending = [entry]
+    while pending:
+        rel = pending.pop()
+        if rel in closure:
+            continue
+        if len(closure) >= _SUBSET_MAX_CLOSURE_FILES:
+            raise NixEvalError(
+                "staged Nix module snapshot refused by D46(9b) static scan (recipe_closure_too_large)",
+                code="nix_recipe_invalid",
+            )
+        data = staged_bytes.get(rel)
+        if data is None:
+            raise NixEvalError(
+                f"staged Nix module snapshot refused by D46(9b) static scan (recipe_import_unresolved: {rel})",
+                code="nix_recipe_invalid",
+            )
+        try:
+            source = data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise NixEvalError(
+                f"staged Nix module snapshot refused by D46(9b) static scan (recipe_not_utf8: {rel})",
+                code="nix_recipe_invalid",
+            ) from None
+        if "\x00" in source:
+            raise NixEvalError(
+                f"staged Nix module snapshot refused by D46(9b) static scan (recipe_not_utf8: {rel})",
+                code="nix_recipe_invalid",
+            )
+        closure[rel] = data
+        importer_dir = posixpath.dirname(rel)
+        contexts: list[list[_SubsetTok]] = []
+        try:
+            _subset_lex_expr(source, 0, contexts, 0, until_brace=False)
+            imports: list[str] = []
+            reads: list[str] = []
+            for toks in contexts:
+                _subset_check_context(toks, importer_dir, imports, reads)
+        except _SubsetError as exc:
+            raise NixEvalError(
+                f"staged Nix module snapshot refused by D46(9b) static scan ({exc.reason})",
+                code="nix_recipe_invalid",
+            ) from None
+        for data_target in reads:
+            if data_target not in staged_bytes:
+                raise NixEvalError(
+                    "staged Nix module snapshot refused by D46(9b) static scan (recipe_import_unresolved)",
+                    code="nix_recipe_invalid",
+                )
+        for target in imports:
+            if target in staged_dirs:
+                target = posixpath.join(target, "default.nix") if target else "default.nix"
+            if target not in closure:
+                pending.append(target)
+    return closure
+
+
+def _verify_staged_tree_fd(
+    stage_fd: int,
+    snapshot: StagedNixModuleTree,
+    *,
+    collect_bytes: bool,
+) -> dict[str, bytes]:
+    """Re-walk pinned `stage_fd`, verify permissions/layout/SHA-256 tree digest, optionally return bytes."""
+    euid = os.geteuid()
+    observed_files: dict[str, str] = {}
+    observed_dirs: set[str] = set()
+    observed_bytes: dict[str, bytes] = {}
+    counters = {"entries": 0, "bytes": 0}
+
+    def walk(cur_fd: int, prefix: str, depth: int) -> None:
+        if depth > MAX_STAGED_TREE_DEPTH:
+            raise NixEvalError("staged Nix module snapshot exceeds maximum directory depth")
+        dup_fd = os.dup(cur_fd)
+        names: list[str] = []
+        try:
+            with os.scandir(dup_fd) as it:
+                for entry in it:
+                    name = entry.name
+                    counters["entries"] += 1
+                    if counters["entries"] > MAX_STAGED_TREE_ENTRIES:
+                        raise NixEvalError("staged Nix module snapshot exceeds maximum entry count")
+                    if "/" in name or "\x00" in name or name in (".", ".."):
+                        raise NixEvalError(f"unsafe entry in staged Nix module snapshot: {name!r}")
+                    names.append(name)
+        except OSError as exc:
+            raise NixEvalError(f"cannot inspect staged Nix module snapshot: {exc}") from exc
+        finally:
+            with suppress(OSError):
+                os.close(dup_fd)
+
+        if depth == 0:
+            unexpected_top = set(names) - {"entry.nix", "tendcf-nix", "recipe"}
+            if unexpected_top:
+                raise NixEvalError(
+                    f"unexpected top-level entries in staged Nix module snapshot: {sorted(unexpected_top)}"
+                )
+
+        for name in sorted(names):
+            rel = f"{prefix}/{name}" if prefix else name
+            try:
+                st = os.lstat(name, dir_fd=cur_fd)
+            except OSError as exc:
+                raise NixEvalError(f"cannot inspect staged entry {rel}: {exc}") from exc
+            if stat.S_ISLNK(st.st_mode):
+                raise NixEvalError(f"symlink found in staged Nix module snapshot: {rel}")
+            if st.st_uid != euid:
+                raise NixEvalError(f"staged entry {rel} has unexpected owner uid {st.st_uid}")
+            if stat.S_ISDIR(st.st_mode):
+                sub_fd = _open_dir_nofollow(name, dir_fd=cur_fd, label=f"staged directory {rel}")
+                try:
+                    sub_st = os.fstat(sub_fd)
+                    if sub_st.st_uid != euid or stat.S_IMODE(sub_st.st_mode) != 0o700:
+                        raise NixEvalError(
+                            f"staged directory {rel} must be owner-only 0700, got {oct(stat.S_IMODE(sub_st.st_mode))}"
+                        )
+                    observed_dirs.add(rel)
+                    walk(sub_fd, rel, depth + 1)
+                finally:
+                    with suppress(OSError):
+                        os.close(sub_fd)
+            elif stat.S_ISREG(st.st_mode):
+                if stat.S_IMODE(st.st_mode) != 0o600:
+                    raise NixEvalError(
+                        f"staged file {rel} must be owner-only 0600, got {oct(stat.S_IMODE(st.st_mode))}"
+                    )
+                data = _read_regular_file_nofollow(name, dir_fd=cur_fd, label=rel)
+                counters["bytes"] += len(data)
+                if counters["bytes"] > MAX_STAGED_TREE_BYTES:
+                    raise NixEvalError("staged Nix module snapshot exceeds maximum byte size")
+                observed_files[rel] = "sha256:" + hashlib.sha256(data).hexdigest()
+                if collect_bytes:
+                    observed_bytes[rel] = data
+            else:
+                raise NixEvalError(f"non-regular file found in staged Nix module snapshot: {rel}")
+
+    walk(stage_fd, "", 0)
+
+    expected_lib_files = {f"tendcf-nix/{rel}" for rel in NIX_MODULE_LIB_FILES}
+    observed_lib_files = {k for k in observed_files if k.startswith("tendcf-nix/")}
+    if observed_lib_files != expected_lib_files:
+        raise NixEvalError("staged Nix module library file set does not match manifest")
+
+    recomputed = _compute_staged_tree_digest(observed_files, observed_dirs)
+    if (
+        observed_files != dict(snapshot.files)
+        or frozenset(observed_dirs) != snapshot.dirs
+        or recomputed != snapshot.tree_sha256
+    ):
+        raise NixEvalError(
+            "staged Nix module snapshot digest mismatch (tree modified after staging)"
+        )
+    return observed_bytes
+
+
+def verify_staged_nix_module_snapshot(
+    snapshot: StagedNixModuleTree,
+    *,
+    scan_subset: bool = True,
+) -> dict[str, bytes]:
+    """Re-verify parent/root `(st_dev, st_ino)`, tree SHA-256 digest, and optional D46(9b) scan."""
+    euid = os.geteuid()
+    parent_fd = _open_dir_nofollow(
+        snapshot.staging_root.parent, label="staged snapshot parent directory"
+    )
+    try:
+        st_parent = os.fstat(parent_fd)
+        if (st_parent.st_dev, st_parent.st_ino) != (snapshot.parent_dev, snapshot.parent_ino):
+            raise NixEvalError(
+                f"staged snapshot parent directory identity changed: {snapshot.staging_root.parent}"
+            )
+        stage_fd = _open_dir_nofollow(
+            snapshot.staging_root.name,
+            dir_fd=parent_fd,
+            label=f"staged snapshot root {snapshot.staging_root}",
+        )
+        try:
+            st_stage = os.fstat(stage_fd)
+            if (st_stage.st_dev, st_stage.st_ino) != (snapshot.root_dev, snapshot.root_ino):
+                raise NixEvalError(
+                    f"staged snapshot root directory identity changed: {snapshot.staging_root}"
+                )
+            if st_stage.st_uid != euid:
+                raise NixEvalError(
+                    f"staged snapshot root owner changed: {snapshot.staging_root}"
+                )
+            if stat.S_IMODE(st_stage.st_mode) != 0o700:
+                raise NixEvalError(
+                    f"staged snapshot root must remain private mode 0700, got {oct(stat.S_IMODE(st_stage.st_mode))}"
+                )
+            staged_bytes = _verify_staged_tree_fd(stage_fd, snapshot, collect_bytes=scan_subset)
+        finally:
+            with suppress(OSError):
+                os.close(stage_fd)
+    finally:
+        with suppress(OSError):
+            os.close(parent_fd)
+
+    if scan_subset:
+        return _scan_staged_nix_subset("entry.nix", staged_bytes, snapshot.dirs)
+    return {}
+
+
+def stage_nix_module_snapshot(
+    module_file: Path | str,
+    *,
+    recipe_dir: Path | str | None = None,
+    output: str = "site",
+    staging_root: Path,
+) -> StagedNixModuleTree:
+    """Stage the in-tree pure-Nix module library and recipe tree into one pinned, digested snapshot.
+
+    Requires `staging_root` to be an existing, empty, owner-only (`0700`),
+    non-symlink directory. Pins source, library, destination, and parent
+    directory descriptors throughout traversal, creates every staged directory
+    (`0700`) and file (`0600`) exclusively without following symlinks, and
+    verifies the resulting SHA-256 tree digest on disk before returning.
+    """
+    if output not in NIX_MODULE_OUTPUTS:
+        raise NixEvalError(
+            f"unknown Nix module output target {output!r} "
+            f"(expected one of {sorted(NIX_MODULE_OUTPUTS)})"
+        )
+
+    stage_fd, resolved_stage, st_stage = _open_pinned_dir(staging_root, label="staging_root")
+    parent_fd = -1
+    allowed_dir_fd = -1
+    lib_dir_fd = -1
+    try:
+        euid = os.geteuid()
+        if st_stage.st_uid != euid:
+            raise NixEvalError(
+                f"staging_root must be owned by current user (euid {euid}), got uid {st_stage.st_uid}: {staging_root}"
+            )
+        if stat.S_IMODE(st_stage.st_mode) != 0o700:
+            raise NixEvalError(
+                f"staging_root must be a private 0700 directory (no group/other permissions), "
+                f"got {oct(stat.S_IMODE(st_stage.st_mode))}: {staging_root}"
+            )
+        if "=" in str(resolved_stage) or ":" in str(resolved_stage):
+            raise NixEvalError(
+                f"staging directory {resolved_stage} contains '=' or ':' which is forbidden in -I"
+            )
+
+        dup_stage = os.dup(stage_fd)
+        try:
+            with os.scandir(dup_stage) as it:
+                first_entry = next(it, None)
+        except OSError as exc:
+            raise NixEvalError(f"cannot inspect staging_root {resolved_stage}: {exc}") from exc
+        finally:
+            with suppress(OSError):
+                os.close(dup_stage)
+        if first_entry is not None:
+            raise NixEvalError(
+                f"staging_root must be empty before staging (found {first_entry.name!r}): {resolved_stage}"
+            )
+
+        parent_fd = _open_dir_nofollow(
+            resolved_stage.parent, label=f"staging_root parent {resolved_stage.parent}"
+        )
+        st_parent = os.fstat(parent_fd)
+        try:
+            st_via_parent = os.lstat(resolved_stage.name, dir_fd=parent_fd)
+        except OSError as exc:
+            raise NixEvalError(
+                f"cannot verify staging_root parent linkage for {resolved_stage}: {exc}"
+            ) from exc
+        if (st_via_parent.st_dev, st_via_parent.st_ino) != (st_stage.st_dev, st_stage.st_ino):
+            raise NixEvalError(
+                f"staging_root identity changed while pinning parent: {resolved_stage}"
+            )
+
+        allowed_dir_fd, allowed_dir, rel_entry, st_allowed = _open_pinned_recipe_dir(
+            module_file, recipe_dir=recipe_dir
+        )
+        lib_dir_fd, lib_dir, st_lib = _open_nix_module_lib_dir()
+
+        if _paths_overlap(resolved_stage, allowed_dir) or (
+            st_stage.st_dev,
+            st_stage.st_ino,
+        ) == (st_allowed.st_dev, st_allowed.st_ino):
+            raise NixEvalError(
+                f"staging_root {resolved_stage} must not overlap recipe directory {allowed_dir}"
+            )
+        if _paths_overlap(resolved_stage, lib_dir) or (
+            st_stage.st_dev,
+            st_stage.st_ino,
+        ) == (st_lib.st_dev, st_lib.st_ino):
+            raise NixEvalError(
+                f"staging_root {resolved_stage} must not overlap Nix module library directory {lib_dir}"
+            )
+
+        staged_files: dict[str, str] = {}
+        staged_dirs: set[str] = set()
+        counters = {"entries": 0, "bytes": 0}
+
+        lib_dst_fd = _mkdir_exclusive_open(stage_fd, "tendcf-nix", mode=0o700, label="tendcf-nix")
+        try:
+            staged_dirs.add("tendcf-nix")
+            _copy_pinned_lib_files(
+                lib_dir_fd,
+                lib_dst_fd,
+                staged_files=staged_files,
+                staged_dirs=staged_dirs,
+                counters=counters,
+            )
+        finally:
+            with suppress(OSError):
+                os.close(lib_dst_fd)
+
+        recipe_dst_fd = _mkdir_exclusive_open(stage_fd, "recipe", mode=0o700, label="recipe")
+        try:
+            staged_dirs.add("recipe")
+            _copy_confined_tree_fd(
+                allowed_dir_fd,
+                recipe_dst_fd,
+                rel_prefix="recipe",
+                staged_files=staged_files,
+                staged_dirs=staged_dirs,
+                counters=counters,
+            )
+        finally:
+            with suppress(OSError):
+                os.close(recipe_dst_fd)
+
+        expected_recipe_entry = f"recipe/{rel_entry}"
+        if expected_recipe_entry not in staged_files:
+            raise NixEvalError(
+                f"staged Nix module entry missing from pinned snapshot: {expected_recipe_entry}"
+            )
+
+        eval_fn = NIX_MODULE_OUTPUTS[output]
+        entry_bytes = (
+            "let\n"
+            "  tendcf = import ./tendcf-nix/default.nix;\n"
+            "in\n"
+            f"tendcf.{eval_fn} {{ modules = [ (import ./recipe/{rel_entry}) ]; }}\n"
+        ).encode("utf-8")
+        counters["entries"] += 1
+        counters["bytes"] += len(entry_bytes)
+        if counters["entries"] > MAX_STAGED_TREE_ENTRIES or counters["bytes"] > MAX_STAGED_TREE_BYTES:
+            raise NixEvalError("staged Nix module tree exceeds size limits")
+        staged_files["entry.nix"] = _write_exclusive_file_nofollow(
+            stage_fd, "entry.nix", entry_bytes, mode=0o600, label="entry.nix"
+        )
+
+        tree_sha256 = _compute_staged_tree_digest(staged_files, staged_dirs)
+        snapshot = StagedNixModuleTree(
+            staging_root=resolved_stage,
+            entry_nix=resolved_stage / "entry.nix",
+            tree_sha256=tree_sha256,
+            files=dict(sorted(staged_files.items())),
+            dirs=frozenset(staged_dirs),
+            root_dev=st_stage.st_dev,
+            root_ino=st_stage.st_ino,
+            parent_dev=st_parent.st_dev,
+            parent_ino=st_parent.st_ino,
+        )
+        _verify_staged_tree_fd(stage_fd, snapshot, collect_bytes=False)
+        return snapshot
+    finally:
+        for fd in (lib_dir_fd, allowed_dir_fd, parent_fd, stage_fd):
+            if fd >= 0:
+                with suppress(OSError):
+                    os.close(fd)
+
+
 def stage_nix_module_tree(
     module_file: Path | str,
     *,
@@ -1144,62 +2284,17 @@ def stage_nix_module_tree(
 ) -> tuple[Path, Path]:
     """Stage the in-tree pure-Nix module library and recipe tree into one digested root.
 
-    Keeps `-I` strictly scoped to a single directory (`staging_root`) containing
-    only verified non-symlink copies of `plugins/frontends/nix/*.nix` and the
-    caller's recipe tree, plus a minimal generated `entry.nix`.
+    Keeps `-I` strictly scoped to a single private `0700` directory (`staging_root`)
+    containing only verified non-symlink copies of `plugins/frontends/nix/*.nix`
+    and the caller's recipe tree, plus a minimal generated `entry.nix`.
     """
-    if output not in NIX_MODULE_OUTPUTS:
-        raise NixEvalError(
-            f"unknown Nix module output target {output!r} "
-            f"(expected one of {sorted(NIX_MODULE_OUTPUTS)})"
-        )
-    try:
-        st_stage = os.lstat(staging_root)
-    except OSError as exc:
-        raise NixEvalError(f"cannot inspect staging directory {staging_root}: {exc}") from exc
-    if stat.S_ISLNK(st_stage.st_mode) or not stat.S_ISDIR(st_stage.st_mode):
-        raise NixEvalError(f"staging_root must be a real non-symlink directory: {staging_root}")
-    resolved_stage = staging_root.resolve(strict=True)
-    if "=" in str(resolved_stage) or ":" in str(resolved_stage):
-        raise NixEvalError(
-            f"staging directory {resolved_stage} contains '=' or ':' which is forbidden in -I"
-        )
-
-    allowed_dir, resolved_file = _resolve_recipe_paths(module_file, recipe_dir=recipe_dir)
-    rel_entry = _validate_nix_relpath(resolved_file.relative_to(allowed_dir).as_posix())
-    lib_dir = nix_module_lib_dir()
-    if _paths_overlap(resolved_stage, allowed_dir):
-        raise NixEvalError(
-            f"staging_root {resolved_stage} must not overlap recipe directory {allowed_dir}"
-        )
-    if _paths_overlap(resolved_stage, lib_dir):
-        raise NixEvalError(
-            f"staging_root {resolved_stage} must not overlap Nix module library directory {lib_dir}"
-        )
-
-    lib_dst = resolved_stage / "tendcf-nix"
-    lib_dst.mkdir(mode=0o700)
-    os.chmod(lib_dst, 0o700)
-    for rel in NIX_MODULE_LIB_FILES:
-        src = lib_dir / rel
-        dst = lib_dst / rel
-        dst.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-        os.chmod(dst.parent, 0o700)
-        dst.write_bytes(_read_regular_file_nofollow(src))
-
-    recipe_dst = resolved_stage / "recipe"
-    _copy_confined_tree(allowed_dir, recipe_dst)
-
-    eval_fn = NIX_MODULE_OUTPUTS[output]
-    entry_nix = resolved_stage / "entry.nix"
-    entry_nix.write_text(
-        "let\n"
-        "  tendcf = import ./tendcf-nix/default.nix;\n"
-        "in\n"
-        f"tendcf.{eval_fn} {{ modules = [ (import ./recipe/{rel_entry}) ]; }}\n",
-        encoding="utf-8",
+    snapshot = stage_nix_module_snapshot(
+        module_file,
+        recipe_dir=recipe_dir,
+        output=output,
+        staging_root=staging_root,
     )
-    return resolved_stage, entry_nix
+    return snapshot.staging_root, snapshot.entry_nix
 
 
 def eval_nix_module_file(
@@ -1217,34 +2312,61 @@ def eval_nix_module_file(
     """Evaluate a tendcf Nix module under the restricted evaluation sandbox.
 
     Stages the verified in-tree pure-Nix module library alongside the recipe
-    inside one private `0700` directory and runs `eval_nix_file` with `-I`
-    strictly scoped to that single staged tree.
+    inside one private `0700` directory, binds it to a deterministic SHA-256
+    tree digest and D46(9b) static subset scan, verifies parent/root identity
+    immediately before and after `eval_nix_file`, and runs with `-I` strictly
+    scoped to that single staged snapshot.
     """
     allowed_dir, _ = _resolve_recipe_paths(module_file, recipe_dir=recipe_dir)
+    lib_dir = nix_module_lib_dir()
     temp_base = Path(tempfile.gettempdir()).resolve()
-    if _paths_overlap(temp_base, allowed_dir):
+    if temp_base == allowed_dir or temp_base.is_relative_to(allowed_dir):
         raise NixEvalError(
             f"temporary staging directory {temp_base} overlaps recipe directory {allowed_dir}; "
-            "place the recipe in its own subdirectory or set TMPDIR outside the recipe tree"
+            "set TMPDIR outside the recipe tree"
+        )
+    if temp_base == lib_dir or temp_base.is_relative_to(lib_dir):
+        raise NixEvalError(
+            f"temporary staging directory {temp_base} overlaps Nix module library directory {lib_dir}; "
+            "set TMPDIR outside the module library"
         )
     with tempfile.TemporaryDirectory(prefix="tendcf-nix-mod.") as td:
         os.chmod(td, 0o700)
-        staged_root, entry_nix = stage_nix_module_tree(
+        snapshot = stage_nix_module_snapshot(
             module_file,
             recipe_dir=recipe_dir,
             output=output,
             staging_root=Path(td),
         )
-        return eval_nix_file(
-            entry_nix,
-            recipe_dir=staged_root,
+        verify_staged_nix_module_snapshot(snapshot, scan_subset=True)
+
+        def _bound_argv_validator(argv: list[str], run_env: dict[str, str]) -> None:
+            if (
+                len(argv) < 3
+                or argv[-3] != "-I"
+                or argv[-2] != str(snapshot.staging_root)
+                or argv[-1] != str(snapshot.entry_nix)
+            ):
+                raise NixEvalError(
+                    "nix-instantiate argv does not match staged Nix module snapshot",
+                    code="nix_recipe_invalid",
+                )
+            verify_staged_nix_module_snapshot(snapshot, scan_subset=False)
+            if argv_validator is not None:
+                argv_validator(argv, run_env)
+
+        result = eval_nix_file(
+            snapshot.entry_nix,
+            recipe_dir=snapshot.staging_root,
             nix_instantiate=nix_instantiate,
             env=env,
             timeout=timeout,
             exec_path=exec_path,
             exec_fd=exec_fd,
-            argv_validator=argv_validator,
+            argv_validator=_bound_argv_validator,
         )
+        verify_staged_nix_module_snapshot(snapshot, scan_subset=False)
+        return result
 
 
 if __name__ == "__main__" and sys.argv[1:] == [_SUPERVISOR_FLAG]:  # pragma: no cover - runs in the supervisor process

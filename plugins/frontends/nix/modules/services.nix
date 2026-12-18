@@ -104,8 +104,8 @@ let
         description = "Local OS user the service runs as (`runs_as`).";
       };
       command = mkOption {
-        type = types.nonEmptyListOf types.str;
-        description = "Command argv list (never a shell string).";
+        type = types.nonEmptyArgv;
+        description = "Command argv list (never a shell string; atomic on merge).";
       };
       workingDirectory = mkOption {
         type = types.nullOr types.str;
@@ -168,8 +168,8 @@ let
         description = "Reverse-DNS launchd label (`launchd.label`).";
       };
       ProgramArguments = mkOption {
-        type = types.nonEmptyListOf types.str;
-        description = "Command argv list (`command`).";
+        type = types.nonEmptyArgv;
+        description = "Command argv list (`command`; atomic on merge).";
       };
       UserName = mkOption {
         type = tTypes.runsAs;

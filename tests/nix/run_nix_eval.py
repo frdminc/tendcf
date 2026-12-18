@@ -47,6 +47,13 @@ MODULE_NEGATIVES = {
     "invalid-type-disabled-service.nix": [("option 'services.disabled-bad.user'",)],
     "missing-required-option.nix": [("required option 'roles.deploy.description' is not set",)],
     "conflicting-definitions.nix": [("conflicting definitions for option 'roles.deploy.main'",)],
+    "conflicting-service-command.nix": [
+        ("conflicting definitions for option 'services.demo.command'",)
+    ],
+    "conflicting-interlock-command.nix": [
+        ("conflicting definitions for option 'interlocks.vpn-check.preaction.command'",)
+    ],
+    "invalid-type-nbsp-token.nix": [("option 'roles.bad-token.provides.[0]'",)],
     "unknown-bundle-ref.nix": [("interlock 'vpn-check' references unknown bundle 'nonexistent'",)],
     "domain-opt-out-without-reason.nix": [
         ("domain 'unmanaged' sets comprehensive = false without optoutreason",)
@@ -274,6 +281,7 @@ def _load_nix_eval_plugin():
     if spec is None or spec.loader is None:
         raise SystemExit(f"cannot load Nix frontend plugin from {plugin_path}")
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     return mod
 
@@ -294,6 +302,7 @@ def check_modules(env, doc, bad):
         for output in outputs:
             want = expected if output == "site" else expected[output]
             with tempfile.TemporaryDirectory(prefix="tendcf-mod-pos.") as mtd:
+                os.chmod(mtd, 0o700)
                 staged_root, entry_nix = plugin.stage_nix_module_tree(
                     case_dir / "nix" / "site.nix",
                     recipe_dir=case_dir / "nix",
@@ -329,7 +338,8 @@ def check_modules(env, doc, bad):
             outside.mkdir()
             (outside / "secret.txt").write_text("outside-secret\n", encoding="utf-8")
             staged_dir = outer / "staged"
-            staged_dir.mkdir()
+            staged_dir.mkdir(mode=0o700)
+            os.chmod(staged_dir, 0o700)
             staged_root, entry_nix = plugin.stage_nix_module_tree(
                 neg_root / case,
                 recipe_dir=neg_root,
