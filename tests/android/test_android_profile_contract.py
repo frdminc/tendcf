@@ -1,0 +1,1133 @@
+"""Pure-stdlib contract and negative-case tests for Stage 6 Android Schema v12 prep (Refs #1).
+
+Runnable hermetically with zero third-party packages:
+    python3 -I -S -m unittest discover -s tests/android -v
+
+Verifies:
+1. Prep-PR zero-schema-edit boundary (live schemas remain at v11 / services v4;
+   runit renderer stub remains fail-closed) and existing `examples/`
+   `android-termux-services` fixture compatibility.
+2. Proposed Schema v12 Android `profile` contract (`target_user` in
+   `owner | work | private`; `work_profile_owner` in `island | insular | none`;
+   `work` requires `island | insular`; `owner`/`private` requires `none`;
+   DPC/MDM fields rejected; `profile` required on `runit` present services,
+   forbidden on tombstones and on `launchd`/`systemd`/`nixos` hosts).
+3. Proposed Schema v12 `device-trust/agent` identifier contract (`runit`
+   requires both `tendcf-validate` and `tendcf-agent`; off-Android hosts
+   require `tendcf-validate` only; `R1` carve-out preserved; Branch A2 P-256
+   kept outside v12 per the 2026-12-18 operator `/steps` ruling).
+4. Unreachable-profile outcome mapping (`not_kept` -> v1 `error`, never
+   silently skipped, `kept`, `success`, `compliant`, or `n-a`; sets
+   `device_convergence.complete = False`).
+5. Fail-closed `v12 > v11` ceiling dispatch against live `tools/tendcf_validate.py`
+   (`code == "version_above_ceiling"`, exit 3) and monotonic upgrade rules (`D1`).
+6. Android 17 cross-profile loopback prohibition (`X-android-06`) and
+   Developer Mode vs. contributor developer build boundaries (`Smaller 1`, `R6`,
+   `docs/agents/android-shizukutendcf.md` items 1–5).
+"""
+
+from __future__ import annotations
+
+import copy
+import importlib.util
+import json
+import re
+import sys
+import unittest
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+ANDROID_TARGET_USERS: frozenset[str] = frozenset({"owner", "work", "private"})
+ANDROID_WORK_PROFILE_OWNERS: frozenset[str] = frozenset({"island", "insular", "none"})
+WORK_PROFILE_ACTIVE_OWNERS: frozenset[str] = frozenset({"island", "insular"})
+FORBIDDEN_DPC_MDM_FIELDS: frozenset[str] = frozenset(
+    {
+        "dpc",
+        "dpc_component",
+        "dpc_slot",
+        "device_owner",
+        "profile_owner",
+        "mdm",
+        "mdm_enrollment",
+        "mdm_server",
+        "android_user_id",
+        "user_id",
+    }
+)
+V12_SUPERVISORS: frozenset[str] = frozenset({"launchd", "systemd", "runit", "nixos"})
+V12_AGENT_IDS: frozenset[str] = frozenset({"tendcf-validate", "tendcf-agent"})
+V12_ALLOWED_SIG_ALGS: frozenset[str] = frozenset({"ed25519"})
+DARWIN_ONLY_USER_SCOPE_KINDS: frozenset[str] = frozenset(
+    {"artifact-tree", "file", "symlink", "link-writer"}
+)
+R1_CARVED_OUT_TRUST_KINDS: frozenset[str] = frozenset(
+    {"policy-tree", "trust-policy", "advisor-key", "agent"}
+)
+UNREACHABLE_PROFILE_REASONS: frozenset[str] = frozenset(
+    {
+        "profile_paused",
+        "profile_locked",
+        "shell_refused_by_owner",
+        "shizuku_privilege_unavailable",
+        "profile_absent",
+    }
+)
+SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+ED25519_KEY_RE = re.compile(r"^ed25519:[0-9a-f]{64}$")
+RELEASE_STAMP_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+TERMUX_SERVICE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+IDENTIFIER_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+UTC_RFC3339_RE = re.compile(
+    r"^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])"
+    r"T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]Z$"
+)
+
+HOST_KEY = "ed25519:" + ("11" * 32)
+OWNER_KEY = "ed25519:" + ("22" * 32)
+COVERED_KEY = "ed25519:" + ("33" * 32)
+POLICY_SHA = "sha256:" + ("aa" * 32)
+VALIDATE_SHA = "sha256:" + ("bb" * 32)
+AGENT_SHA = "sha256:" + ("cc" * 32)
+
+
+def _load_module(name: str, path: Path) -> Any:
+    existing = sys.modules.get(name)
+    if existing is not None:
+        return existing
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load module {name!r} from {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _is_exact_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_clean_str(value: Any) -> bool:
+    return isinstance(value, str) and "\n" not in value and "\r" not in value and "\x00" not in value
+
+
+def validate_v12_android_profile(profile: Any) -> list[tuple[str, str]]:
+    """Reference pure-stdlib validator for proposed v12 `#/$defs/android_profile`."""
+    errors: list[tuple[str, str]] = []
+    if not isinstance(profile, dict):
+        return [("invalid_profile_type", "profile must be a JSON object")]
+
+    keys = set(profile.keys())
+    forbidden_hit = sorted(keys & FORBIDDEN_DPC_MDM_FIELDS)
+    if forbidden_hit:
+        errors.append(
+            (
+                "forbidden_dpc_or_mdm_field",
+                f"DPC/MDM/raw-UID fields are forbidden by B3 sub 3: {forbidden_hit}",
+            )
+        )
+    extra = sorted(keys - {"target_user", "work_profile_owner"} - FORBIDDEN_DPC_MDM_FIELDS)
+    if extra:
+        errors.append(("unexpected_profile_fields", f"unexpected profile keys: {extra}"))
+
+    for req in ("target_user", "work_profile_owner"):
+        if req not in profile:
+            errors.append(("missing_profile_field", f"profile missing required key {req!r}"))
+
+    if errors:
+        return errors
+
+    target_user = profile["target_user"]
+    owner_app = profile["work_profile_owner"]
+
+    if not _is_clean_str(target_user) or target_user not in ANDROID_TARGET_USERS:
+        errors.append(("invalid_target_user", f"unknown target_user {target_user!r}"))
+    if not _is_clean_str(owner_app) or owner_app not in ANDROID_WORK_PROFILE_OWNERS:
+        errors.append(("invalid_work_profile_owner", f"unknown work_profile_owner {owner_app!r}"))
+    if errors:
+        return errors
+
+    if target_user == "work":
+        if owner_app not in WORK_PROFILE_ACTIVE_OWNERS:
+            errors.append(
+                (
+                    "invalid_work_profile_owner",
+                    f"target_user='work' requires work_profile_owner in island|insular, got {owner_app!r}",
+                )
+            )
+    else:
+        if owner_app != "none":
+            errors.append(
+                (
+                    "unexpected_work_profile_owner",
+                    f"target_user={target_user!r} requires work_profile_owner='none', got {owner_app!r}",
+                )
+            )
+
+    return errors
+
+
+def validate_v12_agent_map(agent_map: Any, *, supervisor: str) -> list[tuple[str, str]]:
+    """Reference pure-stdlib validator for proposed v12 `device-trust/agent`."""
+    errors: list[tuple[str, str]] = []
+    if supervisor not in V12_SUPERVISORS:
+        return [("invalid_supervisor", f"unknown supervisor {supervisor!r}")]
+    if not isinstance(agent_map, dict) or not agent_map:
+        return [("invalid_agent_map", "device-trust/agent must be a non-empty object")]
+
+    keys = set(agent_map.keys())
+    unknown = sorted(keys - V12_AGENT_IDS)
+    if unknown:
+        errors.append(("unknown_agent_id", f"unknown device-trust/agent id(s): {unknown}"))
+
+    if supervisor == "runit":
+        missing = sorted(V12_AGENT_IDS - keys)
+        if missing:
+            errors.append(
+                (
+                    "missing_android_agent_entries",
+                    f"runit (Android) requires both tendcf-validate and tendcf-agent; missing {missing}",
+                )
+            )
+    else:
+        if "tendcf-agent" in keys:
+            errors.append(
+                (
+                    "forbidden_android_agent_on_host",
+                    f"supervisor {supervisor!r} forbids Android-only tendcf-agent (D45)",
+                )
+            )
+        if "tendcf-validate" not in keys:
+            errors.append(
+                (
+                    "missing_validator_agent_entry",
+                    f"supervisor {supervisor!r} requires device-trust/agent/tendcf-validate",
+                )
+            )
+
+    for agent_id, entry in agent_map.items():
+        if not isinstance(entry, dict):
+            errors.append(("invalid_agent_entry", f"agent {agent_id!r} must be an object"))
+            continue
+        if set(entry.keys()) != {"state", "version", "sha256"}:
+            errors.append(("invalid_agent_entry_keys", f"agent {agent_id!r} unexpected keys"))
+            continue
+        if entry["state"] != "present":
+            errors.append(("invalid_agent_state", f"agent {agent_id!r} must have state='present'"))
+        version = entry["version"]
+        if not _is_clean_str(version) or not RELEASE_STAMP_RE.match(version):
+            errors.append(("invalid_agent_version", f"agent {agent_id!r} bad version {version!r}"))
+        digest = entry["sha256"]
+        if not _is_clean_str(digest) or not SHA256_RE.match(digest):
+            errors.append(("invalid_agent_sha256", f"agent {agent_id!r} bad sha256 {digest!r}"))
+
+    return errors
+
+
+def validate_v12_goal_contract(goal_doc: dict[str, Any]) -> list[tuple[str, str]]:
+    """Reference pure-stdlib contract validator for proposed Schema v12 goal files."""
+    errors: list[tuple[str, str]] = []
+    if set(goal_doc.keys()) != {"schema_version", "host", "domains"}:
+        return [("invalid_top_level_keys", "goal file requires exact keys schema_version, host, domains")]
+
+    sv = goal_doc["schema_version"]
+    if not _is_exact_int(sv) or sv != 12:
+        return [("invalid_goal_schema_version", f"v12 goal requires schema_version == 12, got {sv!r}")]
+
+    host = goal_doc["host"]
+    if not _is_clean_str(host) or not ED25519_KEY_RE.match(host):
+        errors.append(("invalid_host_key", f"invalid ed25519 host key {host!r}"))
+
+    domains = goal_doc["domains"]
+    if not isinstance(domains, dict) or "device-trust" not in domains:
+        return [("missing_device_trust", "domains.device-trust is required")]
+
+    dt = domains["device-trust"]
+    dt_entries = dt.get("entries") if isinstance(dt, dict) else None
+    if not isinstance(dt, dict) or dt.get("coverage") != "comprehensive" or not isinstance(dt_entries, dict):
+        return [("invalid_device_trust", "domains.device-trust must be comprehensive with entries")]
+
+    sup_name = dt_entries.get("supervisor", {}).get("host", {}).get("name")
+    if sup_name not in V12_SUPERVISORS:
+        return [("invalid_supervisor", f"invalid supervisor {sup_name!r}")]
+
+    errors.extend(validate_v12_agent_map(dt_entries.get("agent"), supervisor=sup_name))
+
+    for dom_name, dom_obj in domains.items():
+        if dom_name == "device-trust":
+            continue
+        if not isinstance(dom_obj, dict):
+            errors.append(("invalid_domain", f"domain {dom_name!r} must be an object"))
+            continue
+        entries = dom_obj.get("entries")
+        if not isinstance(entries, dict):
+            continue
+
+        if sup_name != "launchd":
+            for darwin_kind in sorted(set(entries.keys()) & DARWIN_ONLY_USER_SCOPE_KINDS):
+                errors.append(
+                    (
+                        "darwin_only_kind_on_non_launchd",
+                        f"{dom_name}/{darwin_kind} is launchd-only in v12 (forbidden on {sup_name})",
+                    )
+                )
+
+        services = entries.get("service")
+        if isinstance(services, dict):
+            for svc_id, svc in services.items():
+                if not isinstance(svc, dict):
+                    errors.append(("invalid_service", f"{dom_name}/service/{svc_id!r} must be an object"))
+                    continue
+                svc_forbidden = sorted(set(svc.keys()) & FORBIDDEN_DPC_MDM_FIELDS)
+                if svc_forbidden:
+                    errors.append(
+                        (
+                            "forbidden_dpc_or_mdm_field",
+                            f"{dom_name}/service/{svc_id!r} carries forbidden DPC/MDM keys {svc_forbidden}",
+                        )
+                    )
+                state = svc.get("state")
+                if state == "absent":
+                    if set(svc.keys()) != {"state"}:
+                        errors.append(
+                            (
+                                "tombstone_unexpected_fields",
+                                f"{dom_name}/service/{svc_id!r} tombstone must carry only 'state'",
+                            )
+                        )
+                    continue
+                if state != "present":
+                    errors.append(("invalid_service_state", f"{dom_name}/service/{svc_id!r} bad state {state!r}"))
+                    continue
+
+                if sup_name == "runit":
+                    if "profile" not in svc:
+                        errors.append(
+                            (
+                                "missing_android_profile",
+                                f"{dom_name}/service/{svc_id!r} on runit requires explicit profile",
+                            )
+                        )
+                    else:
+                        errors.extend(validate_v12_android_profile(svc["profile"]))
+                    unit = svc.get("unit")
+                    if not isinstance(unit, dict) or set(unit.keys()) != {"runit"}:
+                        errors.append(
+                            ("invalid_runit_unit", f"{dom_name}/service/{svc_id!r} requires unit.runit")
+                        )
+                else:
+                    if "profile" in svc:
+                        errors.append(
+                            (
+                                "profile_forbidden_for_supervisor",
+                                f"{dom_name}/service/{svc_id!r} forbids Android profile on {sup_name}",
+                            )
+                        )
+
+    return errors
+
+
+def validate_v12_monotonic_upgrade(
+    *,
+    baseline_version: Any,
+    proposed_version: Any,
+    approval_version: Any,
+    device_ceiling: int,
+) -> tuple[bool, str]:
+    """Validate D1 monotonic upgrade, ceiling dispatch, and approval floor == ceiling."""
+    for label, val in (
+        ("baseline_version", baseline_version),
+        ("proposed_version", proposed_version),
+        ("approval_version", approval_version),
+    ):
+        if not _is_exact_int(val) or val < 1:
+            return False, f"invalid_{label}"
+
+    if proposed_version > device_ceiling:
+        return False, "version_above_ceiling"
+    if proposed_version <= baseline_version:
+        return False, "non_monotonic_version_bump"
+    if approval_version != device_ceiling:
+        return False, "approval_version_mismatch"
+    return True, "ok"
+
+
+def validate_v12_sig_alg(sig_alg: Any) -> tuple[bool, str]:
+    """2026-12-18 ruling: v12 keeps pure Ed25519; Branch A2 P-256 stays deferred."""
+    if not _is_clean_str(sig_alg) or sig_alg not in V12_ALLOWED_SIG_ALGS:
+        return False, "unsupported_sig_alg"
+    return True, "ok"
+
+
+def validate_standing_grant_target_hunk(domain: str, kind: str) -> tuple[bool, str]:
+    """R1/R7 carve-out: device-trust/agent (both validate and agent) never grantable."""
+    if domain == "device-trust" and kind in R1_CARVED_OUT_TRUST_KINDS:
+        return False, "r1_carveout_requires_per_change_owner"
+    return True, "grantable"
+
+
+def map_profile_reachability_outcome(
+    *,
+    profile: dict[str, str],
+    reachable: bool,
+    mode: str,
+    unreachable_reason: str | None = None,
+    blocked_by_interlock: str | None = None,
+) -> dict[str, Any]:
+    """Map Android profile reachability to CFEngine outcome and v1 report-row fields."""
+    profile_errors = validate_v12_android_profile(profile)
+    if profile_errors:
+        raise ValueError(f"invalid profile: {profile_errors[0][0]}")
+    if mode not in {"enforce", "audit"}:
+        raise ValueError(f"invalid mode: {mode!r}")
+
+    if blocked_by_interlock is not None:
+        if not _is_clean_str(blocked_by_interlock) or not IDENTIFIER_RE.match(blocked_by_interlock):
+            raise ValueError(f"invalid interlock id: {blocked_by_interlock!r}")
+        return {
+            "cfengine_outcome": "blocked_by_interlock",
+            "report_outcome": "n-a",
+            "blocked_by_interlock": blocked_by_interlock,
+            "device_convergence_complete": False,
+        }
+
+    if not reachable:
+        if unreachable_reason not in UNREACHABLE_PROFILE_REASONS:
+            raise ValueError(f"unknown unreachable_reason: {unreachable_reason!r}")
+        return {
+            "cfengine_outcome": "not_kept",
+            "report_outcome": "error",
+            "unreachable_reason": unreachable_reason,
+            "device_convergence_complete": False,
+        }
+
+    return {
+        "cfengine_outcome": "kept",
+        "report_outcome": "success" if mode == "enforce" else "compliant",
+        "device_convergence_complete": True,
+    }
+
+
+def validate_cross_profile_channel(channel: str, endpoint: str) -> tuple[bool, str]:
+    """Enforce Android 17 X-android-06: never use cross-profile loopback sockets."""
+    lowered = endpoint.strip().lower()
+    if (
+        channel in {"tcp", "http", "loopback"}
+        or "127.0.0.1" in lowered
+        or "::1" in lowered
+        or "localhost" in lowered
+    ):
+        return False, "cross_profile_loopback_forbidden"
+    if channel not in {"shizuku-binder", "owner-app-api"}:
+        return False, "unsupported_cross_profile_channel"
+    return True, "ok"
+
+
+def validate_developer_mode_enrollment(
+    *,
+    build_flavour: str,
+    publishable: bool,
+    developer_mode: bool,
+    grant_class: str,
+    ceremony_level: str,
+    not_after: str | None,
+    persistent_indicator: bool,
+    revoked: bool,
+    ignore_revoke: bool,
+) -> tuple[bool, str]:
+    """Validate Smaller 1 + R6 + android-shizukutendcf.md items 1–5 boundaries."""
+    if build_flavour not in {"public", "contributor-dev"}:
+        return False, "unknown_build_flavour"
+    if build_flavour == "contributor-dev" and publishable:
+        return False, "contributor_dev_build_never_publishable"
+    if build_flavour == "public" and ignore_revoke:
+        return False, "public_build_forbids_ignore_revoke"
+
+    if developer_mode:
+        if grant_class != "ordinary":
+            return False, "r6_developer_mode_ordinary_only"
+        if ceremony_level not in {"privileged", "baseline"}:
+            return False, "r6_developer_mode_requires_privileged_ceremony"
+        if not not_after or not UTC_RFC3339_RE.match(not_after):
+            return False, "r6_developer_mode_requires_not_after"
+        if not persistent_indicator:
+            return False, "smaller1_requires_persistent_indicator"
+
+    if revoked and not (build_flavour == "contributor-dev" and ignore_revoke):
+        return False, "grant_revoked"
+    return True, "allowed"
+
+
+def _sample_v12_android_goal(
+    *,
+    target_user: str = "work",
+    work_profile_owner: str = "island",
+) -> dict[str, Any]:
+    return {
+        "domains": {
+            "android-termux-services": {
+                "coverage": "not-yet-migrated",
+                "entries": {
+                    "service": {
+                        "com.tendcf.android.sync": {
+                            "bundle": "phone-sync",
+                            "command": ["/data/data/com.termux/files/usr/bin/python3", "-m", "tendcf_sync"],
+                            "profile": {
+                                "target_user": target_user,
+                                "work_profile_owner": work_profile_owner,
+                            },
+                            "run_as": "u0_a200",
+                            "state": "present",
+                            "unit": {"runit": {"enabled": True}},
+                            "working_dir": "/data/data/com.termux/files/home",
+                        }
+                    },
+                    "unit-writer": {
+                        "com.tendcf.android.*": {"state": "present", "writer": "cfengine"}
+                    },
+                },
+            },
+            "device-trust": {
+                "coverage": "comprehensive",
+                "entries": {
+                    "advisor-key": {
+                        OWNER_KEY: {"role": "owner", "state": "present"},
+                        COVERED_KEY: {"role": "covered-signer", "state": "present"},
+                    },
+                    "agent": {
+                        "tendcf-agent": {
+                            "sha256": AGENT_SHA,
+                            "state": "present",
+                            "version": "ops-v1.2.0",
+                        },
+                        "tendcf-validate": {
+                            "sha256": VALIDATE_SHA,
+                            "state": "present",
+                            "version": "ops-v1.2.0",
+                        },
+                    },
+                    "policy-tree": {
+                        "tree": {"sha256": POLICY_SHA, "state": "present"}
+                    },
+                    "supervisor": {
+                        "host": {"name": "runit", "state": "present"}
+                    },
+                    "trust-policy": {
+                        "consent": {
+                            "local_yes_required": True,
+                            "state": "present",
+                            "tier": "consented",
+                        }
+                    },
+                },
+            },
+        },
+        "host": HOST_KEY,
+        "schema_version": 12,
+    }
+
+
+def _sample_v12_launchd_goal() -> dict[str, Any]:
+    return {
+        "domains": {
+            "device-trust": {
+                "coverage": "comprehensive",
+                "entries": {
+                    "advisor-key": {
+                        OWNER_KEY: {"role": "owner", "state": "present"}
+                    },
+                    "agent": {
+                        "tendcf-validate": {
+                            "sha256": VALIDATE_SHA,
+                            "state": "present",
+                            "version": "ops-v1.2.0",
+                        }
+                    },
+                    "policy-tree": {
+                        "tree": {"sha256": POLICY_SHA, "state": "present"}
+                    },
+                    "supervisor": {
+                        "host": {"name": "launchd", "state": "present"}
+                    },
+                    "trust-policy": {
+                        "consent": {
+                            "local_yes_required": True,
+                            "state": "present",
+                            "tier": "consented",
+                        }
+                    },
+                },
+            },
+            "supervision": {
+                "coverage": "comprehensive",
+                "entries": {
+                    "service": {
+                        "com.tendcf.caddy.main": {
+                            "bundle": "caddy",
+                            "command": ["/opt/homebrew/bin/caddy", "run"],
+                            "run_as": "caddy",
+                            "state": "present",
+                            "unit": {
+                                "launchd": {
+                                    "domain": "system",
+                                    "keep_alive": True,
+                                    "run_at_load": True,
+                                }
+                            },
+                            "working_dir": "/",
+                        }
+                    },
+                    "unit-writer": {
+                        "com.tendcf.caddy.*": {"state": "present", "writer": "cfengine"}
+                    },
+                },
+            },
+        },
+        "host": HOST_KEY,
+        "schema_version": 12,
+    }
+
+
+class PrepBoundaryAndFixtureCompatibilityTests(unittest.TestCase):
+    """Ensure zero schema edits in this prep PR and full compatibility with existing fixtures."""
+
+    def test_live_schemas_remain_untouched_at_v11_and_services_v4(self) -> None:
+        for schema_name in (
+            "goal-file.schema.json",
+            "goal-diff.schema.json",
+            "approval-record.schema.json",
+        ):
+            doc = json.loads((REPO_ROOT / "schema" / schema_name).read_text(encoding="utf-8"))
+            self.assertEqual(
+                doc["properties"]["schema_version"]["const"],
+                11,
+                f"{schema_name} must remain at v11 in Stage 6 prep PR",
+            )
+
+        services_schema = json.loads(
+            (REPO_ROOT / "schema" / "services.schema.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(services_schema["properties"]["contract_version"]["const"], 4)
+        svc_props = services_schema["$defs"]["service"]["properties"]
+        self.assertIn("android", svc_props["platform"]["enum"])
+        self.assertEqual(
+            svc_props["termux"]["properties"]["service_name"]["pattern"],
+            "^[A-Za-z0-9._-]+$",
+        )
+        self.assertEqual(svc_props["termux"]["required"], ["service_name"])
+        self.assertFalse(svc_props["termux"]["additionalProperties"])
+
+    def test_existing_android_termux_services_examples_compatible(self) -> None:
+        services_yml = (REPO_ROOT / "examples" / "services.yml").read_text(encoding="utf-8")
+        self.assertRegex(services_yml, r"(?m)^contract_version:\s*4\s*$")
+        match = re.search(
+            r"(?ms)^  android-termux-services:\n(?P<body>(?:    .*\n)+)",
+            services_yml,
+        )
+        self.assertIsNotNone(match, "examples/services.yml must preserve android-termux-services")
+        assert match is not None
+        block = match.group("body")
+        self.assertIn("comprehensive: false", block)
+        self.assertIn("opt_out_reason: not-yet-migrated", block)
+
+        report_rows_yml = (REPO_ROOT / "examples" / "report-rows.yml").read_text(encoding="utf-8")
+        self.assertIn("domain: android-termux-services", report_rows_yml)
+        self.assertIn("entry: tendcf-agent", report_rows_yml)
+        self.assertRegex("tendcf-agent", TERMUX_SERVICE_RE)
+        self.assertRegex("android-termux-services", IDENTIFIER_RE)
+
+    def test_runit_renderer_stub_remains_fail_closed(self) -> None:
+        runit_mod = _load_module(
+            "_android_contract_runit_renderer",
+            REPO_ROOT / "plugins" / "supervisors" / "runit" / "renderer.py",
+        )
+        self.assertEqual(runit_mod.SUPERVISOR_NAME, "runit")
+        self.assertFalse(runit_mod.RENDERED)
+        unit_id, entry, errs = runit_mod.render_service_entry(
+            {"name": "tendcf-sync", "termux": {"service_name": "tendcf-sync"}},
+            bundle="phone-sync",
+            where="examples/services.yml:1",
+            schema_version=11,
+        )
+        self.assertIsNone(unit_id)
+        self.assertIsNone(entry)
+        self.assertEqual(len(errs), 1)
+        self.assertIn("not built", errs[0])
+
+
+class V12AndroidProfileContractTests(unittest.TestCase):
+    """Positive and negative cases for proposed Schema v12 Android `profile` rules."""
+
+    def test_valid_profile_combinations_accepted(self) -> None:
+        valid_pairs = (
+            ("owner", "none"),
+            ("private", "none"),
+            ("work", "island"),
+            ("work", "insular"),
+        )
+        for target_user, owner_app in valid_pairs:
+            with self.subTest(target_user=target_user, work_profile_owner=owner_app):
+                goal = _sample_v12_android_goal(
+                    target_user=target_user,
+                    work_profile_owner=owner_app,
+                )
+                self.assertEqual(validate_v12_goal_contract(goal), [])
+
+    def test_work_profile_requires_island_or_insular(self) -> None:
+        for bad_owner in ("none", "", "dhizuku", "mdm", "work", "ISLAND", "island\n", None, True):
+            with self.subTest(work_profile_owner=bad_owner):
+                errs = validate_v12_android_profile(
+                    {"target_user": "work", "work_profile_owner": bad_owner}
+                )
+                self.assertTrue(errs)
+                self.assertEqual(errs[0][0], "invalid_work_profile_owner")
+
+    def test_owner_and_private_profiles_require_none_owner(self) -> None:
+        for target_user in ("owner", "private"):
+            for bad_owner in ("island", "insular"):
+                with self.subTest(target_user=target_user, work_profile_owner=bad_owner):
+                    errs = validate_v12_android_profile(
+                        {"target_user": target_user, "work_profile_owner": bad_owner}
+                    )
+                    self.assertTrue(errs)
+                    self.assertEqual(errs[0][0], "unexpected_work_profile_owner")
+
+    def test_unknown_target_user_missing_and_bad_types_rejected(self) -> None:
+        for bad_profile in (
+            None,
+            "owner",
+            ["owner", "none"],
+            {},
+            {"target_user": "owner"},
+            {"work_profile_owner": "none"},
+            {"target_user": "guest", "work_profile_owner": "none"},
+            {"target_user": "0", "work_profile_owner": "none"},
+            {"target_user": 0, "work_profile_owner": "none"},
+            {"target_user": "owner\n", "work_profile_owner": "none"},
+            {"target_user": "OWNER", "work_profile_owner": "none"},
+            {"target_user": "owner", "work_profile_owner": "none", "extra": 1},
+        ):
+            with self.subTest(profile=bad_profile):
+                self.assertTrue(validate_v12_android_profile(bad_profile))
+
+    def test_dpc_and_mdm_fields_explicitly_rejected(self) -> None:
+        for forbidden_key in sorted(FORBIDDEN_DPC_MDM_FIELDS):
+            with self.subTest(where="profile", key=forbidden_key):
+                prof = {"target_user": "work", "work_profile_owner": "island", forbidden_key: True}
+                errs = validate_v12_android_profile(prof)
+                self.assertTrue(errs)
+                self.assertEqual(errs[0][0], "forbidden_dpc_or_mdm_field")
+
+            with self.subTest(where="service", key=forbidden_key):
+                goal = _sample_v12_android_goal()
+                svc = goal["domains"]["android-termux-services"]["entries"]["service"][
+                    "com.tendcf.android.sync"
+                ]
+                svc[forbidden_key] = "com.example.dpc/.AdminReceiver"
+                errs = validate_v12_goal_contract(goal)
+                self.assertIn("forbidden_dpc_or_mdm_field", [code for code, _ in errs])
+
+    def test_profile_required_on_runit_present_service_and_forbidden_on_tombstone(self) -> None:
+        goal_missing = _sample_v12_android_goal()
+        del goal_missing["domains"]["android-termux-services"]["entries"]["service"][
+            "com.tendcf.android.sync"
+        ]["profile"]
+        errs = validate_v12_goal_contract(goal_missing)
+        self.assertIn("missing_android_profile", [code for code, _ in errs])
+
+        goal_tombstone = _sample_v12_android_goal()
+        goal_tombstone["domains"]["android-termux-services"]["entries"]["service"][
+            "com.tendcf.android.old"
+        ] = {"state": "absent"}
+        self.assertEqual(validate_v12_goal_contract(goal_tombstone), [])
+
+        goal_bad_tombstone = copy.deepcopy(goal_tombstone)
+        goal_bad_tombstone["domains"]["android-termux-services"]["entries"]["service"][
+            "com.tendcf.android.old"
+        ]["profile"] = {"target_user": "owner", "work_profile_owner": "none"}
+        errs = validate_v12_goal_contract(goal_bad_tombstone)
+        self.assertIn("tombstone_unexpected_fields", [code for code, _ in errs])
+
+    def test_profile_forbidden_on_non_runit_supervisors(self) -> None:
+        goal = _sample_v12_launchd_goal()
+        self.assertEqual(validate_v12_goal_contract(goal), [])
+
+        goal["domains"]["supervision"]["entries"]["service"]["com.tendcf.caddy.main"]["profile"] = {
+            "target_user": "owner",
+            "work_profile_owner": "none",
+        }
+        errs = validate_v12_goal_contract(goal)
+        self.assertIn("profile_forbidden_for_supervisor", [code for code, _ in errs])
+
+    def test_v11_user_scope_kinds_remain_forbidden_on_runit_in_v12(self) -> None:
+        for darwin_kind in sorted(DARWIN_ONLY_USER_SCOPE_KINDS):
+            with self.subTest(kind=darwin_kind):
+                goal = _sample_v12_android_goal()
+                goal["domains"]["android-termux-services"]["entries"][darwin_kind] = {
+                    "/data/data/com.termux/files/home/x": {"state": "absent"}
+                }
+                errs = validate_v12_goal_contract(goal)
+                self.assertIn("darwin_only_kind_on_non_launchd", [code for code, _ in errs])
+
+
+class V12AgentIdentifierAndTrustSplitTests(unittest.TestCase):
+    """Verify v12 `device-trust/agent` ids, R1 carve-out, Ed25519-only v12, and X-android-06."""
+
+    def test_runit_requires_both_tendcf_validate_and_tendcf_agent(self) -> None:
+        goal = _sample_v12_android_goal()
+        self.assertEqual(validate_v12_goal_contract(goal), [])
+
+        for missing_id in ("tendcf-validate", "tendcf-agent"):
+            with self.subTest(missing_id=missing_id):
+                broken = _sample_v12_android_goal()
+                del broken["domains"]["device-trust"]["entries"]["agent"][missing_id]
+                errs = validate_v12_goal_contract(broken)
+                self.assertIn("missing_android_agent_entries", [code for code, _ in errs])
+
+        with_unknown = _sample_v12_android_goal()
+        with_unknown["domains"]["device-trust"]["entries"]["agent"]["shizuku-dpc"] = {
+            "sha256": AGENT_SHA,
+            "state": "present",
+            "version": "ops-v1.2.0",
+        }
+        errs = validate_v12_goal_contract(with_unknown)
+        self.assertIn("unknown_agent_id", [code for code, _ in errs])
+
+    def test_non_android_supervisors_require_only_tendcf_validate(self) -> None:
+        for sup in ("launchd", "systemd", "nixos"):
+            with self.subTest(supervisor=sup):
+                ok_map = {
+                    "tendcf-validate": {
+                        "sha256": VALIDATE_SHA,
+                        "state": "present",
+                        "version": "ops-v1.2.0",
+                    }
+                }
+                self.assertEqual(validate_v12_agent_map(ok_map, supervisor=sup), [])
+
+                legacy_only = {
+                    "tendcf-agent": {
+                        "sha256": AGENT_SHA,
+                        "state": "present",
+                        "version": "ops-v1.2.0",
+                    }
+                }
+                errs = validate_v12_agent_map(legacy_only, supervisor=sup)
+                codes = [code for code, _ in errs]
+                self.assertIn("forbidden_android_agent_on_host", codes)
+                self.assertIn("missing_validator_agent_entry", codes)
+
+    def test_agent_updates_remain_on_r1_standing_grant_carveout(self) -> None:
+        for kind in ("agent", "advisor-key", "trust-policy", "policy-tree"):
+            ok, reason = validate_standing_grant_target_hunk("device-trust", kind)
+            self.assertFalse(ok)
+            self.assertEqual(reason, "r1_carveout_requires_per_change_owner")
+
+        ok_ordinary, reason_ordinary = validate_standing_grant_target_hunk(
+            "android-termux-services", "service"
+        )
+        self.assertTrue(ok_ordinary)
+        self.assertEqual(reason_ordinary, "grantable")
+
+    def test_v12_excludes_p256_branch_a2_sig_alg(self) -> None:
+        self.assertEqual(validate_v12_sig_alg("ed25519"), (True, "ok"))
+        for deferred_alg in ("ecdsa-p256", "p256", "es256", "ed25519\n", "", None):
+            with self.subTest(sig_alg=deferred_alg):
+                self.assertEqual(validate_v12_sig_alg(deferred_alg), (False, "unsupported_sig_alg"))
+
+    def test_cross_profile_loopback_endpoints_rejected(self) -> None:
+        self.assertEqual(
+            validate_cross_profile_channel("shizuku-binder", "binder://shizukuplus/user/10"),
+            (True, "ok"),
+        )
+        self.assertEqual(
+            validate_cross_profile_channel("owner-app-api", "content://com.oasisfeng.island/api"),
+            (True, "ok"),
+        )
+        for bad_channel, bad_ep in (
+            ("tcp", "127.0.0.1:15555"),
+            ("http", "http://localhost:8080"),
+            ("loopback", "[::1]:15555"),
+            ("shizuku-binder", "127.0.0.1:15555"),
+            ("owner-app-api", "http://LOCALHOST/rpc"),
+        ):
+            with self.subTest(channel=bad_channel, endpoint=bad_ep):
+                ok, reason = validate_cross_profile_channel(bad_channel, bad_ep)
+                self.assertFalse(ok)
+                self.assertEqual(reason, "cross_profile_loopback_forbidden")
+
+
+class UnreachableProfileOutcomeTests(unittest.TestCase):
+    """Unreachable profile MUST report not_kept (never silently skipped or falsely kept)."""
+
+    def test_unreachable_profile_maps_to_not_kept_and_error_never_kept_or_na(self) -> None:
+        work_profile = {"target_user": "work", "work_profile_owner": "island"}
+        private_profile = {"target_user": "private", "work_profile_owner": "none"}
+
+        for prof in (work_profile, private_profile):
+            for mode in ("enforce", "audit"):
+                for reason in sorted(UNREACHABLE_PROFILE_REASONS):
+                    with self.subTest(profile=prof["target_user"], mode=mode, reason=reason):
+                        res = map_profile_reachability_outcome(
+                            profile=prof,
+                            reachable=False,
+                            mode=mode,
+                            unreachable_reason=reason,
+                        )
+                        self.assertEqual(res["cfengine_outcome"], "not_kept")
+                        self.assertEqual(res["report_outcome"], "error")
+                        self.assertNotIn(
+                            res["report_outcome"],
+                            {"success", "repaired", "compliant", "n-a"},
+                        )
+                        self.assertFalse(res["device_convergence_complete"])
+
+    def test_reachable_profile_and_interlock_na_remain_distinct(self) -> None:
+        profile = {"target_user": "work", "work_profile_owner": "insular"}
+        enforce_ok = map_profile_reachability_outcome(
+            profile=profile, reachable=True, mode="enforce"
+        )
+        self.assertEqual(enforce_ok["cfengine_outcome"], "kept")
+        self.assertEqual(enforce_ok["report_outcome"], "success")
+        self.assertTrue(enforce_ok["device_convergence_complete"])
+
+        audit_ok = map_profile_reachability_outcome(
+            profile=profile, reachable=True, mode="audit"
+        )
+        self.assertEqual(audit_ok["cfengine_outcome"], "kept")
+        self.assertEqual(audit_ok["report_outcome"], "compliant")
+        self.assertTrue(audit_ok["device_convergence_complete"])
+
+        blocked = map_profile_reachability_outcome(
+            profile=profile,
+            reachable=False,
+            mode="enforce",
+            blocked_by_interlock="tailscale-authenticated-before-lockdown",
+        )
+        self.assertEqual(blocked["report_outcome"], "n-a")
+        self.assertEqual(
+            blocked["blocked_by_interlock"], "tailscale-authenticated-before-lockdown"
+        )
+        self.assertFalse(blocked["device_convergence_complete"])
+
+
+class MonotonicVersionAndCeilingDispatchTests(unittest.TestCase):
+    """Live v11 validator ceiling refusal (`version_above_ceiling`) + monotonic D1 checks."""
+
+    def test_live_v11_validator_refuses_v12_goal_with_version_above_ceiling(self) -> None:
+        dv = _load_module("_android_contract_dv", REPO_ROOT / "tools" / "tendcf_validate.py")
+        self.assertEqual(dv.MAX_SUPPORTED_GOAL_SCHEMA_VERSION, 11)
+
+        v12_goal = _sample_v12_android_goal(target_user="work", work_profile_owner="island")
+        canonical_bytes = json.dumps(
+            v12_goal, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+
+        for ceiling in (11, None):
+            with self.subTest(max_schema_version=ceiling):
+                with self.assertRaises(dv.DeviceValidateError) as ctx:
+                    dv.validate_device_goal_file(
+                        canonical_bytes,
+                        expected_host_key=HOST_KEY,
+                        policy_tar_bytes=b"",
+                        max_schema_version=ceiling,
+                    )
+                self.assertEqual(ctx.exception.code, "version_above_ceiling")
+                self.assertEqual(ctx.exception.exit_code, dv.EXIT_VERSION_ABOVE_CEILING)
+                self.assertEqual(ctx.exception.exit_code, 3)
+
+    def test_monotonic_version_bump_from_v11_to_v12_and_refusals(self) -> None:
+        self.assertEqual(
+            validate_v12_monotonic_upgrade(
+                baseline_version=11,
+                proposed_version=12,
+                approval_version=12,
+                device_ceiling=12,
+            ),
+            (True, "ok"),
+        )
+        # v11 device ceiling refuses v12 distinctly
+        self.assertEqual(
+            validate_v12_monotonic_upgrade(
+                baseline_version=11,
+                proposed_version=12,
+                approval_version=11,
+                device_ceiling=11,
+            ),
+            (False, "version_above_ceiling"),
+        )
+        # D1 + #76 item 15: downward (v11 -> v10, v12 -> v11) and equal (v11 -> v11) refused
+        for base_v, prop_v in ((11, 10), (11, 11), (12, 11), (12, 12)):
+            with self.subTest(baseline=base_v, proposed=prop_v):
+                self.assertEqual(
+                    validate_v12_monotonic_upgrade(
+                        baseline_version=base_v,
+                        proposed_version=prop_v,
+                        approval_version=12,
+                        device_ceiling=12,
+                    ),
+                    (False, "non_monotonic_version_bump"),
+                )
+        # Approval record floor == ceiling: v12 device refuses v11 approval record
+        self.assertEqual(
+            validate_v12_monotonic_upgrade(
+                baseline_version=11,
+                proposed_version=12,
+                approval_version=11,
+                device_ceiling=12,
+            ),
+            (False, "approval_version_mismatch"),
+        )
+        # Booleans never accepted as integer schema_version
+        self.assertEqual(
+            validate_v12_monotonic_upgrade(
+                baseline_version=11,
+                proposed_version=True,
+                approval_version=12,
+                device_ceiling=12,
+            ),
+            (False, "invalid_proposed_version"),
+        )
+
+
+class DeveloperModeAndFlavourBoundaryTests(unittest.TestCase):
+    """Smaller 1 + R6 + docs/agents/android-shizukutendcf.md items 1–5."""
+
+    def test_public_build_developer_mode_enforces_r6_and_honors_revoke(self) -> None:
+        self.assertEqual(
+            validate_developer_mode_enrollment(
+                build_flavour="public",
+                publishable=True,
+                developer_mode=True,
+                grant_class="ordinary",
+                ceremony_level="privileged",
+                not_after="2026-12-31T23:59:59Z",
+                persistent_indicator=True,
+                revoked=False,
+                ignore_revoke=False,
+            ),
+            (True, "allowed"),
+        )
+        # Public build ALWAYS honors revocation
+        self.assertEqual(
+            validate_developer_mode_enrollment(
+                build_flavour="public",
+                publishable=True,
+                developer_mode=True,
+                grant_class="ordinary",
+                ceremony_level="privileged",
+                not_after="2026-12-31T23:59:59Z",
+                persistent_indicator=True,
+                revoked=True,
+                ignore_revoke=False,
+            ),
+            (False, "grant_revoked"),
+        )
+        # Public build NEVER permits ignore-revoke override
+        self.assertEqual(
+            validate_developer_mode_enrollment(
+                build_flavour="public",
+                publishable=True,
+                developer_mode=True,
+                grant_class="ordinary",
+                ceremony_level="privileged",
+                not_after="2026-12-31T23:59:59Z",
+                persistent_indicator=True,
+                revoked=True,
+                ignore_revoke=True,
+            ),
+            (False, "public_build_forbids_ignore_revoke"),
+        )
+        # R6: ordinary-only, >= privileged ceremony, not_after required, persistent indicator required
+        self.assertEqual(
+            validate_developer_mode_enrollment(
+                build_flavour="public",
+                publishable=True,
+                developer_mode=True,
+                grant_class="privileged",
+                ceremony_level="privileged",
+                not_after="2026-12-31T23:59:59Z",
+                persistent_indicator=True,
+                revoked=False,
+                ignore_revoke=False,
+            ),
+            (False, "r6_developer_mode_ordinary_only"),
+        )
+        self.assertEqual(
+            validate_developer_mode_enrollment(
+                build_flavour="public",
+                publishable=True,
+                developer_mode=True,
+                grant_class="ordinary",
+                ceremony_level="ordinary",
+                not_after="2026-12-31T23:59:59Z",
+                persistent_indicator=True,
+                revoked=False,
+                ignore_revoke=False,
+            ),
+            (False, "r6_developer_mode_requires_privileged_ceremony"),
+        )
+        self.assertEqual(
+            validate_developer_mode_enrollment(
+                build_flavour="public",
+                publishable=True,
+                developer_mode=True,
+                grant_class="ordinary",
+                ceremony_level="privileged",
+                not_after=None,
+                persistent_indicator=True,
+                revoked=False,
+                ignore_revoke=False,
+            ),
+            (False, "r6_developer_mode_requires_not_after"),
+        )
+        self.assertEqual(
+            validate_developer_mode_enrollment(
+                build_flavour="public",
+                publishable=True,
+                developer_mode=True,
+                grant_class="ordinary",
+                ceremony_level="privileged",
+                not_after="2026-12-31T23:59:59Z",
+                persistent_indicator=False,
+                revoked=False,
+                ignore_revoke=False,
+            ),
+            (False, "smaller1_requires_persistent_indicator"),
+        )
+
+    def test_contributor_dev_build_never_publishable(self) -> None:
+        self.assertEqual(
+            validate_developer_mode_enrollment(
+                build_flavour="contributor-dev",
+                publishable=False,
+                developer_mode=True,
+                grant_class="ordinary",
+                ceremony_level="privileged",
+                not_after="2026-12-31T23:59:59Z",
+                persistent_indicator=True,
+                revoked=True,
+                ignore_revoke=True,
+            ),
+            (True, "allowed"),
+        )
+        self.assertEqual(
+            validate_developer_mode_enrollment(
+                build_flavour="contributor-dev",
+                publishable=True,
+                developer_mode=True,
+                grant_class="ordinary",
+                ceremony_level="privileged",
+                not_after="2026-12-31T23:59:59Z",
+                persistent_indicator=True,
+                revoked=True,
+                ignore_revoke=True,
+            ),
+            (False, "contributor_dev_build_never_publishable"),
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
