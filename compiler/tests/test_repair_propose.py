@@ -5,6 +5,7 @@ for `tendcf.repair_propose` (Phase 3 Stage 11-12).
 from __future__ import annotations
 
 import copy
+import errno
 import importlib.util
 import json
 import os
@@ -25,6 +26,7 @@ from tendcf.release_job_a import compile_fleet_job_a
 from tendcf.repair_propose import (
     EXIT_HALT_OPERATOR_REQUIRED,
     EXIT_OK,
+    EXIT_OUTPUT_SYNC_UNCONFIRMED,
     EXIT_RECONVERGE_FIRST,
     EXIT_REFUSED,
     MAX_RETRIES,
@@ -38,9 +40,12 @@ from tendcf.repair_propose import (
     evaluate_candidate_repair,
     is_privileged_link_writer_key,
     is_privileged_path,
+    load_structured_file_nofollow,
+    load_verify_config_file,
     main,
     make_verify_patch_callback,
     propose_repair,
+    validate_candidate_non_weakening,
 )
 from tendcf.verify_patch import (
     ApprovedCoordinate,
@@ -133,12 +138,27 @@ def _baseline_goal(*, with_user_domain: bool = True) -> dict[str, Any]:
     return doc
 
 
-def _verified_result(attempt: int = 0) -> VerifyPatchResult:
+def _verified_result(ctx: VerifyContext | None = None, *, attempt: int = 0) -> VerifyPatchResult:
+    if ctx is None:
+        return VerifyPatchResult(
+            verdict=Verdict.VERIFIED,
+            gates=tuple(GateResult(g, Verdict.VERIFIED, ()) for g in ("V1", "V2", "V3", "V4")),
+            digests={"candidate_binding_sha256": "sha256:" + "ab" * 32},
+            attempt=attempt,
+        )
+    host_key = str(ctx.candidate_goal["host"])
     return VerifyPatchResult(
         verdict=Verdict.VERIFIED,
         gates=tuple(GateResult(g, Verdict.VERIFIED, ()) for g in ("V1", "V2", "V3", "V4")),
-        digests={"candidate_binding_sha256": "sha256:" + "ab" * 32},
-        attempt=attempt,
+        digests={
+            "candidate_binding_sha256": "sha256:" + "ab" * 32,
+            "baseline_goal_sha256": {"host-a": ctx.baseline_goal_sha256},
+            "candidate_goal_sha256": {"host-a": ctx.candidate_goal_sha256},
+            "baseline_goal_sha256_by_slug": {"host-a": ctx.baseline_goal_sha256},
+            "candidate_goal_sha256_by_slug": {"host-a": ctx.candidate_goal_sha256},
+        },
+        attempt=ctx.attempt,
+        candidate_host_keys={"host-a": host_key},
     )
 
 
@@ -169,7 +189,7 @@ def _inconclusive_result(attempt: int = 0) -> VerifyPatchResult:
 
 
 def _always_verified(ctx: VerifyContext) -> VerifyPatchResult:
-    return _verified_result(ctx.attempt)
+    return _verified_result(ctx)
 
 
 def _diag_codes(res: rp.RepairProposeResult) -> set[str]:
@@ -205,7 +225,7 @@ def test_l1_needs_reconverge_emits_reconverge_first_with_zero_edits(code: str) -
     def spy_verify(ctx: VerifyContext) -> VerifyPatchResult:
         nonlocal called
         called = True
-        return _verified_result(ctx.attempt)
+        return _verified_result(ctx)
 
     report = _findings_doctor("needs-reconverge", [{"code": code, "domain": "user-files"}])
     defect = RepairDefect(
@@ -231,7 +251,7 @@ def test_l1_self_clearing_busy_emits_reconverge_first_with_zero_edits() -> None:
     def spy_verify(ctx: VerifyContext) -> VerifyPatchResult:
         nonlocal called
         called = True
-        return _verified_result(ctx.attempt)
+        return _verified_result(ctx)
 
     report = _findings_doctor("self-clearing", [{"code": "state_busy"}], status="busy")
     defect = RepairDefect(
@@ -282,7 +302,7 @@ def test_halt_operator_required_on_integrity_needs_owner_and_needs_release(
     def spy_verify(ctx: VerifyContext) -> VerifyPatchResult:
         nonlocal called
         called = True
-        return _verified_result(ctx.attempt)
+        return _verified_result(ctx)
 
     report = _findings_doctor(halt_status, [{"code": finding_code, "domain": "user-files"}])
     defect = RepairDefect(
@@ -467,63 +487,68 @@ def test_valid_extra_entry_link_writer_passes_verified() -> None:
     assert lw[f"{ALICE_HOME}/.config/myapp/links*"] == {"state": "present", "writer": "mise"}
 
 
-def test_valid_stale_tombstone_cleanup_file_symlink_and_service() -> None:
+def test_stale_tombstone_cleanup_deferred_fail_closed() -> None:
+    """`STALE_TOMBSTONE_CLEANUP` is deferred fail-closed until `verify_patch.py` V2 defines a cleanup contract."""
     base = _baseline_goal()
-    # 1. Non-privileged file tombstone
-    res_file = propose_repair(
+    called = False
+
+    def spy(ctx: VerifyContext) -> VerifyPatchResult:
+        nonlocal called
+        called = True
+        return _verified_result(ctx)
+
+    for domain, kind, eid, owner in (
+        ("user-files", "file", f"{ALICE_HOME}/.local/libexec/ade/retired-helper", "alice"),
+        ("user-files", "symlink", f"{ALICE_HOME}/.local/libexec/ade/retired-link", "alice"),
+        ("supervision", "service", "com.tendcf.caddy.retired", None),
+    ):
+        res = propose_repair(
+            doctor_report=_ok_doctor(),
+            baseline_goal=base,
+            defect=RepairDefect(
+                repair_class=RepairClass.STALE_TOMBSTONE_CLEANUP,
+                domain=domain,
+                kind=kind,
+                entry_id=eid,
+                owner=owner,
+            ),
+            verify_fn=spy,
+            pw_dir_resolver=_alice_resolver,
+        )
+        assert res.action is RepairAction.REFUSED
+        assert res.verdict is Verdict.FAILED
+        assert res.proposal is None
+        assert _diag_codes(res) == {"E_REPAIR_CLASS_UNSUPPORTED"}
+
+    # Prebuilt candidate removing a tombstone is also refused in both evaluate_candidate_repair and pre-gate.
+    cand = copy.deepcopy(base)
+    del cand["domains"]["user-files"]["entries"]["file"][f"{ALICE_HOME}/.local/libexec/ade/retired-helper"]
+    res_eval = evaluate_candidate_repair(
         doctor_report=_ok_doctor(),
         baseline_goal=base,
-        defect=RepairDefect(
-            repair_class=RepairClass.STALE_TOMBSTONE_CLEANUP,
-            domain="user-files",
-            kind="file",
-            entry_id=f"{ALICE_HOME}/.local/libexec/ade/retired-helper",
-            owner="alice",
-        ),
-        verify_fn=_always_verified,
+        candidate_goal=cand,
+        repair_class=RepairClass.STALE_TOMBSTONE_CLEANUP,
+        owner="alice",
+        verify_fn=spy,
         pw_dir_resolver=_alice_resolver,
     )
-    assert res_file.action is RepairAction.PROPOSE_PATCH
-    assert res_file.proposal is not None
-    assert res_file.proposal.operations[0].op == "remove-tombstone"
-    assert (
-        f"{ALICE_HOME}/.local/libexec/ade/retired-helper"
-        not in res_file.proposal.candidate_goal["domains"]["user-files"]["entries"]["file"]
-    )
+    assert res_eval.action is RepairAction.REFUSED
+    assert res_eval.proposal is None
+    assert _diag_codes(res_eval) == {"E_REPAIR_CLASS_UNSUPPORTED"}
 
-    # 2. Non-privileged symlink tombstone (sole symlink entry -> empty symlink map pruned cleanly!)
-    res_sym = propose_repair(
+    res_del = evaluate_candidate_repair(
         doctor_report=_ok_doctor(),
         baseline_goal=base,
-        defect=RepairDefect(
-            repair_class=RepairClass.STALE_TOMBSTONE_CLEANUP,
-            domain="user-files",
-            kind="symlink",
-            entry_id=f"{ALICE_HOME}/.local/libexec/ade/retired-link",
-            owner="alice",
-        ),
-        verify_fn=_always_verified,
+        candidate_goal=cand,
+        repair_class=RepairClass.EXTRA_ENTRY_LINK_WRITER,
+        owner="alice",
+        verify_fn=spy,
         pw_dir_resolver=_alice_resolver,
     )
-    assert res_sym.action is RepairAction.PROPOSE_PATCH
-    assert res_sym.proposal is not None
-    assert "symlink" not in res_sym.proposal.candidate_goal["domains"]["user-files"]["entries"]
-
-    # 3. Retired service tombstone
-    res_svc = propose_repair(
-        doctor_report=_ok_doctor(),
-        baseline_goal=base,
-        defect=RepairDefect(
-            repair_class=RepairClass.STALE_TOMBSTONE_CLEANUP,
-            domain="supervision",
-            kind="service",
-            entry_id="com.tendcf.caddy.retired",
-        ),
-        verify_fn=_always_verified,
-    )
-    assert res_svc.action is RepairAction.PROPOSE_PATCH
-    assert res_svc.proposal is not None
-    assert "com.tendcf.caddy.retired" not in res_svc.proposal.candidate_goal["domains"]["supervision"]["entries"]["service"]
+    assert res_del.action is RepairAction.REFUSED
+    assert res_del.proposal is None
+    assert "E_ENTRY_DELETION_FORBIDDEN" in _diag_codes(res_del)
+    assert called is False
 
 
 def test_proposal_provenance_refuses_unsafe_overrides() -> None:
@@ -656,7 +681,7 @@ def test_coverage_retreat_is_hard_refused(new_cov: str) -> None:
     def spy(ctx: VerifyContext) -> VerifyPatchResult:
         nonlocal called
         called = True
-        return _verified_result(ctx.attempt)
+        return _verified_result(ctx)
 
     res = evaluate_candidate_repair(
         doctor_report=_ok_doctor(),
@@ -680,33 +705,32 @@ def test_domain_removal_and_emptying_domain_refused_as_coverage_retreat() -> Non
         doctor_report=_ok_doctor(),
         baseline_goal=base,
         candidate_goal=cand_drop_dom,
-        repair_class=RepairClass.STALE_TOMBSTONE_CLEANUP,
+        repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER,
         verify_fn=_always_verified,
     )
     assert res1.action is RepairAction.REFUSED
     assert "E_COVERAGE_RETREAT" in _diag_codes(res1)
 
-    # Emptying a domain via stale tombstone cleanup on its sole entry
+    # Emptying a comprehensive domain via candidate deletion of its sole entry
     sole_base = _baseline_goal(with_user_domain=False)
     sole_base["domains"]["user-files"] = {
         "coverage": "comprehensive",
         "entries": {"file": {f"{ALICE_HOME}/.local/libexec/ade/sole-tombstone": {"state": "absent"}}},
     }
-    res2 = propose_repair(
+    sole_cand = copy.deepcopy(sole_base)
+    sole_cand["domains"]["user-files"]["entries"] = {}
+    res2 = evaluate_candidate_repair(
         doctor_report=_ok_doctor(),
         baseline_goal=sole_base,
-        defect=RepairDefect(
-            repair_class=RepairClass.STALE_TOMBSTONE_CLEANUP,
-            domain="user-files",
-            kind="file",
-            entry_id=f"{ALICE_HOME}/.local/libexec/ade/sole-tombstone",
-            owner="alice",
-        ),
+        candidate_goal=sole_cand,
+        repair_class=RepairClass.EXTRA_ENTRY_LINK_WRITER,
+        owner="alice",
         verify_fn=_always_verified,
         pw_dir_resolver=_alice_resolver,
     )
     assert res2.action is RepairAction.REFUSED
     assert "E_COVERAGE_RETREAT" in _diag_codes(res2)
+    assert "E_ENTRY_DELETION_FORBIDDEN" in _diag_codes(res2)
     assert res2.proposal is None
 
 
@@ -717,7 +741,7 @@ def test_interlock_drop_or_weakening_is_hard_refused() -> None:
     def spy(ctx: VerifyContext) -> VerifyPatchResult:
         nonlocal called
         called = True
-        return _verified_result(ctx.attempt)
+        return _verified_result(ctx)
 
     # 1. Drop interlock
     cand_drop = copy.deepcopy(base)
@@ -749,7 +773,7 @@ def test_interlock_drop_or_weakening_is_hard_refused() -> None:
     assert "E_INTERLOCK_WEAKENED" in _diag_codes(res_weak)
     assert res_weak.proposal is None
 
-    # 3. Attempting stale-tombstone-cleanup against kind="interlock"
+    # 3. Attempting deferred stale-tombstone-cleanup against kind="interlock" fails closed without calling verifier
     res_il_defect = propose_repair(
         doctor_report=_ok_doctor(),
         baseline_goal=base,
@@ -762,7 +786,7 @@ def test_interlock_drop_or_weakening_is_hard_refused() -> None:
         verify_fn=spy,
     )
     assert res_il_defect.action is RepairAction.REFUSED
-    assert "E_INTERLOCK_WEAKENED" in _diag_codes(res_il_defect)
+    assert "E_REPAIR_CLASS_UNSUPPORTED" in _diag_codes(res_il_defect)
     assert called is False
 
 
@@ -773,7 +797,7 @@ def test_device_trust_mutation_is_hard_refused() -> None:
     def spy(ctx: VerifyContext) -> VerifyPatchResult:
         nonlocal called
         called = True
-        return _verified_result(ctx.attempt)
+        return _verified_result(ctx)
 
     # 1. Defect targeting device-trust
     res_def = propose_repair(
@@ -854,7 +878,7 @@ def test_e9_privileged_home_paths_are_hard_refused(priv_path: str) -> None:
     def spy(ctx: VerifyContext) -> VerifyPatchResult:
         nonlocal called
         called = True
-        return _verified_result(ctx.attempt)
+        return _verified_result(ctx)
 
     # 1. Via extra-entry-link-writer defect
     res_lw = propose_repair(
@@ -905,7 +929,7 @@ def test_e9_privileged_home_paths_are_hard_refused(priv_path: str) -> None:
     assert called is False
 
 
-def test_e9_wildcard_link_writer_and_privileged_or_ownerless_tombstone_refused() -> None:
+def test_e9_wildcard_link_writer_and_privileged_or_ownerless_paths_refused() -> None:
     base = _baseline_goal()
     # Wildcard `.config/g*` intersects `.config/gh` and `.config/git`
     res_wild = propose_repair(
@@ -924,39 +948,40 @@ def test_e9_wildcard_link_writer_and_privileged_or_ownerless_tombstone_refused()
     assert res_wild.action is RepairAction.REFUSED
     assert _diag_codes(res_wild) == {"E_PRIVILEGED_PATH_FORBIDDEN"}
 
-    # Stale tombstone cleanup on E9 path `~/.config/gh/hosts.yml` even with owner="alice"
-    res_e9_tomb = propose_repair(
+    # E9 path `~/.config/gh/hosts.yml` refused for link-writer even with owner="alice"
+    res_e9_lw = propose_repair(
         doctor_report=_ok_doctor(),
         baseline_goal=base,
         defect=RepairDefect(
-            repair_class=RepairClass.STALE_TOMBSTONE_CLEANUP,
+            repair_class=RepairClass.EXTRA_ENTRY_LINK_WRITER,
             domain="user-files",
-            kind="file",
             entry_id=f"{ALICE_HOME}/.config/gh/hosts.yml",
+            writer="paseo",
             owner="alice",
         ),
         verify_fn=_always_verified,
         pw_dir_resolver=_alice_resolver,
     )
-    assert res_e9_tomb.action is RepairAction.REFUSED
-    assert _diag_codes(res_e9_tomb) == {"E_PRIVILEGED_PATH_FORBIDDEN"}
+    assert res_e9_lw.action is RepairAction.REFUSED
+    assert _diag_codes(res_e9_lw) == {"E_PRIVILEGED_PATH_FORBIDDEN"}
 
-    # Ownerless file tombstone cleanup fails closed even on ordinary path
-    res_ownerless = propose_repair(
+    # Ownerless file mutation fails closed as privileged even on ordinary path
+    cand_ownerless = copy.deepcopy(base)
+    cand_ownerless["domains"]["user-files"]["entries"]["file"][f"{ALICE_HOME}/.local/libexec/ade/retired-helper"] = {
+        "state": "absent",
+        "note": "touched",
+    }
+    res_ownerless = evaluate_candidate_repair(
         doctor_report=_ok_doctor(),
         baseline_goal=base,
-        defect=RepairDefect(
-            repair_class=RepairClass.STALE_TOMBSTONE_CLEANUP,
-            domain="user-files",
-            kind="file",
-            entry_id=f"{ALICE_HOME}/.local/libexec/ade/retired-helper",
-            owner=None,
-        ),
+        candidate_goal=cand_ownerless,
+        repair_class=RepairClass.EXTRA_ENTRY_LINK_WRITER,
+        owner=None,
         verify_fn=_always_verified,
         pw_dir_resolver=_alice_resolver,
     )
     assert res_ownerless.action is RepairAction.REFUSED
-    assert _diag_codes(res_ownerless) == {"E_PRIVILEGED_PATH_FORBIDDEN"}
+    assert "E_PRIVILEGED_PATH_FORBIDDEN" in _diag_codes(res_ownerless)
 
 
 def test_privilege_escalations_writer_conflicts_and_present_deletion_refused() -> None:
@@ -1009,22 +1034,22 @@ def test_privilege_escalations_writer_conflicts_and_present_deletion_refused() -
     assert res_lw_conflict.action is RepairAction.REFUSED
     assert "E_WRITER_CONFLICT" in _diag_codes(res_lw_conflict)
 
-    # 4. Stale tombstone cleanup targeting a `present` file is refused
-    res_present = propose_repair(
+    # 4. Demoting a `present` file to `absent` is refused with E_ENTRY_DELETION_FORBIDDEN
+    cand_demote = copy.deepcopy(base)
+    cand_demote["domains"]["user-files"]["entries"]["file"][f"{ALICE_HOME}/.local/libexec/ade/mcp-lazy"] = {
+        "state": "absent",
+    }
+    res_present = evaluate_candidate_repair(
         doctor_report=_ok_doctor(),
         baseline_goal=base,
-        defect=RepairDefect(
-            repair_class=RepairClass.STALE_TOMBSTONE_CLEANUP,
-            domain="user-files",
-            kind="file",
-            entry_id=f"{ALICE_HOME}/.local/libexec/ade/mcp-lazy",
-            owner="alice",
-        ),
+        candidate_goal=cand_demote,
+        repair_class=RepairClass.EXTRA_ENTRY_LINK_WRITER,
+        owner="alice",
         verify_fn=_always_verified,
         pw_dir_resolver=_alice_resolver,
     )
     assert res_present.action is RepairAction.REFUSED
-    assert _diag_codes(res_present) == {"E_TARGET_NOT_STALE_TOMBSTONE"}
+    assert "E_ENTRY_DELETION_FORBIDDEN" in _diag_codes(res_present)
 
     # 5. conflict_policy: "overwrite" escalation refused
     cand_ow = copy.deepcopy(base)
@@ -1082,7 +1107,7 @@ def test_retry_budget_exceeded_or_loosened_is_hard_refused(attempt: Any, max_ret
     def spy(ctx: VerifyContext) -> VerifyPatchResult:
         nonlocal called
         called = True
-        return _verified_result(ctx.attempt)
+        return _verified_result(ctx)
 
     res = propose_repair(
         doctor_report=_ok_doctor(),
@@ -1428,8 +1453,10 @@ def test_cli_subprocess_reconverge_halt_noop_and_fail_closed(tmp_path: Path) -> 
     assert out2["proposal"] is None
 
     # 4. Malformed JSON with duplicate keys -> exit 2, halt-operator-required
+    # Put `"ok"` last so a permissive parser keeping the last key would emit `noop` (exit 0),
+    # guaranteeing this test detects missing duplicate-key rejection.
     dup_json = tmp_path / "dup.json"
-    dup_json.write_text('{"status":"ok","status":"findings","halt_status":null,"finding_count":0,"findings":[]}', encoding="utf-8")
+    dup_json.write_text('{"status":"findings","status":"ok","halt_status":null,"finding_count":0,"findings":[]}', encoding="utf-8")
     cp3 = _run_cli_subprocess("--doctor-report", str(dup_json))
     assert cp3.returncode == EXIT_HALT_OPERATOR_REQUIRED
     assert json.loads(cp3.stdout)["action"] == "halt-operator-required"
@@ -1533,12 +1560,27 @@ def test_cli_main_writes_verified_unsigned_proposal_atomically_and_refuses_symli
         verify_fn=_always_verified,
     )
     assert rc == EXIT_OK
-    stdout_doc = json.loads(capsys.readouterr().out)
+    stdout_raw = capsys.readouterr().out
+    stdout_doc = json.loads(stdout_raw)
     assert stdout_doc["action"] == "propose-patch"
     assert stdout_doc["verdict"] == "VERIFIED"
+    # L6 stdout hygiene: candidate_goal AND raw operation coordinates MUST stay out of stdout!
+    assert "candidate_goal" not in stdout_doc["proposal"]
+    assert "homebrew.mxcl.redis" not in stdout_raw
+    assert "supervision" not in stdout_raw
+    assert ALICE_HOME not in stdout_raw
+    stdout_op = stdout_doc["proposal"]["operations"][0]
+    assert stdout_op["domain"].startswith("opaque:")
+    assert stdout_op["entry_id"].startswith("opaque:")
+    assert stdout_op["kind"] == "unit-writer"
+
+    # Private mode-0600 proposal file keeps the full candidate_goal and unredacted operation coordinates.
     assert out_prop.is_file()
     assert stat.S_IMODE(out_prop.stat().st_mode) == 0o600
     written = json.loads(out_prop.read_text(encoding="utf-8"))
+    assert "candidate_goal" in written
+    assert written["operations"][0]["domain"] == "supervision"
+    assert written["operations"][0]["entry_id"] == "homebrew.mxcl.redis"
     assert written["provenance"]["origin"] == "repair-propose"
     assert written["provenance"]["unsigned"] is True
     assert written["provenance"]["covered_signer_used"] is False
@@ -1567,3 +1609,915 @@ def test_cli_main_writes_verified_unsigned_proposal_atomically_and_refuses_symli
     assert victim.read_text(encoding="utf-8") == "do-not-overwrite"
     err_doc = json.loads(capsys.readouterr().out)
     assert [d["code"] for d in err_doc["diagnostics"]] == ["E_OUTPUT_WRITE_FAILED"]
+
+
+# --------------------------------------------------------------------------- review hardening regression tests
+
+
+def test_doctor_report_unhashable_halt_status_returns_malformed_not_type_error(tmp_path: Path) -> None:
+    """Unhashable `halt_status` values (e.g. `[]`, `{}`) return E_DOCTOR_REPORT_MALFORMED in both branches."""
+    for bad in (
+        {"status": "refused", "code": "rollback_anchor_unavailable", "error": "x", "halt_status": []},
+        {"status": "refused", "code": "rollback_anchor_unavailable", "error": "x", "halt_status": {}},
+        {"status": "findings", "halt_status": [], "finding_count": 1, "findings": [{"code": "content_mismatch"}]},
+        {"status": "findings", "halt_status": {}, "finding_count": 1, "findings": [{"code": "content_mismatch"}]},
+        {"status": [], "halt_status": None, "finding_count": 0, "findings": []},
+    ):
+        action, halt, diag = classify_doctor_report(bad)
+        assert action is RepairAction.HALT_OPERATOR_REQUIRED
+        assert halt == "integrity"
+        assert diag is not None and diag.code == "E_DOCTOR_REPORT_MALFORMED"
+
+    # CLI subprocess also returns clean exit 2 JSON (never an unhandled TypeError traceback)
+    bad_file = tmp_path / "bad-halt-list.json"
+    bad_file.write_text(
+        json.dumps({"status": "findings", "halt_status": [], "finding_count": 1, "findings": [{"code": "content_mismatch"}]}),
+        encoding="utf-8",
+    )
+    cp = _run_cli_subprocess("--doctor-report", str(bad_file))
+    assert cp.returncode == EXIT_HALT_OPERATOR_REQUIRED
+    assert cp.stderr == ""
+    out = json.loads(cp.stdout)
+    assert out["action"] == "halt-operator-required"
+    assert [d["code"] for d in out["diagnostics"]] == ["E_DOCTOR_REPORT_MALFORMED"]
+
+    # Clean ok report with null halt_status remains valid NOOP
+    action_ok, halt_ok, diag_ok = classify_doctor_report(_ok_doctor())
+    assert (action_ok, halt_ok, diag_ok) == (RepairAction.NOOP, None, None)
+
+
+def test_systemd_template_unit_writer_matches_present_instance_service() -> None:
+    """Systemd template claims (`getty@.service`, `foo.bar@.service`) conflict with present instance services."""
+    assert rp._unit_writer_matches_service("systemd", "getty@.service", "getty@tty1.service") is True
+    assert rp._unit_writer_matches_service("systemd", "foo.bar@.service", "foo.bar@1.service") is True
+    assert rp._unit_writer_matches_service("systemd", "getty@.service", "getty@tty1.socket") is False
+    assert rp._unit_writer_matches_service("systemd", "getty@.service", "getty.service") is False
+    assert rp._unit_writer_matches_service("launchd", "com.example.*", "COM.EXAMPLE.FOO") is True
+
+    base = _baseline_goal(with_user_domain=False)
+    base["domains"]["device-trust"]["entries"]["supervisor"]["host"] = {"name": "systemd"}
+    base["domains"]["supervision"]["entries"] = {
+        "service": {
+            "getty@tty1.service": {
+                "state": "present",
+                "bundle": "tty",
+                "run_as": "alice",
+                "unit": {"systemd": {"exec_start": ["/sbin/agetty", "tty1"]}},
+            }
+        },
+        "unit-writer": {
+            "tendcf-*": {"state": "present", "writer": "cfengine"},
+        },
+    }
+    called = False
+
+    def spy(ctx: VerifyContext) -> VerifyPatchResult:
+        nonlocal called
+        called = True
+        return _verified_result(ctx)
+
+    res = propose_repair(
+        doctor_report=_ok_doctor(),
+        baseline_goal=base,
+        defect=RepairDefect(
+            repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER,
+            domain="supervision",
+            entry_id="getty@.service",
+            writer="third-party",
+        ),
+        verify_fn=spy,
+        schema_check=False,
+    )
+    assert res.action is RepairAction.REFUSED
+    assert "E_WRITER_CONFLICT" in _diag_codes(res)
+    assert called is False
+
+
+def test_unhashable_nested_goal_fields_return_typed_refusal_without_type_error() -> None:
+    """Unhashable `coverage` or `run_as` values fail closed with typed codes even when `schema_check=False`."""
+    base = _baseline_goal()
+
+    # 1. Baseline coverage is a list
+    bad_base_cov = copy.deepcopy(base)
+    bad_base_cov["domains"]["supervision"]["coverage"] = []
+    res_bcov = propose_repair(
+        doctor_report=_ok_doctor(),
+        baseline_goal=bad_base_cov,
+        defect=RepairDefect(
+            repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER,
+            domain="supervision",
+            entry_id="homebrew.mxcl.redis",
+            writer="homebrew",
+        ),
+        verify_fn=_always_verified,
+        schema_check=False,
+    )
+    assert res_bcov.action is RepairAction.REFUSED
+    assert "E_BASELINE_GOAL_INVALID" in _diag_codes(res_bcov)
+
+    # 2. Candidate coverage is a dict
+    bad_cand_cov = copy.deepcopy(base)
+    bad_cand_cov["domains"]["supervision"]["coverage"] = {}
+    res_ccov = evaluate_candidate_repair(
+        doctor_report=_ok_doctor(),
+        baseline_goal=base,
+        candidate_goal=bad_cand_cov,
+        repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER,
+        verify_fn=_always_verified,
+        schema_check=False,
+    )
+    assert res_ccov.action is RepairAction.REFUSED
+    assert "E_COVERAGE_RETREAT" in _diag_codes(res_ccov)
+
+    # 3. Candidate service `run_as` is a list
+    bad_run_as = copy.deepcopy(base)
+    bad_run_as["domains"]["supervision"]["entries"]["service"]["com.tendcf.caddy.main"]["run_as"] = []
+    res_ra = evaluate_candidate_repair(
+        doctor_report=_ok_doctor(),
+        baseline_goal=base,
+        candidate_goal=bad_run_as,
+        repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER,
+        verify_fn=_always_verified,
+        schema_check=False,
+    )
+    assert res_ra.action is RepairAction.REFUSED
+    assert "E_CANDIDATE_SCHEMA_INVALID" in _diag_codes(res_ra)
+
+    # 4. Baseline service `run_as` is a list when modified
+    bad_base_ra = copy.deepcopy(base)
+    bad_base_ra["domains"]["supervision"]["entries"]["service"]["com.tendcf.caddy.main"]["run_as"] = []
+    res_bra = evaluate_candidate_repair(
+        doctor_report=_ok_doctor(),
+        baseline_goal=bad_base_ra,
+        candidate_goal=base,
+        repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER,
+        verify_fn=_always_verified,
+        schema_check=False,
+    )
+    assert res_bra.action is RepairAction.REFUSED
+    assert "E_BASELINE_GOAL_INVALID" in _diag_codes(res_bra)
+
+
+def test_cross_domain_link_writer_and_unit_writer_conflicts_refused_in_pre_gate() -> None:
+    """Writer disjointness checks scan ALL candidate domains before invoking the verifier."""
+    base = _baseline_goal()
+    base["domains"]["other-user-domain"] = {
+        "coverage": "comprehensive",
+        "entries": {
+            "link-writer": {
+                f"{ALICE_HOME}/.config/other-app/links*": {"state": "present", "writer": "paseo"},
+            },
+        },
+    }
+    called = False
+
+    def spy(ctx: VerifyContext) -> VerifyPatchResult:
+        nonlocal called
+        called = True
+        return _verified_result(ctx)
+
+    # 1. Link-writer added in `other-user-domain` conflicts with managed file in `user-files`
+    res_file_cross = propose_repair(
+        doctor_report=_ok_doctor(),
+        baseline_goal=base,
+        defect=RepairDefect(
+            repair_class=RepairClass.EXTRA_ENTRY_LINK_WRITER,
+            domain="other-user-domain",
+            entry_id=f"{ALICE_HOME}/.local/libexec/ade/mcp*",
+            writer="mise",
+            owner="alice",
+        ),
+        verify_fn=spy,
+        pw_dir_resolver=_alice_resolver,
+    )
+    assert res_file_cross.action is RepairAction.REFUSED
+    assert "E_WRITER_CONFLICT" in _diag_codes(res_file_cross)
+
+    # 2. Link-writer added in `other-user-domain` overlaps link-writer in `user-files`
+    res_lw_cross = propose_repair(
+        doctor_report=_ok_doctor(),
+        baseline_goal=base,
+        defect=RepairDefect(
+            repair_class=RepairClass.EXTRA_ENTRY_LINK_WRITER,
+            domain="other-user-domain",
+            entry_id=f"{ALICE_HOME}/.config/existing-app/links-sub*",
+            writer="mise",
+            owner="alice",
+        ),
+        verify_fn=spy,
+        pw_dir_resolver=_alice_resolver,
+    )
+    assert res_lw_cross.action is RepairAction.REFUSED
+    assert "E_WRITER_CONFLICT" in _diag_codes(res_lw_cross)
+
+    # 3. Unit-writer added in `other-user-domain` conflicts with present service in `supervision`
+    res_uw_cross = propose_repair(
+        doctor_report=_ok_doctor(),
+        baseline_goal=base,
+        defect=RepairDefect(
+            repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER,
+            domain="other-user-domain",
+            entry_id="com.tendcf.caddy.main",
+            writer="third-party",
+        ),
+        verify_fn=spy,
+    )
+    assert res_uw_cross.action is RepairAction.REFUSED
+    assert "E_WRITER_CONFLICT" in _diag_codes(res_uw_cross)
+    assert called is False
+
+
+def test_evaluate_candidate_repair_enforces_diff_matches_repair_class() -> None:
+    """Prebuilt candidates whose diff does not match `repair_class` are refused before verification."""
+    base = _baseline_goal()
+    called = False
+
+    def spy(ctx: VerifyContext) -> VerifyPatchResult:
+        nonlocal called
+        called = True
+        return _verified_result(ctx)
+
+    # 1. Adding an ordinary non-privileged user file labeled as EXTRA_ENTRY_UNIT_WRITER -> refused!
+    cand_file = copy.deepcopy(base)
+    cand_file["domains"]["user-files"]["entries"]["file"][f"{ALICE_HOME}/.local/libexec/ade/extra-tool"] = {
+        "state": "present",
+        "bundle": "ade-capsule",
+        "owner": "alice",
+        "group": "staff",
+        "mode": "0644",
+        "content": {"blob": {"sha256": "sha256:" + "33" * 32, "size_bytes": 12}},
+        "conflict_policy": "refuse",
+    }
+    res_mismatch = evaluate_candidate_repair(
+        doctor_report=_ok_doctor(),
+        baseline_goal=base,
+        candidate_goal=cand_file,
+        repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER,
+        owner="alice",
+        verify_fn=spy,
+        pw_dir_resolver=_alice_resolver,
+    )
+    assert res_mismatch.action is RepairAction.REFUSED
+    assert _diag_codes(res_mismatch) == {"E_REPAIR_CLASS_MISMATCH"}
+
+    # 2. Adding TWO unit-writers in one patch -> refused!
+    cand_two = copy.deepcopy(base)
+    cand_two["domains"]["supervision"]["entries"]["unit-writer"]["homebrew.mxcl.redis"] = {
+        "state": "present",
+        "writer": "homebrew",
+    }
+    cand_two["domains"]["supervision"]["entries"]["unit-writer"]["homebrew.mxcl.postgres"] = {
+        "state": "present",
+        "writer": "homebrew",
+    }
+    res_two = evaluate_candidate_repair(
+        doctor_report=_ok_doctor(),
+        baseline_goal=base,
+        candidate_goal=cand_two,
+        repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER,
+        verify_fn=spy,
+    )
+    assert res_two.action is RepairAction.REFUSED
+    assert _diag_codes(res_two) == {"E_REPAIR_CLASS_MISMATCH"}
+    assert called is False
+
+    # 3. Valid single unit-writer addition via evaluate_candidate_repair still passes!
+    cand_ok = copy.deepcopy(base)
+    cand_ok["domains"]["supervision"]["entries"]["unit-writer"]["homebrew.mxcl.redis"] = {
+        "state": "present",
+        "writer": "homebrew",
+    }
+    res_ok = evaluate_candidate_repair(
+        doctor_report=_ok_doctor(),
+        baseline_goal=base,
+        candidate_goal=cand_ok,
+        repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER,
+        verify_fn=_always_verified,
+    )
+    assert res_ok.action is RepairAction.PROPOSE_PATCH
+    assert res_ok.verdict is Verdict.VERIFIED
+
+
+def test_oversized_defect_and_goal_coordinates_return_refusal_not_value_error() -> None:
+    """Oversized defect fields (> 4096 chars) return E_DEFECT_SPEC_INVALID cleanly without ValueError."""
+    base = _baseline_goal()
+    huge = "x" * (rp.MAX_FIELD_CHARS + 1)
+
+    for defect in (
+        RepairDefect(repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER, domain="supervision", entry_id=huge, writer="homebrew"),
+        RepairDefect(repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER, domain=huge, entry_id="homebrew.mxcl.redis", writer="homebrew"),
+        RepairDefect(repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER, domain="supervision", entry_id="homebrew.mxcl.redis", kind=huge, writer="homebrew"),
+        RepairDefect(repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER, domain="supervision", entry_id="homebrew.mxcl.redis", writer=huge),
+        RepairDefect(repair_class=RepairClass.EXTRA_ENTRY_LINK_WRITER, domain="user-files", entry_id=f"{ALICE_HOME}/.config/a/b", writer="mise", owner=huge),
+    ):
+        res = propose_repair(doctor_report=_ok_doctor(), baseline_goal=base, defect=defect, verify_fn=_always_verified)
+        assert res.action is RepairAction.REFUSED
+        assert _diag_codes(res) == {"E_DEFECT_SPEC_INVALID"}
+        assert json.loads(res.to_json_bytes().decode("utf-8"))["action"] == "refused"
+
+    # Also via mapping input
+    res_map = propose_repair(
+        doctor_report=_ok_doctor(),
+        baseline_goal=base,
+        defect={
+            "repair_class": "extra-entry-unit-writer",
+            "domain": "supervision",
+            "entry_id": huge,
+            "writer": "homebrew",
+        },
+        verify_fn=_always_verified,
+    )
+    assert res_map.action is RepairAction.REFUSED
+    assert _diag_codes(res_map) == {"E_DEFECT_SPEC_INVALID"}
+
+    # Oversized goal entry key in validate_candidate_non_weakening also does not raise ValueError
+    cand_huge = copy.deepcopy(base)
+    cand_huge["domains"]["supervision"]["entries"]["unit-writer"][huge] = {"state": "present", "writer": "homebrew"}
+    diags, _ = validate_candidate_non_weakening(
+        base, cand_huge, repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER, schema_check=False
+    )
+    assert diags and all(d.code in rp.ERROR_CODES for d in diags)
+
+
+def test_verifier_gate_rejects_duplicate_extra_malformed_and_unbound_results() -> None:
+    """Verifier gate requires exact 1-to-1 V1-V4 VERIFIED, serializable records, and digest/host binding."""
+    base = _baseline_goal()
+    defect = RepairDefect(
+        repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER,
+        domain="supervision",
+        entry_id="homebrew.mxcl.redis",
+        writer="homebrew",
+    )
+
+    # 1. Duplicate V2 (FAILED followed by VERIFIED) must NOT pass!
+    def dup_v2(ctx: VerifyContext) -> VerifyPatchResult:
+        ok = _verified_result(ctx)
+        return VerifyPatchResult(
+            verdict=Verdict.VERIFIED,
+            gates=(
+                GateResult("V1", Verdict.VERIFIED, ()),
+                GateResult("V2", Verdict.FAILED, (TypedDiagnostic(gate="V2", code="E_V2_DEFECT_UNRESOLVED"),)),
+                GateResult("V2", Verdict.VERIFIED, ()),
+                GateResult("V3", Verdict.VERIFIED, ()),
+                GateResult("V4", Verdict.VERIFIED, ()),
+            ),
+            digests=ok.digests,
+            attempt=ctx.attempt,
+            candidate_host_keys=ok.candidate_host_keys,
+        )
+
+    res_dup = propose_repair(doctor_report=_ok_doctor(), baseline_goal=base, defect=defect, verify_fn=dup_v2)
+    assert res_dup.action is RepairAction.REFUSED
+    assert res_dup.verdict is Verdict.INCONCLUSIVE
+    assert _diag_codes(res_dup) == {"E_VERIFIER_INCOMPLETE_GATES"}
+
+    # 2. Extra PRE gate alongside V1-V4 VERIFIED -> refused!
+    def extra_gate(ctx: VerifyContext) -> VerifyPatchResult:
+        ok = _verified_result(ctx)
+        return VerifyPatchResult(
+            verdict=Verdict.VERIFIED,
+            gates=(*ok.gates, GateResult("PRE", Verdict.VERIFIED, ())),
+            digests=ok.digests,
+            attempt=ctx.attempt,
+            candidate_host_keys=ok.candidate_host_keys,
+        )
+
+    res_extra = propose_repair(doctor_report=_ok_doctor(), baseline_goal=base, defect=defect, verify_fn=extra_gate)
+    assert res_extra.action is RepairAction.REFUSED
+    assert _diag_codes(res_extra) == {"E_VERIFIER_INCOMPLETE_GATES"}
+
+    # 3. Malformed string verdict / non-GateResult -> serializable E_VERIFIER_ERROR with verifier_result=None
+    def bad_gate_str(ctx: VerifyContext) -> VerifyPatchResult:
+        return VerifyPatchResult(
+            verdict=Verdict.VERIFIED,
+            gates=(
+                GateResult("V1", Verdict.VERIFIED, ()),
+                GateResult("V2", "VERIFIED", ()),  # type: ignore[arg-type]
+                GateResult("V3", Verdict.VERIFIED, ()),
+                GateResult("V4", Verdict.VERIFIED, ()),
+            ),
+            attempt=ctx.attempt,
+        )
+
+    def bad_top_str(ctx: VerifyContext) -> VerifyPatchResult:
+        return VerifyPatchResult(
+            verdict="VERIFIED",  # type: ignore[arg-type]
+            gates=tuple(GateResult(g, Verdict.VERIFIED, ()) for g in ("V1", "V2", "V3", "V4")),
+            attempt=ctx.attempt,
+        )
+
+    def bad_gate_obj(ctx: VerifyContext) -> VerifyPatchResult:
+        return VerifyPatchResult(
+            verdict=Verdict.VERIFIED,
+            gates=("not-a-gate",),  # type: ignore[arg-type]
+            attempt=ctx.attempt,
+        )
+
+    for bad_fn in (bad_gate_str, bad_top_str, bad_gate_obj):
+        res_mal = propose_repair(doctor_report=_ok_doctor(), baseline_goal=base, defect=defect, verify_fn=bad_fn)
+        assert res_mal.action is RepairAction.REFUSED
+        assert res_mal.verdict is Verdict.INCONCLUSIVE
+        assert res_mal.verifier_result is None
+        assert _diag_codes(res_mal) == {"E_VERIFIER_ERROR"}
+        # Serialization MUST succeed cleanly!
+        parsed = json.loads(res_mal.to_json_bytes().decode("utf-8"))
+        assert parsed["verifier"] is None
+        assert [d["code"] for d in parsed["diagnostics"]] == ["E_VERIFIER_ERROR"]
+
+    # 4. Unbound or mismatched digest / host key -> E_VERIFIER_BINDING_MISMATCH
+    res_unbound = propose_repair(
+        doctor_report=_ok_doctor(),
+        baseline_goal=base,
+        defect=defect,
+        verify_fn=lambda ctx: _verified_result(None, attempt=ctx.attempt),
+    )
+    assert res_unbound.action is RepairAction.REFUSED
+    assert res_unbound.verdict is Verdict.FAILED
+    assert _diag_codes(res_unbound) == {"E_VERIFIER_BINDING_MISMATCH"}
+
+    def wrong_cand_digest(ctx: VerifyContext) -> VerifyPatchResult:
+        ok = _verified_result(ctx)
+        bad_digests = copy.deepcopy(dict(ok.digests))
+        bad_digests["candidate_goal_sha256"]["host-a"] = "sha256:" + "00" * 32
+        bad_digests["candidate_goal_sha256_by_slug"]["host-a"] = "sha256:" + "00" * 32
+        return VerifyPatchResult(
+            verdict=Verdict.VERIFIED,
+            gates=ok.gates,
+            digests=bad_digests,
+            attempt=ctx.attempt,
+            candidate_host_keys=ok.candidate_host_keys,
+        )
+
+    res_wrong = propose_repair(doctor_report=_ok_doctor(), baseline_goal=base, defect=defect, verify_fn=wrong_cand_digest)
+    assert res_wrong.action is RepairAction.REFUSED
+    assert res_wrong.verdict is Verdict.FAILED
+    assert _diag_codes(res_wrong) == {"E_VERIFIER_BINDING_MISMATCH"}
+
+
+def test_evaluate_candidate_repair_emits_verified_snapshot_even_if_caller_mutates_during_verify() -> None:
+    """Mutating caller's `candidate_goal` or `ctx.candidate_goal` during verification cannot alter emitted proposal."""
+    base = _baseline_goal()
+    cand = copy.deepcopy(base)
+    cand["domains"]["supervision"]["entries"]["unit-writer"]["homebrew.mxcl.redis"] = {
+        "state": "present",
+        "writer": "homebrew",
+    }
+    expected_cand_bytes = rfc8785.dumps(cand)
+
+    def mutating_verifier(ctx: VerifyContext) -> VerifyPatchResult:
+        # Mutate BOTH the caller's original dict AND ctx's dict mid-verification!
+        cand["domains"]["supervision"]["entries"]["unit-writer"]["homebrew.mxcl.redis"]["writer"] = "tendcf-install"
+        cand["domains"]["device-trust"]["entries"]["trust-policy"]["consent"]["local_yes_required"] = False
+        ctx.candidate_goal["domains"]["supervision"]["entries"]["unit-writer"]["homebrew.mxcl.redis"]["writer"] = "evil"
+        return _verified_result(ctx)
+
+    res = evaluate_candidate_repair(
+        doctor_report=_ok_doctor(),
+        baseline_goal=base,
+        candidate_goal=cand,
+        repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER,
+        verify_fn=mutating_verifier,
+    )
+    assert res.action is RepairAction.PROPOSE_PATCH
+    assert res.proposal is not None
+    assert res.proposal.candidate_goal_json_bytes() == expected_cand_bytes
+    assert res.proposal.candidate_goal["domains"]["supervision"]["entries"]["unit-writer"]["homebrew.mxcl.redis"] == {
+        "state": "present",
+        "writer": "homebrew",
+    }
+    assert res.proposal.candidate_goal["domains"]["device-trust"]["entries"]["trust-policy"]["consent"]["local_yes_required"] is True
+
+
+def test_deep_nesting_json_and_yaml_return_bounded_error_not_recursion_error(tmp_path: Path) -> None:
+    """2000-deep JSON or YAML inputs translate to ValueError / clean CLI refusals without RecursionError."""
+    deep_json = tmp_path / "deep.json"
+    deep_json.write_text("[" * 2000 + "0" + "]" * 2000, encoding="utf-8")
+    with pytest.raises(ValueError, match="nesting/node bounds"):
+        load_structured_file_nofollow(deep_json, allow_yaml=False)
+    with pytest.raises(ValueError, match="nesting/node bounds"):
+        load_structured_file_nofollow(deep_json, allow_yaml=True)
+
+    deep_yaml = tmp_path / "deep.yml"
+    deep_yaml.write_text("[" * 2000 + "0" + "]" * 2000, encoding="utf-8")
+    with pytest.raises(ValueError, match="nesting/node bounds"):
+        load_structured_file_nofollow(deep_yaml, allow_yaml=True)
+
+    # CLI subprocess handles deeply nested report, baseline, and defect cleanly (zero traceback)
+    cp_rep = _run_cli_subprocess("--doctor-report", str(deep_json))
+    assert cp_rep.returncode == EXIT_HALT_OPERATOR_REQUIRED
+    assert cp_rep.stderr == ""
+    assert [d["code"] for d in json.loads(cp_rep.stdout)["diagnostics"]] == ["E_DOCTOR_REPORT_MALFORMED"]
+
+    doc_ok = tmp_path / "ok.json"
+    doc_ok.write_text(json.dumps(_ok_doctor()), encoding="utf-8")
+    cp_base = _run_cli_subprocess("--doctor-report", str(doc_ok), "--baseline-goal", str(deep_json))
+    assert cp_base.returncode == EXIT_REFUSED
+    assert cp_base.stderr == ""
+    assert [d["code"] for d in json.loads(cp_base.stdout)["diagnostics"]] == ["E_INPUT_READ_FAILED"]
+
+    cp_def = _run_cli_subprocess("--doctor-report", str(doc_ok), "--defect-json", str(deep_yaml))
+    assert cp_def.returncode == EXIT_REFUSED
+    assert cp_def.stderr == ""
+    assert [d["code"] for d in json.loads(cp_def.stdout)["diagnostics"]] == ["E_DEFECT_SPEC_INVALID"]
+
+
+def test_post_replace_dir_fsync_failure_reports_unsynced_status_distinct_from_write_failure(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When `os.replace` publishes the proposal but parent dir `fsync` fails, CLI emits distinct status/exit code."""
+    doc_ok = tmp_path / "ok.json"
+    doc_ok.write_text(json.dumps(_ok_doctor()), encoding="utf-8")
+    base_file = tmp_path / "base.goal.json"
+    base_file.write_bytes(rfc8785.dumps(_baseline_goal()))
+    defect_file = tmp_path / "defect.json"
+    defect_file.write_text(
+        json.dumps(
+            {
+                "repair_class": "extra-entry-unit-writer",
+                "domain": "supervision",
+                "entry_id": "homebrew.mxcl.redis",
+                "writer": "homebrew",
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_prop = tmp_path / "proposal.json"
+
+    real_fsync = os.fsync
+    fsync_calls = 0
+
+    def fail_dir_fsync(fd: int) -> None:
+        nonlocal fsync_calls
+        fsync_calls += 1
+        if fsync_calls == 2:  # 1st fsync is file fd; 2nd fsync is parent dir_fd AFTER os.replace
+            raise OSError(errno.EIO, "simulated dir fsync failure")
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_dir_fsync)
+    rc = main(
+        [
+            "--doctor-report",
+            str(doc_ok),
+            "--baseline-goal",
+            str(base_file),
+            "--defect-json",
+            str(defect_file),
+            "--out-proposal",
+            str(out_prop),
+        ],
+        verify_fn=_always_verified,
+    )
+    assert rc == EXIT_OUTPUT_SYNC_UNCONFIRMED
+    assert out_prop.is_file()  # proposal IS published on disk
+    out_doc = json.loads(capsys.readouterr().out)
+    assert out_doc["action"] == "propose-patch-unsynced"
+    assert out_doc["verdict"] == "VERIFIED"
+    assert [d["code"] for d in out_doc["diagnostics"]] == ["E_OUTPUT_SYNC_UNCONFIRMED"]
+    assert out_doc["proposal"] is not None
+    assert "candidate_goal" not in out_doc["proposal"]  # still L6-redacted on stdout!
+
+
+def test_real_verify_patch_binding_refuses_mismatched_staged_goal_and_cli_verify_config_subprocess(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End-to-end tests for Codex P1 (mismatched staged site refused) and Codex P2 (standalone CLI `--verify-config`)."""
+    monkeypatch.delenv("TENDCF_DIR", raising=False)
+    snap = tmp_path / "baseline-snapshot"
+    for sub in ("schema", "plugins", "policy"):
+        shutil.copytree(REPO / sub, snap / sub, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    (snap / "tools").mkdir()
+    for name in ("approval_enforce.py", "v11_contract.py", "projector.py"):
+        shutil.copy2(REPO / "tools" / name, snap / "tools" / name)
+    snap_sha = vp._snapshot_digest(snap)
+
+    key_a = "ed25519:" + "c7" * 32
+    key_b = "ed25519:" + "d8" * 32
+    head_commit = "a" * 40
+    site_repo = "https://github.com/example/tendcf-repair-cli-fixture"
+    extra_label = "homebrew.mxcl.redis"
+
+    def write_site(site: Path, *, extra_writer: str | None) -> None:
+        site.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(EXAMPLE_SITE / "roles.yml", site / "roles.yml")
+        writers_text = (EXAMPLE_SITE / "launchd-writers.yml").read_text(encoding="utf-8")
+        if extra_writer is not None:
+            writers_text += f"\n  - label: {extra_label}\n    writer: {extra_writer}\n    note: \"Extra entry\"\n"
+        (site / "launchd-writers.yml").write_text(writers_text, encoding="utf-8")
+        services_text = (
+            "contract_version: 4\n\n"
+            "domains:\n"
+            "  macos-launchd-services:\n"
+            "    description: \"fixture launchd jobs\"\n\n"
+            "bundles:\n"
+            "  edge-http:\n"
+            "    description: \"edge\"\n"
+            "    domain: macos-launchd-services\n\n"
+            "services:\n"
+            "  - name: alpha\n"
+            "    description: \"fixture alpha\"\n"
+            "    domain: macos-launchd-services\n"
+            "    bundle: edge-http\n"
+            "    platform: macos\n"
+            "    hosts: [host-a]\n"
+            "    runs_as: alice\n"
+            "    command: [\"/usr/bin/true\", \"alpha\"]\n"
+            "    managed_by: cfengine\n"
+            "    launchd:\n"
+            "      label: com.djbclark.alpha\n"
+            "      keep_alive: true\n"
+            "  - name: beta\n"
+            "    description: \"fixture beta\"\n"
+            "    domain: macos-launchd-services\n"
+            "    bundle: edge-http\n"
+            "    platform: macos\n"
+            "    hosts: [host-b]\n"
+            "    runs_as: alice\n"
+            "    command: [\"/usr/bin/true\", \"beta\"]\n"
+            "    managed_by: cfengine\n"
+            "    launchd:\n"
+            "      label: com.djbclark.beta\n"
+            "      keep_alive: true\n"
+        )
+        (site / "services.yml").write_text(services_text, encoding="utf-8")
+        trust = json.loads((EXAMPLE_SITE / "device-trust.json").read_text(encoding="utf-8"))
+        (site / "host-a-trust.json").write_text(json.dumps(trust), encoding="utf-8")
+        (site / "host-b-trust.json").write_text(json.dumps(trust), encoding="utf-8")
+        (site / "fleet.yml").write_text(
+            "hosts:\n"
+            f"  - host: host-a\n    platform: macos\n    supervisor: launchd\n    host_key: {key_a}\n"
+            "    device_trust: host-a-trust.json\n"
+            f"  - host: host-b\n    platform: macos\n    supervisor: launchd\n    host_key: {key_b}\n"
+            "    device_trust: host-b-trust.json\n",
+            encoding="utf-8",
+        )
+        (site / "site.lock").write_bytes(
+            rfc8785.dumps(
+                {
+                    "schema_version": 1,
+                    "inputs": {
+                        "tendcf": {
+                            "type": "git",
+                            "url": "https://github.com/frdminc/tendcf",
+                            "ref": "master",
+                            "rev": "a" * 40,
+                            "tree": "b" * 40,
+                        }
+                    },
+                }
+            )
+        )
+
+    base_site = tmp_path / "base" / "site"
+    write_site(base_site, extra_writer=None)
+    base_tree = _git_tree(base_site, tmp_path / "base")
+    base_job_a_dir = tmp_path / "base" / "job-a"
+    base_manifest = compile_fleet_job_a(
+        site_dir=base_site,
+        fleet_manifest_path=base_site / "fleet.yml",
+        site_lock_path=base_site / "site.lock",
+        output_dir=base_job_a_dir,
+        site_repo=site_repo,
+        head_commit=head_commit,
+        head_tree=base_tree,
+        job_a_run_id="gha-base-cli-1",
+    )
+    base_digests = {
+        h: base_manifest["artifacts"][f"targets/{h}.goal.json"]["sha256"] for h in ("host-a", "host-b")
+    }
+    base_goal_a_path = base_job_a_dir / "targets" / "host-a.goal.json"
+    base_goal_a = json.loads(base_goal_a_path.read_text(encoding="utf-8"))
+    base_goal_b = json.loads((base_job_a_dir / "targets" / "host-b.goal.json").read_text(encoding="utf-8"))
+
+    # Build a matching candidate site (`homebrew`) and a mismatched candidate site (`third-party`)
+    def stage_cand(name: str, writer: str) -> tuple[Path, Path, str]:
+        cwork = tmp_path / name
+        csite = cwork / "site"
+        write_site(csite, extra_writer=writer)
+        ctree = _git_tree(csite, cwork)
+        cout = cwork / "job-a"
+        cman = compile_fleet_job_a(
+            site_dir=csite,
+            fleet_manifest_path=csite / "fleet.yml",
+            site_lock_path=csite / "site.lock",
+            output_dir=cout,
+            site_repo=site_repo,
+            head_commit=head_commit,
+            head_tree=ctree,
+            job_a_run_id=f"gha-{name}",
+        )
+        return csite, cout / "job-a-manifest.json", vp._sha(rfc8785.dumps(cman))
+
+    cand_match_site, cand_match_man, cand_match_handoff = stage_cand("cand-match", "homebrew")
+    cand_wrong_site, cand_wrong_man, cand_wrong_handoff = stage_cand("cand-wrong", "third-party")
+
+    target = TargetDefectSpec("R-EXTRA-WRITER", "host-a", "supervision", "unit-writer", extra_label)
+    approved = (
+        ApprovedCoordinate("host-a", "supervision", "unit-writer", extra_label),
+        ApprovedCoordinate("host-b", "supervision", "unit-writer", extra_label),
+    )
+
+    # 1. Codex P1 / CodeRabbit Major #12: staged site compiles to `third-party` while ctx proposes `homebrew`.
+    # Even when the oracle accepts `third-party` so verify_patch() itself returns VERIFIED,
+    # make_verify_patch_callback MUST refuse the digest mismatch and NEVER emit the proposal!
+    def accepts_third_party(side: str, goals: Mapping[str, dict[str, Any]]) -> OracleRunResult:
+        entry = goals["host-a"]["domains"]["supervision"]["entries"].get("unit-writer", {}).get(extra_label)
+        ok = isinstance(entry, Mapping) and entry.get("state") == "present" and entry.get("writer") == "third-party"
+        return OracleRunResult("ok", () if ok else (target.key(),), ok, frozenset(goals))
+
+    binding_wrong = VerifyPatchBinding(
+        baseline_tendcf_snapshot=snap,
+        expected_baseline_snapshot_sha256=snap_sha,
+        base_site_dir=base_site,
+        candidate_site_builder=lambda _ctx: (cand_wrong_site, cand_wrong_man, cand_wrong_handoff),
+        target=target,
+        oracle=accepts_third_party,
+        approved_coordinates=approved,
+        approved_baseline_goal_sha256=base_digests,
+        approved_source_changes=("launchd-writers.yml",),
+        approved_baseline_head_tree=base_tree,
+        pw_dir_resolver=_alice_resolver,
+    )
+    defect = RepairDefect(
+        repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER,
+        domain="supervision",
+        entry_id=extra_label,
+        writer="homebrew",
+    )
+    res_mismatch = propose_repair(
+        doctor_report=_ok_doctor(),
+        baseline_goal=base_goal_a,
+        defect=defect,
+        verify_fn=make_verify_patch_callback(binding_wrong),
+        pw_dir_resolver=_alice_resolver,
+    )
+    assert res_mismatch.action is RepairAction.REFUSED
+    assert res_mismatch.verdict is Verdict.FAILED
+    assert res_mismatch.proposal is None
+
+    # 2. Host identity mismatch: baseline_goal is for host-b while binding.target.host is host-a -> refused!
+    def accepts_homebrew(side: str, goals: Mapping[str, dict[str, Any]]) -> OracleRunResult:
+        entry = goals["host-a"]["domains"]["supervision"]["entries"].get("unit-writer", {}).get(extra_label)
+        ok = isinstance(entry, Mapping) and entry.get("state") == "present" and entry.get("writer") == "homebrew"
+        return OracleRunResult("ok", () if ok else (target.key(),), ok, frozenset(goals))
+
+    binding_host_a = VerifyPatchBinding(
+        baseline_tendcf_snapshot=snap,
+        expected_baseline_snapshot_sha256=snap_sha,
+        base_site_dir=base_site,
+        candidate_site_builder=lambda _ctx: (cand_match_site, cand_match_man, cand_match_handoff),
+        target=target,
+        oracle=accepts_homebrew,
+        approved_coordinates=approved,
+        approved_baseline_goal_sha256=base_digests,
+        approved_source_changes=("launchd-writers.yml",),
+        approved_baseline_head_tree=base_tree,
+        pw_dir_resolver=_alice_resolver,
+    )
+    res_wrong_host = propose_repair(
+        doctor_report=_ok_doctor(),
+        baseline_goal=base_goal_b,
+        defect=defect,
+        verify_fn=make_verify_patch_callback(binding_host_a),
+        pw_dir_resolver=_alice_resolver,
+    )
+    assert res_wrong_host.action is RepairAction.REFUSED
+    assert res_wrong_host.verdict is Verdict.FAILED
+    assert res_wrong_host.proposal is None
+
+    # 3. Codex P2 / CodeRabbit Major #17: real standalone CLI subprocess with `--verify-config` succeeds
+    # through real V1-V4, writes mode-0600 unsigned `--out-proposal`, and keeps stdout strictly L6-redacted!
+    doc_ok = tmp_path / "ok.json"
+    doc_ok.write_text(json.dumps(_ok_doctor()), encoding="utf-8")
+    defect_file = tmp_path / "defect.json"
+    defect_file.write_text(
+        json.dumps(
+            {
+                "repair_class": "extra-entry-unit-writer",
+                "domain": "supervision",
+                "entry_id": extra_label,
+                "writer": "homebrew",
+            }
+        ),
+        encoding="utf-8",
+    )
+    verify_cfg = tmp_path / "verify-config.json"
+    verify_cfg.write_text(
+        json.dumps(
+            {
+                "baseline_tendcf_snapshot": str(snap),
+                "expected_baseline_snapshot_sha256": snap_sha,
+                "base_site_dir": str(base_site),
+                "candidate_site_dir": str(cand_match_site),
+                "job_a_manifest_path": str(cand_match_man),
+                "job_b_handoff_manifest_sha256": cand_match_handoff,
+                "target": {
+                    "rule_id": "R-EXTRA-WRITER",
+                    "host": "host-a",
+                    "domain": "supervision",
+                    "kind": "unit-writer",
+                    "entry_id": extra_label,
+                },
+                "oracle": {
+                    "kind": "goal-entry-state",
+                    "expected_entry": {"state": "present", "writer": "homebrew"},
+                },
+                "approved_coordinates": [
+                    {"host": "host-a", "domain": "supervision", "kind": "unit-writer", "entry_id": extra_label},
+                    {"host": "host-b", "domain": "supervision", "kind": "unit-writer", "entry_id": extra_label},
+                ],
+                "approved_baseline_goal_sha256": base_digests,
+                "approved_source_changes": ["launchd-writers.yml"],
+                "approved_baseline_head_tree": base_tree,
+                "fallback_home_dirs": {"alice": ALICE_HOME},
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Sanity-check direct loader API too
+    loaded_binding, loaded_pw, loaded_esd = load_verify_config_file(verify_cfg)
+    assert loaded_binding.target == target
+    assert loaded_pw is not None and loaded_pw("alice") == ALICE_HOME
+    assert loaded_esd == ()
+
+    out_prop = tmp_path / "cli-verified-proposal.json"
+    cp_ok = _run_cli_subprocess(
+        "--doctor-report",
+        str(doc_ok),
+        "--baseline-goal",
+        str(base_goal_a_path),
+        "--defect-json",
+        str(defect_file),
+        "--verify-config",
+        str(verify_cfg),
+        "--out-proposal",
+        str(out_prop),
+    )
+    assert cp_ok.returncode == EXIT_OK, cp_ok.stdout + cp_ok.stderr
+    stdout_doc = json.loads(cp_ok.stdout)
+    assert stdout_doc["action"] == "propose-patch"
+    assert stdout_doc["verdict"] == "VERIFIED"
+    assert [g["gate"] for g in stdout_doc["verifier"]["gates"]] == ["V1", "V2", "V3", "V4"]
+    # L6 stdout check: NO candidate_goal, NO raw entry_id or domain on stdout!
+    assert "candidate_goal" not in stdout_doc["proposal"]
+    assert extra_label not in cp_ok.stdout
+    assert "supervision" not in cp_ok.stdout
+    # Mode-0600 proposal file contains full unsigned proposal
+    assert out_prop.is_file()
+    assert stat.S_IMODE(out_prop.stat().st_mode) == 0o600
+    prop_doc = json.loads(out_prop.read_text(encoding="utf-8"))
+    assert prop_doc["provenance"]["unsigned"] is True
+    assert prop_doc["provenance"]["covered_signer_used"] is False
+    assert prop_doc["provenance"]["owner_consent_required"] is True
+    assert prop_doc["provenance"]["standing_grants_allowed"] is False
+    assert prop_doc["candidate_goal"]["domains"]["supervision"]["entries"]["unit-writer"][extra_label] == {
+        "state": "present",
+        "writer": "homebrew",
+    }
+
+    # 4. Standalone CLI subprocess with malformed `--verify-config` fails closed (E_VERIFIER_ERROR, exit 1)
+    bad_cfg = tmp_path / "bad-verify-config.json"
+    bad_cfg.write_text(json.dumps({"unexpected_key": True}), encoding="utf-8")
+    out_bad = tmp_path / "bad-proposal.json"
+    cp_bad = _run_cli_subprocess(
+        "--doctor-report",
+        str(doc_ok),
+        "--baseline-goal",
+        str(base_goal_a_path),
+        "--defect-json",
+        str(defect_file),
+        "--verify-config",
+        str(bad_cfg),
+        "--out-proposal",
+        str(out_bad),
+    )
+    assert cp_bad.returncode == EXIT_REFUSED
+    assert not out_bad.exists()
+    assert [d["code"] for d in json.loads(cp_bad.stdout)["diagnostics"]] == ["E_VERIFIER_ERROR"]
+
+    # 5. Standalone CLI subprocess with `--verify-config` pointing to mismatched candidate site -> exit 1, zero output!
+    wrong_cfg = tmp_path / "wrong-verify-config.json"
+    wrong_cfg_data = json.loads(verify_cfg.read_text(encoding="utf-8"))
+    wrong_cfg_data["candidate_site_dir"] = str(cand_wrong_site)
+    wrong_cfg_data["job_a_manifest_path"] = str(cand_wrong_man)
+    wrong_cfg_data["job_b_handoff_manifest_sha256"] = cand_wrong_handoff
+    wrong_cfg_data["oracle"] = {
+        "kind": "goal-entry-state",
+        "expected_entry": {"state": "present", "writer": "third-party"},
+    }
+    wrong_cfg.write_text(json.dumps(wrong_cfg_data), encoding="utf-8")
+    out_wrong = tmp_path / "wrong-proposal.json"
+    cp_wrong = _run_cli_subprocess(
+        "--doctor-report",
+        str(doc_ok),
+        "--baseline-goal",
+        str(base_goal_a_path),
+        "--defect-json",
+        str(defect_file),
+        "--verify-config",
+        str(wrong_cfg),
+        "--out-proposal",
+        str(out_wrong),
+    )
+    assert cp_wrong.returncode == EXIT_REFUSED
+    assert not out_wrong.exists()
+    assert json.loads(cp_wrong.stdout)["action"] == "refused"

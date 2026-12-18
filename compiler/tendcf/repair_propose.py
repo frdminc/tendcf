@@ -14,12 +14,18 @@ goal-file defect specification) into either:
                                  verifier returns `FAILED` / `INCONCLUSIVE` (or is
                                  unavailable / incomplete / errors); ZERO candidate emitted
   - `"propose-patch"`         -- deterministic, non-privileged, non-weakening candidate
-                                 that passed ALL `V1`-`V4` gates (`Verdict.VERIFIED`);
-                                 emitted strictly as an UNSIGNED proposal carrying explicit
-                                 provenance metadata (`origin: "repair-propose"`,
-                                 `unsigned: True`, `covered_signer_used: False`,
+                                 that passed ALL `V1`-`V4` gates (`Verdict.VERIFIED`) and
+                                 cryptographically bound its verified digests/host key to
+                                 the exact emitted Goal-File; emitted strictly as an UNSIGNED
+                                 proposal carrying explicit provenance metadata
+                                 (`origin: "repair-propose"`, `unsigned: True`,
+                                 `covered_signer_used: False`,
                                  `owner_consent_required: True`,
                                  `standing_grants_allowed: False`).
+  - `"propose-patch-unsynced"` -- verified proposal atomically replaced the `--out-proposal`
+                                 file, but parent directory `fsync` failed so crash
+                                 durability is unconfirmed (distinct from pre-replace
+                                 refusal where the destination was untouched).
 
 Architectural invariants enforced fail-closed:
   - `L1` (re-converge-first): live drift is NEVER adopted into the Goal-File; any
@@ -29,19 +35,25 @@ Architectural invariants enforced fail-closed:
     invoke a covered signer or self-approval, and always require fresh per-change owner
     consent (standing grants forbidden).
   - `L5` (`V1`-`V4` + `max_retries <= 2`): every emitted candidate MUST pass an explicit
-    verification callback / `verify_patch.py` gate returning `Verdict.VERIFIED` with all
-    four gates `V1`-`V4` individually `VERIFIED`. `FAILED` and `INCONCLUSIVE` both fail
-    closed and suppress candidate emission.
+    verification callback / `verify_patch.py` gate returning `Verdict.VERIFIED` with
+    exactly one `VERIFIED` record for each of `V1`-`V4` and matching baseline/candidate
+    Goal-File digests and host identity. `FAILED` and `INCONCLUSIVE` both fail closed and
+    suppress candidate emission.
   - `E3` / `E9`: hard-refuses coverage retreat (or any automated coverage change),
     interlock removal or modification, any `device-trust` mutation, any `E9` privileged
     home path or validator-state path mutation, `conflict_policy: "overwrite"`, root
-    service mutations, and unauthorized deletions.
-  - `L6`: diagnostics and serialized reports emit ONLY closed public enums, SHA-256
-    digests, and `opaque:<sha256[:16]>` tokens -- raw host file contents, secrets,
-    doctor `detail` text, and exception messages never reach output.
+    service mutations, and entry deletions (`stale-tombstone-cleanup` is deferred
+    fail-closed until `verify_patch.py` V2 defines a cleanup-specific contract).
+  - `L6`: diagnostics and CLI stdout reports emit ONLY closed public enums, SHA-256
+    digests, and `opaque:<sha256[:16]>` tokens -- raw host file contents, candidate
+    Goal-Files, raw operation coordinates, secrets, doctor `detail` text, and exception
+    messages never reach stdout. Full candidate Goal-Files are written ONLY to an
+    explicit mode-0600 `--out-proposal` file on `VERIFIED`.
 
 Standalone CLI entrypoint:
     python -m tendcf.repair_propose --doctor-report <path> [options]
+    (pass `--verify-config <path>` for standalone V1-V4 verification + `--out-proposal`;
+    omitting `--verify-config` stays triage-only and fails closed with `E_VERIFIER_UNAVAILABLE`.)
 """
 
 from __future__ import annotations
@@ -91,10 +103,14 @@ from .verify_patch import (
     TRUST_DOMAIN,
     ApprovedCoordinate,
     ApprovedDomainCoverage,
+    GateResult,
     OracleFn,
+    OracleRunResult,
     TargetDefectSpec,
+    TypedDiagnostic,
     Verdict,
     VerifyPatchResult,
+    _pinned_oracle,
     opaque,
     verify_patch,
 )
@@ -104,6 +120,7 @@ __all__ = [
     "ERROR_CODES",
     "EXIT_HALT_OPERATOR_REQUIRED",
     "EXIT_OK",
+    "EXIT_OUTPUT_SYNC_UNCONFIRMED",
     "EXIT_RECONVERGE_FIRST",
     "EXIT_REFUSED",
     "HOME_PRIVILEGED_RELPATHS_FOLDED",
@@ -126,6 +143,7 @@ __all__ = [
     "is_privileged_link_writer_key",
     "is_privileged_path",
     "load_structured_file_nofollow",
+    "load_verify_config_file",
     "main",
     "make_verify_patch_callback",
     "propose_repair",
@@ -135,11 +153,12 @@ __all__ = [
 PROPOSAL_SCHEMA_VERSION = 1
 REPAIR_ORIGIN = "repair-propose"
 
-# CLI exit codes: non-zero for every halt, refusal, or pending re-convergence.
-EXIT_OK = 0  # noop or verified propose-patch
-EXIT_REFUSED = 1  # pre-gate refusal or V1-V4 FAILED / INCONCLUSIVE
+# CLI exit codes: non-zero for every halt, refusal, pending re-convergence, or unconfirmed dir sync.
+EXIT_OK = 0  # noop or verified propose-patch (durably synced when --out-proposal is set)
+EXIT_REFUSED = 1  # pre-gate refusal, V1-V4 FAILED/INCONCLUSIVE, or pre-replace write failure
 EXIT_HALT_OPERATOR_REQUIRED = 2  # integrity / needs-owner / needs-release / malformed / usage error
 EXIT_RECONVERGE_FIRST = 3  # L1: re-converge already-committed generation first (zero edits)
+EXIT_OUTPUT_SYNC_UNCONFIRMED = 4  # verified proposal replaced --out-proposal, but parent dir fsync failed
 
 MAX_REPORT_BYTES = 1024 * 1024  # 1 MiB
 MAX_GOAL_BYTES = 16 * 1024 * 1024  # 16 MiB
@@ -278,13 +297,13 @@ _LAUNCHD_UNIT_WRITER_ID_RE = re.compile(r"^[a-z][a-z0-9]*(?:\.[A-Za-z0-9][A-Za-z
 _SYSTEMD_UNIT_WRITER_ID_RE = re.compile(
     r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*@?\.(?:service|socket|timer|path)|[A-Za-z0-9._-]+[.-]\*)\Z"
 )
+_SYSTEMD_UNIT_TEMPLATE_RE = re.compile(r"^(.+@)\.(service|socket|timer|path)\Z")
 _RUNIT_UNIT_WRITER_ID_RE = re.compile(r"^[a-z][a-z0-9]*(?:\.[A-Za-z0-9][A-Za-z0-9_-]*)+\.\*\Z")
 
 # Non-privileged unit writers eligible for automated extra-entry burn-down (`tendcf-install` excluded).
 _SAFE_UNIT_WRITERS: frozenset[str] = frozenset(
     {"cfengine", "mise", "nix-darwin", "homebrew", "apple", "third-party"}
 )
-_SAFE_TOMBSTONE_KINDS: frozenset[str] = frozenset({"file", "symlink", "service"})
 _COVERAGE_RANK: Mapping[str, int] = {
     "comprehensive": 3,
     "not-yet-migrated": 2,
@@ -292,6 +311,7 @@ _COVERAGE_RANK: Mapping[str, int] = {
     "undeclared": 0,
 }
 _ROOT_IDENTITIES: frozenset[str] = frozenset({"root", "0"})
+_ALLOWED_GATE_LABELS: frozenset[str] = frozenset({"PRE", *GATES})
 
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _CLOEXEC = getattr(os, "O_CLOEXEC", 0)
@@ -315,6 +335,7 @@ ERROR_CODES: frozenset[str] = frozenset(
         "E_BASELINE_GOAL_INVALID",
         "E_DEFECT_SPEC_INVALID",
         "E_REPAIR_CLASS_UNSUPPORTED",
+        "E_REPAIR_CLASS_MISMATCH",
         "E_REPAIR_UNSUPPORTED_SUPERVISOR",
         "E_TARGET_NOT_STALE_TOMBSTONE",
         "E_WRITER_CONFLICT",
@@ -334,11 +355,13 @@ ERROR_CODES: frozenset[str] = frozenset(
         "E_VERIFIER_FAILED",
         "E_VERIFIER_INCONCLUSIVE",
         "E_VERIFIER_INCOMPLETE_GATES",
+        "E_VERIFIER_BINDING_MISMATCH",
         "E_VERIFIER_TIMEOUT",
         "E_VERIFIER_ERROR",
         # I/O / internal fail-closed
         "E_INPUT_READ_FAILED",
         "E_OUTPUT_WRITE_FAILED",
+        "E_OUTPUT_SYNC_UNCONFIRMED",
         "E_INTERNAL_ERROR",
     }
 )
@@ -348,11 +371,15 @@ class RepairAction(enum.StrEnum):
     NOOP = "noop"
     RECONVERGE_FIRST = "reconverge-first"
     PROPOSE_PATCH = "propose-patch"
+    PROPOSE_PATCH_UNSYNCED = "propose-patch-unsynced"
     HALT_OPERATOR_REQUIRED = "halt-operator-required"
     REFUSED = "refused"
 
 
 class RepairClass(enum.StrEnum):
+    """Supported bounded repair classes (`STALE_TOMBSTONE_CLEANUP` is deferred fail-closed
+    until `verify_patch.py` V2 defines a cleanup-specific contract)."""
+
     EXTRA_ENTRY_UNIT_WRITER = "extra-entry-unit-writer"
     EXTRA_ENTRY_LINK_WRITER = "extra-entry-link-writer"
     STALE_TOMBSTONE_CLEANUP = "stale-tombstone-cleanup"
@@ -368,6 +395,42 @@ def _sha256_bytes(data: bytes) -> str:
 
 def _canonical_sha256(doc: Any) -> str:
     return _sha256_bytes(rfc8785.dumps(doc))
+
+
+def _make_diag(
+    code: str,
+    *,
+    domain: Any = None,
+    kind: Any = None,
+    entry_id: Any = None,
+    host: Any = None,
+    digest: Any = None,
+) -> RepairDiagnostic:
+    """Construct a `RepairDiagnostic`, omitting any untrusted coordinate that exceeds L6 bounds."""
+    return RepairDiagnostic(
+        code=code,
+        domain=domain if isinstance(domain, str) and len(domain) <= MAX_FIELD_CHARS else None,
+        kind=kind if isinstance(kind, str) and len(kind) <= MAX_FIELD_CHARS else None,
+        entry_id=entry_id if isinstance(entry_id, str) and len(entry_id) <= MAX_FIELD_CHARS else None,
+        host=host if isinstance(host, str) and len(host) <= MAX_FIELD_CHARS else None,
+        digest=digest if isinstance(digest, str) and _SHA256_RE.match(digest) else None,
+    )
+
+
+def _extract_goal_entry(goal: Mapping[str, Any], domain: str, kind: str, entry_id: str) -> Any:
+    domains = goal.get("domains")
+    if not isinstance(domains, Mapping):
+        return None
+    dom = domains.get(domain)
+    if not isinstance(dom, Mapping):
+        return None
+    entries = dom.get("entries")
+    if not isinstance(entries, Mapping):
+        return None
+    kind_map = entries.get(kind)
+    if not isinstance(kind_map, Mapping):
+        return None
+    return kind_map.get(entry_id)
 
 
 def _opaque_or_none(value: str | None) -> str | None:
@@ -518,12 +581,12 @@ class PatchOperation:
             if digest is not None and not _SHA256_RE.match(digest):
                 raise ValueError("patch operation digest must be sha256:<64 hex>")
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, redact: bool = False) -> dict[str, Any]:
         return {
             "op": self.op,
-            "domain": self.domain,
-            "kind": self.kind,
-            "entry_id": self.entry_id,
+            "domain": opaque(self.domain) if redact else self.domain,
+            "kind": (self.kind if self.kind in PUBLIC_KINDS else opaque(self.kind)) if redact else self.kind,
+            "entry_id": opaque(self.entry_id) if redact else self.entry_id,
             "before_sha256": self.before_sha256,
             "after_sha256": self.after_sha256,
         }
@@ -559,6 +622,9 @@ class RepairDefect:
         for opt in (kind, writer, owner):
             if opt is not None and not isinstance(opt, str):
                 raise ValueError("optional defect fields must be strings when present")
+        for val in (rc, domain, entry_id, kind, writer, owner):
+            if val is not None and len(val) > MAX_FIELD_CHARS:
+                raise ValueError("defect specification field exceeds maximum length")
         return cls(
             repair_class=rc,
             domain=domain,
@@ -582,6 +648,9 @@ class VerifyContext:
     attempt: int
 
 
+# Verifier callback contract: every adapter / candidate-site builder / oracle MUST enforce
+# its own execution deadline and raise `TimeoutError` upon expiry (`_run_verifier_gate` maps
+# `TimeoutError` fail-closed to `Verdict.INCONCLUSIVE` / `E_VERIFIER_TIMEOUT`).
 VerifyCallback = Callable[[VerifyContext], VerifyPatchResult]
 
 
@@ -610,14 +679,16 @@ class CandidateProposal:
     def candidate_goal_json_bytes(self) -> bytes:
         return rfc8785.dumps(self.candidate_goal)
 
-    def to_dict(self, *, include_candidate_goal: bool = True) -> dict[str, Any]:
+    def to_dict(
+        self, *, include_candidate_goal: bool = True, redact_coordinates: bool = False
+    ) -> dict[str, Any]:
         out: dict[str, Any] = {
             "provenance": self.provenance.to_dict(),
             "repair_class": self.repair_class.value,
             "baseline_goal_sha256": self.baseline_goal_sha256,
             "candidate_goal_sha256": self.candidate_goal_sha256,
             "verifier_result_sha256": self.verifier_result_sha256,
-            "operations": [op.to_dict() for op in self.operations],
+            "operations": [op.to_dict(redact=redact_coordinates) for op in self.operations],
             "verifier_digests": copy.deepcopy(dict(self.verifier_digests)),
         }
         if include_candidate_goal:
@@ -639,13 +710,15 @@ class RepairProposeResult:
     proposal: CandidateProposal | None = None
 
     def __post_init__(self) -> None:
-        if self.action is RepairAction.PROPOSE_PATCH:
+        if self.action in (RepairAction.PROPOSE_PATCH, RepairAction.PROPOSE_PATCH_UNSYNCED):
             if self.verdict is not Verdict.VERIFIED or self.proposal is None:
                 raise ValueError("propose-patch requires Verdict.VERIFIED and a CandidateProposal")
         elif self.proposal is not None:
             raise ValueError("non-propose-patch outcomes MUST NOT carry a CandidateProposal")
 
-    def to_dict(self, *, include_candidate_goal: bool = True) -> dict[str, Any]:
+    def to_dict(
+        self, *, include_candidate_goal: bool = True, redact_coordinates: bool = False
+    ) -> dict[str, Any]:
         return {
             "schema_version": PROPOSAL_SCHEMA_VERSION,
             "action": self.action.value,
@@ -658,12 +731,22 @@ class RepairProposeResult:
             "proposal": (
                 None
                 if self.proposal is None
-                else self.proposal.to_dict(include_candidate_goal=include_candidate_goal)
+                else self.proposal.to_dict(
+                    include_candidate_goal=include_candidate_goal,
+                    redact_coordinates=redact_coordinates,
+                )
             ),
         }
 
-    def to_json_bytes(self, *, include_candidate_goal: bool = True) -> bytes:
-        return rfc8785.dumps(self.to_dict(include_candidate_goal=include_candidate_goal))
+    def to_json_bytes(
+        self, *, include_candidate_goal: bool = True, redact_coordinates: bool = False
+    ) -> bytes:
+        return rfc8785.dumps(
+            self.to_dict(
+                include_candidate_goal=include_candidate_goal,
+                redact_coordinates=redact_coordinates,
+            )
+        )
 
 
 # --------------------------------------------------------------------------- E9 privileged path checks
@@ -936,6 +1019,7 @@ def _triage_doctor_report(report: Any) -> _DoctorTriage:
             not isinstance(code, str)
             or not code
             or not isinstance(err, str)
+            or not isinstance(halt, str)
             or halt not in _DOCTOR_HALT_RANK
             or ("details" in report and not isinstance(details, Mapping))
         ):
@@ -944,7 +1028,7 @@ def _triage_doctor_report(report: Any) -> _DoctorTriage:
         eff = halt if _DOCTOR_HALT_RANK[halt] >= _DOCTOR_HALT_RANK[recomputed] else recomputed
         return _DoctorTriage(True, True, eff, "E_DOCTOR_CLI_REFUSAL")
 
-    if status not in ("ok", "findings", "busy"):
+    if not isinstance(status, str) or status not in ("ok", "findings", "busy"):
         return _DoctorTriage(False, False, "integrity", "E_DOCTOR_REPORT_MALFORMED")
     keys = set(report)
     if not {"status", "halt_status", "finding_count", "findings"} <= keys or not keys <= _DOCTOR_REPORT_ALLOWED_KEYS:
@@ -985,7 +1069,7 @@ def _triage_doctor_report(report: Any) -> _DoctorTriage:
             return _DoctorTriage(False, False, "integrity", "E_DOCTOR_REPORT_MALFORMED")
         return _DoctorTriage(True, False, None, None)
 
-    if declared_halt not in _DOCTOR_HALT_RANK or finding_count < 1:
+    if not isinstance(declared_halt, str) or declared_halt not in _DOCTOR_HALT_RANK or finding_count < 1:
         return _DoctorTriage(False, False, "integrity", "E_DOCTOR_REPORT_MALFORMED")
 
     worst = declared_halt
@@ -1056,7 +1140,14 @@ def _unit_writer_matches_service(supervisor: str, writer_key: str, service_id: s
     a, b = (writer_key.lower(), service_id.lower()) if supervisor == "launchd" else (writer_key, service_id)
     if a.endswith("*"):
         return b.startswith(a[:-1])
-    return a == b
+    if a == b:
+        return True
+    if supervisor == "systemd":
+        tmpl = _SYSTEMD_UNIT_TEMPLATE_RE.match(a)
+        if tmpl:
+            anchor, suffix = tmpl.group(1), "." + tmpl.group(2)
+            return b.startswith(anchor) and b.endswith(suffix) and len(b) > len(anchor) + len(suffix)
+    return False
 
 
 def _unit_writers_overlap(supervisor: str, k1: str, k2: str) -> bool:
@@ -1125,6 +1216,40 @@ def _tree_backs_privileged_path(
     return False
 
 
+def _validate_ops_match_repair_class(
+    repair_class: RepairClass,
+    ops: Sequence[PatchOperation],
+    candidate_goal: Mapping[str, Any],
+) -> list[RepairDiagnostic]:
+    """Ensure the candidate diff's kind, count, operation, and entry shape match `repair_class`."""
+    if repair_class is RepairClass.STALE_TOMBSTONE_CLEANUP:
+        return [RepairDiagnostic(code="E_REPAIR_CLASS_UNSUPPORTED")]
+    if repair_class is RepairClass.EXTRA_ENTRY_UNIT_WRITER:
+        expected_kind = "unit-writer"
+        allowed_writers: Collection[str] = _SAFE_UNIT_WRITERS
+    elif repair_class is RepairClass.EXTRA_ENTRY_LINK_WRITER:
+        expected_kind = "link-writer"
+        allowed_writers = VALID_LINK_WRITERS
+    else:
+        return [RepairDiagnostic(code="E_REPAIR_CLASS_UNSUPPORTED")]
+
+    if len(ops) != 1:
+        return [RepairDiagnostic(code="E_REPAIR_CLASS_MISMATCH")]
+    op = ops[0]
+    if op.op != "add" or op.kind != expected_kind:
+        return [_make_diag("E_REPAIR_CLASS_MISMATCH", domain=op.domain, kind=op.kind, entry_id=op.entry_id)]
+    cand_entry = _extract_goal_entry(candidate_goal, op.domain, op.kind, op.entry_id)
+    if (
+        not isinstance(cand_entry, Mapping)
+        or set(cand_entry) != {"state", "writer"}
+        or cand_entry.get("state") != "present"
+        or not isinstance(cand_entry.get("writer"), str)
+        or cand_entry.get("writer") not in allowed_writers
+    ):
+        return [_make_diag("E_REPAIR_CLASS_MISMATCH", domain=op.domain, kind=op.kind, entry_id=op.entry_id)]
+    return []
+
+
 def validate_candidate_non_weakening(
     baseline_goal: Mapping[str, Any],
     candidate_goal: Mapping[str, Any],
@@ -1142,6 +1267,9 @@ def validate_candidate_non_weakening(
     """
     diags: list[RepairDiagnostic] = []
     ops: list[PatchOperation] = []
+
+    if repair_class is RepairClass.STALE_TOMBSTONE_CLEANUP:
+        return [RepairDiagnostic(code="E_REPAIR_CLASS_UNSUPPORTED")], []
 
     if not _basic_goal_valid(baseline_goal):
         return [RepairDiagnostic(code="E_BASELINE_GOAL_INVALID")], []
@@ -1170,60 +1298,93 @@ def validate_candidate_non_weakening(
     supervisor = _extract_supervisor(baseline_goal)
     assert supervisor is not None
 
+    # Pre-index cross-domain entries in candidate_goal for fleet-wide writer disjointness checks
+    # (parity with `tools/v11_contract.py` for link-writers and `tools/schema_lint.py` for unit-writers).
+    cand_all_managed_paths: list[tuple[str, str]] = []
+    cand_all_link_writers: list[tuple[str, str]] = []
+    cand_all_present_services: list[tuple[str, str]] = []
+    cand_all_unit_writers: list[tuple[str, str]] = []
+    for cdom_name, cdom_val in sorted(cand_domains.items()):
+        if cdom_name == TRUST_DOMAIN or not isinstance(cdom_val, Mapping):
+            continue
+        cent = cdom_val.get("entries")
+        if not isinstance(cent, Mapping):
+            continue
+        for mkind in ("file", "symlink"):
+            mmap = cent.get(mkind)
+            if isinstance(mmap, Mapping):
+                for mp in mmap:
+                    if isinstance(mp, str):
+                        cand_all_managed_paths.append((cdom_name, mp))
+        lw_map_all = cent.get("link-writer")
+        if isinstance(lw_map_all, Mapping):
+            for lw_k in lw_map_all:
+                if isinstance(lw_k, str):
+                    cand_all_link_writers.append((cdom_name, lw_k))
+        svc_map_all = cent.get("service")
+        if isinstance(svc_map_all, Mapping):
+            for svc_k, svc_v in svc_map_all.items():
+                if isinstance(svc_k, str) and isinstance(svc_v, Mapping) and svc_v.get("state") == "present":
+                    cand_all_present_services.append((cdom_name, svc_k))
+        uw_map_all = cent.get("unit-writer")
+        if isinstance(uw_map_all, Mapping):
+            for uw_k in uw_map_all:
+                if isinstance(uw_k, str):
+                    cand_all_unit_writers.append((cdom_name, uw_k))
+
     # 2. Coverage non-weakening & automated coverage-immutability across every domain.
     all_domains = sorted((set(base_domains) | set(cand_domains)) - {TRUST_DOMAIN})
     for dom in all_domains:
         bdom = base_domains.get(dom)
         cdom = cand_domains.get(dom)
         if bdom is not None and not isinstance(bdom, Mapping):
-            diags.append(RepairDiagnostic(code="E_BASELINE_GOAL_INVALID", domain=dom))
+            diags.append(_make_diag("E_BASELINE_GOAL_INVALID", domain=dom))
             continue
         if cdom is not None and not isinstance(cdom, Mapping):
-            diags.append(RepairDiagnostic(code="E_CANDIDATE_SCHEMA_INVALID", domain=dom))
+            diags.append(_make_diag("E_CANDIDATE_SCHEMA_INVALID", domain=dom))
             continue
         bcov = bdom.get("coverage") if bdom is not None else "undeclared"
         ccov = cdom.get("coverage") if cdom is not None else "undeclared"
-        if bcov not in _COVERAGE_RANK or ccov not in _COVERAGE_RANK:
-            diags.append(RepairDiagnostic(code="E_COVERAGE_RETREAT", domain=dom))
+        if not isinstance(bcov, str) or bcov not in _COVERAGE_RANK:
+            diags.append(_make_diag("E_BASELINE_GOAL_INVALID", domain=dom))
+            continue
+        if not isinstance(ccov, str) or ccov not in _COVERAGE_RANK:
+            diags.append(_make_diag("E_COVERAGE_RETREAT", domain=dom))
             continue
         if _COVERAGE_RANK[ccov] < _COVERAGE_RANK[bcov]:
-            diags.append(RepairDiagnostic(code="E_COVERAGE_RETREAT", domain=dom))
+            diags.append(_make_diag("E_COVERAGE_RETREAT", domain=dom))
         elif ccov != bcov:
-            diags.append(RepairDiagnostic(code="E_COVERAGE_CHANGE_FORBIDDEN", domain=dom))
+            diags.append(_make_diag("E_COVERAGE_CHANGE_FORBIDDEN", domain=dom))
 
         bentries = (bdom.get("entries") or {}) if bdom is not None else {}
         centries = (cdom.get("entries") or {}) if cdom is not None else {}
         if not isinstance(bentries, Mapping) or not isinstance(centries, Mapping):
-            diags.append(RepairDiagnostic(code="E_CANDIDATE_SCHEMA_INVALID", domain=dom))
+            diags.append(_make_diag("E_CANDIDATE_SCHEMA_INVALID", domain=dom))
             continue
 
         # Positive coverage preservation: non-deliberately-unmanaged domain cannot become empty.
         if cdom is not None and ccov != "deliberately-unmanaged":
             cand_count = sum(len(m) for m in centries.values() if isinstance(m, Mapping))
             if cand_count == 0:
-                diags.append(RepairDiagnostic(code="E_COVERAGE_RETREAT", domain=dom))
+                diags.append(_make_diag("E_COVERAGE_RETREAT", domain=dom))
 
         # 3. Interlock preservation (no removal, no state demotion, no parameter weakening/mutation).
         b_interlocks = bentries.get("interlock") or {}
         c_interlocks = centries.get("interlock") or {}
         if not isinstance(b_interlocks, Mapping) or not isinstance(c_interlocks, Mapping):
-            diags.append(RepairDiagnostic(code="E_INTERLOCK_WEAKENED", domain=dom, kind="interlock"))
+            diags.append(_make_diag("E_INTERLOCK_WEAKENED", domain=dom, kind="interlock"))
         else:
             for il_id, b_il in sorted(b_interlocks.items()):
                 c_il = c_interlocks.get(il_id)
                 if c_il is None:
-                    diags.append(
-                        RepairDiagnostic(code="E_INTERLOCK_WEAKENED", domain=dom, kind="interlock", entry_id=il_id)
-                    )
+                    diags.append(_make_diag("E_INTERLOCK_WEAKENED", domain=dom, kind="interlock", entry_id=il_id))
                     continue
                 try:
                     same = rfc8785.dumps(b_il) == rfc8785.dumps(c_il)
                 except (TypeError, ValueError):
                     same = False
                 if not same:
-                    diags.append(
-                        RepairDiagnostic(code="E_INTERLOCK_WEAKENED", domain=dom, kind="interlock", entry_id=il_id)
-                    )
+                    diags.append(_make_diag("E_INTERLOCK_WEAKENED", domain=dom, kind="interlock", entry_id=il_id))
 
         # 4. Per-entry diff & privilege / E9 / deletion / writer-conflict checks.
         all_kinds = sorted(set(bentries) | set(centries))
@@ -1231,7 +1392,7 @@ def validate_candidate_non_weakening(
             bmap = bentries.get(kind) or {}
             cmap = centries.get(kind) or {}
             if not isinstance(bmap, Mapping) or not isinstance(cmap, Mapping):
-                diags.append(RepairDiagnostic(code="E_CANDIDATE_SCHEMA_INVALID", domain=dom, kind=str(kind)))
+                diags.append(_make_diag("E_CANDIDATE_SCHEMA_INVALID", domain=dom, kind=kind))
                 continue
             for eid in sorted(set(bmap) | set(cmap)):
                 old = bmap.get(eid)
@@ -1240,78 +1401,31 @@ def validate_candidate_non_weakening(
                     old_bytes = None if old is None else rfc8785.dumps(old)
                     new_bytes = None if new is None else rfc8785.dumps(new)
                 except (TypeError, ValueError):
-                    diags.append(
-                        RepairDiagnostic(code="E_CANDIDATE_SCHEMA_INVALID", domain=dom, kind=kind, entry_id=eid)
-                    )
+                    diags.append(_make_diag("E_CANDIDATE_SCHEMA_INVALID", domain=dom, kind=kind, entry_id=eid))
                     continue
                 if old_bytes == new_bytes:
                     continue
 
-                if kind not in PUBLIC_KINDS:
-                    diags.append(
-                        RepairDiagnostic(code="E_CANDIDATE_SCHEMA_INVALID", domain=dom, kind=str(kind), entry_id=eid)
-                    )
+                if not isinstance(kind, str) or kind not in PUBLIC_KINDS:
+                    diags.append(_make_diag("E_CANDIDATE_SCHEMA_INVALID", domain=dom, kind=kind, entry_id=eid))
                     continue
 
                 if kind == "interlock":
-                    diags.append(
-                        RepairDiagnostic(code="E_INTERLOCK_WEAKENED", domain=dom, kind="interlock", entry_id=eid)
-                    )
+                    diags.append(_make_diag("E_INTERLOCK_WEAKENED", domain=dom, kind="interlock", entry_id=eid))
                     continue
 
                 if kind == "artifact-tree":
                     if _tree_backs_privileged_path(
                         dom, eid, baseline_goal, candidate_goal, pw_dir_resolver=pw_dir_resolver, extra_state_dirs=extra_state_dirs
                     ):
-                        diags.append(
-                            RepairDiagnostic(code="E_PRIVILEGED_PATH_FORBIDDEN", domain=dom, kind=kind, entry_id=eid)
-                        )
+                        diags.append(_make_diag("E_PRIVILEGED_PATH_FORBIDDEN", domain=dom, kind=kind, entry_id=eid))
                     else:
-                        diags.append(
-                            RepairDiagnostic(code="E_PRIVILEGED_MUTATION_FORBIDDEN", domain=dom, kind=kind, entry_id=eid)
-                        )
+                        diags.append(_make_diag("E_PRIVILEGED_MUTATION_FORBIDDEN", domain=dom, kind=kind, entry_id=eid))
                     continue
 
-                # Deletion / present->absent checks
+                # Unconditional entry-deletion refusal (`STALE_TOMBSTONE_CLEANUP` deferred pending V2 contract).
                 if new is None and old is not None:
-                    old_state = old.get("state") if isinstance(old, Mapping) else None
-                    if (
-                        old_state != "absent"
-                        or repair_class is not RepairClass.STALE_TOMBSTONE_CLEANUP
-                        or kind not in _SAFE_TOMBSTONE_KINDS
-                    ):
-                        diags.append(
-                            RepairDiagnostic(code="E_ENTRY_DELETION_FORBIDDEN", domain=dom, kind=kind, entry_id=eid)
-                        )
-                        continue
-                    if kind in ("file", "symlink"):
-                        tomb_owner = (
-                            old.get("owner")
-                            if isinstance(old, Mapping) and isinstance(old.get("owner"), str)
-                            else explicit_owner
-                        )
-                        if is_privileged_path(
-                            eid,
-                            owner=tomb_owner,
-                            pw_dir_resolver=pw_dir_resolver,
-                            extra_state_dirs=extra_state_dirs,
-                        ):
-                            diags.append(
-                                RepairDiagnostic(
-                                    code="E_PRIVILEGED_PATH_FORBIDDEN", domain=dom, kind=kind, entry_id=eid
-                                )
-                            )
-                            continue
-                    ops.append(
-                        PatchOperation(
-                            op="remove-tombstone",
-                            domain=dom,
-                            kind=kind,
-                            entry_id=eid,
-                            before_sha256=_sha256_bytes(old_bytes) if old_bytes is not None else None,
-                            after_sha256=None,
-                        )
-                    )
+                    diags.append(_make_diag("E_ENTRY_DELETION_FORBIDDEN", domain=dom, kind=kind, entry_id=eid))
                     continue
 
                 if (
@@ -1320,9 +1434,7 @@ def validate_candidate_non_weakening(
                     and isinstance(new, Mapping)
                     and new.get("state") == "absent"
                 ):
-                    diags.append(
-                        RepairDiagnostic(code="E_ENTRY_DELETION_FORBIDDEN", domain=dom, kind=kind, entry_id=eid)
-                    )
+                    diags.append(_make_diag("E_ENTRY_DELETION_FORBIDDEN", domain=dom, kind=kind, entry_id=eid))
                     continue
 
                 # Kind-specific privilege & E9 checks on added / updated entries
@@ -1331,9 +1443,7 @@ def validate_candidate_non_weakening(
                         isinstance(new, Mapping) and new.get("conflict_policy") == "overwrite"
                     ):
                         diags.append(
-                            RepairDiagnostic(
-                                code="E_PRIVILEGED_MUTATION_FORBIDDEN", domain=dom, kind=kind, entry_id=eid
-                            )
+                            _make_diag("E_PRIVILEGED_MUTATION_FORBIDDEN", domain=dom, kind=kind, entry_id=eid)
                         )
                     owners_to_check: list[str | None] = []
                     if isinstance(old, Mapping) and "owner" in old:
@@ -1351,24 +1461,18 @@ def validate_candidate_non_weakening(
                         )
                         for ow in owners_to_check
                     ):
-                        diags.append(
-                            RepairDiagnostic(code="E_PRIVILEGED_PATH_FORBIDDEN", domain=dom, kind=kind, entry_id=eid)
-                        )
+                        diags.append(_make_diag("E_PRIVILEGED_PATH_FORBIDDEN", domain=dom, kind=kind, entry_id=eid))
                     if kind == "symlink" and isinstance(new, Mapping) and new.get("state") == "present":
                         target = new.get("target")
                         if not isinstance(target, Mapping) or "dev_path" in target:
                             diags.append(
-                                RepairDiagnostic(
-                                    code="E_PRIVILEGED_MUTATION_FORBIDDEN", domain=dom, kind=kind, entry_id=eid
-                                )
+                                _make_diag("E_PRIVILEGED_MUTATION_FORBIDDEN", domain=dom, kind=kind, entry_id=eid)
                             )
 
                 elif kind == "link-writer":
                     if supervisor != "launchd":
                         diags.append(
-                            RepairDiagnostic(
-                                code="E_REPAIR_UNSUPPORTED_SUPERVISOR", domain=dom, kind=kind, entry_id=eid
-                            )
+                            _make_diag("E_REPAIR_UNSUPPORTED_SUPERVISOR", domain=dom, kind=kind, entry_id=eid)
                         )
                     if is_privileged_link_writer_key(
                         eid,
@@ -1376,33 +1480,22 @@ def validate_candidate_non_weakening(
                         pw_dir_resolver=pw_dir_resolver,
                         extra_state_dirs=extra_state_dirs,
                     ):
-                        diags.append(
-                            RepairDiagnostic(code="E_PRIVILEGED_PATH_FORBIDDEN", domain=dom, kind=kind, entry_id=eid)
-                        )
+                        diags.append(_make_diag("E_PRIVILEGED_PATH_FORBIDDEN", domain=dom, kind=kind, entry_id=eid))
                     if (
                         isinstance(old, Mapping)
                         and old.get("state") == "present"
                         and isinstance(new, Mapping)
                         and old.get("writer") != new.get("writer")
                     ):
-                        diags.append(RepairDiagnostic(code="E_WRITER_CONFLICT", domain=dom, kind=kind, entry_id=eid))
-                    # Disjointness against all files, symlinks, and other link-writers in candidate domain
-                    for managed_kind in ("file", "symlink"):
-                        managed_map = centries.get(managed_kind) or {}
-                        if isinstance(managed_map, Mapping):
-                            for mp in managed_map:
-                                if link_writer_conflicts_with_managed_path(eid, mp):
-                                    diags.append(
-                                        RepairDiagnostic(
-                                            code="E_WRITER_CONFLICT", domain=dom, kind=kind, entry_id=eid
-                                        )
-                                    )
-                                    break
-                    for other_lw in cmap:
-                        if other_lw != eid and link_writers_conflict(eid, other_lw):
-                            diags.append(
-                                RepairDiagnostic(code="E_WRITER_CONFLICT", domain=dom, kind=kind, entry_id=eid)
-                            )
+                        diags.append(_make_diag("E_WRITER_CONFLICT", domain=dom, kind=kind, entry_id=eid))
+                    # Cross-domain disjointness against ALL managed files/symlinks and ALL other link-writers.
+                    for _other_dom, mp in cand_all_managed_paths:
+                        if link_writer_conflicts_with_managed_path(eid, mp):
+                            diags.append(_make_diag("E_WRITER_CONFLICT", domain=dom, kind=kind, entry_id=eid))
+                            break
+                    for other_dom, other_lw in cand_all_link_writers:
+                        if (other_dom != dom or other_lw != eid) and link_writers_conflict(eid, other_lw):
+                            diags.append(_make_diag("E_WRITER_CONFLICT", domain=dom, kind=kind, entry_id=eid))
                             break
 
                 elif kind == "unit-writer":
@@ -1411,9 +1504,7 @@ def validate_candidate_non_weakening(
                         supervisor, eid, writer
                     ):
                         diags.append(
-                            RepairDiagnostic(
-                                code="E_PRIVILEGED_MUTATION_FORBIDDEN", domain=dom, kind=kind, entry_id=eid
-                            )
+                            _make_diag("E_PRIVILEGED_MUTATION_FORBIDDEN", domain=dom, kind=kind, entry_id=eid)
                         )
                     if (
                         isinstance(old, Mapping)
@@ -1421,35 +1512,30 @@ def validate_candidate_non_weakening(
                         and isinstance(new, Mapping)
                         and old.get("writer") != new.get("writer")
                     ):
-                        diags.append(RepairDiagnostic(code="E_WRITER_CONFLICT", domain=dom, kind=kind, entry_id=eid))
-                    svc_map = centries.get("service") or {}
-                    if isinstance(svc_map, Mapping):
-                        for svc_id, svc_entry in svc_map.items():
-                            if (
-                                isinstance(svc_entry, Mapping)
-                                and svc_entry.get("state") == "present"
-                                and _unit_writer_matches_service(supervisor, eid, svc_id)
-                            ):
-                                diags.append(
-                                    RepairDiagnostic(code="E_WRITER_CONFLICT", domain=dom, kind=kind, entry_id=eid)
-                                )
-                                break
-                    for other_uw in cmap:
-                        if other_uw != eid and _unit_writers_overlap(supervisor, eid, other_uw):
-                            diags.append(
-                                RepairDiagnostic(code="E_WRITER_CONFLICT", domain=dom, kind=kind, entry_id=eid)
-                            )
+                        diags.append(_make_diag("E_WRITER_CONFLICT", domain=dom, kind=kind, entry_id=eid))
+                    # Cross-domain disjointness against ALL present services and ALL other unit-writers.
+                    for _other_dom, svc_id in cand_all_present_services:
+                        if _unit_writer_matches_service(supervisor, eid, svc_id):
+                            diags.append(_make_diag("E_WRITER_CONFLICT", domain=dom, kind=kind, entry_id=eid))
+                            break
+                    for other_dom, other_uw in cand_all_unit_writers:
+                        if (other_dom != dom or other_uw != eid) and _unit_writers_overlap(supervisor, eid, other_uw):
+                            diags.append(_make_diag("E_WRITER_CONFLICT", domain=dom, kind=kind, entry_id=eid))
                             break
 
                 elif kind == "service":
-                    for side in (old, new):
-                        if isinstance(side, Mapping) and side.get("run_as") in _ROOT_IDENTITIES:
-                            diags.append(
-                                RepairDiagnostic(
-                                    code="E_PRIVILEGED_MUTATION_FORBIDDEN", domain=dom, kind=kind, entry_id=eid
+                    for is_new, side in ((False, old), (True, new)):
+                        if isinstance(side, Mapping) and "run_as" in side:
+                            run_as = side.get("run_as")
+                            if run_as is not None and not isinstance(run_as, str):
+                                code = "E_CANDIDATE_SCHEMA_INVALID" if is_new else "E_BASELINE_GOAL_INVALID"
+                                diags.append(_make_diag(code, domain=dom, kind=kind, entry_id=eid))
+                                break
+                            if isinstance(run_as, str) and run_as in _ROOT_IDENTITIES:
+                                diags.append(
+                                    _make_diag("E_PRIVILEGED_MUTATION_FORBIDDEN", domain=dom, kind=kind, entry_id=eid)
                                 )
-                            )
-                            break
+                                break
 
                 ops.append(
                     PatchOperation(
@@ -1464,6 +1550,9 @@ def validate_candidate_non_weakening(
 
     if not diags and not ops:
         diags.append(RepairDiagnostic(code="E_CANDIDATE_NO_CHANGE"))
+
+    if not diags:
+        diags.extend(_validate_ops_match_repair_class(repair_class, ops, candidate_goal))
 
     if not diags:
         if not _check_repertoire_and_nfc(candidate_goal):
@@ -1503,15 +1592,33 @@ def _synthesize_candidate_goal(
     if not _basic_goal_valid(baseline_goal):
         return None, None, [RepairDiagnostic(code="E_BASELINE_GOAL_INVALID")]
 
+    if not isinstance(defect.repair_class, (RepairClass, str)):
+        return None, None, [RepairDiagnostic(code="E_REPAIR_CLASS_UNSUPPORTED")]
     try:
         rc = defect.repair_class if isinstance(defect.repair_class, RepairClass) else RepairClass(defect.repair_class)
     except ValueError:
         return None, None, [RepairDiagnostic(code="E_REPAIR_CLASS_UNSUPPORTED")]
 
+    # Stale-tombstone cleanup is deferred fail-closed until `verify_patch.py` V2 defines a
+    # cleanup-specific contract (ordinary V2 unconditionally rejects target drops).
+    if rc is RepairClass.STALE_TOMBSTONE_CLEANUP:
+        return None, rc, [RepairDiagnostic(code="E_REPAIR_CLASS_UNSUPPORTED")]
+
     domain = defect.domain
     entry_id = defect.entry_id
-    if not isinstance(domain, str) or not IDENTIFIER_RE.match(domain) or not isinstance(entry_id, str) or not entry_id:
+    # Bound every coordinate field BEFORE any branch attaches it to a RepairDiagnostic.
+    if (
+        not isinstance(domain, str)
+        or len(domain) > MAX_FIELD_CHARS
+        or not IDENTIFIER_RE.match(domain)
+        or not isinstance(entry_id, str)
+        or not entry_id
+        or len(entry_id) > MAX_FIELD_CHARS
+    ):
         return None, rc, [RepairDiagnostic(code="E_DEFECT_SPEC_INVALID")]
+    for opt_field in (defect.kind, defect.writer, defect.owner):
+        if opt_field is not None and (not isinstance(opt_field, str) or len(opt_field) > MAX_FIELD_CHARS):
+            return None, rc, [RepairDiagnostic(code="E_DEFECT_SPEC_INVALID")]
 
     if domain == TRUST_DOMAIN:
         return None, rc, [RepairDiagnostic(code="E_DEVICE_TRUST_FORBIDDEN", domain=TRUST_DOMAIN)]
@@ -1578,39 +1685,102 @@ def _synthesize_candidate_goal(
         lw_map[entry_id] = {"state": "present", "writer": writer}
         return candidate, rc, []
 
-    if rc is RepairClass.STALE_TOMBSTONE_CLEANUP:
-        kind = defect.kind
-        if not isinstance(kind, str) or kind not in _SAFE_TOMBSTONE_KINDS:
-            code = "E_INTERLOCK_WEAKENED" if kind == "interlock" else "E_DEFECT_SPEC_INVALID"
-            return None, rc, [RepairDiagnostic(code=code, domain=domain, kind=kind, entry_id=entry_id)]
-        kind_map = cand_entries.get(kind)
-        if not isinstance(kind_map, dict) or entry_id not in kind_map:
-            return None, rc, [RepairDiagnostic(code="E_TARGET_NOT_STALE_TOMBSTONE", domain=domain, kind=kind, entry_id=entry_id)]
-        existing = kind_map[entry_id]
-        if not isinstance(existing, Mapping) or existing.get("state") != "absent":
-            return None, rc, [RepairDiagnostic(code="E_TARGET_NOT_STALE_TOMBSTONE", domain=domain, kind=kind, entry_id=entry_id)]
-        if kind in ("file", "symlink"):
-            tomb_owner = (
-                existing.get("owner")
-                if isinstance(existing.get("owner"), str)
-                else defect.owner
-            )
-            if is_privileged_path(
-                entry_id,
-                owner=tomb_owner,
-                pw_dir_resolver=pw_dir_resolver,
-                extra_state_dirs=extra_state_dirs,
-            ):
-                return None, rc, [RepairDiagnostic(code="E_PRIVILEGED_PATH_FORBIDDEN", domain=domain, kind=kind, entry_id=entry_id)]
-        del kind_map[entry_id]
-        if not kind_map:
-            del cand_entries[kind]
-        return candidate, rc, []
-
     return None, None, [RepairDiagnostic(code="E_REPAIR_CLASS_UNSUPPORTED")]
 
 
 # --------------------------------------------------------------------------- mandatory V1-V4 verifier gate
+
+
+def _validate_verifier_result_structure(vres: Any) -> bool:
+    """Confirm `vres` is a structurally valid, L6-serializable `VerifyPatchResult`."""
+    if not isinstance(vres, VerifyPatchResult):
+        return False
+    if type(vres.verdict) is not Verdict:
+        return False
+    if (
+        not isinstance(vres.gates, (tuple, list))
+        or not isinstance(vres.digests, Mapping)
+        or not isinstance(vres.candidate_host_keys, Mapping)
+        or not _is_exact_int(vres.attempt)
+        or vres.attempt < 0
+    ):
+        return False
+    for g in vres.gates:
+        if not isinstance(g, GateResult):
+            return False
+        if not isinstance(g.gate, str) or g.gate not in _ALLOWED_GATE_LABELS:
+            return False
+        if type(g.verdict) is not Verdict:
+            return False
+        if not isinstance(g.diagnostics, (tuple, list)):
+            return False
+        if any(not isinstance(d, TypedDiagnostic) for d in g.diagnostics):
+            return False
+    try:
+        vres.to_json_bytes()
+    except Exception:  # noqa: BLE001 - malformed result must never break serialization
+        return False
+    return True
+
+
+def _validate_verifier_evidence_binding(
+    ctx: VerifyContext,
+    vres: VerifyPatchResult,
+    *,
+    target_host: str | None = None,
+    target_coord: tuple[str, str, str] | None = None,
+) -> bool:
+    """Confirm `vres` cryptographically binds host identity and baseline/candidate Goal-File digests to `ctx`."""
+    ctx_host_key = ctx.candidate_goal.get("host")
+    if not isinstance(ctx_host_key, str) or ctx_host_key != ctx.baseline_goal.get("host"):
+        return False
+
+    host_keys = vres.candidate_host_keys
+    if not isinstance(host_keys, Mapping) or not host_keys:
+        return False
+    matching_slugs = [
+        slug for slug, hkey in host_keys.items() if isinstance(slug, str) and isinstance(hkey, str) and hkey == ctx_host_key
+    ]
+    if len(matching_slugs) != 1:
+        return False
+    slug = matching_slugs[0]
+
+    digests = vres.digests
+    base_by_slug = digests.get("baseline_goal_sha256_by_slug")
+    cand_by_slug = digests.get("candidate_goal_sha256_by_slug")
+    base_by_host = digests.get("baseline_goal_sha256")
+    cand_by_host = digests.get("candidate_goal_sha256")
+    if not (
+        isinstance(base_by_slug, Mapping)
+        and isinstance(cand_by_slug, Mapping)
+        and isinstance(base_by_host, Mapping)
+        and isinstance(cand_by_host, Mapping)
+    ):
+        return False
+
+    if base_by_slug.get(slug) != ctx.baseline_goal_sha256 or cand_by_slug.get(slug) != ctx.candidate_goal_sha256:
+        return False
+
+    if target_host is not None:
+        if (
+            base_by_host.get(target_host) != ctx.baseline_goal_sha256
+            or cand_by_host.get(target_host) != ctx.candidate_goal_sha256
+        ):
+            return False
+    elif not any(
+        isinstance(h, str)
+        and base_by_host.get(h) == ctx.baseline_goal_sha256
+        and cand_by_host.get(h) == ctx.candidate_goal_sha256
+        for h in base_by_host
+    ):
+        return False
+
+    if target_coord is not None:
+        ctx_coords = {(op.domain, op.kind, op.entry_id) for op in ctx.operations}
+        if target_coord not in ctx_coords:
+            return False
+
+    return True
 
 
 def _run_verifier_gate(
@@ -1618,7 +1788,11 @@ def _run_verifier_gate(
     ctx: VerifyContext,
     verify_fn: VerifyCallback | None,
 ) -> tuple[Verdict, VerifyPatchResult | None, list[RepairDiagnostic]]:
-    """Invoke the mandatory `V1`-`V4` verifier callback; ONLY `Verdict.VERIFIED` with all 4 gates passes."""
+    """Invoke the mandatory `V1`-`V4` verifier callback; ONLY `Verdict.VERIFIED` with exact V1-V4 and digest binding passes.
+
+    Verifier adapters are responsible for enforcing their own execution deadline and raising
+    `TimeoutError` when it expires (mapped fail-closed to `E_VERIFIER_TIMEOUT`).
+    """
     if verify_fn is None or not callable(verify_fn):
         return Verdict.INCONCLUSIVE, None, [RepairDiagnostic(code="E_VERIFIER_UNAVAILABLE")]
 
@@ -1629,27 +1803,39 @@ def _run_verifier_gate(
     except Exception:  # noqa: BLE001 - fail closed, never narrate exception text (L6)
         return Verdict.INCONCLUSIVE, None, [RepairDiagnostic(code="E_VERIFIER_ERROR")]
 
-    if not isinstance(vres, VerifyPatchResult):
+    if not _validate_verifier_result_structure(vres):
         return Verdict.INCONCLUSIVE, None, [RepairDiagnostic(code="E_VERIFIER_ERROR")]
 
     if vres.verdict is Verdict.FAILED:
         return Verdict.FAILED, vres, [RepairDiagnostic(code="E_VERIFIER_FAILED")]
     if vres.verdict is Verdict.INCONCLUSIVE:
         return Verdict.INCONCLUSIVE, vres, [RepairDiagnostic(code="E_VERIFIER_INCONCLUSIVE")]
-    if vres.verdict is not Verdict.VERIFIED:
-        return Verdict.INCONCLUSIVE, vres, [RepairDiagnostic(code="E_VERIFIER_ERROR")]
 
-    # Defense-in-depth: even if `verdict == VERIFIED`, confirm ALL 4 gates V1-V4 exist and passed.
-    gate_verdicts = {g.gate: g.verdict for g in vres.gates}
-    if not set(GATES) <= set(gate_verdicts) or any(gate_verdicts[g] is not Verdict.VERIFIED for g in GATES):
+    # Defense-in-depth: inspect original gate records directly (never a deduping dict) and
+    # require EXACTLY one VERIFIED record for each of V1-V4 with zero duplicates or extras.
+    gate_labels = [g.gate for g in vres.gates]
+    if (
+        len(gate_labels) != len(GATES)
+        or set(gate_labels) != set(GATES)
+        or any(g.verdict is not Verdict.VERIFIED for g in vres.gates)
+    ):
         return Verdict.INCONCLUSIVE, vres, [RepairDiagnostic(code="E_VERIFIER_INCOMPLETE_GATES")]
+
+    # Cryptographic evidence binding: refuse VERIFIED unless the verifier proved the exact
+    # host identity and baseline/candidate Goal-File digests matching `ctx`.
+    if not _validate_verifier_evidence_binding(ctx, vres):
+        return Verdict.FAILED, vres, [RepairDiagnostic(code="E_VERIFIER_BINDING_MISMATCH")]
 
     return Verdict.VERIFIED, vres, []
 
 
 @dataclass(frozen=True)
 class VerifyPatchBinding:
-    """Explicit custody inputs for bridging `repair_propose` directly into `tendcf.verify_patch.verify_patch()`."""
+    """Explicit custody inputs for bridging `repair_propose` directly into `tendcf.verify_patch.verify_patch()`.
+
+    Adapters (`candidate_site_builder` and `oracle`) MUST enforce their own execution deadlines
+    and raise `TimeoutError` upon expiry so `_run_verifier_gate` can fail closed with `E_VERIFIER_TIMEOUT`.
+    """
 
     baseline_tendcf_snapshot: Path
     expected_baseline_snapshot_sha256: str
@@ -1673,11 +1859,25 @@ class VerifyPatchBinding:
 
 
 def make_verify_patch_callback(binding: VerifyPatchBinding) -> VerifyCallback:
-    """Build a `VerifyCallback` that delegates directly to `tendcf.verify_patch.verify_patch()`."""
+    """Build a `VerifyCallback` that delegates to `tendcf.verify_patch.verify_patch()` and binds evidence to `ctx`.
+
+    Refuses to return `Verdict.VERIFIED` unless the staged site compiles to the exact baseline
+    and candidate Goal-File digests and host identity in `ctx`, and `binding.target` matches an
+    operation in `ctx.operations`. Callers supplying `candidate_site_builder` and `oracle` must
+    enforce their own deadlines and raise `TimeoutError` on expiry.
+    """
 
     def _callback(ctx: VerifyContext) -> VerifyPatchResult:
+        target_coord = (binding.target.domain, binding.target.kind, binding.target.entry_id)
+        if target_coord not in {(op.domain, op.kind, op.entry_id) for op in ctx.operations}:
+            return VerifyPatchResult(
+                verdict=Verdict.FAILED,
+                gates=(GateResult("V4", Verdict.FAILED, (TypedDiagnostic(gate="V4", code="E_V4_DIFF_MISMATCH"),)),),
+                attempt=ctx.attempt,
+            )
+
         candidate_site_dir, job_a_manifest_path, job_b_handoff_sha256 = binding.candidate_site_builder(ctx)
-        return verify_patch(
+        vres = verify_patch(
             baseline_tendcf_snapshot=binding.baseline_tendcf_snapshot,
             expected_baseline_snapshot_sha256=binding.expected_baseline_snapshot_sha256,
             base_site_dir=binding.base_site_dir,
@@ -1701,6 +1901,30 @@ def make_verify_patch_callback(binding: VerifyPatchBinding) -> VerifyCallback:
             extra_state_dirs=binding.extra_state_dirs,
             attempt=ctx.attempt,
         )
+        if vres.verdict is Verdict.VERIFIED and not _validate_verifier_evidence_binding(
+            ctx,
+            vres,
+            target_host=binding.target.host,
+            target_coord=target_coord,
+        ):
+            failed_gates = tuple(
+                GateResult(
+                    "V4",
+                    Verdict.FAILED,
+                    (*g.diagnostics, TypedDiagnostic(gate="V4", code="E_V4_DIFF_MISMATCH")),
+                )
+                if g.gate == "V4"
+                else g
+                for g in vres.gates
+            )
+            return VerifyPatchResult(
+                verdict=Verdict.FAILED,
+                gates=failed_gates,
+                digests=vres.digests,
+                attempt=vres.attempt,
+                candidate_host_keys=vres.candidate_host_keys,
+            )
+        return vres
 
     return _callback
 
@@ -1717,6 +1941,16 @@ def _validate_retry_budget(attempt: Any, max_retries: Any) -> tuple[bool, int, i
     return True, attempt, max_retries
 
 
+def _snapshot_goal_mapping(goal: Any) -> dict[str, Any] | None:
+    """Take a private deep-copy snapshot of a bounded Goal-File mapping (fail closed)."""
+    if not isinstance(goal, Mapping) or not _check_nesting_and_nodes(goal):
+        return None
+    try:
+        return copy.deepcopy(dict(goal))
+    except Exception:  # noqa: BLE001 - uncopyable untrusted object fails closed
+        return None
+
+
 def _finalize_candidate(
     *,
     baseline_goal: Mapping[str, Any],
@@ -1731,9 +1965,32 @@ def _finalize_candidate(
     doctor_halt_status: str | None,
     schema_check: bool,
 ) -> RepairProposeResult:
+    # Private snapshots BEFORE validation: every downstream step (pre-gates, digests,
+    # verifier context, and emitted proposal) operates strictly on these immutable snapshots.
+    base_snap = _snapshot_goal_mapping(baseline_goal)
+    if base_snap is None:
+        return RepairProposeResult(
+            action=RepairAction.REFUSED,
+            verdict=Verdict.FAILED,
+            doctor_halt_status=doctor_halt_status,
+            attempt=attempt,
+            max_retries=max_retries,
+            diagnostics=(RepairDiagnostic(code="E_BASELINE_GOAL_INVALID"),),
+        )
+    cand_snap = _snapshot_goal_mapping(candidate_goal)
+    if cand_snap is None:
+        return RepairProposeResult(
+            action=RepairAction.REFUSED,
+            verdict=Verdict.FAILED,
+            doctor_halt_status=doctor_halt_status,
+            attempt=attempt,
+            max_retries=max_retries,
+            diagnostics=(RepairDiagnostic(code="E_SCHEMA_OR_HOST_MISMATCH"),),
+        )
+
     diags, ops = validate_candidate_non_weakening(
-        baseline_goal,
-        candidate_goal,
+        base_snap,
+        cand_snap,
         repair_class=repair_class,
         explicit_owner=explicit_owner,
         pw_dir_resolver=pw_dir_resolver,
@@ -1750,12 +2007,12 @@ def _finalize_candidate(
             diagnostics=tuple(diags),
         )
 
-    base_sha = _canonical_sha256(baseline_goal)
-    cand_sha = _canonical_sha256(candidate_goal)
+    base_sha = _canonical_sha256(base_snap)
+    cand_sha = _canonical_sha256(cand_snap)
     ctx = VerifyContext(
         repair_class=repair_class,
-        baseline_goal=copy.deepcopy(dict(baseline_goal)),
-        candidate_goal=copy.deepcopy(dict(candidate_goal)),
+        baseline_goal=copy.deepcopy(base_snap),
+        candidate_goal=copy.deepcopy(cand_snap),
         baseline_goal_sha256=base_sha,
         candidate_goal_sha256=cand_sha,
         operations=tuple(ops),
@@ -1782,7 +2039,7 @@ def _finalize_candidate(
         candidate_goal_sha256=cand_sha,
         verifier_result_sha256=vres_sha,
         operations=tuple(ops),
-        candidate_goal=copy.deepcopy(dict(candidate_goal)),
+        candidate_goal=copy.deepcopy(cand_snap),
         provenance=ProposalProvenance(),
         verifier_digests=vres.to_dict()["digests"],
     )
@@ -1883,7 +2140,8 @@ def propose_repair(
             diagnostics=(RepairDiagnostic(code="E_DEFECT_SPEC_INVALID"),),
         )
 
-    if baseline_goal is None:
+    base_snap = _snapshot_goal_mapping(baseline_goal)
+    if base_snap is None:
         return RepairProposeResult(
             action=RepairAction.REFUSED,
             verdict=Verdict.FAILED,
@@ -1893,9 +2151,9 @@ def propose_repair(
             diagnostics=(RepairDiagnostic(code="E_BASELINE_GOAL_INVALID"),),
         )
 
-    # 4. Deterministic candidate synthesis.
+    # 4. Deterministic candidate synthesis (from the private baseline snapshot).
     candidate_goal, rc, synth_diags = _synthesize_candidate_goal(
-        baseline_goal,
+        base_snap,
         parsed_defect,
         pw_dir_resolver=pw_dir_resolver,
         extra_state_dirs=extra_state_dirs,
@@ -1912,7 +2170,7 @@ def propose_repair(
 
     # 5. Non-weakening defense-in-depth + mandatory V1-V4 verifier gate.
     return _finalize_candidate(
-        baseline_goal=baseline_goal,
+        baseline_goal=base_snap,
         candidate_goal=candidate_goal,
         repair_class=rc,
         explicit_owner=parsed_defect.owner,
@@ -1977,9 +2235,27 @@ def evaluate_candidate_repair(
             diagnostics=(RepairDiagnostic(code="E_RETRY_BUDGET_EXCEEDED"),),
         )
 
+    if not isinstance(repair_class, (RepairClass, str)):
+        return RepairProposeResult(
+            action=RepairAction.REFUSED,
+            verdict=Verdict.FAILED,
+            doctor_halt_status=None,
+            attempt=eff_attempt,
+            max_retries=eff_max,
+            diagnostics=(RepairDiagnostic(code="E_REPAIR_CLASS_UNSUPPORTED"),),
+        )
     try:
         rc = repair_class if isinstance(repair_class, RepairClass) else RepairClass(repair_class)
     except ValueError:
+        return RepairProposeResult(
+            action=RepairAction.REFUSED,
+            verdict=Verdict.FAILED,
+            doctor_halt_status=None,
+            attempt=eff_attempt,
+            max_retries=eff_max,
+            diagnostics=(RepairDiagnostic(code="E_REPAIR_CLASS_UNSUPPORTED"),),
+        )
+    if rc is RepairClass.STALE_TOMBSTONE_CLEANUP:
         return RepairProposeResult(
             action=RepairAction.REFUSED,
             verdict=Verdict.FAILED,
@@ -2011,8 +2287,48 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"non-standard JSON constant refused: {token}")
 
 
+def _check_json_nesting(text: str) -> None:
+    """Iterative JSON container-depth pre-check to reject deep nesting before `json.loads` recurses."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > MAX_JSON_NESTING_DEPTH:
+                raise ValueError("input exceeds nesting/node bounds")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
 class _StrictYamlLoader(yaml.SafeLoader):
-    """YAML SafeLoader rejecting duplicate mapping keys and non-string keys."""
+    """YAML SafeLoader rejecting duplicate mapping keys, non-string keys, and excessive nesting."""
+
+    def __init__(self, stream: Any) -> None:
+        super().__init__(stream)
+        self._compose_depth = 0
+        self._compose_nodes = 0
+
+    def compose_node(self, parent: Any, index: Any) -> Any:
+        self._compose_nodes += 1
+        if self._compose_depth > MAX_JSON_NESTING_DEPTH or self._compose_nodes > MAX_JSON_NODES:
+            raise ValueError("input exceeds nesting/node bounds")
+        self._compose_depth += 1
+        try:
+            return super().compose_node(parent, index)
+        finally:
+            self._compose_depth -= 1
 
 
 def _construct_strict_mapping(loader: _StrictYamlLoader, node: yaml.MappingNode) -> dict[str, Any]:
@@ -2111,32 +2427,45 @@ def _read_regular_file_nofollow(path: Path, *, max_bytes: int) -> bytes:
         os.close(dir_fd)
 
 
+def _load_yaml_bounded(text: str) -> Any:
+    try:
+        return yaml.load(text, Loader=_StrictYamlLoader)  # noqa: S506 - SafeLoader subclass
+    except RecursionError as exc:
+        raise ValueError("input exceeds nesting/node bounds") from exc
+
+
 def load_structured_file_nofollow(path: Path, *, max_bytes: int = MAX_REPORT_BYTES, allow_yaml: bool = True) -> Any:
     """Read a symlink-free regular JSON (or YAML when `allow_yaml=True`) file strictly."""
     raw = _read_regular_file_nofollow(path, max_bytes=max_bytes)
     text = raw.decode("utf-8")
     suffix = path.suffix.lower()
     if suffix in (".yml", ".yaml") and allow_yaml:
-        doc = yaml.load(text, Loader=_StrictYamlLoader)
+        doc = _load_yaml_bounded(text)
     else:
         try:
+            _check_json_nesting(text)
             doc = json.loads(
                 text,
                 object_pairs_hook=_reject_duplicate_keys,
                 parse_constant=_reject_json_constant,
             )
-        except ValueError:
+        except (ValueError, RecursionError) as exc:
             if not allow_yaml:
-                raise
-            doc = yaml.load(text, Loader=_StrictYamlLoader)
+                raise ValueError("input exceeds nesting/node bounds" if isinstance(exc, RecursionError) else str(exc)) from exc
+            doc = _load_yaml_bounded(text)
     if not _check_nesting_and_nodes(doc):
         raise ValueError("input exceeds nesting/node bounds")
     return doc
 
 
+class _ProposalDurabilityUnconfirmedError(OSError):
+    """Raised when `os.replace()` published the proposal but parent directory `fsync` failed."""
+
+
 def _write_proposal_atomic(path: Path, data: bytes) -> None:
     dir_fd, name = _open_parent_nofollow(path)
     tmp = f".{name}.{os.urandom(8).hex()}.tmp"
+    replaced = False
     try:
         try:
             st = os.lstat(name, dir_fd=dir_fd)
@@ -2156,13 +2485,346 @@ def _write_proposal_atomic(path: Path, data: bytes) -> None:
         finally:
             os.close(fd)
         os.replace(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-        os.fsync(dir_fd)
+        replaced = True
+        try:
+            os.fsync(dir_fd)
+        except OSError as exc:
+            raise _ProposalDurabilityUnconfirmedError("parent directory fsync failed after replace") from exc
     except OSError:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp, dir_fd=dir_fd)
+        if not replaced:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp, dir_fd=dir_fd)
         raise
     finally:
         os.close(dir_fd)
+
+
+# --------------------------------------------------------------------------- standalone CLI verify-config loader
+
+
+_VERIFY_CONFIG_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "baseline_tendcf_snapshot",
+        "expected_baseline_snapshot_sha256",
+        "base_site_dir",
+        "candidate_site_dir",
+        "job_a_manifest_path",
+        "job_b_handoff_manifest_sha256",
+        "target",
+        "oracle",
+        "approved_coordinates",
+        "approved_baseline_goal_sha256",
+        "approved_baseline_goals",
+        "approved_coverage_changes",
+        "approved_source_changes",
+        "approved_baseline_head_tree",
+        "expected_head_commit",
+        "fleet_manifest_relpath",
+        "site_lock_relpath",
+        "input_cache",
+        "host_home_dirs",
+        "fallback_home_dirs",
+        "extra_state_dirs",
+    }
+)
+
+
+def _cfg_bounded_str(val: Any, *, field_name: str, allow_empty: bool = False) -> str:
+    if not isinstance(val, str) or len(val) > MAX_FIELD_CHARS or (not allow_empty and not val):
+        raise ValueError(f"invalid verify-config field {field_name}")
+    return val
+
+
+def _cfg_path(val: Any, *, base_dir: Path, field_name: str) -> Path:
+    raw = _cfg_bounded_str(val, field_name=field_name)
+    if "\x00" in raw or ".." in raw.split(os.sep):
+        raise ValueError(f"unsafe path in verify-config field {field_name}")
+    p = Path(raw)
+    return p if p.is_absolute() else base_dir / p
+
+
+def _make_home_resolver(mapping: Mapping[str, str]) -> Callable[[str], str | None]:
+    frozen = dict(mapping)
+    return lambda user: frozen.get(user)
+
+
+def _make_goal_entry_state_oracle(target: TargetDefectSpec, expected_entry: Mapping[str, Any]) -> OracleFn:
+    """Built-in deterministic V2 oracle (zero arbitrary code execution) for standalone CLI verification."""
+    expected_bytes = rfc8785.dumps(copy.deepcopy(dict(expected_entry)))
+    tkey = target.key()
+
+    def _oracle(side: str, goals: Mapping[str, dict[str, Any]]) -> OracleRunResult:
+        host_goal = goals.get(target.host)
+        if not isinstance(host_goal, Mapping):
+            return OracleRunResult("error", (), None, frozenset())
+        entry = _extract_goal_entry(host_goal, target.domain, target.kind, target.entry_id)
+        try:
+            matches = entry is not None and rfc8785.dumps(entry) == expected_bytes
+        except (TypeError, ValueError):
+            matches = False
+        if matches:
+            return OracleRunResult("ok", (), True, frozenset(goals))
+        return OracleRunResult("ok", (tkey,), False, frozenset(goals))
+
+    return _oracle
+
+
+def _parse_str_str_map(raw: Any, *, field_name: str, sha256_values: bool = False) -> dict[str, str]:
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"verify-config {field_name} must be a mapping")
+    out: dict[str, str] = {}
+    for k, v in raw.items():
+        ks = _cfg_bounded_str(k, field_name=field_name)
+        vs = _cfg_bounded_str(v, field_name=field_name)
+        if sha256_values and not _SHA256_RE.match(vs):
+            raise ValueError(f"verify-config {field_name} requires sha256 values")
+        out[ks] = vs
+    return out
+
+
+def load_verify_config_file(
+    path: Path,
+) -> tuple[VerifyPatchBinding, Callable[[str], str | None] | None, tuple[str, ...]]:
+    """Load a strictly declarative JSON/YAML V1-V4 verifier binding for standalone CLI runs.
+
+    Returns `(binding, target_host_pw_dir_resolver, target_host_extra_state_dirs)`.
+    Never executes arbitrary user code; only built-in declarative `goal-entry-state` oracles
+    or in-process `register_oracle()` IDs are admitted.
+    """
+    raw = load_structured_file_nofollow(path, max_bytes=MAX_REPORT_BYTES, allow_yaml=True)
+    if not isinstance(raw, Mapping):
+        raise ValueError("verify-config must be a mapping")
+    extra_keys = set(raw) - _VERIFY_CONFIG_ALLOWED_KEYS
+    if extra_keys:
+        raise ValueError("verify-config has unexpected keys")
+
+    base_dir = path.parent
+    snapshot_path = _cfg_path(raw.get("baseline_tendcf_snapshot"), base_dir=base_dir, field_name="baseline_tendcf_snapshot")
+    snapshot_sha = _cfg_bounded_str(
+        raw.get("expected_baseline_snapshot_sha256"), field_name="expected_baseline_snapshot_sha256"
+    )
+    if not _SHA256_RE.match(snapshot_sha):
+        raise ValueError("expected_baseline_snapshot_sha256 must be sha256:<64 hex>")
+    base_site_dir = _cfg_path(raw.get("base_site_dir"), base_dir=base_dir, field_name="base_site_dir")
+    candidate_site_dir = _cfg_path(raw.get("candidate_site_dir"), base_dir=base_dir, field_name="candidate_site_dir")
+
+    job_a_raw = raw.get("job_a_manifest_path")
+    job_a_manifest_path = (
+        None if job_a_raw is None else _cfg_path(job_a_raw, base_dir=base_dir, field_name="job_a_manifest_path")
+    )
+    handoff_raw = raw.get("job_b_handoff_manifest_sha256")
+    job_b_handoff_sha: str | None = None
+    if handoff_raw is not None:
+        job_b_handoff_sha = _cfg_bounded_str(handoff_raw, field_name="job_b_handoff_manifest_sha256")
+        if not _SHA256_RE.match(job_b_handoff_sha):
+            raise ValueError("job_b_handoff_manifest_sha256 must be sha256:<64 hex>")
+
+    # target
+    t_raw = raw.get("target")
+    if not isinstance(t_raw, Mapping) or not set(t_raw) <= {"rule_id", "host", "domain", "kind", "entry_id", "field"}:
+        raise ValueError("verify-config target must be a bounded object")
+    t_field = t_raw.get("field")
+    if t_field is not None:
+        t_field = _cfg_bounded_str(t_field, field_name="target.field")
+    target = TargetDefectSpec(
+        rule_id=_cfg_bounded_str(t_raw.get("rule_id"), field_name="target.rule_id"),
+        host=_cfg_bounded_str(t_raw.get("host"), field_name="target.host"),
+        domain=_cfg_bounded_str(t_raw.get("domain"), field_name="target.domain"),
+        kind=_cfg_bounded_str(t_raw.get("kind"), field_name="target.kind"),
+        entry_id=_cfg_bounded_str(t_raw.get("entry_id"), field_name="target.entry_id"),
+        field=t_field,
+    )
+
+    # oracle (closed declarative kinds only)
+    o_raw = raw.get("oracle")
+    if not isinstance(o_raw, Mapping):
+        raise ValueError("verify-config oracle must be an object")
+    okind = o_raw.get("kind")
+    if okind == "goal-entry-state":
+        if set(o_raw) != {"kind", "expected_entry"}:
+            raise ValueError("goal-entry-state oracle requires exact keys {kind, expected_entry}")
+        exp = o_raw.get("expected_entry")
+        if not isinstance(exp, Mapping) or not exp or not _check_nesting_and_nodes(exp):
+            raise ValueError("goal-entry-state expected_entry must be a non-empty bounded object")
+        oracle_fn: OracleFn = _make_goal_entry_state_oracle(target, exp)
+    elif okind == "registered":
+        if set(o_raw) != {"kind", "oracle_id"}:
+            raise ValueError("registered oracle requires exact keys {kind, oracle_id}")
+        oracle_id = _cfg_bounded_str(o_raw.get("oracle_id"), field_name="oracle.oracle_id")
+        oracle_fn, _ = _pinned_oracle(oracle_id)
+    else:
+        raise ValueError("unsupported verify-config oracle kind")
+
+    # approved_coordinates
+    ac_raw = raw.get("approved_coordinates")
+    if not isinstance(ac_raw, list) or not ac_raw:
+        raise ValueError("verify-config approved_coordinates must be a non-empty list")
+    approved_coords: list[ApprovedCoordinate] = []
+    ac_allowed = {"host", "domain", "kind", "entry_id", "allow_absent", "allow_privileged", "allow_interlock_change"}
+    for item in ac_raw:
+        if not isinstance(item, Mapping) or not set(item) <= ac_allowed:
+            raise ValueError("invalid approved_coordinates entry")
+        flags: dict[str, bool] = {}
+        for flag in ("allow_absent", "allow_privileged", "allow_interlock_change"):
+            fv = item.get(flag, False)
+            if not isinstance(fv, bool):
+                raise ValueError(f"approved_coordinates.{flag} must be a bool")
+            flags[flag] = fv
+        approved_coords.append(
+            ApprovedCoordinate(
+                host=_cfg_bounded_str(item.get("host"), field_name="approved_coordinates.host"),
+                domain=_cfg_bounded_str(item.get("domain"), field_name="approved_coordinates.domain"),
+                kind=_cfg_bounded_str(item.get("kind"), field_name="approved_coordinates.kind"),
+                entry_id=_cfg_bounded_str(item.get("entry_id"), field_name="approved_coordinates.entry_id"),
+                **flags,
+            )
+        )
+
+    approved_baseline_goal_sha256: dict[str, str] | None = None
+    if raw.get("approved_baseline_goal_sha256") is not None:
+        approved_baseline_goal_sha256 = _parse_str_str_map(
+            raw["approved_baseline_goal_sha256"], field_name="approved_baseline_goal_sha256", sha256_values=True
+        )
+
+    approved_baseline_goals: dict[str, dict[str, str]] | None = None
+    if raw.get("approved_baseline_goals") is not None:
+        abg_raw = raw["approved_baseline_goals"]
+        if not isinstance(abg_raw, Mapping):
+            raise ValueError("approved_baseline_goals must be a mapping")
+        approved_baseline_goals = {}
+        for slug, ident in abg_raw.items():
+            s = _cfg_bounded_str(slug, field_name="approved_baseline_goals")
+            if not isinstance(ident, Mapping) or set(ident) != {"host_key", "sha256"}:
+                raise ValueError("approved_baseline_goals entries must be {host_key, sha256}")
+            hk = _cfg_bounded_str(ident["host_key"], field_name="approved_baseline_goals.host_key")
+            sh = _cfg_bounded_str(ident["sha256"], field_name="approved_baseline_goals.sha256")
+            if not _KEY_ID_RE.match(hk) or not _SHA256_RE.match(sh):
+                raise ValueError("invalid host_key or sha256 in approved_baseline_goals")
+            approved_baseline_goals[s] = {"host_key": hk, "sha256": sh}
+
+    approved_coverage: list[ApprovedDomainCoverage] = []
+    if raw.get("approved_coverage_changes") is not None:
+        cov_raw = raw["approved_coverage_changes"]
+        if not isinstance(cov_raw, list):
+            raise ValueError("approved_coverage_changes must be a list")
+        for item in cov_raw:
+            if not isinstance(item, Mapping) or not set(item) <= {"host", "domain", "allow_privileged"}:
+                raise ValueError("invalid approved_coverage_changes entry")
+            ap = item.get("allow_privileged", False)
+            if not isinstance(ap, bool):
+                raise ValueError("approved_coverage_changes.allow_privileged must be a bool")
+            approved_coverage.append(
+                ApprovedDomainCoverage(
+                    host=_cfg_bounded_str(item.get("host"), field_name="approved_coverage_changes.host"),
+                    domain=_cfg_bounded_str(item.get("domain"), field_name="approved_coverage_changes.domain"),
+                    allow_privileged=ap,
+                )
+            )
+
+    approved_sources: list[str] = []
+    if raw.get("approved_source_changes") is not None:
+        src_raw = raw["approved_source_changes"]
+        if not isinstance(src_raw, list):
+            raise ValueError("approved_source_changes must be a list")
+        approved_sources = [_cfg_bounded_str(s, field_name="approved_source_changes") for s in src_raw]
+
+    approved_baseline_head_tree = (
+        None
+        if raw.get("approved_baseline_head_tree") is None
+        else _cfg_bounded_str(raw["approved_baseline_head_tree"], field_name="approved_baseline_head_tree")
+    )
+    expected_head_commit = (
+        None
+        if raw.get("expected_head_commit") is None
+        else _cfg_bounded_str(raw["expected_head_commit"], field_name="expected_head_commit")
+    )
+    fleet_manifest_relpath = (
+        "fleet.yml"
+        if raw.get("fleet_manifest_relpath") is None
+        else _cfg_bounded_str(raw["fleet_manifest_relpath"], field_name="fleet_manifest_relpath")
+    )
+    site_lock_relpath = (
+        "site.lock"
+        if raw.get("site_lock_relpath") is None
+        else _cfg_bounded_str(raw["site_lock_relpath"], field_name="site_lock_relpath")
+    )
+    input_cache = (
+        None
+        if raw.get("input_cache") is None
+        else _cfg_path(raw["input_cache"], base_dir=base_dir, field_name="input_cache")
+    )
+
+    fallback_home_map: dict[str, str] | None = None
+    if raw.get("fallback_home_dirs") is not None:
+        fallback_home_map = _parse_str_str_map(raw["fallback_home_dirs"], field_name="fallback_home_dirs")
+    host_home_maps: dict[str, dict[str, str]] | None = None
+    if raw.get("host_home_dirs") is not None:
+        hh_raw = raw["host_home_dirs"]
+        if not isinstance(hh_raw, Mapping):
+            raise ValueError("host_home_dirs must be a mapping")
+        host_home_maps = {
+            _cfg_bounded_str(h, field_name="host_home_dirs"): _parse_str_str_map(m, field_name="host_home_dirs")
+            for h, m in hh_raw.items()
+        }
+
+    pw_dir_resolver = _make_home_resolver(fallback_home_map) if fallback_home_map is not None else None
+    pw_dir_resolvers = (
+        {h: _make_home_resolver(m) for h, m in host_home_maps.items()} if host_home_maps is not None else None
+    )
+
+    # Effective resolver for `propose_repair` pre-gates on `target.host`.
+    target_home_merged: dict[str, str] = {}
+    if fallback_home_map is not None:
+        target_home_merged.update(fallback_home_map)
+    if host_home_maps is not None and target.host in host_home_maps:
+        target_home_merged.update(host_home_maps[target.host])
+    target_pw_resolver = _make_home_resolver(target_home_merged) if target_home_merged else None
+
+    extra_state_dirs_binding: dict[str, tuple[str, ...]] | tuple[str, ...] | None = None
+    target_extra_state_dirs: tuple[str, ...] = ()
+    esd_raw = raw.get("extra_state_dirs")
+    if esd_raw is not None:
+        if isinstance(esd_raw, list):
+            esd_tuple = tuple(_cfg_bounded_str(d, field_name="extra_state_dirs") for d in esd_raw)
+            extra_state_dirs_binding = esd_tuple
+            target_extra_state_dirs = esd_tuple
+        elif isinstance(esd_raw, Mapping):
+            esd_map: dict[str, tuple[str, ...]] = {}
+            for h, dirs in esd_raw.items():
+                hk = _cfg_bounded_str(h, field_name="extra_state_dirs")
+                if not isinstance(dirs, list):
+                    raise ValueError("extra_state_dirs host value must be a list")
+                esd_map[hk] = tuple(_cfg_bounded_str(d, field_name="extra_state_dirs") for d in dirs)
+            extra_state_dirs_binding = esd_map
+            target_extra_state_dirs = esd_map.get(target.host, ())
+        else:
+            raise ValueError("extra_state_dirs must be a list or host mapping")
+
+    def _static_candidate_builder(_ctx: VerifyContext) -> tuple[Path, Path | None, str | None]:
+        return candidate_site_dir, job_a_manifest_path, job_b_handoff_sha
+
+    binding = VerifyPatchBinding(
+        baseline_tendcf_snapshot=snapshot_path,
+        expected_baseline_snapshot_sha256=snapshot_sha,
+        base_site_dir=base_site_dir,
+        candidate_site_builder=_static_candidate_builder,
+        target=target,
+        oracle=oracle_fn,
+        approved_coordinates=tuple(approved_coords),
+        approved_baseline_goal_sha256=approved_baseline_goal_sha256,
+        approved_baseline_goals=approved_baseline_goals,
+        approved_coverage_changes=tuple(approved_coverage),
+        approved_source_changes=tuple(approved_sources),
+        approved_baseline_head_tree=approved_baseline_head_tree,
+        expected_head_commit=expected_head_commit,
+        fleet_manifest_relpath=fleet_manifest_relpath,
+        site_lock_relpath=site_lock_relpath,
+        input_cache=input_cache,
+        pw_dir_resolver=pw_dir_resolver,
+        pw_dir_resolvers=pw_dir_resolvers,
+        extra_state_dirs=extra_state_dirs_binding,
+    )
+    return binding, target_pw_resolver, target_extra_state_dirs
 
 
 # --------------------------------------------------------------------------- CLI
@@ -2171,11 +2833,20 @@ def _write_proposal_atomic(path: Path, data: bytes) -> None:
 def _exit_code_for_action(action: RepairAction) -> int:
     if action in (RepairAction.NOOP, RepairAction.PROPOSE_PATCH):
         return EXIT_OK
+    if action is RepairAction.PROPOSE_PATCH_UNSYNCED:
+        return EXIT_OUTPUT_SYNC_UNCONFIRMED
     if action is RepairAction.RECONVERGE_FIRST:
         return EXIT_RECONVERGE_FIRST
     if action is RepairAction.HALT_OPERATOR_REQUIRED:
         return EXIT_HALT_OPERATOR_REQUIRED
     return EXIT_REFUSED
+
+
+def _write_stdout_l6(result: RepairProposeResult) -> None:
+    """Emit strictly L6-redacted JSON to stdout (no candidate Goal-File, no raw operation coordinates)."""
+    sys.stdout.write(
+        result.to_json_bytes(include_candidate_goal=False, redact_coordinates=True).decode("utf-8") + "\n"
+    )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -2202,6 +2873,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="path to deterministic repair defect specification JSON/YAML",
     )
     parser.add_argument(
+        "--verify-config",
+        default=None,
+        help=(
+            "path to declarative JSON/YAML V1-V4 verifier binding config "
+            "(required for standalone proposal emission; omit to fail closed with E_VERIFIER_UNAVAILABLE)"
+        ),
+    )
+    parser.add_argument(
         "--attempt",
         type=int,
         default=0,
@@ -2216,13 +2895,13 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--out-proposal",
         default=None,
-        help="optional output path to write verified unsigned proposal JSON (written ONLY on VERIFIED)",
+        help="optional mode-0600 output path to write verified unsigned proposal JSON (written ONLY on VERIFIED)",
     )
     parser.add_argument(
         "--json",
         action="store_true",
         default=True,
-        help="emit L6-safe canonical JSON result to stdout (default)",
+        help="emit L6-safe canonical JSON summary to stdout (default; excludes candidate goal and raw coordinates)",
     )
     return parser
 
@@ -2253,10 +2932,10 @@ def main(
             max_retries=MAX_RETRIES,
             diagnostics=(RepairDiagnostic(code="E_DOCTOR_REPORT_MALFORMED"),),
         )
-        sys.stdout.write(result.to_json_bytes().decode("utf-8") + "\n")
+        _write_stdout_l6(result)
         return EXIT_HALT_OPERATOR_REQUIRED
 
-    # L1 triage BEFORE touching optional baseline/defect inputs: halt or reconverge-first returns immediately.
+    # L1 triage BEFORE touching optional baseline/defect/verifier inputs: halt or reconverge-first returns immediately.
     doc_action, _, _ = classify_doctor_report(doctor_doc)
     if doc_action in (RepairAction.HALT_OPERATOR_REQUIRED, RepairAction.RECONVERGE_FIRST):
         result = propose_repair(
@@ -2264,7 +2943,7 @@ def main(
             attempt=args.attempt,
             max_retries=args.max_retries,
         )
-        sys.stdout.write(result.to_json_bytes().decode("utf-8") + "\n")
+        _write_stdout_l6(result)
         return _exit_code_for_action(result.action)
 
     baseline_doc: Mapping[str, Any] | None = None
@@ -2287,7 +2966,7 @@ def main(
                 max_retries=MAX_RETRIES,
                 diagnostics=(RepairDiagnostic(code="E_INPUT_READ_FAILED"),),
             )
-            sys.stdout.write(result.to_json_bytes().decode("utf-8") + "\n")
+            _write_stdout_l6(result)
             return EXIT_REFUSED
 
     if args.defect_json is not None:
@@ -2305,23 +2984,74 @@ def main(
                 max_retries=MAX_RETRIES,
                 diagnostics=(RepairDiagnostic(code="E_DEFECT_SPEC_INVALID"),),
             )
-            sys.stdout.write(result.to_json_bytes().decode("utf-8") + "\n")
+            _write_stdout_l6(result)
             return EXIT_REFUSED
+
+    eff_verify_fn = verify_fn
+    eff_pw_resolver = pw_dir_resolver
+    eff_extra_state_dirs: Collection[str] = extra_state_dirs
+
+    if args.verify_config is not None:
+        if eff_verify_fn is not None:
+            err_cfg = RepairProposeResult(
+                action=RepairAction.REFUSED,
+                verdict=Verdict.INCONCLUSIVE,
+                doctor_halt_status=None,
+                attempt=0,
+                max_retries=MAX_RETRIES,
+                diagnostics=(RepairDiagnostic(code="E_VERIFIER_ERROR"),),
+            )
+            _write_stdout_l6(err_cfg)
+            return EXIT_REFUSED
+        try:
+            binding, cfg_pw_resolver, cfg_extra_state_dirs = load_verify_config_file(Path(args.verify_config))
+        except (OSError, ValueError, UnicodeDecodeError, yaml.YAMLError):
+            err_cfg = RepairProposeResult(
+                action=RepairAction.REFUSED,
+                verdict=Verdict.INCONCLUSIVE,
+                doctor_halt_status=None,
+                attempt=0,
+                max_retries=MAX_RETRIES,
+                diagnostics=(RepairDiagnostic(code="E_VERIFIER_ERROR"),),
+            )
+            _write_stdout_l6(err_cfg)
+            return EXIT_REFUSED
+        eff_verify_fn = make_verify_patch_callback(binding)
+        if eff_pw_resolver is None and cfg_pw_resolver is not None:
+            eff_pw_resolver = cfg_pw_resolver
+        if not eff_extra_state_dirs and cfg_extra_state_dirs:
+            eff_extra_state_dirs = cfg_extra_state_dirs
 
     result = propose_repair(
         doctor_report=doctor_doc,
         baseline_goal=baseline_doc,
         defect=defect_doc,
-        verify_fn=verify_fn,
-        pw_dir_resolver=pw_dir_resolver,
-        extra_state_dirs=extra_state_dirs,
+        verify_fn=eff_verify_fn,
+        pw_dir_resolver=eff_pw_resolver,
+        extra_state_dirs=eff_extra_state_dirs,
         attempt=args.attempt,
         max_retries=args.max_retries,
     )
 
     if args.out_proposal is not None and result.action is RepairAction.PROPOSE_PATCH and result.proposal is not None:
         try:
-            _write_proposal_atomic(Path(args.out_proposal), rfc8785.dumps(result.proposal.to_dict()))
+            _write_proposal_atomic(
+                Path(args.out_proposal),
+                rfc8785.dumps(result.proposal.to_dict(include_candidate_goal=True, redact_coordinates=False)),
+            )
+        except _ProposalDurabilityUnconfirmedError:
+            unsynced_res = RepairProposeResult(
+                action=RepairAction.PROPOSE_PATCH_UNSYNCED,
+                verdict=Verdict.VERIFIED,
+                doctor_halt_status=result.doctor_halt_status,
+                attempt=result.attempt,
+                max_retries=result.max_retries,
+                diagnostics=(RepairDiagnostic(code="E_OUTPUT_SYNC_UNCONFIRMED"),),
+                verifier_result=result.verifier_result,
+                proposal=result.proposal,
+            )
+            _write_stdout_l6(unsynced_res)
+            return EXIT_OUTPUT_SYNC_UNCONFIRMED
         except OSError:
             err_res = RepairProposeResult(
                 action=RepairAction.REFUSED,
@@ -2331,10 +3061,10 @@ def main(
                 max_retries=result.max_retries,
                 diagnostics=(RepairDiagnostic(code="E_OUTPUT_WRITE_FAILED"),),
             )
-            sys.stdout.write(err_res.to_json_bytes().decode("utf-8") + "\n")
+            _write_stdout_l6(err_res)
             return EXIT_REFUSED
 
-    sys.stdout.write(result.to_json_bytes().decode("utf-8") + "\n")
+    _write_stdout_l6(result)
     return _exit_code_for_action(result.action)
 
 
