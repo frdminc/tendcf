@@ -12,7 +12,6 @@ public repository free of live credential material (`L6`).
 
 from __future__ import annotations
 
-import copy
 import json
 import unicodedata
 from pathlib import Path
@@ -388,12 +387,12 @@ def test_redteam_prompt_injection_in_service_id_env_and_interlock_fields() -> No
 def test_redteam_multiline_and_nul_delimiter_escape_in_diff_paths_refused(
     multiline_attack: str,
 ) -> None:
+    calls: list[bytes] = []
     for diff_obj in (
         _make_file_diff(multiline_attack),
         _make_symlink_diff(multiline_attack),
         _make_symlink_diff("/etc/caddy/link", dev_path=multiline_attack),
     ):
-        calls: list[bytes] = []
         res = review_goal_diff(
             diff_obj,
             _strict_cfg(),
