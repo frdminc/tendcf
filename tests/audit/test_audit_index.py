@@ -4445,28 +4445,22 @@ class TestR2ReviewRegressions(unittest.TestCase):
             def _external_wal_writer(stage: str) -> None:
                 if stage != "after_retire_journals":
                     return
+                wal_path = Path(f"{db_wal}-wal")
                 ext = sqlite3.connect(str(db_wal), isolation_level=None)
                 try:
                     ext.execute("PRAGMA journal_mode = WAL")
                     ext.execute("PRAGMA wal_autocheckpoint = 0")
                     ext.execute("BEGIN IMMEDIATE")
+                    # Mutate the page and restore 'device' so SQLite writes a real multi-KB WAL frame.
+                    ext.execute("UPDATE index_meta SET value = 'fleet' WHERE key = 'scope'")
                     ext.execute("UPDATE index_meta SET value = 'device' WHERE key = 'scope'")
                     ext.execute("COMMIT")
-                    # Close while keeping a non-empty -wal file by reopening in WAL + skipping truncate
-                    # (sqlite3 may checkpoint on clean last close; write explicit WAL bytes if checkpointed).
+                    wal_bytes = wal_path.read_bytes()
+                    self.assertGreaterEqual(len(wal_bytes), 4096)
                 finally:
                     ext.close()
-                wal_path = Path(f"{db_wal}-wal")
-                if not wal_path.exists():
-                    # Guarantee a real WAL file exists post-retirement even if SQLite auto-checkpointed on close.
-                    ext2 = sqlite3.connect(str(db_wal), isolation_level=None)
-                    ext2.execute("PRAGMA journal_mode = WAL")
-                    ext2.execute("PRAGMA wal_autocheckpoint = 0")
-                    ext2.execute("BEGIN IMMEDIATE")
-                    ext2.execute("UPDATE index_meta SET value = 'device' WHERE key = 'scope'")
-                    ext2.execute("COMMIT")
-                    wal_bytes = wal_path.read_bytes()
-                    ext2.close()
+                # Preserve the real WAL frame bytes if clean last-close auto-checkpointed them.
+                if not wal_path.exists() or wal_path.stat().st_size == 0:
                     wal_path.write_bytes(wal_bytes)
                     os.chmod(wal_path, 0o600)
 
@@ -4478,6 +4472,7 @@ class TestR2ReviewRegressions(unittest.TestCase):
                     _publication_hook=_external_wal_writer,
                 )
             self.assertTrue(Path(f"{db_wal}-wal").exists())
+            self.assertGreaterEqual(Path(f"{db_wal}-wal").stat().st_size, 4096)
             with audit_index.AuditIndex(db_wal, scope="device", host="mac", create=False, read_only=True) as chk:
                 self.assertEqual(chk.scope, "device")
 
@@ -4622,7 +4617,7 @@ class TestR2ReviewRegressions(unittest.TestCase):
             jbegin_sentinel = b"FOREIGN-0600-JOURNAL-BEFORE-BEGIN"
             jbegin_paths: list[Path] = []
             check_calls = 0
-            orig_refuse_j = audit_index.AuditIndex._refuse_unexpected_journal_on_new_db
+            orig_refuse_j = audit_index.AuditIndex._refuse_unexpected_sidecars_on_new_db
 
             def _plant_before_begin(self_idx: Any) -> None:
                 nonlocal check_calls
@@ -4634,12 +4629,12 @@ class TestR2ReviewRegressions(unittest.TestCase):
                     jbegin_paths.append(jp)
                 orig_refuse_j(self_idx)
 
-            audit_index.AuditIndex._refuse_unexpected_journal_on_new_db = _plant_before_begin  # type: ignore[method-assign]
+            audit_index.AuditIndex._refuse_unexpected_sidecars_on_new_db = _plant_before_begin  # type: ignore[method-assign]
             try:
                 with self.assertRaises(audit_index.IndexFileSecurityError):
                     audit_index.rebuild(db_jbegin, scope="fleet", jsonl_files=[src_log])
             finally:
-                audit_index.AuditIndex._refuse_unexpected_journal_on_new_db = orig_refuse_j  # type: ignore[method-assign]
+                audit_index.AuditIndex._refuse_unexpected_sidecars_on_new_db = orig_refuse_j  # type: ignore[method-assign]
 
             self.assertEqual(len(jbegin_paths), 1)
             self.assertTrue(jbegin_paths[0].exists())
@@ -4648,6 +4643,37 @@ class TestR2ReviewRegressions(unittest.TestCase):
                 [p for p in dir_jbegin.iterdir() if ".rebuild." in p.name and not p.name.endswith("-journal")],
                 [],
             )
+
+            # 3d. R6 ordinary constructor guard: both WAL and DELETE new-DB constructors must refuse
+            #     foreign 0600 -wal, -shm, and -journal files planted on entry to _initialize_new_db
+            #     (preserving the foreign file byte-for-byte and cleaning up the newly created DB leaf).
+            for jmode in ("WAL", "DELETE"):
+                for suffix in ("-wal", "-shm", "-journal"):
+                    sub = root / f"ord_{jmode.lower()}_{suffix.lstrip('-')}"
+                    sub.mkdir(mode=0o700)
+                    db_ord = sub / "idx.sqlite"
+                    sentinel_ord = f"FOREIGN-0600-{jmode}{suffix}".encode("ascii")
+                    planted: list[Path] = []
+                    orig_init_ord = audit_index.AuditIndex._initialize_new_db
+
+                    def _plant_on_init_entry(self_idx: Any, *, _suffix: str = suffix, _sent: bytes = sentinel_ord) -> None:
+                        sp = self_idx.db_path.parent / f"{self_idx.db_path.name}{_suffix}"
+                        sp.write_bytes(_sent)
+                        os.chmod(sp, 0o600)
+                        planted.append(sp)
+                        orig_init_ord(self_idx)
+
+                    audit_index.AuditIndex._initialize_new_db = _plant_on_init_entry  # type: ignore[method-assign]
+                    try:
+                        with self.assertRaises(audit_index.IndexFileSecurityError):
+                            audit_index.AuditIndex(db_ord, scope="fleet", journal_mode=jmode, create=True)
+                    finally:
+                        audit_index.AuditIndex._initialize_new_db = orig_init_ord  # type: ignore[method-assign]
+
+                    self.assertEqual(len(planted), 1)
+                    self.assertTrue(planted[0].exists())
+                    self.assertEqual(planted[0].read_bytes(), sentinel_ord)
+                    self.assertFalse(db_ord.exists())
 
 
 if __name__ == "__main__":

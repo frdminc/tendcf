@@ -3071,17 +3071,17 @@ class AuditIndex:
                         conn.execute("PRAGMA foreign_keys = ON")
                         conn.execute("PRAGMA busy_timeout = 5000")
                         _refuse_orphan_sidecars_in_dir(dfd, self.db_path.name, self.db_path)
-                        if _in_memory_journal:
-                            conn.execute("PRAGMA journal_mode = MEMORY")
-                        else:
-                            conn.execute(f"PRAGMA journal_mode = {journal_mode}")
+                        # Always initialize a brand-new DB under journal_mode=MEMORY so SQLite creates
+                        # zero on-disk sidecars during DDL and index_meta bootstrap; only transition to
+                        # the requested persistent journal_mode AFTER _initialize_new_db() and a fresh
+                        # sidecar-absence check.
+                        conn.execute("PRAGMA journal_mode = MEMORY")
                         conn.execute("PRAGMA synchronous = FULL")
-                        if _in_memory_journal:
-                            _refuse_orphan_sidecars_in_dir(dfd, self.db_path.name, self.db_path)
+                        _refuse_orphan_sidecars_in_dir(dfd, self.db_path.name, self.db_path)
                         self._initialize_new_db()
-                        if _in_memory_journal:
-                            _refuse_orphan_sidecars_in_dir(dfd, self.db_path.name, self.db_path)
-                        else:
+                        _refuse_orphan_sidecars_in_dir(dfd, self.db_path.name, self.db_path)
+                        if not _in_memory_journal:
+                            conn.execute(f"PRAGMA journal_mode = {journal_mode}")
                             _tighten_and_verify_sidecars_in_dir(dfd, self.db_path.name)
                         if _keep_pin_fd and create_pin_fd is not None:
                             self._pin_fd = create_pin_fd
@@ -3282,28 +3282,18 @@ class AuditIndex:
                 f"damaged SQLite index during projection consistency check (rebuild required): {exc}"
             ) from exc
 
-    def _refuse_unexpected_journal_on_new_db(self) -> None:
-        if self._in_memory_journal:
-            self._refuse_foreign_sidecars_if_in_memory()
-            return
+    def _refuse_unexpected_sidecars_on_new_db(self) -> None:
         try:
             with audit_log._open_dir_fd(self.db_path.parent, require_private=True) as dfd:
-                jname = self.db_path.name + "-journal"
-                try:
-                    os.lstat(jname, dir_fd=dfd)
-                except FileNotFoundError:
-                    return
-                raise IndexFileSecurityError(
-                    f"refusing to open or initialize SQLite index beside unexpected foreign journal {self.db_path.parent / jname}"
-                )
+                _refuse_orphan_sidecars_in_dir(dfd, self.db_path.name, self.db_path)
         except audit_log.AuditFileSecurityError as exc:
             raise IndexFileSecurityError(str(exc)) from exc
 
     def _initialize_new_db(self) -> None:
         assert self._conn is not None
-        self._refuse_unexpected_journal_on_new_db()
+        self._refuse_unexpected_sidecars_on_new_db()
         self._conn.executescript(_SCHEMA_SQL)
-        self._refuse_unexpected_journal_on_new_db()
+        self._refuse_unexpected_sidecars_on_new_db()
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             meta = {
