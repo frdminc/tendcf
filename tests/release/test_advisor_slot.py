@@ -129,7 +129,7 @@ class _EphemeralUnixAdvisorServer:
         self._server_sock.listen(4)
         self._server_sock.settimeout(0.2)
         self.received_offers: list[bytes] = []
-        self.errors: list[BaseException] = []
+        self.errors: list[Exception] = []
         self._thread = threading.Thread(target=self._serve, daemon=True)
 
     def start(self) -> None:
@@ -164,7 +164,7 @@ class _EphemeralUnixAdvisorServer:
                         resp = self._handler(raw_offer, conn)
                         if resp is not None:
                             conn.sendall(resp)
-                    except BaseException as exc:  # pragma: no cover - test diagnostics
+                    except (OSError, ValueError, RuntimeError) as exc:  # pragma: no cover - test diagnostics
                         self.errors.append(exc)
         finally:
             try:
