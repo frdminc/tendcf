@@ -938,7 +938,7 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
                 err_log = s1.rssh(ctx, t, ["/bin/cat", f"{GUEST_RECORD_DIR}/launchd.err.log"], timeout=15).stdout[-1000:]
                 out_log = s1.rssh(ctx, t, ["/bin/cat", f"{GUEST_RECORD_DIR}/launchd.out.log"], timeout=15).stdout[-500:]
                 lc_gui = s1.rssh(ctx, t, ["/bin/launchctl", "print", f"gui/501/{CANARY_LABEL}"], timeout=15)
-                vol_ls = s1.rssh(ctx, t, ["/bin/ls", "-ld", GUEST_ANCHOR_MOUNT, GUEST_ANCHOR_DIR], timeout=15)
+                vol_ls = s1.rssh(ctx, t, ["/bin/ls", "-ld", os.path.dirname(GUEST_ANCHOR_DIR), GUEST_ANCHOR_DIR], timeout=15)
                 raise LaunchAgentCanaryError(
                     f"did not observe scheduled post-reboot apply_user record within 180s; "
                     f"saw={recs[-3:]} err_log={err_log!r} out_log={out_log!r} "
