@@ -995,66 +995,97 @@ def _is_approved_public_path(path: str, *, allow_root: bool = False) -> bool:
     return path in _APPROVED_PUBLIC_EXACT_DIRS or path.startswith(_APPROVED_PUBLIC_PATH_PREFIXES)
 
 
-_SAFE_PUBLIC_LONG_FLAG_RE = re.compile(r"^--[a-z][a-z0-9-]{0,62}$")
-_SAFE_PUBLIC_SHORT_FLAG_RE = re.compile(r"^-[A-Za-z]$")
-_SAFE_PUBLIC_SCALAR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_SAFE_PUBLIC_HOSTPORT_RE = re.compile(r"^(?:localhost|\d{1,3}(?:\.\d{1,3}){3}|\[::1\]|):[0-9]{1,5}$")
-_NON_PUBLIC_LONG_FLAG_RE = re.compile(
-    r"^--(?:user|username|login|netrc|cookie|header|env|cert|priv|dsn|uri|url|proxy|basic|digest|oauth|jwt|"
-    r"pass(?:word|wd)?|token|secret|key|auth|cred)(?:[-a-z0-9]*)?$",
-    re.IGNORECASE,
-)
-_SENSITIVE_SHORT_FLAGS: frozenset[str] = frozenset(
-    {"-u", "-U", "-p", "-P", "-k", "-K", "-H", "-b", "-e", "-E", "-A", "-T", "-I", "-L", "-F", "-d", "-D", "-x"}
-)
+_SLEEP_DURATION_RE = re.compile(r"^(?:infinity|[0-9]{1,7}(?:\.[0-9]{1,3})?[smhd]?)$")
+_CADDY_SUBCOMMANDS: frozenset[str] = frozenset({"run", "validate", "version"})
+_CADDY_PATH_OPTIONS: frozenset[str] = frozenset({"--config", "-c", "--pidfile"})
+_CADDY_ENUM_OPTIONS: dict[str, frozenset[str]] = {
+    "--adapter": frozenset({"caddyfile", "json"}),
+}
+_CADDY_BOOL_FLAGS: frozenset[str] = frozenset({"--watch", "--resume", "--environ"})
 
 
-def _is_safe_public_scalar_or_hostport(value: str) -> bool:
-    return bool(_SAFE_PUBLIC_SCALAR_RE.fullmatch(value) or _SAFE_PUBLIC_HOSTPORT_RE.fullmatch(value))
+def _is_approved_public_executable(path: str) -> bool:
+    if not _is_approved_public_path(path, allow_root=False):
+        return False
+    parts = path.split("/")
+    return len(parts) >= 3 and parts[-2] in ("bin", "sbin") and bool(parts[-1])
+
+
+def _validate_caddy_args(args: list[str]) -> None:
+    if not args or args[0] not in _CADDY_SUBCOMMANDS:
+        raise PrechangeReviewError("input_secret_or_private_path_detected")
+    subcommand = args[0]
+    if subcommand == "version":
+        if len(args) != 1:
+            raise PrechangeReviewError("input_secret_or_private_path_detected")
+        return
+    idx = 1
+    while idx < len(args):
+        tok = args[idx]
+        if tok in _CADDY_BOOL_FLAGS:
+            idx += 1
+            continue
+        opt = tok
+        inline_val: str | None = None
+        if tok.startswith("--") and "=" in tok:
+            opt, inline_val = tok.split("=", 1)
+        if opt in _CADDY_PATH_OPTIONS:
+            if inline_val is not None:
+                val = inline_val
+                idx += 1
+            else:
+                if idx + 1 >= len(args):
+                    raise PrechangeReviewError("input_secret_or_private_path_detected")
+                val = args[idx + 1]
+                idx += 2
+            if not _is_approved_public_path(val, allow_root=False):
+                raise PrechangeReviewError("input_secret_or_private_path_detected")
+            continue
+        if opt in _CADDY_ENUM_OPTIONS:
+            if inline_val is not None:
+                val = inline_val
+                idx += 1
+            else:
+                if idx + 1 >= len(args):
+                    raise PrechangeReviewError("input_secret_or_private_path_detected")
+                val = args[idx + 1]
+                idx += 2
+            if val not in _CADDY_ENUM_OPTIONS[opt]:
+                raise PrechangeReviewError("input_secret_or_private_path_detected")
+            continue
+        raise PrechangeReviewError("input_secret_or_private_path_detected")
 
 
 def _validate_public_argv(argv: list[str]) -> None:
-    """Positively classify every argv token as approved public structural config (fail closed)."""
+    """Enforce a closed per-executable allowlist of known public options and typed values
+    (fail closed on any unknown executable, unknown flag, or untyped scalar value)."""
     if not argv:
         raise PrechangeReviewError("input_diff_invalid")
-    for idx, arg in enumerate(argv):
+    for arg in argv:
         if not isinstance(arg, str) or not arg:
             raise PrechangeReviewError("input_diff_invalid")
         if _string_contains_secret_or_private_path(arg):
             raise PrechangeReviewError("input_secret_or_private_path_detected")
         if _SECRET_ARGV_FLAG_RE.match(arg):
             raise PrechangeReviewError("input_secret_or_private_path_detected")
-        if idx == 0:
-            if not _is_approved_public_path(arg, allow_root=False):
-                raise PrechangeReviewError("input_secret_or_private_path_detected")
-            continue
-        if arg.startswith("/"):
-            if not _is_approved_public_path(arg, allow_root=True):
-                raise PrechangeReviewError("input_secret_or_private_path_detected")
-            continue
-        if _SAFE_PUBLIC_LONG_FLAG_RE.fullmatch(arg):
-            if _NON_PUBLIC_LONG_FLAG_RE.fullmatch(arg):
-                raise PrechangeReviewError("input_secret_or_private_path_detected")
-            continue
-        if _SAFE_PUBLIC_SHORT_FLAG_RE.fullmatch(arg):
-            if arg in _SENSITIVE_SHORT_FLAGS:
-                raise PrechangeReviewError("input_secret_or_private_path_detected")
-            continue
-        if arg.startswith("--") and "=" in arg:
-            lhs, rhs = arg.split("=", 1)
-            if (
-                _SAFE_PUBLIC_LONG_FLAG_RE.fullmatch(lhs)
-                and not _NON_PUBLIC_LONG_FLAG_RE.fullmatch(lhs)
-                and (
-                    (rhs.startswith("/") and _is_approved_public_path(rhs, allow_root=True))
-                    or _is_safe_public_scalar_or_hostport(rhs)
-                )
-            ):
-                continue
-            raise PrechangeReviewError("input_secret_or_private_path_detected")
-        if _is_safe_public_scalar_or_hostport(arg):
-            continue
+
+    exe = argv[0]
+    if not _is_approved_public_executable(exe):
         raise PrechangeReviewError("input_secret_or_private_path_detected")
+    prog = exe.rsplit("/", 1)[-1]
+    rest = argv[1:]
+    if prog == "caddy":
+        _validate_caddy_args(rest)
+        return
+    if prog == "sleep":
+        if len(rest) != 1 or not _SLEEP_DURATION_RE.fullmatch(rest[0]):
+            raise PrechangeReviewError("input_secret_or_private_path_detected")
+        return
+    if prog in ("true", "false"):
+        if rest:
+            raise PrechangeReviewError("input_secret_or_private_path_detected")
+        return
+    raise PrechangeReviewError("input_secret_or_private_path_detected")
 
 
 def _validate_public_hunk_values(kind: str, entry_id: str, side_obj: dict[str, Any]) -> None:
