@@ -2971,6 +2971,7 @@ if [ "$(uname)" = Linux ] && [ -d /run/systemd/system ]; then
         timer_unit_acquired=0
         cleanup_unit() {
             as_root systemctl disable --now "$unit" >/dev/null 2>&1 || true
+            as_root systemctl reset-failed "$unit" >/dev/null 2>&1 || true
             as_root rm -f "$unit_path" "$alias_path" "$mask_path" "$dangling_path"
             if [ "${dotdot_unit_acquired:-0}" = 1 ]; then
                 as_root systemctl disable --now "$dotdot_unit" >/dev/null 2>&1 || true
@@ -3073,6 +3074,54 @@ if [ "$(uname)" = Linux ] && [ -d /run/systemd/system ]; then
 
         sysd_run systemd-absent.json "$work/sysd5.out"
         check "second tombstone run issues no systemctl command" no_systemctl "$work/sysd5.out"
+
+        # 6e. Issue #153 N3: StartLimitBurst=5/10s crash-loop protection,
+        # explicit tendcf failure reporting on systemctl start/restart, and
+        # unit-changed-only systemctl reset-failed recovery.
+        sysd_run systemd-present.json "$work/sysd-n3-init.out"
+        check "n3 setup: unit active" unit_active
+        for _ in 1 2 3 4 5 6; do
+            as_root systemctl restart "$unit" >/dev/null 2>&1 || true
+        done
+        check "n3 setup: rapid restarts tripped start-limit-hit (failed)" \
+            bash -c "systemctl is-failed --quiet '$unit' && [ \"\$(systemctl show -p Result --value '$unit')\" = start-limit-hit ]"
+
+        # Unchanged unit must NOT run reset-failed, must report explicit
+        # tendcf failure, and must leave the unit halted in failed state.
+        sysd_run systemd-present.json "$work/sysd-n3-unchanged.out"
+        check "n3 unchanged: systemctl reset-failed not executed" \
+            bash -c "! grep -q 'reset-failed' '$work/sysd-n3-unchanged.out'"
+        check "n3 unchanged: explicit tendcf start failure reported" \
+            grep -qF "tendcf: service '$unit' failed: systemctl start $unit exited non-zero" "$work/sysd-n3-unchanged.out"
+        check "n3 unchanged: unit remains halted (failed, not active)" \
+            bash -c "systemctl is-failed --quiet '$unit' && ! systemctl is-active --quiet '$unit'"
+
+        # Changed unit file runs reset-failed before start and recovers cleanly.
+        sysd_run systemd-changed.json "$work/sysd-n3-changed.out"
+        check "n3 changed: systemctl reset-failed executed" \
+            grep -qE "Executing .*systemctl.*reset-failed" "$work/sysd-n3-changed.out"
+        check "n3 changed: no tendcf failure reported" \
+            bash -c "! grep -qF \"tendcf: service '$unit' failed:\" '$work/sysd-n3-changed.out'"
+        check "n3 changed: unit recovered to active with updated ExecStart" \
+            bash -c "systemctl is-active --quiet '$unit' && grep -q 'ExecStart=\"/usr/bin/sleep\" \"3601\"' '$unit_path'"
+
+        # Active unit at burst cap + changed unit resets counter and restarts cleanly.
+        for _ in 1 2 3 4; do
+            as_root systemctl restart "$unit" >/dev/null 2>&1 || true
+        done
+        check "n3 active burst setup: unit still active after 4 restarts" unit_active
+        sysd_run systemd-present.json "$work/sysd-n3-active-change.out"
+        check "n3 active changed: systemctl reset-failed executed" \
+            grep -qE "Executing .*systemctl.*reset-failed" "$work/sysd-n3-active-change.out"
+        check "n3 active changed: no tendcf failure reported" \
+            bash -c "! grep -qF \"tendcf: service '$unit' failed:\" '$work/sysd-n3-active-change.out'"
+        check "n3 active changed: unit remains active with updated ExecStart" \
+            bash -c "systemctl is-active --quiet '$unit' && grep -q 'ExecStart=\"/usr/bin/sleep\" \"3600\"' '$unit_path'"
+
+        sysd_run systemd-absent.json "$work/sysd-n3-cleanup.out"
+        as_root systemctl reset-failed "$unit" >/dev/null 2>&1 || true
+        check "n3 cleanup: unit removed and inactive" \
+            bash -c "[ ! -e '$unit_path' ] && ! systemctl is-active --quiet '$unit'"
 
         # Refusal: a tombstone must never tear down a path this adapter did
         # not render. `fileexists` is true for a link, a mask and a dangling
