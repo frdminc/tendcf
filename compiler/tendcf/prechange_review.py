@@ -553,26 +553,57 @@ _FAMILY_EXACT_TOKENS: dict[str, str] = {
 }
 
 _FAMILY_PREFIX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"^gpt[0-9]"), "openai"),
+    (
+        re.compile(r"^gpt[0-9]+(?:o|mini|nano|turbo|preview|pro|high|low|medium|codex|astra|luna)?$"),
+        "openai",
+    ),
     (re.compile(r"^o[134](?:mini|pro|high|preview)?$"), "openai"),
-    (re.compile(r"^openai"), "openai"),
-    (re.compile(r"^chatgpt"), "openai"),
-    (re.compile(r"^codex"), "openai"),
-    (re.compile(r"^claude"), "anthropic"),
-    (re.compile(r"^anthropic"), "anthropic"),
-    (re.compile(r"^opus[0-9]"), "anthropic"),
-    (re.compile(r"^sonnet[0-9]"), "anthropic"),
-    (re.compile(r"^haiku[0-9]"), "anthropic"),
-    (re.compile(r"^gemini"), "google"),
-    (re.compile(r"^gemma[0-9]"), "google"),
-    (re.compile(r"^grok[0-9]"), "xai"),
-    (re.compile(r"^llama[0-9]"), "meta"),
-    (re.compile(r"^qwen[0-9]"), "qwen"),
-    (re.compile(r"^glm[0-9]"), "zhipu"),
-    (re.compile(r"^deepseek"), "deepseek"),
-    (re.compile(r"^mistral"), "mistral"),
-    (re.compile(r"^mixtral"), "mistral"),
-    (re.compile(r"^kimi"), "moonshot"),
+    (re.compile(r"^openai[0-9]+$"), "openai"),
+    (re.compile(r"^chatgpt[0-9]+(?:o|mini|turbo)?$"), "openai"),
+    (re.compile(r"^codex[0-9]+$"), "openai"),
+    (re.compile(r"^claude(?:[0-9]+|opus|sonnet|haiku)(?:[0-9]+)?$"), "anthropic"),
+    (re.compile(r"^anthropic[0-9]+$"), "anthropic"),
+    (re.compile(r"^opus[0-9]+$"), "anthropic"),
+    (re.compile(r"^sonnet[0-9]+$"), "anthropic"),
+    (re.compile(r"^haiku[0-9]+$"), "anthropic"),
+    (re.compile(r"^gemini[0-9]+(?:pro|flash|ultra|nano|lite)?$"), "google"),
+    (re.compile(r"^gemma[0-9]+$"), "google"),
+    (re.compile(r"^grok[0-9]+$"), "xai"),
+    (re.compile(r"^llama[0-9]+$"), "meta"),
+    (re.compile(r"^qwen[0-9]+$"), "qwen"),
+    (re.compile(r"^glm[0-9]+$"), "zhipu"),
+    (re.compile(r"^deepseek(?:[0-9]+|v[0-9]+|r[0-9]+|coder|chat)$"), "deepseek"),
+    (re.compile(r"^mistral[0-9]+$"), "mistral"),
+    (re.compile(r"^mixtral[0-9]+$"), "mistral"),
+    (re.compile(r"^kimi(?:[0-9]+|k[0-9]+)$"), "moonshot"),
+)
+
+# Substring markers used strictly for conflict rejection (never positive family recognition),
+# preventing glued tokens like `openai/claudefoo` or `google/gptturbo` from hiding a second family.
+_CONFLICTING_FAMILY_MARKERS: tuple[tuple[str, str], ...] = (
+    ("anthropic", "anthropic"),
+    ("claude", "anthropic"),
+    ("sonnet", "anthropic"),
+    ("haiku", "anthropic"),
+    ("openai", "openai"),
+    ("chatgpt", "openai"),
+    ("codex", "openai"),
+    ("gpt", "openai"),
+    ("gemini", "google"),
+    ("gemma", "google"),
+    ("antigravity", "google"),
+    ("grok", "xai"),
+    ("llama", "meta"),
+    ("deepseek", "deepseek"),
+    ("qwen", "qwen"),
+    ("mistral", "mistral"),
+    ("mixtral", "mistral"),
+    ("codestral", "mistral"),
+    ("devstral", "mistral"),
+    ("zhipu", "zhipu"),
+    ("moonshot", "moonshot"),
+    ("minimax", "minimax"),
+    ("cohere", "cohere"),
 )
 
 _VERDICT_RESPONSE_KEYS: frozenset[str] = frozenset(
@@ -787,32 +818,65 @@ def _has_control_chars(text: str, *, allow_newlines: bool = False) -> bool:
     return False
 
 
+_INVISIBLE_OR_BLANK_CODEPOINTS: frozenset[int] = frozenset(
+    {
+        0x034F,  # COMBINING GRAPHEME JOINER (Default_Ignorable, Mn)
+        0x115F,  # HANGUL CHOSEONG FILLER (Default_Ignorable, Lo)
+        0x1160,  # HANGUL JUNGSEONG FILLER (Default_Ignorable, Lo)
+        0x17B4,  # KHMER VOWEL INHERENT AQ (Default_Ignorable, Mn)
+        0x17B5,  # KHMER VOWEL INHERENT AA (Default_Ignorable, Mn)
+        0x180B,  # MONGOLIAN FREE VARIATION SELECTOR ONE (Default_Ignorable, Mn)
+        0x180C,  # MONGOLIAN FREE VARIATION SELECTOR TWO (Default_Ignorable, Mn)
+        0x180D,  # MONGOLIAN FREE VARIATION SELECTOR THREE (Default_Ignorable, Mn)
+        0x180F,  # MONGOLIAN FREE VARIATION SELECTOR FOUR (Default_Ignorable, Mn)
+        0x2065,  # Unassigned Default_Ignorable_Code_Point
+        0x2800,  # BRAILLE PATTERN BLANK (visually blank space, So)
+        0x3164,  # HANGUL FILLER (Default_Ignorable / visually blank letter, Lo)
+        0xFFA0,  # HALFWIDTH HANGUL FILLER (Default_Ignorable / visually blank letter, Lo)
+        0x13441,  # EGYPTIAN HIEROGLYPH FULL BLANK (visually blank letter, Lo)
+        0x13442,  # EGYPTIAN HIEROGLYPH HALF BLANK (visually blank letter, Lo)
+    }
+)
+
+
 def _is_unsafe_unicode_char(ch: str, *, allow_newlines: bool = False) -> bool:
-    """Return True if `ch` is a control, BiDi, zero-width, line-sep, tag, variation, surrogate, or noncharacter."""
+    """Return True if `ch` is control, format (`Cf`), BiDi, zero-width, line/para sep,
+    tag, variation selector, default-ignorable/blank filler, surrogate, or noncharacter."""
     code = ord(ch)
     if allow_newlines and ch in ("\n", "\r", "\t"):
         return False
     if code < 0x20 or code == 0x7F or 0x80 <= code <= 0x9F:
         return True
-    if code in (0x00AD, 0x061C, 0xFEFF):
-        return True
-    if 0x200B <= code <= 0x200F or 0x2028 <= code <= 0x202E or 0x2060 <= code <= 0x206F:
-        return True
     if 0xD800 <= code <= 0xDFFF:
         return True
     if 0xFDD0 <= code <= 0xFDEF or (code & 0xFFFF) in (0xFFFE, 0xFFFF):
         return True
-    if 0xFE00 <= code <= 0xFE0F or 0xE0000 <= code <= 0xE007F or 0xE0100 <= code <= 0xE01EF:
+    if (
+        code in _INVISIBLE_OR_BLANK_CODEPOINTS
+        or 0xFE00 <= code <= 0xFE0F
+        or 0xFFF0 <= code <= 0xFFF8
+        or 0xE0000 <= code <= 0xE00FF
+        or 0xE0100 <= code <= 0xE0FFF
+    ):
         return True
-    return False
+    return unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Zl", "Zp")
 
 
 def _has_unsafe_unicode(text: str, *, allow_newlines: bool = False) -> bool:
     return any(_is_unsafe_unicode_char(ch, allow_newlines=allow_newlines) for ch in text)
 
 
+def _has_substantive_visible_text(text: str) -> bool:
+    """Return True iff `text` contains at least one visible letter or digit (blocking visually blank strings)."""
+    return any(
+        not _is_unsafe_unicode_char(ch, allow_newlines=False)
+        and unicodedata.category(ch)[0] in ("L", "N")
+        for ch in text
+    )
+
+
 def _strip_invisible_and_nfkc(value: str) -> str:
-    """Strip invisible/format/BiDi/tag characters and apply NFKC for obfuscated L6 secret/path matching."""
+    """Strip invisible/format/BiDi/tag/blank-filler characters and apply NFKC for obfuscated L6 matching."""
     stripped = "".join(ch for ch in value if not _is_unsafe_unicode_char(ch, allow_newlines=True))
     return unicodedata.normalize("NFKC", stripped)
 
@@ -900,7 +964,7 @@ def _strict_loads_object(raw_bytes: bytes, *, max_bytes: int, error_code_malform
 
 def _string_contains_secret_or_private_path(value: str) -> bool:
     candidates = [value]
-    if not value.isascii():
+    if not value.isascii() or _has_control_chars(value, allow_newlines=True):
         normalized = _strip_invisible_and_nfkc(value)
         if normalized != value:
             candidates.append(normalized)
@@ -925,6 +989,32 @@ def _contains_secret_or_private_path(value: Any) -> bool:
         elif isinstance(current, Mapping):
             for k, v in current.items():
                 stack.append(k)
+                stack.append(v)
+        elif isinstance(current, (list, tuple)):
+            stack.extend(current)
+    return False
+
+
+def _contains_secret_in_key_value_pairs(value: Any) -> bool:
+    """Iteratively check mapping entries at any depth for credential-like `key: value` assignments."""
+    stack: list[Any] = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, Mapping):
+            for k, v in current.items():
+                if isinstance(k, str):
+                    if isinstance(v, str):
+                        if _string_contains_secret_or_private_path(f"{k}: {v}"):
+                            return True
+                    elif isinstance(v, (int, float)) and not isinstance(v, bool):
+                        if _string_contains_secret_or_private_path(f"{k}: {v}"):
+                            return True
+                    elif isinstance(v, (list, tuple)):
+                        for elem in v:
+                            if isinstance(elem, str) and _string_contains_secret_or_private_path(
+                                f"{k}: {elem}"
+                            ):
+                                return True
                 stack.append(v)
         elif isinstance(current, (list, tuple)):
             stack.extend(current)
@@ -963,9 +1053,19 @@ def normalize_model_family(model_id: str | None) -> str:
                 matched_families.add(prefix_fam)
                 break
 
-    if len(matched_families) == 1:
-        return next(iter(matched_families))
-    return "unknown"
+    if len(matched_families) != 1:
+        return "unknown"
+
+    family = next(iter(matched_families))
+    for tok in raw_tokens:
+        if tok in _NEUTRAL_GATEWAY_PREFIXES:
+            continue
+        if family != "anthropic" and tok.startswith("opus"):
+            return "unknown"
+        for marker, marker_fam in _CONFLICTING_FAMILY_MARKERS:
+            if marker_fam != family and marker in tok:
+                return "unknown"
+    return family
 
 
 def assess_cross_family(
@@ -1041,7 +1141,11 @@ def load_intent_skill(path: Path) -> str:
         raise PrechangeReviewError("skill_invalid") from exc
     if _contains_secret_or_private_path(text):
         raise PrechangeReviewError("input_secret_or_private_path_detected")
-    if not text.strip() or _has_unsafe_unicode(text, allow_newlines=True):
+    if (
+        not text.strip()
+        or _has_unsafe_unicode(text, allow_newlines=True)
+        or not _has_substantive_visible_text(text)
+    ):
         raise PrechangeReviewError("skill_invalid")
     return text.strip()
 
@@ -1491,7 +1595,7 @@ def _validate_declared_goals(declared_goals: Mapping[str, Any] | None) -> dict[s
         raise PrechangeReviewError("config_invalid")
     _check_nesting_depth(declared_goals, error_code="config_invalid")
     copied = copy.deepcopy(dict(declared_goals))
-    if _contains_secret_or_private_path(copied):
+    if _contains_secret_or_private_path(copied) or _contains_secret_in_key_value_pairs(copied):
         raise PrechangeReviewError("input_secret_or_private_path_detected")
     if _contains_unsafe_unicode_or_non_nfc(copied, allow_newlines=False, require_nfc=True):
         raise PrechangeReviewError("config_invalid")
@@ -1535,6 +1639,7 @@ def build_hostile_diff_review_payload(
             not skill_text.strip()
             or len(skill_bytes) > MAX_SKILL_BYTES
             or _has_unsafe_unicode(skill_text, allow_newlines=True)
+            or not _has_substantive_visible_text(skill_text)
         ):
             raise PrechangeReviewError("skill_invalid")
         system_content = (
@@ -1632,7 +1737,11 @@ def parse_prechange_verdict_json(
     if _has_unsafe_unicode(rationale, allow_newlines=False):
         raise PrechangeReviewError("response_schema_invalid")
     clean_rationale = rationale.strip()
-    if not clean_rationale or len(clean_rationale) > MAX_RATIONALE_CHARS:
+    if (
+        not clean_rationale
+        or len(clean_rationale) > MAX_RATIONALE_CHARS
+        or not _has_substantive_visible_text(clean_rationale)
+    ):
         raise PrechangeReviewError("response_schema_invalid")
 
     raw_flags = verdict_obj["risk_flags"]
@@ -1668,7 +1777,11 @@ def parse_prechange_verdict_json(
         if any(_has_unsafe_unicode(x, allow_newlines=False) for x in (kp, dom, kind, eid, reason)):
             raise PrechangeReviewError("response_citations_invalid")
         clean_reason = reason.strip()
-        if not clean_reason or len(clean_reason) > MAX_CITATION_REASON_CHARS:
+        if (
+            not clean_reason
+            or len(clean_reason) > MAX_CITATION_REASON_CHARS
+            or not _has_substantive_visible_text(clean_reason)
+        ):
             raise PrechangeReviewError("response_citations_invalid")
         if kp in seen_paths or kp not in valid_paths:
             raise PrechangeReviewError("response_citations_invalid")
