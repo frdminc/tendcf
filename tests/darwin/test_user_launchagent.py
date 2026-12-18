@@ -11,10 +11,12 @@ import contextlib
 import dataclasses
 import errno
 import hashlib
+import importlib.util
 import io
 import json
 import os
 import plistlib
+import pwd
 import shutil
 import stat
 import subprocess
@@ -92,6 +94,13 @@ STUB_TEMPLATE = textwrap.dedent(
 # Valid synthetic Ed25519 public keys (the base point and the point with y = 3); neither is small-order.
 KEY_A = "ed25519:" + "58" + "66" * 31
 KEY_B = "ed25519:" + "03" + "00" * 31
+PILOT_ALLOWLIST = {
+    "allowed_dest_prefixes": [".claude/skills/steps", ".config/ade-capsule"],
+    "allowed_domains": ["ade-user"],
+    "allowed_kinds": ["artifact-tree", "file", "link-writer", "symlink"],
+    "host_id": "host-synthetic",
+    "owner_user": pwd.getpwuid(os.geteuid()).pw_name,
+}
 DEVICE_CONFIG = {
     "schema_version": 1,
     "host_id": "host-synthetic",
@@ -103,6 +112,7 @@ DEVICE_CONFIG = {
     "disallow_standing_grants": True,
     "require_briefing_sha256": True,
     "require_complete_display": True,
+    "pilot_allowlist": PILOT_ALLOWLIST,
 }
 
 
@@ -1067,7 +1077,8 @@ class DeviceConfigParity(unittest.TestCase):
             ("upper_key", g(host_key="ed25519:" + "AB" * 32)),
             ("schema_12", g(max_schema_version=12)),
             ("schema_10", g(max_schema_version=10)),
-            ("schema_9_no_display", g(max_schema_version=9, require_complete_display=None)),
+            ("schema_9_no_display", g(max_schema_version=9, require_complete_display=None, pilot_allowlist=None)),
+            ("schema_9_with_pilot_allowlist", g(max_schema_version=9, require_complete_display=None)),
             ("schema_bool", g(max_schema_version=True)),
             ("bad_supervisor", g(expected_supervisor="sysv")),
             ("systemd_supervisor", g(expected_supervisor="systemd")),
@@ -4712,6 +4723,71 @@ class RemovalDestinationBeforeBootout(Base):
         os.chmod(la, 0o777)
         rc, out, err = run(self.fx.job_argv("render"))
         self.assertEqual((rc, out, refusal_code(err)), (1, "", "path_unsafe"))
+
+
+class PilotAllowlistIntegrationTests(Base):
+    """Verify user_launchagent.py parity with PR #213 pilot_allowlist in device-config.json (U2a E1/E9)."""
+
+    def test_constants_match_v11_contract_exactly(self) -> None:
+        v11_spec = importlib.util.spec_from_file_location("_ula_v11c_parity", REPO / "tools" / "v11_contract.py")
+        assert v11_spec is not None and v11_spec.loader is not None
+        v11c = importlib.util.module_from_spec(v11_spec)
+        sys.modules["_ula_v11c_parity"] = v11c
+        v11_spec.loader.exec_module(v11c)
+        self.assertEqual(ula.HOME_PRIVILEGED_RELPATHS_FOLDED, v11c.HOME_PRIVILEGED_RELPATHS_FOLDED)
+        self.assertEqual(ula.PILOT_CAPSULE_SURFACE_RELPATHS_FOLDED, v11c.PILOT_CAPSULE_SURFACE_RELPATHS_FOLDED)
+        self.assertEqual(ula.PILOT_KIND_UNIVERSE, frozenset(v11c.PILOT_KIND_UNIVERSE))
+        self.assertEqual(ula.PILOT_RESERVED_DOMAINS, v11c.PILOT_RESERVED_DOMAINS)
+        self.assertEqual(ula.PILOT_MAX_ALLOWLIST_BYTES, v11c.PILOT_MAX_ALLOWLIST_BYTES)
+        self.assertEqual(ula.PILOT_MAX_PREFIXES, v11c.PILOT_MAX_PREFIXES)
+        self.assertEqual(ula.PILOT_MAX_DOMAINS, v11c.PILOT_MAX_DOMAINS)
+
+    def test_inspect_reports_pilot_allowlist_and_accepts_capsule_surface_and_optional_lists(self) -> None:
+        pa = {
+            **PILOT_ALLOWLIST,
+            "allowed_absent_prefixes": [".claude/skills/legacy-ade"],
+            "allowed_writer_patterns": [".claude/skills/paseo*"],
+        }
+        self.fx.write_device_config(pilot_allowlist=pa)
+        self.assertEqual(run(self.fx.job_argv("install"))[0], 0)
+        rc, out, _err = run(["inspect"])
+        self.assertEqual(rc, 0)
+        rep = json.loads(out)
+        self.assertTrue(rep["u2a_ready"])
+        self.assertTrue(rep["pilot_allowlist_present"])
+        self.assertEqual(len(rep["pilot_allowlist_sha256"]), 64)
+        self.assertEqual(rep["pilot_allowlist_owner_user"], PILOT_ALLOWLIST["owner_user"])
+
+    def test_missing_pilot_allowlist_blocks_install_and_u2a_ready(self) -> None:
+        doc = {k: v for k, v in DEVICE_CONFIG.items() if k != "pilot_allowlist"}
+        self.fx.write_bytes(self.fx.state + "/device-config.json", canonical(doc), 0o600)
+        rc, _out, err = run(self.fx.job_argv("install"))
+        self.assertEqual((rc, refusal_code(err)), (1, "pin_pilot_allowlist_missing"))
+
+    def test_mismatched_pilot_allowlist_owner_user_blocks_install(self) -> None:
+        other = "otheruser" if PILOT_ALLOWLIST["owner_user"] != "otheruser" else "altuser"
+        self.fx.write_device_config(pilot_allowlist={**PILOT_ALLOWLIST, "owner_user": other})
+        rc, _out, err = run(self.fx.job_argv("install"))
+        self.assertEqual((rc, refusal_code(err)), (1, "pilot_allowlist_owner_mismatch"))
+
+    def test_invalid_or_e9_forbidden_pilot_allowlist_rejected(self) -> None:
+        bad_cases = (
+            {**PILOT_ALLOWLIST, "host_id": "other-host"},
+            {**PILOT_ALLOWLIST, "owner_user": "root"},
+            {**PILOT_ALLOWLIST, "allowed_domains": ["device-trust"]},
+            {**PILOT_ALLOWLIST, "allowed_kinds": ["service"]},
+            {**PILOT_ALLOWLIST, "allowed_dest_prefixes": [".aws"]},
+            {**PILOT_ALLOWLIST, "allowed_dest_prefixes": [".claude"]},
+            {**PILOT_ALLOWLIST, "allowed_dest_prefixes": [".config/ade-capsule", ".config/ade-capsule/sub"]},
+            {**PILOT_ALLOWLIST, "allowed_dest_prefixes": [".config/z", ".config/a"]},
+            {**PILOT_ALLOWLIST, "allowed_writer_patterns": []},
+        )
+        for bad_pa in bad_cases:
+            with self.subTest(bad_pa=bad_pa):
+                doc = {**DEVICE_CONFIG, "pilot_allowlist": bad_pa}
+                with self.assertRaises(ula.LaunchAgentError) as cm:
+                    ula.parse_device_config(canonical(doc))
+                self.assertEqual(cm.exception.code, "device_config_invalid")
 
 
 if __name__ == "__main__":

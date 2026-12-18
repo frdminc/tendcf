@@ -168,9 +168,65 @@ DEVICE_CONFIG_KEYS = frozenset(
         "disallow_standing_grants",
         "require_briefing_sha256",
         "require_complete_display",
+        "pilot_allowlist",
     }
 )
 DEVICE_CONFIG_REQUIRED = frozenset({"schema_version", "host_id", "host_key", "max_schema_version", "created_at"})
+# Parity constants mirroring `tools/v11_contract.py` (`PilotAllowlist` / E1 / E9 floor).
+PILOT_ALLOWLIST_REQUIRED_KEYS = frozenset({"allowed_dest_prefixes", "allowed_domains", "allowed_kinds", "host_id", "owner_user"})
+PILOT_ALLOWLIST_OPTIONAL_KEYS = frozenset({"allowed_absent_prefixes", "allowed_writer_patterns"})
+PILOT_ALLOWLIST_KEYS = PILOT_ALLOWLIST_REQUIRED_KEYS | PILOT_ALLOWLIST_OPTIONAL_KEYS
+PILOT_KIND_UNIVERSE = frozenset({"artifact-tree", "file", "link-writer", "symlink"})
+PILOT_RESERVED_DOMAINS = frozenset({"device-trust", "interlock", "service"})
+PILOT_MAX_ALLOWLIST_BYTES = 16 * 1024
+PILOT_MAX_PREFIXES = 64
+PILOT_MAX_DOMAINS = 16
+PILOT_IDENTIFIER_RE = re.compile(r"^[a-z0-9][a-z0-9-]*\Z")
+PILOT_UNIX_NAME_RE = re.compile(r"^[a-z_][a-z0-9_-]*\Z")
+FORBIDDEN_HOME_USER_NAMES_FOLDED = frozenset({"root", "shared", "guest", "deleted users", "nobody", "daemon"})
+PILOT_CAPSULE_SURFACE_RELPATHS_FOLDED = (".claude/hooks", ".claude/skills")
+HOME_PRIVILEGED_RELPATHS_FOLDED = (
+    ".claude/settings.json",
+    ".claude/settings.local.json",
+    ".claude/claude.md",
+    ".claude/hooks",
+    ".claude/skills",
+    ".claude/agents",
+    ".claude/commands",
+    ".claude/plugins",
+    ".claude.json",
+    ".agents/skills",
+    ".gemini/skills",
+    ".gemini/settings.json",
+    ".codex/config.toml",
+    ".local/bin",
+    ".paseo",
+    ".paseo/config.json",
+    ".zshrc",
+    ".zprofile",
+    ".zshenv",
+    ".zlogin",
+    ".zlogout",
+    ".bashrc",
+    ".bash_profile",
+    ".bash_login",
+    ".profile",
+    ".config/fish",
+    ".ssh",
+    ".gitconfig",
+    ".config/git",
+    "library/launchagents",
+    ".config/systemd/user",
+    ".local/state/tendcf",
+    ".local/state/fiefd",
+    ".config/gh",
+    ".aws",
+    ".npmrc",
+    ".gnupg",
+    ".cargo",
+    "agents.md",
+    "claude.md",
+)
 VALIDATOR_ENTRY_NAME = "tendcf_validate.py"
 # The reviewed loader graph of the validator bundle: module -> exactly the sibling modules it loads by file path.
 # Any difference found by the `ast` scan (added edge, removed edge, non-literal call, unknown loader form) refuses.
@@ -250,6 +306,11 @@ class LaunchAgentError(Exception):
 def _account_home() -> str:
     """The account home of the effective user from the password database (never `$HOME`)."""
     return pwd.getpwuid(os.geteuid()).pw_dir
+
+
+def _account_user() -> str:
+    """The account username of the effective user from the password database."""
+    return pwd.getpwuid(os.geteuid()).pw_name
 
 
 def _refuse_root() -> None:
@@ -1288,6 +1349,10 @@ def parse_device_config(raw: bytes) -> Dict[str, Any]:
             raise _bad_config("has a non-boolean %s" % flag)
     if doc.get("require_complete_display") is True and msv < 11:
         raise _bad_config("pins require_complete_display below schema 11")
+    if "pilot_allowlist" in doc:
+        if msv < 11:
+            raise _bad_config("pins pilot_allowlist below schema 11")
+        _validate_pilot_allowlist_doc(doc["pilot_allowlist"], expected_host_id=host_id)
     created = doc["created_at"]
     if not isinstance(created, str) or not UTC_TS_RE.match(created):
         raise _bad_config("has an invalid created_at")
@@ -1296,6 +1361,153 @@ def parse_device_config(raw: bytes) -> Dict[str, Any]:
     except ValueError:
         raise _bad_config("has an invalid created_at calendar date") from None
     return doc
+
+
+def _pilot_canonical_casefold(text: str) -> str:
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFD", text).casefold())
+
+
+def _pilot_floor_hit(folded_rel: str) -> bool:
+    if not folded_rel:
+        return True
+    for hrel in HOME_PRIVILEGED_RELPATHS_FOLDED:
+        if folded_rel == hrel or hrel.startswith(folded_rel + "/"):
+            return True
+        if folded_rel.startswith(hrel + "/") and hrel not in PILOT_CAPSULE_SURFACE_RELPATHS_FOLDED:
+            return True
+    return False
+
+
+def _pilot_glob_floor_hit(parent_rel: str, stem: str) -> bool:
+    if not parent_rel or not stem:
+        return True
+    for hrel in HOME_PRIVILEGED_RELPATHS_FOLDED:
+        cur = ""
+        for part in hrel.split("/"):
+            if cur == parent_rel and part.startswith(stem):
+                return True
+            cur = (cur + "/" + part) if cur else part
+        if parent_rel == hrel and hrel not in PILOT_CAPSULE_SURFACE_RELPATHS_FOLDED:
+            return True
+        if parent_rel.startswith(hrel + "/") and hrel not in PILOT_CAPSULE_SURFACE_RELPATHS_FOLDED:
+            return True
+    return False
+
+
+def _pilot_prefix_valid(entry: Any, *, writer: bool) -> bool:
+    if not isinstance(entry, str) or not 1 <= len(entry) <= 512:
+        return False
+    if unicodedata.normalize("NFC", entry) != entry:
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in entry):
+        return False
+    if "\\" in entry or "~" in entry or entry.startswith("/"):
+        return False
+    glob = entry.endswith("*")
+    body = entry[:-1] if glob else entry
+    if "*" in body or (writer and not glob) or (glob and not writer):
+        return False
+    if any(seg in ("", ".", "..") for seg in body.split("/")):
+        return False
+    if glob and "/" not in body:
+        return False
+    if glob:
+        parent, _, stem = body.rpartition("/")
+        if _pilot_glob_floor_hit(_pilot_canonical_casefold(parent), _pilot_canonical_casefold(stem)):
+            return False
+    elif _pilot_floor_hit(_pilot_canonical_casefold(entry)):
+        return False
+    return True
+
+
+def _validate_pilot_allowlist_doc(pa: Any, *, expected_host_id: str) -> None:
+    """Validate `device-config.pilot_allowlist` in parity with `v11_contract.PilotAllowlist.from_doc`."""
+    if not isinstance(pa, dict):
+        raise _bad_config("has a non-object pilot_allowlist")
+    keys = set(pa)
+    if not PILOT_ALLOWLIST_REQUIRED_KEYS.issubset(keys) or not keys.issubset(PILOT_ALLOWLIST_KEYS):
+        raise _bad_config("has an invalid pilot_allowlist key set")
+    if pa["host_id"] != expected_host_id:
+        raise _bad_config("has pilot_allowlist.host_id differing from device-config.host_id")
+    owner = pa["owner_user"]
+    if (
+        not isinstance(owner, str)
+        or not 1 <= len(owner) <= 32
+        or not PILOT_UNIX_NAME_RE.match(owner)
+        or _pilot_canonical_casefold(owner) in FORBIDDEN_HOME_USER_NAMES_FOLDED
+        or owner.startswith("_")
+    ):
+        raise _bad_config("has an invalid pilot_allowlist.owner_user")
+    for name, required in (
+        ("allowed_domains", True),
+        ("allowed_kinds", True),
+        ("allowed_dest_prefixes", True),
+        ("allowed_absent_prefixes", False),
+        ("allowed_writer_patterns", False),
+    ):
+        if name not in pa:
+            continue
+        vals = pa[name]
+        if not isinstance(vals, list) or not all(isinstance(v, str) for v in vals):
+            raise _bad_config("has a malformed pilot_allowlist.%s" % name)
+        if required and not vals:
+            raise _bad_config("has an empty pilot_allowlist.%s" % name)
+        if not required and not vals:
+            raise _bad_config("has an empty optional pilot_allowlist.%s" % name)
+        if vals != sorted(set(vals)):
+            raise _bad_config("has unsorted or duplicate entries in pilot_allowlist.%s" % name)
+    if len(pa["allowed_domains"]) > PILOT_MAX_DOMAINS:
+        raise _bad_config("exceeds pilot_allowlist.allowed_domains limit")
+    for dom in pa["allowed_domains"]:
+        if not PILOT_IDENTIFIER_RE.match(dom) or dom in PILOT_RESERVED_DOMAINS:
+            raise _bad_config("has an invalid or reserved domain in pilot_allowlist.allowed_domains")
+    for kind in pa["allowed_kinds"]:
+        if kind not in PILOT_KIND_UNIVERSE:
+            raise _bad_config("has a disallowed kind in pilot_allowlist.allowed_kinds")
+    dests = pa["allowed_dest_prefixes"]
+    absents = pa.get("allowed_absent_prefixes", [])
+    writers_raw = pa.get("allowed_writer_patterns", [])
+    if len(dests) + len(absents) + len(writers_raw) > PILOT_MAX_PREFIXES:
+        raise _bad_config("exceeds pilot_allowlist destination entry limit")
+    literals: List[str] = []
+    writers: List[Tuple[str, str]] = []
+    for name, vals, is_writer in (
+        ("allowed_dest_prefixes", dests, False),
+        ("allowed_absent_prefixes", absents, False),
+        ("allowed_writer_patterns", writers_raw, True),
+    ):
+        seen_folded: Set[str] = set()
+        for entry in vals:
+            if not _pilot_prefix_valid(entry, writer=is_writer):
+                raise _bad_config("has an invalid or E9-forbidden entry in pilot_allowlist.%s" % name)
+            fkey = _pilot_canonical_casefold(entry)
+            if fkey in seen_folded:
+                raise _bad_config("has Darwin-duplicate entries in pilot_allowlist.%s" % name)
+            seen_folded.add(fkey)
+            if is_writer:
+                parent, _, base = entry[:-1].rpartition("/")
+                writers.append((_pilot_canonical_casefold(parent), _pilot_canonical_casefold(base)))
+            else:
+                literals.append(fkey)
+    for i, fa in enumerate(literals):
+        for fb in literals[i + 1 :]:
+            if fa == fb or fb.startswith(fa + "/") or fa.startswith(fb + "/"):
+                raise _bad_config("has overlapping destination prefixes in pilot_allowlist")
+        lparts = fa.split("/")
+        for wparent, wstem in writers:
+            pparts = wparent.split("/")
+            if len(lparts) <= len(pparts):
+                if pparts[: len(lparts)] == lparts:
+                    raise _bad_config("has pilot_allowlist writer pattern overlapping a destination prefix")
+            elif lparts[: len(pparts)] == pparts and lparts[len(pparts)].startswith(wstem):
+                raise _bad_config("has pilot_allowlist writer pattern overlapping a destination prefix")
+    for i, (pa_p, pa_s) in enumerate(writers):
+        for pb_p, pb_s in writers[i + 1 :]:
+            if pa_p == pb_p and (pa_s.startswith(pb_s) or pb_s.startswith(pa_s)):
+                raise _bad_config("has overlapping writer patterns in pilot_allowlist")
+    pa_bytes = json.dumps(pa, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    if len(pa_bytes) > PILOT_MAX_ALLOWLIST_BYTES:
+        raise _bad_config("exceeds pilot_allowlist byte limit")
 
 
 def _committed_markers_fd(fd: int) -> List[str]:
@@ -1365,6 +1577,23 @@ def check_state(state_dir: str) -> Tuple[Dict[str, Any], List[Dict[str, str]]]:
         for n in PIN_NAMES:
             if not pins[n]:
                 findings.append({"code": "pin_%s_missing" % n, "detail": "device-config.json does not pin %s to true" % n})
+        pa = cfg.get("pilot_allowlist")
+        if isinstance(pa, dict):
+            pa_canonical = json.dumps(pa, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+            facts["pilot_allowlist_present"] = True
+            facts["pilot_allowlist_sha256"] = _sha256(pa_canonical)
+            facts["pilot_allowlist_owner_user"] = pa.get("owner_user")
+            facts["pilot_allowlist_domains"] = list(pa.get("allowed_domains", ()))
+            facts["pilot_allowlist_kinds"] = list(pa.get("allowed_kinds", ()))
+            if pa.get("owner_user") != _account_user():
+                findings.append({"code": "pilot_allowlist_owner_mismatch", "detail": "device-config.json pilot_allowlist.owner_user differs from the current user"})
+        else:
+            facts["pilot_allowlist_present"] = False
+            facts["pilot_allowlist_sha256"] = None
+            facts["pilot_allowlist_owner_user"] = None
+            facts["pilot_allowlist_domains"] = None
+            facts["pilot_allowlist_kinds"] = None
+            findings.append({"code": "pin_pilot_allowlist_missing", "detail": "device-config.json does not pin pilot_allowlist (E1/E9)"})
         msv = cfg.get("max_schema_version")
         facts["max_schema_version"] = msv if isinstance(msv, int) and not isinstance(msv, bool) else None
         if facts["max_schema_version"] != REQUIRED_DEVICE_SCHEMA:
@@ -2293,6 +2522,11 @@ def inspect_job(
             if dev is None or ino is None or not STATE_ID_RE.match(expected_state_id) or expected_state_id != "%d:%d" % (dev, ino):
                 findings.append({"code": "expected_state_id_mismatch", "detail": "operator-supplied state dir identity is malformed or differs from the installed state dir"})
         report["pins"] = state_facts["pins"]
+        report["pilot_allowlist_present"] = state_facts.get("pilot_allowlist_present", False)
+        report["pilot_allowlist_sha256"] = state_facts.get("pilot_allowlist_sha256")
+        report["pilot_allowlist_owner_user"] = state_facts.get("pilot_allowlist_owner_user")
+        report["pilot_allowlist_domains"] = state_facts.get("pilot_allowlist_domains")
+        report["pilot_allowlist_kinds"] = state_facts.get("pilot_allowlist_kinds")
         report["max_schema_version"] = state_facts.get("max_schema_version")
         report["expected_supervisor"] = state_facts.get("expected_supervisor")
         report["committed_generation_present"] = state_facts.get("committed_generation_present")
@@ -2303,6 +2537,8 @@ def inspect_job(
     else:
         report["committed_generation_present"] = None
         report["pins"] = {n: False for n in PIN_NAMES}
+        report["pilot_allowlist_present"] = False
+        report["pilot_allowlist_sha256"] = None
     uniq: Dict[Tuple[str, str], Dict[str, str]] = {}
     for f in findings:
         uniq[(f["code"], f["detail"])] = f
