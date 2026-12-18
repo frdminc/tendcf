@@ -1079,8 +1079,19 @@ def nix_module_lib_dir() -> Path:
     return resolved_dir
 
 
+def _paths_overlap(a: Path, b: Path) -> bool:
+    """Return True if resolved paths `a` and `b` are equal or one contains the other."""
+    return a == b or a.is_relative_to(b) or b.is_relative_to(a)
+
+
 def _copy_confined_tree(src_root: Path, dst_root: Path) -> None:
     """Copy a regular-file tree strictly under `src_root` into `dst_root`, refusing symlinks."""
+    resolved_src = src_root.resolve(strict=True)
+    resolved_dst = dst_root.resolve(strict=False)
+    if _paths_overlap(resolved_src, resolved_dst):
+        raise NixEvalError(
+            f"staging destination {resolved_dst} must not overlap recipe directory {resolved_src}"
+        )
     dst_root.mkdir(parents=True, mode=0o700, exist_ok=True)
     os.chmod(dst_root, 0o700)
     stack: list[tuple[Path, Path]] = [(src_root, dst_root)]
@@ -1157,6 +1168,14 @@ def stage_nix_module_tree(
     allowed_dir, resolved_file = _resolve_recipe_paths(module_file, recipe_dir=recipe_dir)
     rel_entry = _validate_nix_relpath(resolved_file.relative_to(allowed_dir).as_posix())
     lib_dir = nix_module_lib_dir()
+    if _paths_overlap(resolved_stage, allowed_dir):
+        raise NixEvalError(
+            f"staging_root {resolved_stage} must not overlap recipe directory {allowed_dir}"
+        )
+    if _paths_overlap(resolved_stage, lib_dir):
+        raise NixEvalError(
+            f"staging_root {resolved_stage} must not overlap Nix module library directory {lib_dir}"
+        )
 
     lib_dst = resolved_stage / "tendcf-nix"
     lib_dst.mkdir(mode=0o700)
@@ -1201,6 +1220,13 @@ def eval_nix_module_file(
     inside one private `0700` directory and runs `eval_nix_file` with `-I`
     strictly scoped to that single staged tree.
     """
+    allowed_dir, _ = _resolve_recipe_paths(module_file, recipe_dir=recipe_dir)
+    temp_base = Path(tempfile.gettempdir()).resolve()
+    if _paths_overlap(temp_base, allowed_dir):
+        raise NixEvalError(
+            f"temporary staging directory {temp_base} overlaps recipe directory {allowed_dir}; "
+            "place the recipe in its own subdirectory or set TMPDIR outside the recipe tree"
+        )
     with tempfile.TemporaryDirectory(prefix="tendcf-nix-mod.") as td:
         os.chmod(td, 0o700)
         staged_root, entry_nix = stage_nix_module_tree(

@@ -417,6 +417,36 @@ def test_negative_module_fixtures_inventory_and_subset_checks(tmp_path: Path) ->
             )
 
 
+def test_stage_and_eval_reject_overlapping_staging_and_recipe_trees(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reject staging_root or TMPDIR overlapping recipe_dir before copying or creating files."""
+    nix_plugin = load_plugin("frontend", "nix", tendcf_root=REPO_ROOT)
+    recipe_dir = tmp_path / "recipe"
+    recipe_dir.mkdir()
+    mod = recipe_dir / "site.nix"
+    mod.write_text("{ services = {}; }\n", encoding="utf-8")
+
+    # 1. staging_root inside recipe_dir must fail closed with zero writes inside stage.
+    nested_stage = recipe_dir / "stage"
+    nested_stage.mkdir()
+    with pytest.raises(nix_plugin.NixEvalError, match="overlap"):
+        nix_plugin.stage_nix_module_tree(mod, recipe_dir=recipe_dir, staging_root=nested_stage)
+    assert list(nested_stage.iterdir()) == []
+
+    # 2. staging_root equal to or ancestor of recipe_dir must also fail closed.
+    with pytest.raises(nix_plugin.NixEvalError, match="overlap"):
+        nix_plugin.stage_nix_module_tree(mod, recipe_dir=recipe_dir, staging_root=recipe_dir)
+    with pytest.raises(nix_plugin.NixEvalError, match="overlap"):
+        nix_plugin.stage_nix_module_tree(mod, recipe_dir=recipe_dir, staging_root=tmp_path)
+
+    # 3. eval_nix_module_file when TMPDIR points inside recipe_dir must fail before creating a subdir.
+    monkeypatch.setenv("TMPDIR", str(nested_stage))
+    with pytest.raises(nix_plugin.NixEvalError, match="overlaps recipe directory"):
+        nix_plugin.eval_nix_module_file(mod, recipe_dir=recipe_dir)
+    assert list(nested_stage.iterdir()) == []
+
+
 # --- Real-Nix end-to-end tests (execute when nix-instantiate is available) ---
 
 
