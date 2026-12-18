@@ -161,7 +161,7 @@ class FakePacmanSystem(uc.Env):
                 out.append("%s is owned by %s %s" % (p, pkg, ver))
             else:
                 err.append("error: No package owns %s" % p)
-                rc = 1
+                rc += 1
         return rc, "\n".join(out) + ("\n" if out else ""), "\n".join(err) + ("\n" if err else "")
 
     def _dpkg(self, a):
@@ -588,6 +588,33 @@ class PacmanFailClosed(unittest.TestCase):
         out = uc.classify(s, claims(pkgs=["openssh"]))
         self.assert_incomplete_no_counts(out)
 
+    def test_mismatched_rc_vs_unowned_count_fails_closed(self):
+        p = U + "/sshd.service"
+        s = self._system_with_unit_response(2, "", "error: No package owns %s\n" % p)
+        out = uc.classify(s, claims(pkgs=["openssh"]))
+        self.assert_incomplete_no_counts(out)
+        self.assertTrue(any("does not match unowned target count" in r for r in out["incomplete"]), out["incomplete"])
+
+        s2 = FakePacmanSystem()
+        s2.local("a.service")
+        s2.local("b.service")
+
+        def collapsed_rc1(paths, _argv):
+            if paths == ["/usr/bin/pacman"]:
+                return 0, "/usr/bin/pacman is owned by pacman 7.0.0-1\n", ""
+            return 1, "", "".join("error: No package owns %s\n" % x for x in paths)
+
+        s2.pacman_handler = collapsed_rc1
+        out2 = uc.classify(s2, claims())
+        self.assert_incomplete_no_counts(out2)
+
+    def test_duplicate_unowned_stderr_line_fails_closed(self):
+        p = U + "/sshd.service"
+        s = self._system_with_unit_response(2, "", "error: No package owns %s\nerror: No package owns %s\n" % (p, p))
+        out = uc.classify(s, claims(pkgs=["openssh"]))
+        self.assert_incomplete_no_counts(out)
+        self.assertTrue(any("duplicate unowned diagnostic" in r for r in out["incomplete"]), out["incomplete"])
+
 
 class PacmanHealthCheckAndBackendSelection(unittest.TestCase):
     def test_k7_health_probe_fails_when_pacman_does_not_own_its_binary(self):
@@ -756,7 +783,7 @@ for p in paths:
         sys.stdout.write("%s is owned by %s %s\\n" % (p, hit[0], hit[1]))
     else:
         sys.stderr.write("error: No package owns %s\\n" % p)
-        rc = 1
+        rc += 1
 sys.exit(rc)
 """
 
@@ -796,9 +823,26 @@ class PacmanSyntheticAlpmDbSubprocess(unittest.TestCase):
             self.assertEqual(uc.select_pkg_manager(env), ("pacman", ""))
             self.assertEqual(uc.pacman_usable(env), (True, ""))
 
-            res = uc.query_pacman(env, [U + "/sshd.service", E + "/rogue.service"])
+            # Two unowned targets in one batch: pacman exits 2 (per-target miss count).
+            res = uc.query_pacman(env, [U + "/sshd.service", E + "/rogue-a.service", E + "/rogue-b.service"])
             self.assertEqual(res[U + "/sshd.service"], ("owners", ["openssh"]))
-            self.assertEqual(res[E + "/rogue.service"], ("owners", []))
+            self.assertEqual(res[E + "/rogue-a.service"], ("owners", []))
+            self.assertEqual(res[E + "/rogue-b.service"], ("owners", []))
+
+    def test_real_env_run_chunks_over_max_batch_size(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bindir = os.path.join(tmp, "bin")
+            dbpath = os.path.join(tmp, "alpm-db")
+            os.mkdir(bindir)
+            self._make_fake_pacman(bindir)
+            write_alpm_package(dbpath, "pacman", "7.0.0-1", ["/usr/bin/pacman"])
+            write_alpm_package(dbpath, "openssh", "9.9p1-2", [U + "/sshd.service"])
+
+            env = uc.Env(path=bindir, pkg_manager="pacman", pacman_dbpath=dbpath)
+            unowned = ["%s/local-%03d.service" % (E, i) for i in range(105)]
+            res = uc.query_pacman(env, [U + "/sshd.service"] + unowned, chunk=500)
+            self.assertEqual(res[U + "/sshd.service"], ("owners", ["openssh"]))
+            self.assertTrue(all(res[p] == ("owners", []) for p in unowned))
 
     def test_real_env_run_fails_closed_on_missing_or_empty_alpm_db(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -469,16 +469,24 @@ def parse_pacman_qo_line(line):
     return path, pkg, ver
 
 
-def query_pacman(env, paths, chunk=200):
+# Pacman's query_fileowner() increments its return code by 1 for each unowned
+# target in a batch (and exits with that count). Keeping batch size <= 100
+# guarantees a legitimate miss count never collides with timeout (124),
+# not-found (127), signal (>= 128), or 8-bit exit-status wraparound (256).
+PACMAN_MAX_CHUNK = 100
+
+
+def query_pacman(env, paths, chunk=PACMAN_MAX_CHUNK):
     """Return {literal_path: ("owners", [pkg]) | ("unknown", why)}.
     Raises PacmanUnavailable when pacman cannot be queried or emits malformed/error output."""
     result = {}
     paths = list(dict.fromkeys(paths))
-    for i in range(0, len(paths), chunk):
-        batch = paths[i:i + chunk]
+    step = max(1, min(chunk, PACMAN_MAX_CHUNK))
+    for i in range(0, len(paths), step):
+        batch = paths[i:i + step]
         batch_set = set(batch)
         rc, out, err = env.run(pacman_prefix(env) + ["-Qo", "--"] + batch)
-        if rc not in (0, 1):
+        if rc < 0 or rc >= 124:
             raise PacmanUnavailable("pacman -Qo rc=%s: %s" % (rc, err.strip()[:200]))
         owners = {}
         nomatch = set()
@@ -501,11 +509,14 @@ def query_pacman(env, paths, chunk=200):
             miss = m.group(1)
             if miss not in batch_set:
                 raise PacmanUnavailable("unexpected unowned path in pacman -Qo stderr: %r" % miss[:200])
+            if miss in nomatch:
+                raise PacmanUnavailable("duplicate unowned diagnostic in pacman -Qo stderr for %s" % miss)
             nomatch.add(miss)
-        if rc == 0 and nomatch:
-            raise PacmanUnavailable("pacman -Qo exited 0 despite unowned stderr diagnostics")
-        if rc == 1 and not nomatch:
-            raise PacmanUnavailable("pacman -Qo exited 1 without 'No package owns' diagnostic")
+        if rc != len(nomatch):
+            raise PacmanUnavailable(
+                "pacman -Qo rc=%s does not match unowned target count %d: %s"
+                % (rc, len(nomatch), err.strip()[:200])
+            )
         for p in batch:
             if p in owners and p in nomatch:
                 raise PacmanUnavailable("contradictory pacman -Qo output for %s" % p)
