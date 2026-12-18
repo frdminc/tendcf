@@ -319,8 +319,9 @@ class N4SecurityAndHygieneTests(unittest.TestCase):
                 self.assertIn("ephemeral", str(cm_eph.exception))
 
             # Ephemeral --state-parent rejected when --keep-for-reboot is requested!
-            if os.path.isdir("/tmp"):
-                with tempfile.TemporaryDirectory(prefix="tendcf-n4-tmpstate-", dir="/tmp") as tmp_st:
+            real_tmp = os.path.realpath("/tmp")
+            if os.path.isdir(real_tmp):
+                with tempfile.TemporaryDirectory(prefix="tendcf-n4-tmpstate-", dir=real_tmp) as tmp_st:
                     os.chmod(tmp_st, 0o700)
                     with self.assertRaises(RuntimeError) as cm_sp:
                         N4.run_n4_drills(
