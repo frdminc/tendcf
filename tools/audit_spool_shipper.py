@@ -135,6 +135,7 @@ SHIPPER_STATE_FILENAME = "shipper_state.json"
 SHIPPER_LOCK_FILENAME = ".shipper.lock"
 ARCHIVE_STATE_FILENAME = "state.json"
 ARCHIVE_LOCK_FILENAME = ".sink.lock"
+ARCHIVE_QUARANTINE_FILENAME = "quarantine.jsonl"
 
 BATCH_ENVELOPE_REQUIRED_KEYS = frozenset(
     {"v", "batch_id", "device_id", "src", "seq_start", "seq_end", "entries_sha256", "entries"}
@@ -1288,7 +1289,14 @@ class SpoolShipper:
         total_bytes = 0
         for rec, canonical in pending:
             line_bytes = len(canonical) + 1
-            if batch and (
+            if line_bytes > self.max_batch_bytes:
+                if not batch:
+                    raise SpoolVerificationError(
+                        f"spool record at seq {rec['seq']} ({line_bytes} bytes) exceeds "
+                        f"max_batch_bytes ({self.max_batch_bytes})"
+                    )
+                break
+            if (
                 len(batch) >= self.max_batch_entries
                 or total_bytes + line_bytes > self.max_batch_bytes
             ):
@@ -1548,13 +1556,51 @@ class SpoolShipper:
 # Archive-side receiver & optional SQLite index handoff (`tools/audit_index.py`)
 # ---------------------------------------------------------------------------
 
+def _build_archive_quarantine_line(
+    *,
+    received_at: str,
+    device_id: str,
+    src: str,
+    reason: str,
+    expected_seq: int,
+    expected_prev: str,
+    raw_line: bytes,
+) -> bytes:
+    """Build a canonical `quarantine.jsonl` witness line matching `audit_log.AuditSink`."""
+    entry: dict[str, Any] = {
+        "received_at": received_at,
+        "host": device_id,
+        "src": src,
+        "reason": reason,
+        "expected_seq": expected_seq,
+        "expected_prev": expected_prev,
+        "raw_sha256": f"sha256:{hashlib.sha256(raw_line).hexdigest()}",
+        "raw_len": len(raw_line),
+    }
+    return audit_log.jcs_dumps(entry) + b"\n"
+
+
 def _load_archive_stream_state_in_dir(
     dir_fd: int,
     *,
     device_id: str,
     src: str,
-) -> tuple[dict[str, Any], dict[int, tuple[dict[str, Any], bytes]]]:
-    """Verify existing committed archive JSONL & `state.json` under exclusive lock."""
+    require_private: bool = True,
+    recover_unterminated: bool = False,
+    now_ts: str | None = None,
+) -> tuple[dict[str, Any], dict[int, tuple[dict[str, Any], bytes]], bool]:
+    """Verify existing committed archive JSONL & `state.json` under lock.
+
+    Loads witnessed partial-line pins from `recovered_partials/` (and legacy
+    `state.json["recovered_partials"]`) via `audit_log._load_recovered_partials_in_dir`.
+    When `recover_unterminated=True` (mutating path under exclusive `.sink.lock`),
+    recovers interrupted partial trailing writes on daily `.jsonl` files using the
+    same write-ahead witnessed protocol as `audit_log.AuditSink`:
+      1. Durably append a `sink_partial_write_recovered` witness to `quarantine.jsonl`.
+      2. Atomically persist per-pin `recovered_partials/<day>.<lineno>.json` (`0o600`).
+      3. Persist resynchronized `state.json` if dirty (`0o600`).
+      4. Append `\\n` (`O_APPEND | O_NOFOLLOW` + `fsync`) to seal each unterminated file.
+    """
     try:
         os.lstat(ARCHIVE_STATE_FILENAME, dir_fd=dir_fd)
         has_state = True
@@ -1564,7 +1610,10 @@ def _load_archive_stream_state_in_dir(
     raw_state: dict[str, Any] | None = None
     if has_state:
         raw_bytes, _ = _read_regular_file_in_dir(
-            dir_fd, ARCHIVE_STATE_FILENAME, max_bytes=audit_log.MAX_LINE_BYTES, require_private=True
+            dir_fd,
+            ARCHIVE_STATE_FILENAME,
+            max_bytes=audit_log.MAX_LINE_BYTES,
+            require_private=require_private,
         )
         try:
             raw_state = audit_log.strict_json_loads(raw_bytes.rstrip(b"\n"))
@@ -1585,11 +1634,21 @@ def _load_archive_stream_state_in_dir(
             raise SpoolVerificationError("archive state.json positive last_seq cannot use genesis hash")
 
     try:
-        committed_list, _ = audit_log._load_sink_committed_records_in_dir(
+        recovered_partials = audit_log._load_recovered_partials_in_dir(
+            dir_fd, raw_state, require_private=require_private
+        )
+    except audit_log.AuditFileSecurityError as exc:
+        raise SpoolSecurityError(str(exc)) from exc
+    except audit_log.AuditError as exc:
+        raise SpoolVerificationError(f"archive recovered_partials invalid: {exc}") from exc
+
+    try:
+        committed_list, unterminated = audit_log._load_sink_committed_records_in_dir(
             dir_fd,
             expected_host=device_id,
             expected_src=src,
-            allow_unterminated_tail=False,
+            recovered_partials=recovered_partials,
+            allow_unterminated_tail=recover_unterminated,
         )
     except audit_log.AuditFileSecurityError as exc:
         raise SpoolSecurityError(str(exc)) from exc
@@ -1607,6 +1666,7 @@ def _load_archive_stream_state_in_dir(
     committed_by_seq = {rec["seq"]: (rec, raw) for rec, raw in committed_list}
     actual_seq = committed_list[-1][0]["seq"] if committed_list else 0
     actual_h = committed_list[-1][0]["h"] if committed_list else GENESIS_HASH
+    state_dirty = False
 
     if raw_state is None:
         state_obj: dict[str, Any] = {
@@ -1623,6 +1683,7 @@ def _load_archive_stream_state_in_dir(
             if rec["type"] == "heartbeat":
                 state_obj["last_heartbeat_ts"] = rec["ts"]
                 break
+        state_dirty = actual_seq > 0
     else:
         state_obj = dict(raw_state)
         if actual_seq < state_obj["last_seq"]:
@@ -1644,8 +1705,72 @@ def _load_archive_stream_state_in_dir(
                 if rec["type"] == "heartbeat":
                     state_obj["last_heartbeat_ts"] = rec["ts"]
                     break
+            state_dirty = True
 
-    return state_obj, committed_by_seq
+    if recover_unterminated and unterminated:
+        eff_now = now_ts if now_ts is not None else audit_log.utc_now_str()
+        partials_map = dict(recovered_partials)
+        new_pins: list[tuple[str, dict[str, Any]]] = []
+        new_witnesses: list[bytes] = []
+        for day_name, lineno, tail_bytes in unterminated:
+            tail_sha = f"sha256:{hashlib.sha256(tail_bytes).hexdigest()}"
+            tail_len = len(tail_bytes)
+            existing_pin = partials_map.get((day_name, lineno))
+            if existing_pin is not None:
+                exp_sha, exp_len = existing_pin
+                if exp_len != tail_len or not audit_log._safe_digest_equal(exp_sha, tail_sha):
+                    raise SpoolVerificationError(
+                        f"unterminated partial line at {day_name}:{lineno} disagrees with persisted pin"
+                    )
+                # Pin was already persisted before an earlier crash prior to '\n' seal.
+                continue
+            pin_entry = {
+                "file": day_name,
+                "line": lineno,
+                "raw_sha256": tail_sha,
+                "raw_len": tail_len,
+            }
+            new_pins.append((f"{day_name}.{lineno}.json", pin_entry))
+            partials_map[(day_name, lineno)] = (tail_sha, tail_len)
+            new_witnesses.append(
+                _build_archive_quarantine_line(
+                    received_at=eff_now,
+                    device_id=device_id,
+                    src=src,
+                    reason="sink_partial_write_recovered",
+                    expected_seq=state_obj["last_seq"] + 1,
+                    expected_prev=state_obj["last_h"] if state_obj["last_seq"] > 0 else GENESIS_HASH,
+                    raw_line=tail_bytes,
+                )
+            )
+        try:
+            if new_witnesses:
+                audit_log._append_bytes_durable_in_dir(
+                    dir_fd, ARCHIVE_QUARANTINE_FILENAME, b"".join(new_witnesses), mode=0o600
+                )
+            if new_pins:
+                rp_dfd = audit_log._open_child_dir_fd(
+                    dir_fd, audit_log.RECOVERED_PARTIALS_DIR, create=True, require_private=True
+                )
+                assert rp_dfd is not None
+                try:
+                    for pin_name, pin_entry in new_pins:
+                        audit_log._write_json_atomic_in_dir(rp_dfd, pin_name, pin_entry, mode=0o600)
+                finally:
+                    os.close(rp_dfd)
+            if state_dirty:
+                audit_log._write_json_atomic_in_dir(
+                    dir_fd, ARCHIVE_STATE_FILENAME, state_obj, mode=0o600
+                )
+                state_dirty = False
+            for day_name, _, _ in unterminated:
+                audit_log._append_bytes_durable_in_dir(dir_fd, day_name, b"\n", mode=0o600)
+        except audit_log.AuditFileSecurityError as exc:
+            raise SpoolSecurityError(str(exc)) from exc
+        except audit_log.AuditError as exc:
+            raise SpoolVerificationError(f"archive partial-tail recovery failed: {exc}") from exc
+
+    return state_obj, committed_by_seq, state_dirty
 
 
 class ArchiveReceiver:
@@ -1665,7 +1790,7 @@ class ArchiveReceiver:
         expected_src: str | None = None,
         index_db: Path | None = None,
         index_scope: str = "fleet",
-        fail_on_quarantine: bool = True,
+        fail_on_quarantine: bool = False,
     ) -> None:
         if expected_device_id is not None:
             _validate_device_id(expected_device_id, field="expected_device_id")
@@ -1778,8 +1903,13 @@ class ArchiveReceiver:
         # Step 2: Acquire exclusive archive stream lock, verify chain continuity, commit atomically.
         with _open_dir_fd_checked(stream_dir, require_private=True) as dfd:
             with _exclusive_lock_checked(dfd, ARCHIVE_LOCK_FILENAME):
-                state, committed_by_seq = _load_archive_stream_state_in_dir(
-                    dfd, device_id=dev, src=src
+                state, committed_by_seq, state_dirty = _load_archive_stream_state_in_dir(
+                    dfd,
+                    device_id=dev,
+                    src=src,
+                    require_private=True,
+                    recover_unterminated=True,
+                    now_ts=now_ts,
                 )
                 cur_seq = state["last_seq"]
                 cur_h = state["last_h"]
@@ -1841,12 +1971,22 @@ class ArchiveReceiver:
                             new_state["last_heartbeat_ts"] = rec["ts"]
                             new_state["last_heartbeat_receive_ts"] = now_ts
                             break
-                    audit_log._write_json_atomic_in_dir(
-                        dfd, ARCHIVE_STATE_FILENAME, new_state, mode=0o600
-                    )
+                    try:
+                        audit_log._write_json_atomic_in_dir(
+                            dfd, ARCHIVE_STATE_FILENAME, new_state, mode=0o600
+                        )
+                    except audit_log.AuditFileSecurityError as exc:
+                        raise SpoolSecurityError(str(exc)) from exc
                     final_seq = new_state["last_seq"]
                     final_h = new_state["last_h"]
                 else:
+                    if state_dirty:
+                        try:
+                            audit_log._write_json_atomic_in_dir(
+                                dfd, ARCHIVE_STATE_FILENAME, state, mode=0o600
+                            )
+                        except audit_log.AuditFileSecurityError as exc:
+                            raise SpoolSecurityError(str(exc)) from exc
                     final_seq = cur_seq
                     final_h = cur_h
 
@@ -2030,8 +2170,12 @@ def inspect_archive_status(
                     s_path = h_path / s_name
                     with _open_dir_fd_checked(s_path, require_private=require_private) as sdfd:
                         with _shared_lock_if_present_checked(sdfd, ARCHIVE_LOCK_FILENAME):
-                            state, committed_by_seq = _load_archive_stream_state_in_dir(
-                                sdfd, device_id=h_name, src=s_name
+                            state, committed_by_seq, _ = _load_archive_stream_state_in_dir(
+                                sdfd,
+                                device_id=h_name,
+                                src=s_name,
+                                require_private=require_private,
+                                recover_unterminated=False,
                             )
                     streams_info.append(
                         {

@@ -26,6 +26,7 @@ Covers:
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -374,7 +375,7 @@ class TestDeterministicBatchingAndSizeBounds(AuditSpoolShipperTestBase):
         self.assertEqual(env1.to_bytes(), env2.to_bytes())
         self.assertEqual(env1.canonical_filename(), env2.canonical_filename())
 
-        # Size-bounded splitting: each heartbeat line is ~320 bytes; cap at 700 bytes => <= 2 entries/batch.
+        # Size-bounded splitting: each heartbeat line is ~561 bytes; cap at 700 bytes => 1 entry/batch.
         captured: list[Any] = []
 
         def _capture_transport(env: Any) -> dict[str, Any]:
@@ -402,6 +403,168 @@ class TestDeterministicBatchingAndSizeBounds(AuditSpoolShipperTestBase):
         self.assertEqual(sum(len(e.entries) for e in captured), 6)
         for env in captured:
             self.assertLessEqual(len(env.entries), 2)
+            batch_line_bytes = sum(len(audit_log.jcs_dumps(e)) + 1 for e in env.entries)
+            self.assertLessEqual(batch_line_bytes, 700)
+
+        # Multi-entry packing under byte cap: 2 records (~1122 bytes) fit in 1200 bytes; 3rd spills.
+        captured_pack: list[Any] = []
+
+        def _capture_pack(env: Any) -> dict[str, Any]:
+            captured_pack.append(env)
+            return {
+                "ok": True,
+                "device_id": env.device_id,
+                "src": env.src,
+                "batch_id": env.batch_id,
+                "acked_seq": env.seq_end,
+                "acked_entry_hash": env.entries[-1]["h"],
+                "accepted": len(env.entries),
+                "duplicates": 0,
+            }
+
+        pack_state = self._mk_private_dir("pack-state")
+        res_pack = shipper_mod.SpoolShipper(
+            spool.spool_dir,
+            _capture_pack,
+            state_dir=pack_state,
+            max_batch_entries=100,
+            max_batch_bytes=1200,
+        ).ship()
+        self.assertTrue(res_pack.ok)
+        self.assertEqual(len(captured_pack), 3)
+        for env in captured_pack:
+            self.assertEqual(len(env.entries), 2)
+            self.assertLessEqual(sum(len(audit_log.jcs_dumps(e)) + 1 for e in env.entries), 1200)
+
+    def test_oversized_single_record_enforces_max_batch_bytes_fail_closed(self) -> None:
+        """A single record exceeding max_batch_bytes must fail closed before calling transport."""
+        spool = self._make_spool("spool-oversize", host="bound-host")
+        spool.append(
+            "heartbeat",
+            {
+                "running_release": "2026-12-18.1",
+                "goal_sha256": H_GOAL_1,
+                "projection_sha256": H_PROJ_1,
+                "converged": True,
+                "unshipped_count": 1,
+            },
+            ts="2026-12-18T13:10:00.000000Z",
+            mono_ms=10,
+        )
+        # Second record is significantly larger (release_decision carries 3 SHA-256 digests).
+        spool.append(
+            "release_decision",
+            {
+                "release": "2026-12-18.1",
+                "release_sha256": H_REL_1,
+                "goal_sha256": H_GOAL_1,
+                "projection_sha256": H_PROJ_1,
+                "verdict": "pass",
+                "validator_version": "0.1.0",
+            },
+            ts="2026-12-18T13:10:01.000000Z",
+            mono_ms=20,
+        )
+        spool.append(
+            "heartbeat",
+            {
+                "running_release": "2026-12-18.1",
+                "goal_sha256": H_GOAL_1,
+                "projection_sha256": H_PROJ_1,
+                "converged": True,
+                "unshipped_count": 0,
+            },
+            ts="2026-12-18T13:10:02.000000Z",
+            mono_ms=30,
+        )
+
+        records, _, _ = shipper_mod.load_verified_spool_entries(spool.spool_dir)
+        line1_bytes = len(records[0][1]) + 1
+        line2_bytes = len(records[1][1]) + 1
+        self.assertGreater(line1_bytes, shipper_mod.MIN_BATCH_BYTES)
+        self.assertGreater(line2_bytes, line1_bytes)
+
+        # Case 1: max_batch_bytes=256 (MIN_BATCH_BYTES) rejects the first record before transport!
+        calls: list[Any] = []
+
+        def _recording_transport(env: Any) -> dict[str, Any]:
+            calls.append(env)
+            return {
+                "ok": True,
+                "device_id": env.device_id,
+                "src": env.src,
+                "batch_id": env.batch_id,
+                "acked_seq": env.seq_end,
+                "acked_entry_hash": env.entries[-1]["h"],
+                "accepted": len(env.entries),
+                "duplicates": 0,
+            }
+
+        state_min = self._mk_private_dir("state-min")
+        shipper_min = shipper_mod.SpoolShipper(
+            spool.spool_dir,
+            _recording_transport,
+            state_dir=state_min,
+            max_batch_bytes=shipper_mod.MIN_BATCH_BYTES,
+        )
+        with self.assertRaisesRegex(
+            shipper_mod.SpoolVerificationError,
+            r"seq 1 .* exceeds max_batch_bytes",
+        ):
+            shipper_min.ship()
+        self.assertEqual(calls, [])
+        self.assertFalse(shipper_min.state_path.exists())
+
+        # Case 2: Exact boundary (line1_bytes - 1) fails closed before calling transport.
+        state_minus1 = self._mk_private_dir("state-minus1")
+        shipper_minus1 = shipper_mod.SpoolShipper(
+            spool.spool_dir,
+            _recording_transport,
+            state_dir=state_minus1,
+            max_batch_bytes=line1_bytes - 1,
+        )
+        with self.assertRaisesRegex(
+            shipper_mod.SpoolVerificationError,
+            r"seq 1 .* exceeds max_batch_bytes",
+        ):
+            shipper_minus1.ship()
+        self.assertEqual(calls, [])
+        self.assertFalse(shipper_minus1.state_path.exists())
+
+        # Case 3: Exact boundary (line1_bytes) ships seq 1 cleanly, then fails closed BEFORE
+        # calling transport for oversized seq 2; raising max_batch_bytes resumes from seq 2.
+        state_mixed = self._mk_private_dir("state-mixed")
+        shipper_mixed = shipper_mod.SpoolShipper(
+            spool.spool_dir,
+            _recording_transport,
+            state_dir=state_mixed,
+            max_batch_bytes=line1_bytes,
+        )
+        with self.assertRaisesRegex(
+            shipper_mod.SpoolVerificationError,
+            r"seq 2 .* exceeds max_batch_bytes",
+        ):
+            shipper_mixed.ship()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual((calls[0].seq_start, calls[0].seq_end), (1, 1))
+        saved = json.loads(shipper_mixed.state_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["last_shipped_seq"], 1)
+
+        # Resume with max_batch_bytes=line2_bytes -> ships seq 2 and seq 3 cleanly!
+        res_resume = shipper_mod.SpoolShipper(
+            spool.spool_dir,
+            _recording_transport,
+            state_dir=state_mixed,
+            max_batch_bytes=line2_bytes,
+        ).ship()
+        self.assertTrue(res_resume.ok)
+        self.assertEqual(res_resume.last_shipped_seq, 3)
+        self.assertEqual(res_resume.entries_shipped, 2)
+        for env in calls:
+            self.assertLessEqual(
+                sum(len(audit_log.jcs_dumps(e)) + 1 for e in env.entries),
+                line2_bytes,
+            )
 
 
 class TestIdempotentReplayAndInterruptedTransport(AuditSpoolShipperTestBase):
@@ -1063,6 +1226,271 @@ class TestCLISubcommandsIsolated(AuditSpoolShipperTestBase):
         spool.cursor_path.unlink()
         with self.assertRaises(shipper_mod.SpoolVerificationError):
             shipper.ship()
+
+    def test_cli_ship_rejects_oversized_record_under_max_batch_bytes(self) -> None:
+        spool = self._make_spool("cli-oversize", host="cli-bound")
+        spool.append(
+            "heartbeat",
+            {
+                "running_release": "2026-12-18.1",
+                "goal_sha256": H_GOAL_1,
+                "projection_sha256": H_PROJ_1,
+                "converged": True,
+            },
+            ts="2026-12-18T19:30:00.000000Z",
+            mono_ms=1,
+        )
+        dropbox = self._mk_private_dir("cli-oversize-drop")
+        proc = self._run_cli(
+            "ship",
+            "--spool-dir",
+            str(spool.spool_dir),
+            "--dropbox",
+            str(dropbox),
+            "--max-batch-bytes",
+            str(shipper_mod.MIN_BATCH_BYTES),
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("exceeds max_batch_bytes", proc.stderr)
+        self.assertEqual(list(dropbox.iterdir()), [])
+        self.assertFalse((spool.spool_dir / shipper_mod.SHIPPER_STATE_FILENAME).exists())
+
+
+class TestArchivePartialAppendCrashRecovery(AuditSpoolShipperTestBase):
+    def _make_five_events(self, name: str, *, host: str) -> tuple[Any, list[dict[str, Any]], list[bytes]]:
+        spool = self._make_spool(name, host=host)
+        for i in range(5):
+            spool.append(
+                "heartbeat",
+                {
+                    "running_release": "2026-12-18.1",
+                    "goal_sha256": H_GOAL_1,
+                    "projection_sha256": H_PROJ_1,
+                    "converged": True,
+                    "unshipped_count": 5 - i,
+                },
+                ts=f"2026-12-18T20:00:0{i}.000000Z",
+                mono_ms=100 + i * 10,
+            )
+        records, _, _ = shipper_mod.load_verified_spool_entries(spool.spool_dir)
+        return spool, [r for r, _ in records], [raw for _, raw in records]
+
+    def test_recover_interrupted_archive_append_and_index_rebuild_equivalence(self) -> None:
+        """Interrupted archive append (complete seq 1 + partial seq 2) recovers cleanly on retry."""
+        spool, entries, canons = self._make_five_events("spool-crash", host="crash-host")
+        archive = self._mk_private_dir("archive-crash")
+        idx_dir = self._mk_private_dir("idx-crash")
+        live_db = idx_dir / "fleet-live.sqlite3"
+        rebuilt_db = idx_dir / "fleet-rebuilt.sqlite3"
+
+        # Simulate a crash partway through appending batch seq 1..3 on day 2026-12-18:
+        # seq 1 was written completely with '\n', followed by an unterminated fragment of seq 2,
+        # and state.json was never written yet.
+        stream_dir = archive / "crash-host" / "tendcf"
+        stream_dir.mkdir(mode=0o700, parents=True)
+        os.chmod(archive / "crash-host", 0o700)
+        os.chmod(stream_dir, 0o700)
+        day_file = stream_dir / "2026-12-18.jsonl"
+        partial_tail = canons[1][:120]
+        day_file.write_bytes(canons[0] + b"\n" + partial_tail)
+        os.chmod(day_file, 0o600)
+
+        # Read-only inspect_archive_status MUST fail closed BEFORE recovery and NOT mutate archive.
+        with self.assertRaises(shipper_mod.SpoolVerificationError):
+            shipper_mod.inspect_archive_status(archive)
+        self.assertFalse((stream_dir / "quarantine.jsonl").exists())
+        self.assertFalse((stream_dir / audit_log.RECOVERED_PARTIALS_DIR).exists())
+        self.assertEqual(day_file.read_bytes(), canons[0] + b"\n" + partial_tail)
+
+        # Retry shipping seq 1..3 via SpoolShipper -> ArchiveReceiver (with SQLite index attached).
+        receiver = shipper_mod.ArchiveReceiver(archive, index_db=live_db, index_scope="fleet")
+        shipper = shipper_mod.SpoolShipper(
+            spool.spool_dir,
+            lambda env: receiver.receive_batch(env, receive_ts="2026-12-18T20:05:00.000000Z").to_ack(),
+            device_id="crash-host",
+            max_batch_entries=3,
+        )
+        run = shipper.ship()
+        self.assertTrue(run.ok, f"retry after interrupted append failed: {run.error}")
+        self.assertEqual(run.batches_sent, 2)
+        # Batch 1 (seq 1..3): seq 1 already committed (1 dup), seq 2..3 accepted (2);
+        # Batch 2 (seq 4..5): 2 accepted -> total 4 accepted, 1 dup, tip seq 5.
+        self.assertEqual(run.entries_shipped, 4)
+        self.assertEqual(run.duplicates, 1)
+        self.assertEqual(run.last_shipped_seq, 5)
+
+        # Verify witnessed recovery artifacts: atomic pin in recovered_partials/ and quarantine witness.
+        pin_dir = stream_dir / audit_log.RECOVERED_PARTIALS_DIR
+        self.assertEqual(sorted(p.name for p in pin_dir.iterdir()), ["2026-12-18.jsonl.2.json"])
+        pin_path = pin_dir / "2026-12-18.jsonl.2.json"
+        self.assertEqual(stat.S_IMODE(os.lstat(pin_path).st_mode), 0o600)
+        pin_obj = json.loads(pin_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            pin_obj,
+            {
+                "file": "2026-12-18.jsonl",
+                "line": 2,
+                "raw_sha256": f"sha256:{hashlib.sha256(partial_tail).hexdigest()}",
+                "raw_len": len(partial_tail),
+            },
+        )
+        q_path = stream_dir / "quarantine.jsonl"
+        self.assertEqual(stat.S_IMODE(os.lstat(q_path).st_mode), 0o600)
+        q_lines = [json.loads(ln) for ln in q_path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(q_lines), 1)
+        self.assertEqual(q_lines[0]["reason"], "sink_partial_write_recovered")
+        self.assertEqual(q_lines[0]["expected_seq"], 2)
+        self.assertEqual(q_lines[0]["expected_prev"], entries[0]["h"])
+        self.assertEqual(q_lines[0]["raw_sha256"], pin_obj["raw_sha256"])
+        self.assertEqual(q_lines[0]["raw_len"], len(partial_tail))
+
+        # state.json does NOT embed recovered_partials and records tip seq 5.
+        st_json = json.loads((stream_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertNotIn("recovered_partials", st_json)
+        self.assertEqual(st_json["last_seq"], 5)
+
+        # Read-only inspect_archive_status now verifies the pinned partial and succeeds!
+        arch_st = shipper_mod.inspect_archive_status(archive)
+        self.assertEqual(arch_st["stream_count"], 1)
+        self.assertEqual(arch_st["streams"][0]["last_seq"], 5)
+        self.assertEqual(arch_st["streams"][0]["event_count"], 5)
+
+        # audit_index.rebuild() matches live SQLite snapshot 100%, with quarantine_count == 1!
+        rebuild_res = audit_index.rebuild(rebuilt_db, scope="fleet", sink_roots=[archive])
+        self.assertEqual(rebuild_res.total_events, 5)
+        with audit_index.AuditIndex(live_db, scope="fleet", create=False, read_only=True) as live_idx:
+            live_snap = live_idx.export_canonical_snapshot()
+            live_fleet = live_idx.query_fleet_status()
+        with audit_index.AuditIndex(rebuilt_db, scope="fleet", create=False, read_only=True) as reb_idx:
+            reb_snap = reb_idx.export_canonical_snapshot()
+        self.assertEqual(live_snap, reb_snap)
+        self.assertEqual(live_fleet[0]["last_seq"], 5)
+        self.assertEqual(live_fleet[0]["quarantine_count"], 1)
+
+    def test_recover_genesis_partial_and_crash_before_newline_seal(self) -> None:
+        """Recover both a line-1 genesis partial and a crash between pin write and newline seal."""
+        # Part A: Interrupted write on line 1 (0 complete records, partial seq 1 only).
+        _, entries_a, canons_a = self._make_five_events("spool-gen", host="gen-host")
+        archive_a = self._mk_private_dir("archive-gen")
+        stream_a = archive_a / "gen-host" / "tendcf"
+        stream_a.mkdir(mode=0o700, parents=True)
+        os.chmod(archive_a / "gen-host", 0o700)
+        os.chmod(stream_a, 0o700)
+        day_a = stream_a / "2026-12-18.jsonl"
+        partial_gen = canons_a[0][:85]
+        day_a.write_bytes(partial_gen)
+        os.chmod(day_a, 0o600)
+
+        receiver_a = shipper_mod.ArchiveReceiver(archive_a)
+        batch_a = shipper_mod.build_batch_envelope(entries_a[:2], device_id="gen-host")
+        res_a = receiver_a.receive_batch(batch_a, receive_ts="2026-12-18T20:10:00.000000Z")
+        self.assertEqual((res_a.accepted, res_a.duplicates, res_a.last_seq), (2, 0, 2))
+        self.assertEqual(
+            sorted(p.name for p in (stream_a / audit_log.RECOVERED_PARTIALS_DIR).iterdir()),
+            ["2026-12-18.jsonl.1.json"],
+        )
+        q_a = json.loads((stream_a / "quarantine.jsonl").read_text(encoding="utf-8").strip())
+        self.assertEqual(q_a["expected_seq"], 1)
+        self.assertEqual(q_a["expected_prev"], shipper_mod.GENESIS_HASH)
+
+        # Part B: Crash right AFTER atomic pin write, BEFORE '\n' seal on daily file.
+        _, entries_b, canons_b = self._make_five_events("spool-midpin", host="midpin-host")
+        archive_b = self._mk_private_dir("archive-midpin")
+        receiver_b = shipper_mod.ArchiveReceiver(archive_b)
+        receiver_b.receive_batch(
+            shipper_mod.build_batch_envelope(entries_b[:1], device_id="midpin-host"),
+            receive_ts="2026-12-18T20:20:00.000000Z",
+        )
+        stream_b = receiver_b.stream_dir_for("midpin-host", "tendcf")
+        day_b = stream_b / "2026-12-18.jsonl"
+        with open(day_b, "ab") as fh:
+            fh.write(canons_b[1][:110])
+
+        orig_append = shipper_mod.audit_log._append_bytes_durable_in_dir
+        orig_write_json = shipper_mod.audit_log._write_json_atomic_in_dir
+        call_order: list[str] = []
+
+        def _spy_write_json(dfd: int, name: str, payload: Any, mode: int = 0o600) -> None:
+            call_order.append(f"atomic:{name}")
+            orig_write_json(dfd, name, payload, mode=mode)
+
+        def _crash_on_seal(dfd: int, name: str, payload: bytes, mode: int = 0o600) -> None:
+            call_order.append(f"append:{name}:{len(payload)}")
+            if name == "2026-12-18.jsonl" and payload == b"\n":
+                raise OSError("simulated power loss before newline seal")
+            orig_append(dfd, name, payload, mode=mode)
+
+        shipper_mod.audit_log._write_json_atomic_in_dir = _spy_write_json
+        shipper_mod.audit_log._append_bytes_durable_in_dir = _crash_on_seal
+        batch_b = shipper_mod.build_batch_envelope(entries_b[:3], device_id="midpin-host")
+        try:
+            with self.assertRaises(OSError):
+                receiver_b.receive_batch(batch_b, receive_ts="2026-12-18T20:21:00.000000Z")
+            self.assertLess(
+                call_order.index("atomic:2026-12-18.jsonl.2.json"),
+                call_order.index("append:2026-12-18.jsonl:1"),
+            )
+        finally:
+            shipper_mod.audit_log._write_json_atomic_in_dir = orig_write_json
+            shipper_mod.audit_log._append_bytes_durable_in_dir = orig_append
+
+        # Retry completes '\n' seal without duplicating pin or quarantine witness, and commits seq 2..3!
+        res_b = receiver_b.receive_batch(batch_b, receive_ts="2026-12-18T20:22:00.000000Z")
+        self.assertEqual((res_b.accepted, res_b.duplicates, res_b.last_seq), (2, 1, 3))
+        q_lines_b = (stream_b / "quarantine.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(q_lines_b), 1)
+        self.assertEqual(
+            sorted(p.name for p in (stream_b / audit_log.RECOVERED_PARTIALS_DIR).iterdir()),
+            ["2026-12-18.jsonl.2.json"],
+        )
+
+    def test_tampered_recovered_partial_refused_and_fail_on_quarantine_opt_in(self) -> None:
+        """Tampering with a pinned partial line fails closed; fail_on_quarantine=True blocks indexing."""
+        _, entries, canons = self._make_five_events("spool-tamp", host="tamp-host")
+        archive = self._mk_private_dir("archive-tamp")
+        idx_dir = self._mk_private_dir("idx-tamp")
+        strict_db = idx_dir / "strict.sqlite3"
+
+        receiver = shipper_mod.ArchiveReceiver(archive)
+        receiver.receive_batch(
+            shipper_mod.build_batch_envelope(entries[:1], device_id="tamp-host"),
+            receive_ts="2026-12-18T20:30:00.000000Z",
+        )
+        stream_dir = receiver.stream_dir_for("tamp-host", "tendcf")
+        day_file = stream_dir / "2026-12-18.jsonl"
+        with open(day_file, "ab") as fh:
+            fh.write(canons[1][:95])
+
+        # Recover cleanly and commit seq 2.
+        receiver.receive_batch(
+            shipper_mod.build_batch_envelope(entries[:2], device_id="tamp-host"),
+            receive_ts="2026-12-18T20:31:00.000000Z",
+        )
+
+        # Opt-in fail_on_quarantine=True still fails closed on SQLite index handoff.
+        strict_receiver = shipper_mod.ArchiveReceiver(
+            archive, index_db=strict_db, index_scope="fleet", fail_on_quarantine=True
+        )
+        with self.assertRaisesRegex(
+            shipper_mod.SpoolVerificationError,
+            r"quarantined record",
+        ):
+            strict_receiver.receive_batch(
+                shipper_mod.build_batch_envelope(entries[2:3], device_id="tamp-host"),
+                receive_ts="2026-12-18T20:32:00.000000Z",
+            )
+
+        # Tamper with the sealed recovered partial line (line 2) -> both receive and status fail closed!
+        raw_lines = day_file.read_bytes().splitlines(keepends=True)
+        raw_lines[1] = b'{"tampered_partial":true}\n'
+        day_file.write_bytes(b"".join(raw_lines))
+        with self.assertRaises(shipper_mod.SpoolVerificationError):
+            receiver.receive_batch(
+                shipper_mod.build_batch_envelope(entries[3:4], device_id="tamp-host"),
+                receive_ts="2026-12-18T20:33:00.000000Z",
+            )
+        with self.assertRaises(shipper_mod.SpoolVerificationError):
+            shipper_mod.inspect_archive_status(archive)
 
 
 if __name__ == "__main__":
