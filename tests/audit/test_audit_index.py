@@ -4656,12 +4656,19 @@ class TestR2ReviewRegressions(unittest.TestCase):
                     planted: list[Path] = []
                     orig_init_ord = audit_index.AuditIndex._initialize_new_db
 
-                    def _plant_on_init_entry(self_idx: Any, *, _suffix: str = suffix, _sent: bytes = sentinel_ord) -> None:
+                    def _plant_on_init_entry(
+                        self_idx: Any,
+                        *,
+                        _suffix: str = suffix,
+                        _sent: bytes = sentinel_ord,
+                        _planted: list[Path] = planted,
+                        _orig: Any = orig_init_ord,
+                    ) -> None:
                         sp = self_idx.db_path.parent / f"{self_idx.db_path.name}{_suffix}"
                         sp.write_bytes(_sent)
                         os.chmod(sp, 0o600)
-                        planted.append(sp)
-                        orig_init_ord(self_idx)
+                        _planted.append(sp)
+                        _orig(self_idx)
 
                     audit_index.AuditIndex._initialize_new_db = _plant_on_init_entry  # type: ignore[method-assign]
                     try:
