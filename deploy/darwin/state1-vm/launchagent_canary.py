@@ -547,6 +547,83 @@ def find_post_reboot_reconverge_record(
     return matched
 
 
+def _is_valid_install_lifecycle_record(
+    rec: dict[str, Any],
+    *,
+    event: str,
+    label: str,
+    committed_generation_present: bool,
+    expected_plist_sha256: str | None = None,
+) -> bool:
+    if (
+        rec.get("event") != event
+        or rec.get("label") != label
+        or rec.get("trigger") != "manual"
+        or rec.get("actuated") is not False
+        or rec.get("nonce_issued") is not False
+        or rec.get("touch_id_prompted") is not False
+        or rec.get("consent_method") != "none"
+        or rec.get("committed_generation_present") is not committed_generation_present
+    ):
+        return False
+    psha = rec.get("plist_sha256")
+    if not isinstance(psha, str) or len(psha) != 64:
+        return False
+    if expected_plist_sha256 is not None and psha != expected_plist_sha256:
+        return False
+    if event == "bootstrapped":
+        return rec.get("launchctl_exit_code") == 0 and rec.get("loaded_state") == "loaded"
+    return event == "installed"
+
+
+def extract_post_install_invocations(
+    records: Sequence[dict[str, Any]],
+    *,
+    label: str = CANARY_LABEL,
+    committed_generation_present: bool,
+    expected_plist_sha256: str | None = None,
+) -> list[dict[str, Any]]:
+    """Validate and set aside the exact manual `installed` + `bootstrapped` lifecycle rows from `install --bootstrap`.
+
+    Retains EVERY other row in order (including scheduled ticks interleaved between `installed` and `bootstrapped`
+    when `RunAtLoad=True` fires concurrently). Raises `LaunchAgentCanaryError` if either expected lifecycle row is
+    missing, duplicated, or fails validation (e.g. `bootstrap_failed`, wrong `plist_sha256`, or `actuated=True`).
+    """
+    seen_installed = 0
+    seen_bootstrapped = 0
+    invocations: list[dict[str, Any]] = []
+    for rec in records:
+        ev = rec.get("event")
+        if ev == "installed":
+            if seen_installed > 0 or not _is_valid_install_lifecycle_record(
+                rec,
+                event="installed",
+                label=label,
+                committed_generation_present=committed_generation_present,
+                expected_plist_sha256=expected_plist_sha256,
+            ):
+                raise LaunchAgentCanaryError(f"unexpected or invalid installed lifecycle record: {rec!r}")
+            seen_installed += 1
+        elif ev == "bootstrapped":
+            if seen_bootstrapped > 0 or not _is_valid_install_lifecycle_record(
+                rec,
+                event="bootstrapped",
+                label=label,
+                committed_generation_present=committed_generation_present,
+                expected_plist_sha256=expected_plist_sha256,
+            ):
+                raise LaunchAgentCanaryError(f"unexpected or invalid bootstrapped lifecycle record: {rec!r}")
+            seen_bootstrapped += 1
+        else:
+            invocations.append(rec)
+    if seen_installed != 1 or seen_bootstrapped != 1:
+        raise LaunchAgentCanaryError(
+            f"expected exactly 1 installed and 1 bootstrapped lifecycle record after install --bootstrap "
+            f"(got installed={seen_installed}, bootstrapped={seen_bootstrapped})"
+        )
+    return invocations
+
+
 def find_absent_owner_halt_record(
     records: Sequence[dict[str, Any]],
     *,
@@ -588,6 +665,8 @@ def find_absent_owner_halt_record(
             and boot_ok
             and rec.get("event") == "preview_halt_needs_owner"
             and rec.get("mode") == "preview"
+            and rec.get("status") == "previewed"
+            and rec.get("actuated") is False
             and rec.get("halt_status") == "needs-owner"
             and rec.get("state_unchanged_verified") is True
             and rec.get("nonce_issued") is False
@@ -620,12 +699,55 @@ def _guest_file_sha256_size(s1: Any, ctx: Any, target: Any, remote_path: str) ->
     return int(parts[0]), parts[1]
 
 
-def _guest_path_exists(s1: Any, ctx: Any, target: Any, remote_path: str) -> bool:
-    code = "import os, sys; print('1' if os.path.lexists(sys.argv[1]) else '0')"
+def _guest_path_state(s1: Any, ctx: Any, target: Any, remote_path: str) -> str:
+    """Inspect a guest path via `os.lstat`: returns `'present'` or `'absent'` (ENOENT only); fails closed on any error."""
+    code = (
+        "import errno, os, sys\n"
+        "try:\n"
+        "    os.lstat(sys.argv[1])\n"
+        "    print('present')\n"
+        "except OSError as exc:\n"
+        "    if exc.errno == errno.ENOENT:\n"
+        "        print('absent')\n"
+        "    else:\n"
+        "        print(f'ERR:{exc.errno}:{exc}', file=sys.stderr)\n"
+        "        sys.exit(2)\n"
+    )
     r = s1.rssh(ctx, target, ["/usr/bin/python3", "-c", code, remote_path], timeout=30)
-    if r.rc != 0 or r.stdout.strip() not in ("0", "1"):
-        raise LaunchAgentCanaryError(f"failed to probe guest path {remote_path} (rc {r.rc}): {r.stdout!r} {r.stderr!r}")
-    return r.stdout.strip() == "1"
+    out = r.stdout.strip()
+    if r.rc != 0 or out not in ("present", "absent"):
+        raise LaunchAgentCanaryError(f"failed to lstat guest path {remote_path} (rc {r.rc}): {r.stdout!r} {r.stderr!r}")
+    return out
+
+
+def _assert_launchd_job_absent(s1: Any, ctx: Any, target: Any, domain_target: str) -> None:
+    """Verify via guest-side `launchctl print` that `domain_target` is explicitly not found (never accept SSH/probe errors)."""
+    code = (
+        "import json, subprocess, sys\n"
+        "p = subprocess.run(['/bin/launchctl', 'print', sys.argv[1]], capture_output=True, text=True)\n"
+        "print(json.dumps({'rc': p.returncode, 'stdout': p.stdout, 'stderr': p.stderr}))\n"
+    )
+    r = s1.rssh(ctx, target, ["/usr/bin/python3", "-c", code, domain_target], timeout=30)
+    if r.rc != 0:
+        raise LaunchAgentCanaryError(
+            f"launchctl print probe transport failed for {domain_target} (ssh rc {r.rc}): {r.stderr.strip()}"
+        )
+    try:
+        doc = json.loads(r.stdout)
+    except ValueError as exc:
+        raise LaunchAgentCanaryError(f"launchctl print probe returned non-JSON for {domain_target}: {r.stdout!r}") from exc
+    lc_rc = doc.get("rc")
+    lc_out = str(doc.get("stdout", ""))
+    lc_err = str(doc.get("stderr", ""))
+    combined = f"{lc_out}\n{lc_err}"
+    if lc_rc == 0:
+        raise LaunchAgentCanaryError(f"launchd job {domain_target} is still loaded")
+    label_part = domain_target.rsplit("/", 1)[-1]
+    if lc_rc != 113 or "Could not find service" not in combined or label_part not in combined:
+        raise LaunchAgentCanaryError(
+            f"launchctl print for {domain_target} failed without explicit service-not-found evidence "
+            f"(rc={lc_rc}, stderr={lc_err.strip()!r}, stdout={lc_out.strip()!r})"
+        )
 
 
 def _read_guest_boot_identity(s1: Any, ctx: Any, target: Any) -> tuple[str, int]:
@@ -672,11 +794,23 @@ def _upload_and_extract_tar(s1: Any, ctx: Any, target: Any, dest_dir: str, tar_b
         raise LaunchAgentCanaryError(f"tar upload failed for {dest_dir} (rc {r.rc}): {r.stderr.strip()}")
 
 
-def _read_guest_invocations(s1: Any, ctx: Any, target: Any) -> list[dict[str, Any]]:
+def _read_guest_invocations(s1: Any, ctx: Any, target: Any, *, allow_missing: bool = False) -> list[dict[str, Any]]:
+    """Read guest `invocations.jsonl` with explicit ENOENT-only absence handling; fails closed on any read/SSH error."""
     path = f"{GUEST_RECORD_DIR}/invocations.jsonl"
-    r = s1.rssh(ctx, target, ["/bin/cat", path], timeout=30)
+    code = (
+        "import errno, pathlib, sys\n"
+        "try:\n"
+        "    data = pathlib.Path(sys.argv[1]).read_text(encoding='utf-8')\n"
+        "except OSError as exc:\n"
+        "    if exc.errno == errno.ENOENT and sys.argv[2] == '1':\n"
+        "        sys.exit(0)\n"
+        "    print(f'ERR:{exc.errno}:{exc}', file=sys.stderr)\n"
+        "    sys.exit(2)\n"
+        "sys.stdout.write(data)\n"
+    )
+    r = s1.rssh(ctx, target, ["/usr/bin/python3", "-c", code, path, "1" if allow_missing else "0"], timeout=30)
     if r.rc != 0:
-        return []
+        raise LaunchAgentCanaryError(f"failed to read guest invocations {path} (rc {r.rc}): {r.stderr.strip()}")
     return parse_jsonl_records(r.stdout)
 
 
@@ -715,10 +849,11 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
         if clone in vms:
             raise LaunchAgentCanaryError(f"clone VM {clone!r} already exists; refusing to overwrite or delete unrelated VM")
 
+        # Arm cleanup AFTER refusing any pre-existing collision and BEFORE calling clone_vm under driver_lock,
+        # so an interrupted clone always cleans up our partial VM without ever touching an unrelated VM.
+        cloned = True
         try:
             rc_clone = s1.clone_vm(ctx, golden, clone, 600)
-            if rc_clone.rc == 0 or clone in s1.local_vms(ctx):
-                cloned = True
             if rc_clone.rc != 0:
                 raise LaunchAgentCanaryError(f"tart clone failed (rc {rc_clone.rc}): {rc_clone.stderr.strip()}")
             vm.start()
@@ -872,6 +1007,8 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
                 raise LaunchAgentCanaryError(f"digest failed: {r_dig.stderr.strip()}")
             dig = json.loads(r_dig.stdout)
 
+            # Capture invocation cursor BEFORE install --bootstrap so lifecycle rows are validated cleanly.
+            la1_cursor = len(_read_guest_invocations(s1, ctx, t, allow_missing=True))
             # Install + bootstrap Background LaunchAgent BEFORE any generation is committed!
             r_inst = s1.rssh(
                 ctx,
@@ -938,11 +1075,16 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
                 raise LaunchAgentCanaryError(f"inspect not u2a_ready: {insp_doc}")
 
             # Wait for real launchd scheduled pre-consent invocation (`no_committed_generation`)
-            la1_cursor = 0
             pre_rec_box: dict[str, Any] = {}
 
             def _wait_pre_consent() -> bool:
-                recs = _read_guest_invocations(s1, ctx, t)[la1_cursor:]
+                raw_recs = _read_guest_invocations(s1, ctx, t, allow_missing=False)[la1_cursor:]
+                recs = extract_post_install_invocations(
+                    raw_recs,
+                    label=CANARY_LABEL,
+                    committed_generation_present=False,
+                    expected_plist_sha256=inst_doc["plist_sha256"],
+                )
                 hit = find_pre_consent_scheduled_record(recs, expected_boot_epoch=pre_boot_epoch_sys, strict=True)
                 if hit is not None:
                     pre_rec_box["rec"] = hit
@@ -950,7 +1092,7 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
                 return False
 
             if not s1.wait_until(ctx, _wait_pre_consent, 120, 3):
-                recs = _read_guest_invocations(s1, ctx, t)[la1_cursor:]
+                recs = _read_guest_invocations(s1, ctx, t, allow_missing=False)[la1_cursor:]
                 raise LaunchAgentCanaryError(f"did not observe scheduled pre-consent no_committed_generation record; saw: {recs}")
             pre_boot_epoch = pre_rec_box["rec"]["boot_epoch"]
             steps.append(
@@ -1040,13 +1182,20 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
             r_pre_uid = s1.rssh(ctx, t, ["/usr/bin/id", "-u"], timeout=30)
             if r_pre_uid.rc != 0 or not r_pre_uid.stdout.strip().isdigit():
                 raise LaunchAgentCanaryError(f"failed to resolve pre-reboot uid: {r_pre_uid.stdout!r}")
-            s1.rssh(ctx, t, ["/bin/launchctl", "bootout", f"user/{r_pre_uid.stdout.strip()}/{CANARY_LABEL}"], timeout=30)
+            pre_target = f"user/{r_pre_uid.stdout.strip()}/{CANARY_LABEL}"
+            r_bo_pre = s1.rssh(ctx, t, ["/bin/launchctl", "bootout", pre_target], timeout=30)
+            if r_bo_pre.rc != 0:
+                raise LaunchAgentCanaryError(
+                    f"pre-reboot launchctl bootout {pre_target} failed (rc {r_bo_pre.rc}): "
+                    f"{r_bo_pre.stderr.strip()} {r_bo_pre.stdout.strip()}"
+                )
+            _assert_launchd_job_absent(s1, ctx, t, pre_target)
 
             # Deliberately delete managed file right before reboot to prove post-reboot scheduled reconvergence restores it!
             r_rm = s1.rssh(ctx, t, ["/bin/rm", "-f", GUEST_DEST_FILE], timeout=30)
             if r_rm.rc != 0:
                 raise LaunchAgentCanaryError("failed to remove dest file for drift check")
-            if _guest_path_exists(s1, ctx, t, GUEST_DEST_FILE):
+            if _guest_path_state(s1, ctx, t, GUEST_DEST_FILE) != "absent":
                 raise LaunchAgentCanaryError("dest file still present after rm -f before reboot")
             steps.append({"step": "la2_rel1_consented_and_drifted", "status": "pass", "generation": rel1_generation})
 
@@ -1085,7 +1234,7 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
                 )
 
             # Prove ENOENT on the NEW boot BEFORE bootstrapping the LaunchAgent so a pre-reboot tick cannot mask a no-op!
-            if _guest_path_exists(s1, ctx, t, GUEST_DEST_FILE):
+            if _guest_path_state(s1, ctx, t, GUEST_DEST_FILE) != "absent":
                 raise LaunchAgentCanaryError("managed file already existed on new boot before LaunchAgent bootstrap")
 
             # `state1-golden` runs headlessly with `admin`'s console password rotated and `/etc/kcpassword`
@@ -1180,7 +1329,7 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
             if r_bo4.rc != 0:
                 raise LaunchAgentCanaryError(f"pre-la4 uninstall --bootout failed: {r_bo4.stderr.strip()} {r_bo4.stdout.strip()}")
 
-            la4_cursor = len(_read_guest_invocations(s1, ctx, t))
+            la4_cursor = len(_read_guest_invocations(s1, ctx, t, allow_missing=False))
             r_inst2 = s1.rssh(
                 ctx,
                 t,
@@ -1219,11 +1368,18 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
                 raise LaunchAgentCanaryError(
                     f"LaunchAgent install --replace with --pending-release-dir failed: {r_inst2.stderr.strip()} {r_inst2.stdout.strip()}"
                 )
+            inst2_doc = json.loads(r_inst2.stdout)
 
             halt_rec_box: dict[str, Any] = {}
 
             def _wait_absent_owner_halt() -> bool:
-                recs = _read_guest_invocations(s1, ctx, t)[la4_cursor:]
+                raw_recs = _read_guest_invocations(s1, ctx, t, allow_missing=False)[la4_cursor:]
+                recs = extract_post_install_invocations(
+                    raw_recs,
+                    label=CANARY_LABEL,
+                    committed_generation_present=True,
+                    expected_plist_sha256=inst2_doc["plist_sha256"],
+                )
                 hit = find_absent_owner_halt_record(
                     recs,
                     expected_boot_epoch=post_boot_epoch_sys,
@@ -1236,7 +1392,7 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
                 return False
 
             if not s1.wait_until(ctx, _wait_absent_owner_halt, 180, 5):
-                recs = _read_guest_invocations(s1, ctx, t)[la4_cursor:]
+                recs = _read_guest_invocations(s1, ctx, t, allow_missing=False)[la4_cursor:]
                 err_log = s1.rssh(ctx, t, ["/bin/cat", f"{GUEST_RECORD_DIR}/launchd.err.log"], timeout=15).stdout[-1000:]
                 raise LaunchAgentCanaryError(
                     f"did not observe scheduled preview_halt_needs_owner record within 180s; "
@@ -1271,11 +1427,9 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
             un_doc = json.loads(r_un.stdout)
             if un_doc.get("plist_removed") is not True:
                 raise LaunchAgentCanaryError(f"uninstall did not report plist_removed=true: {un_doc!r}")
-            if _guest_path_exists(s1, ctx, t, plist_remote):
+            if _guest_path_state(s1, ctx, t, plist_remote) != "absent":
                 raise LaunchAgentCanaryError(f"plist still exists on disk after uninstall: {plist_remote}")
-            r_lc_gone = s1.rssh(ctx, t, ["/bin/launchctl", "print", f"user/{guest_uid}/{CANARY_LABEL}"], timeout=30)
-            if r_lc_gone.rc == 0:
-                raise LaunchAgentCanaryError(f"launchd job {CANARY_LABEL} still loaded after uninstall --bootout")
+            _assert_launchd_job_absent(s1, ctx, t, f"user/{guest_uid}/{CANARY_LABEL}")
             r_doc_end = s1.rssh(
                 ctx,
                 t,
