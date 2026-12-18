@@ -3214,13 +3214,14 @@ PYEOF
         if unit_slot_unused "$n3_guard_unit" "$n3_guard_path"; then
             n3_guard_created=1
             printf '# pre-existing sentinel %s\n' "$$" | as_root tee "$n3_guard_path" >/dev/null
-            guard_hash_before="$(sha256sum "$n3_guard_path" | awk '{print $1}')"
+            guard_hash_before="$(as_root sha256sum "$n3_guard_path" | awk '{print $1}')"
             guard_acquired=0
             if unit_slot_unused "$n3_guard_unit" "$n3_guard_path"; then
                 guard_acquired=1
             fi
+            guard_hash_after="$(as_root sha256sum "$n3_guard_path" | awk '{print $1}')"
             check "n3 ownership guard: pre-existing file refused and preserved" \
-                bash -c "[ '$guard_acquired' = 0 ] && [ -f '$n3_guard_path' ] && [ \"\$(sha256sum '$n3_guard_path' | awk '{print \$1}')\" = '$guard_hash_before' ]"
+                bash -c "[ '$guard_acquired' = 0 ] && [ -f '$n3_guard_path' ] && [ '$guard_hash_after' = '$guard_hash_before' ]"
             as_root rm -f "$n3_guard_path"
             as_root ln -s "/nonexistent/tendcf-n3guard-$$" "$n3_guard_path"
             guard_acquired=0
