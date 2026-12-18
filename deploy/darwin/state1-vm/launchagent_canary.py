@@ -1007,6 +1007,15 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
                 raise LaunchAgentCanaryError("failed to read pre-step-la4 hwm.json")
             hwm_before = r_hwm_before.stdout
 
+            r_bo4 = s1.rssh(
+                ctx,
+                t,
+                [guest_python, "-I", "-S", wrapper_remote, "uninstall", "--bootout"],
+                timeout=60,
+            )
+            if r_bo4.rc != 0:
+                raise LaunchAgentCanaryError(f"pre-la4 uninstall --bootout failed: {r_bo4.stderr.strip()} {r_bo4.stdout.strip()}")
+
             r_inst2 = s1.rssh(
                 ctx,
                 t,
@@ -1016,7 +1025,6 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
                     "-S",
                     wrapper_remote,
                     "install",
-                    "--replace",
                     "--bootstrap",
                     "--allow-committed",
                     "--session-type",
