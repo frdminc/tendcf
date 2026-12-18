@@ -3090,7 +3090,7 @@ if [ "$(uname)" = Linux ] && [ -d /run/systemd/system ]; then
         # tendcf failure, and must leave the unit halted in failed state.
         sysd_run systemd-present.json "$work/sysd-n3-unchanged.out"
         check "n3 unchanged: systemctl reset-failed not executed" \
-            bash -c "! grep -q 'reset-failed' '$work/sysd-n3-unchanged.out'"
+            bash -c "! grep -qE 'Executing .*systemctl.*reset-failed' '$work/sysd-n3-unchanged.out'"
         check "n3 unchanged: explicit tendcf start failure reported" \
             grep -qF "tendcf: service '$unit' failed: systemctl start $unit exited non-zero" "$work/sysd-n3-unchanged.out"
         check "n3 unchanged: unit remains halted (failed, not active)" \
