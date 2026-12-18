@@ -1229,6 +1229,12 @@ bundle agent tendcf_services_apply(launchd_domain, launchd_dir, launchctl_bin, l
       "service_canon[$(service_ids)]"
         string => canonify("$(service_ids)");
 
+      # Exact class-safe digest of the raw service id for cross-run persistent
+      # markers so distinct ids that share a canonify() form (for example
+      # `demo-b.service` and `demo_b.service`) never collide across runs.
+      "service_id_hash[$(service_ids)]"
+        string => hash("$(service_ids)", "sha256");
+
       "service_id_san[$(service_ids)]"
         string => regex_replace("$(service_ids)", "[^A-Za-z0-9._:@/-]", "?", "g");
 
@@ -1927,18 +1933,23 @@ bundle agent tendcf_services_apply(launchd_domain, launchd_dir, launchctl_bin, l
       # file was rendered/changed in this run but activation (start/restart) did
       # not succeed (for example because daemon-reload failed, was lock-skipped
       # without -K, or restart failed), persist a namespace class across runs
-      # (24 h TTL) so a later run retries daemon-reload and start/restart even
-      # though the file on disk is now unchanged. Cleared on successful
-      # start/restart or tombstone removal.
-      "tendcf_systemd_reload_pending__$(service_canon[$(service_ids)])"
-        expression => "tendcf_svc_systemd_go__$(service_canon[$(service_ids)]).tendcf_svc_unit_changed__$(service_canon[$(service_ids)]).!tendcf_svc_systemd_started__$(service_canon[$(service_ids)]).!tendcf_svc_systemd_restarted__$(service_canon[$(service_ids)]).!opt_dry_run",
+      # (24 h TTL) keyed by SHA-256 of the exact service_id so a later run
+      # retries daemon-reload and start/restart even though the file on disk is
+      # now unchanged, and distinct ids sharing a canonify() form never collide
+      # across runs. Eligibility and !opt_dry_run live in ifvarclass so dry runs
+      # and unchanged/blocked runs never re-evaluate the promise or extend an
+      # existing marker's expiry timer. Cleared on successful start/restart or
+      # tombstone removal.
+      "tendcf_systemd_reload_pending__$(service_id_hash[$(service_ids)])"
+        expression => "any",
+        ifvarclass => "tendcf_svc_systemd_go__$(service_canon[$(service_ids)]).tendcf_svc_unit_changed__$(service_canon[$(service_ids)]).!tendcf_svc_systemd_started__$(service_canon[$(service_ids)]).!tendcf_svc_systemd_restarted__$(service_canon[$(service_ids)]).!opt_dry_run",
         scope => "namespace",
         persistence => "1440";
 
       # Aggregate flag: at least one eligible systemd service carries a
       # persistent reload-pending marker from an earlier run.
       "tendcf_systemd_pending_reload"
-        expression => "tendcf_svc_systemd_go__$(service_canon[$(service_ids)]).tendcf_systemd_reload_pending__$(service_canon[$(service_ids)])";
+        expression => "tendcf_svc_systemd_go__$(service_canon[$(service_ids)]).tendcf_systemd_reload_pending__$(service_id_hash[$(service_ids)])";
 
       # Tombstone on a systemd host: tear down only a REGULAR file of that
       # name, which is what this adapter renders. Anything else at the path
@@ -2066,7 +2077,7 @@ bundle agent tendcf_services_apply(launchd_domain, launchd_dir, launchctl_bin, l
       # `systemctl disable` needs the unit file still in place.
       "/etc/systemd/system/$(service_ids)"
         delete => tendcf_tidy,
-        classes => tendcf_unit_removed_clear("tendcf_systemd_reload_pending__$(service_canon[$(service_ids)])"),
+        classes => tendcf_unit_removed_clear("tendcf_systemd_reload_pending__$(service_id_hash[$(service_ids)])"),
         ifvarclass => "tendcf_svc_torn_down__$(service_canon[$(service_ids)])";
 
   commands:
@@ -2291,7 +2302,7 @@ bundle agent tendcf_services_apply(launchd_domain, launchd_dir, launchctl_bin, l
         classes => tendcf_systemd_cmd_clear(
           "tendcf_svc_systemd_started__$(service_canon[$(service_ids)])",
           "tendcf_svc_systemd_start_failed__$(service_canon[$(service_ids)])",
-          "tendcf_systemd_reload_pending__$(service_canon[$(service_ids)])"),
+          "tendcf_systemd_reload_pending__$(service_id_hash[$(service_ids)])"),
         ifvarclass => "tendcf_svc_systemd_go__$(service_canon[$(service_ids)]).!tendcf_svc_active__$(service_canon[$(service_ids)]).((!tendcf_systemd_reload.!tendcf_systemd_pending_reload)|tendcf_systemd_reload_ok).!tendcf_systemd_reload_failed.!tendcf_svc_systemd_started__$(service_canon[$(service_ids)]).!tendcf_svc_systemd_start_failed__$(service_canon[$(service_ids)])";
 
       # Changed unit (or persistent reload-pending from a prior failed/skipped
@@ -2305,8 +2316,8 @@ bundle agent tendcf_services_apply(launchd_domain, launchd_dir, launchctl_bin, l
         classes => tendcf_systemd_cmd_clear(
           "tendcf_svc_systemd_restarted__$(service_canon[$(service_ids)])",
           "tendcf_svc_systemd_restart_failed__$(service_canon[$(service_ids)])",
-          "tendcf_systemd_reload_pending__$(service_canon[$(service_ids)])"),
-        ifvarclass => "tendcf_svc_systemd_go__$(service_canon[$(service_ids)]).tendcf_svc_active__$(service_canon[$(service_ids)]).(tendcf_svc_unit_changed__$(service_canon[$(service_ids)])|tendcf_systemd_reload_pending__$(service_canon[$(service_ids)])).((!tendcf_systemd_reload.!tendcf_systemd_pending_reload)|tendcf_systemd_reload_ok).!tendcf_systemd_reload_failed.!tendcf_svc_systemd_restarted__$(service_canon[$(service_ids)]).!tendcf_svc_systemd_restart_failed__$(service_canon[$(service_ids)])";
+          "tendcf_systemd_reload_pending__$(service_id_hash[$(service_ids)])"),
+        ifvarclass => "tendcf_svc_systemd_go__$(service_canon[$(service_ids)]).tendcf_svc_active__$(service_canon[$(service_ids)]).(tendcf_svc_unit_changed__$(service_canon[$(service_ids)])|tendcf_systemd_reload_pending__$(service_id_hash[$(service_ids)])).((!tendcf_systemd_reload.!tendcf_systemd_pending_reload)|tendcf_systemd_reload_ok).!tendcf_systemd_reload_failed.!tendcf_svc_systemd_restarted__$(service_canon[$(service_ids)]).!tendcf_svc_systemd_restart_failed__$(service_canon[$(service_ids)])";
 
       "/usr/bin/systemctl"
         arglist => { "disable", "--now", "$(service_ids)" },
