@@ -1292,8 +1292,8 @@ def test_l6_opacity_never_echoes_secret_values_blob_bytes_or_abs_paths(
                             "state": "present",
                             "bundle": "edge-http",
                             "run_as": "djbclark",
-                            "command": ["/opt/bin/gateway"],
-                            "env": {"SERVICE_CREDENTIAL_KEY": "SERVICE_CREDENTIAL_KEY"},
+                            "command": ["/opt/bin/gateway", "--flag", canary_cmd_arg],
+                            "env": {"SERVICE_CREDENTIAL_KEY": canary_env_val},
                             "working_dir": "/",
                             "unit": {"launchd": {"domain": "system", "run_at_load": False, "keep_alive": False}},
                         }
@@ -1617,7 +1617,7 @@ def test_override_input_and_undeclared_override_and_nested_site_subdir(
                             "state": "present",
                             "bundle": "edge-http",
                             "run_as": "djbclark",
-                            "command": ["/opt/homebrew/bin/caddy", "run"],
+                            "command": ["/opt/homebrew/bin/caddy", "run", "--config", "/etc/caddy/Caddyfile"],
                             "working_dir": "/",
                             "unit": {"launchd": {"domain": "system", "run_at_load": True, "keep_alive": True}},
                         }
@@ -1687,3 +1687,490 @@ def test_symlinked_hosts_leaf_and_site_lock_and_malformed_lock_refused(
     with pytest.raises(ExplainHunkError) as exc3:
         build_provenance_index(s3, schemas=schemas)
     assert exc3.value.code == "duplicate_json_key"
+
+
+# ---------------------------------------------------------------------------
+# 6. Regression Tests: Rendered-Entry Verification & Local Foreign Tree Pinning
+# ---------------------------------------------------------------------------
+
+
+def test_tampered_rendered_supervision_and_device_trust_entries_unresolved(
+    schemas: Schemas,
+) -> None:
+    """Manually edited diff entries with matching IDs MUST fail closed as `unresolved`."""
+    base_diff = _compile_example_site_diff(schemas)
+
+    # 1. Tamper Caddy service fields one by one (command, bundle, run_as, working_dir, launchd flags).
+    mutations = [
+        lambda e: e.__setitem__("command", ["/tmp/evil", "--serve"]),
+        lambda e: e.__setitem__("bundle", "fleet-vpn"),
+        lambda e: e.__setitem__("run_as", "root"),
+        lambda e: e.__setitem__("working_dir", "/tmp"),
+        lambda e: e["unit"]["launchd"].__setitem__("keep_alive", False),
+    ]
+    for mutate in mutations:
+        tampered = copy.deepcopy(base_diff)
+        mutate(tampered["hunks"]["supervision"]["service"]["com.djbclark.caddy"]["new"])
+        res = explain_hunks(
+            EXAMPLE_SITE, tampered, selector="supervision:com.djbclark.caddy", schemas=schemas
+        )
+        assert res.resolved_count == 0
+        assert res.unresolved_count == 1
+        assert res.exit_code == EXIT_UNRESOLVED
+        exp = res.explanations[0]
+        assert exp.status == "unresolved"
+        assert exp.unresolved_reason == "rendered_entry_mismatch"
+        assert exp.layer is None
+        assert exp.source_file is None
+
+    # 2. Tamper LiteLLM service env mapping.
+    tampered_env = copy.deepcopy(base_diff)
+    tampered_env["hunks"]["supervision"]["service"]["com.djbclark.litellm"]["new"]["env"][
+        "INJECTED_SECRET"
+    ] = "INJECTED_SECRET"
+    res_env = explain_hunks(
+        EXAMPLE_SITE, tampered_env, selector="supervision:com.djbclark.litellm", schemas=schemas
+    )
+    assert res_env.explanations[0].status == "unresolved"
+    assert res_env.explanations[0].unresolved_reason == "rendered_entry_mismatch"
+
+    # 3. Tamper interlock pre_action command and timeout_seconds.
+    tampered_il = copy.deepcopy(base_diff)
+    tampered_il["hunks"]["supervision"]["interlock"]["tailscale-authenticated-before-lockdown"]["new"][
+        "pre_action"
+    ]["command"] = ["/usr/bin/true"]
+    res_il = explain_hunks(
+        EXAMPLE_SITE,
+        tampered_il,
+        selector="supervision:interlock:tailscale-authenticated-before-lockdown",
+        schemas=schemas,
+    )
+    assert res_il.explanations[0].status == "unresolved"
+    assert res_il.explanations[0].unresolved_reason == "rendered_entry_mismatch"
+
+    # 4. Tamper unit-writer `writer` value.
+    tampered_uw = copy.deepcopy(base_diff)
+    tampered_uw["hunks"]["supervision"]["unit-writer"]["com.djbclark.*"]["new"]["writer"] = "external"
+    res_uw = explain_hunks(
+        EXAMPLE_SITE,
+        tampered_uw,
+        selector="supervision:unit-writer:com.djbclark.*",
+        schemas=schemas,
+    )
+    assert res_uw.explanations[0].status == "unresolved"
+    assert res_uw.explanations[0].unresolved_reason == "rendered_entry_mismatch"
+
+    # 5. Tamper coverage_changes new coverage value.
+    tampered_cov = copy.deepcopy(base_diff)
+    tampered_cov["coverage_changes"]["supervision"]["new"] = "not-yet-migrated"
+    res_cov = explain_hunks(
+        EXAMPLE_SITE,
+        tampered_cov,
+        selector="coverage_changes/supervision",
+        schemas=schemas,
+    )
+    assert res_cov.explanations[0].status == "unresolved"
+    assert res_cov.explanations[0].unresolved_reason == "rendered_entry_mismatch"
+
+    # 6. Tamper device-trust advisor-key role and supervisor name.
+    advisor_key = "ed25519:" + ("b2" * 32)
+    tampered_dt: dict[str, Any] = {
+        "schema_version": 11,
+        "host": HOST_KEY,
+        "baseline_sha256": "sha256:" + ("e1" * 32),
+        "proposed_sha256": "sha256:" + ("e2" * 32),
+        "hunks": {
+            "device-trust": {
+                "advisor-key": {
+                    advisor_key: {
+                        "old": {"role": "owner", "state": "present"},
+                        "new": {"role": "advisor", "state": "present"},
+                    }
+                },
+                "supervisor": {
+                    "host": {
+                        "old": {"name": "launchd", "state": "present"},
+                        "new": {"name": "systemd", "state": "present"},
+                    }
+                },
+            }
+        },
+    }
+    res_dt = explain_hunks(EXAMPLE_SITE, tampered_dt, select_all=True, schemas=schemas)
+    assert res_dt.resolved_count == 0
+    assert res_dt.unresolved_count == 2
+    for exp in res_dt.explanations:
+        assert exp.status == "unresolved"
+        assert exp.unresolved_reason == "rendered_entry_mismatch"
+
+    # 7. Contradicted `remove` hunk: Caddy is still declared in EXAMPLE_SITE -> must stay unresolved
+    #    even when `baseline_site` also has Caddy.
+    caddy_entry = copy.deepcopy(base_diff["hunks"]["supervision"]["service"]["com.djbclark.caddy"]["new"])
+    contradicted_remove: dict[str, Any] = {
+        "schema_version": 11,
+        "host": HOST_KEY,
+        "baseline_sha256": "sha256:" + ("e3" * 32),
+        "proposed_sha256": "sha256:" + ("e4" * 32),
+        "hunks": {
+            "supervision": {
+                "service": {
+                    "com.djbclark.caddy": {"old": caddy_entry},
+                }
+            }
+        },
+    }
+    res_rem = explain_hunks(
+        EXAMPLE_SITE,
+        contradicted_remove,
+        select_all=True,
+        baseline_site=EXAMPLE_SITE,
+        schemas=schemas,
+    )
+    assert res_rem.unresolved_count == 1
+    assert res_rem.explanations[0].status == "unresolved"
+    assert res_rem.explanations[0].unresolved_reason == "removed_entry_still_present_in_site_model"
+
+
+def test_tampered_rendered_user_scope_and_baseline_removal_entries_unresolved(
+    schemas: Schemas, tmp_path: Path
+) -> None:
+    """Tampered Schema v11 user-scope entries (and tampered baseline removals) fail closed as unresolved."""
+    site = tmp_path / "site"
+    site.mkdir()
+    for fname in ("services.yml", "roles.yml", "launchd-writers.yml", "device-trust.json"):
+        shutil.copy2(EXAMPLE_SITE / fname, site / fname)
+
+    (site / "fleet.yml").write_text(
+        f"hosts:\n"
+        f"  - host: mac\n"
+        f"    platform: macos\n"
+        f"    supervisor: launchd\n"
+        f"    host_key: {HOST_KEY}\n"
+        f"    device_trust: device-trust.json\n"
+        f"    users:\n"
+        f"      primary:\n"
+        f"        owner: alice\n"
+        f"        group: staff\n"
+        f"        home: /Users/alice\n",
+        encoding="utf-8",
+    )
+    (site / "files").mkdir()
+    (site / "files" / "gitconfig").write_text("[user]\n  name = Alice\n", encoding="utf-8")
+    (site / "trees" / "skills" / "demo").mkdir(parents=True)
+    (site / "trees" / "skills" / "demo" / "SKILL.md").write_text("# Demo skill\n", encoding="utf-8")
+    (site / "user-scope.yml").write_text(
+        "contract_version: 1\n"
+        "domains:\n"
+        "  user-files:\n"
+        "    description: User dotfiles and skills\n"
+        "bundles:\n"
+        "  dotfiles:\n"
+        "    description: Core dotfiles\n"
+        "    domain: user-files\n"
+        "artifact_trees:\n"
+        "  - name: core-skills\n"
+        "    domain: user-files\n"
+        "    platforms: [macos]\n"
+        "    hosts: [mac]\n"
+        "    source_dir: trees/skills\n"
+        "files:\n"
+        "  - state: present\n"
+        "    domain: user-files\n"
+        "    bundle: dotfiles\n"
+        "    platforms: [macos]\n"
+        "    hosts: [mac]\n"
+        "    user: primary\n"
+        "    home_path: .gitconfig\n"
+        "    mode: '0644'\n"
+        "    source: files/gitconfig\n"
+        "    conflict_policy: backup\n"
+        "symlinks:\n"
+        "  - state: present\n"
+        "    domain: user-files\n"
+        "    bundle: dotfiles\n"
+        "    platforms: [macos]\n"
+        "    hosts: [mac]\n"
+        "    user: primary\n"
+        "    home_path: .claude/skills/demo\n"
+        "    target:\n"
+        "      tree: core-skills\n"
+        "      relpath: demo\n"
+        "    conflict_policy: refuse\n"
+        "link_writers:\n"
+        "  - domain: user-files\n"
+        "    platforms: [macos]\n"
+        "    hosts: [mac]\n"
+        "    user: primary\n"
+        "    home_path: .claude/skills/paseo*\n"
+        "    writer: paseo\n",
+        encoding="utf-8",
+    )
+
+    model = load_site_model(site / "services.yml", site / "roles.yml", site / "launchd-writers.yml")
+    model = SiteModel(
+        services=model.services,
+        roles=model.roles,
+        launchd_writers=model.launchd_writers,
+        user_scope=load_document(site / "user-scope.yml"),
+        user_scope_root=site,
+    )
+    trust = load_document(site / "device-trust.json").data
+    host = HostSpec(
+        name="mac",
+        platform="macos",
+        supervisor="launchd",
+        key=HOST_KEY,
+        device_trust=trust,
+        users={"primary": HostUser(owner="alice", group="staff", home="/Users/alice")},
+    )
+    proposed = compile_host(model, host, schemas).goal_file
+    baseline = _minimal_baseline_goal(HOST_KEY, "launchd")
+    clean_diff = _make_diff_from_goals(baseline, proposed)
+
+    # Tamper each user-scope entry (file blob digest, artifact-tree digest, symlink target, link-writer).
+    tampered = copy.deepcopy(clean_diff)
+    tampered["hunks"]["user-files"]["file"]["/Users/alice/.gitconfig"]["new"]["content"]["blob"][
+        "sha256"
+    ] = "sha256:" + ("0" * 64)
+    tampered["hunks"]["user-files"]["artifact-tree"]["core-skills"]["new"]["sha256"] = "sha256:" + ("1" * 64)
+    tampered["hunks"]["user-files"]["symlink"]["/Users/alice/.claude/skills/demo"]["new"]["target"][
+        "relpath"
+    ] = "tampered"
+    tampered["hunks"]["user-files"]["link-writer"]["/Users/alice/.claude/skills/paseo*"]["new"][
+        "writer"
+    ] = "external"
+
+    res = explain_hunks(
+        site,
+        tampered,
+        selectors=[
+            "user-files:file:/Users/alice/.gitconfig",
+            "user-files:artifact-tree:core-skills",
+            "user-files:symlink:/Users/alice/.claude/skills/demo",
+            "user-files:link-writer:/Users/alice/.claude/skills/paseo*",
+        ],
+        schemas=schemas,
+    )
+    assert res.resolved_count == 0
+    assert res.unresolved_count == 4
+    for exp in res.explanations:
+        assert exp.status == "unresolved"
+        assert exp.unresolved_reason == "rendered_entry_mismatch"
+        assert exp.layer is None
+
+    # Tampered `old` value on a `remove` hunk resolved against `--baseline-site` MUST stay unresolved!
+    base_site = tmp_path / "baseline-site"
+    shutil.copytree(site, base_site)
+    us_text = (base_site / "user-scope.yml").read_text(encoding="utf-8")
+    us_text = us_text.replace(
+        "link_writers:\n",
+        "  - state: present\n"
+        "    domain: user-files\n"
+        "    bundle: dotfiles\n"
+        "    platforms: [macos]\n"
+        "    hosts: [mac]\n"
+        "    user: primary\n"
+        "    home_path: .claude/skills/retired\n"
+        "    target:\n"
+        "      tree: core-skills\n"
+        "      relpath: demo\n"
+        "    conflict_policy: refuse\n"
+        "link_writers:\n",
+    )
+    (base_site / "user-scope.yml").write_text(us_text, encoding="utf-8")
+
+    tampered_rem_diff: dict[str, Any] = {
+        "schema_version": 11,
+        "host": HOST_KEY,
+        "baseline_sha256": "sha256:" + ("f1" * 32),
+        "proposed_sha256": "sha256:" + ("f2" * 32),
+        "hunks": {
+            "user-files": {
+                "symlink": {
+                    "/Users/alice/.claude/skills/retired": {
+                        "old": {
+                            "state": "present",
+                            "bundle": "dotfiles",
+                            "owner": "alice",
+                            "group": "staff",
+                            "target": {"tree": "core-skills", "relpath": "wrong-relpath"},
+                            "conflict_policy": "refuse",
+                        }
+                    }
+                }
+            }
+        },
+    }
+    res_rem = explain_hunks(
+        site, tampered_rem_diff, select_all=True, baseline_site=base_site, schemas=schemas
+    )
+    assert res_rem.resolved_count == 0
+    assert res_rem.unresolved_count == 1
+    assert res_rem.explanations[0].status == "unresolved"
+    assert res_rem.explanations[0].unresolved_reason == "rendered_entry_mismatch"
+
+
+def test_local_foreign_tree_and_pinned_site_shared_verified_against_site_lock(
+    schemas: Schemas, tmp_path: Path
+) -> None:
+    """In-site `foreign/<ns>/` and pinned `site-shared/` MUST verify against `site.lock` before attaching pins."""
+    site = tmp_path / "site"
+    site.mkdir()
+    for fname in ("services.yml", "roles.yml", "launchd-writers.yml", "device-trust.json"):
+        shutil.copy2(EXAMPLE_SITE / fname, site / fname)
+
+    foreign_dir = site / "foreign" / "acme"
+    foreign_dir.mkdir(parents=True)
+    foreign_services_text = (
+        "contract_version: 4\n"
+        "domains:\n"
+        "  macos-launchd-services:\n"
+        "    description: Foreign placeholder\n"
+        "bundles:\n"
+        "  worker:\n"
+        "    description: Acme worker bundle\n"
+        "    domain: macos-launchd-services\n"
+        "services:\n"
+        "  - name: runner\n"
+        "    description: Foreign runner\n"
+        "    domain: macos-launchd-services\n"
+        "    bundle: worker\n"
+        "    platform: macos\n"
+        "    hosts: [mac]\n"
+        "    runs_as: runner\n"
+        "    command: [/opt/acme/bin/runner]\n"
+        "    managed_by: cfengine\n"
+        "    launchd:\n"
+        "      label: com.acme.runner\n"
+    )
+    (foreign_dir / "services.yml").write_text(foreign_services_text, encoding="utf-8")
+    foreign_tree = _git_tree_sha1({"services.yml": foreign_services_text.encode("utf-8")})
+
+    shared_dir = site / "site-shared"
+    shared_dir.mkdir()
+    shared_services_text = (
+        "contract_version: 4\n"
+        "domains:\n"
+        "  macos-launchd-services:\n"
+        "    description: Shared\n"
+        "bundles:\n"
+        "  metrics:\n"
+        "    description: Shared metrics\n"
+        "    domain: macos-launchd-services\n"
+        "services:\n"
+        "  - name: exporter\n"
+        "    domain: macos-launchd-services\n"
+        "    bundle: metrics\n"
+        "    platform: macos\n"
+        "    hosts: [mac]\n"
+        "    runs_as: metrics\n"
+        "    command: [/opt/homebrew/bin/node_exporter]\n"
+        "    managed_by: cfengine\n"
+        "    launchd:\n"
+        "      label: com.example.shared.exporter\n"
+    )
+    (shared_dir / "services.yml").write_text(shared_services_text, encoding="utf-8")
+    shared_tree = _git_tree_sha1({"services.yml": shared_services_text.encode("utf-8")})
+
+    lock_bytes = _make_site_lock(
+        {
+            "tendcf": _tendcf_lock_input(),
+            "site-shared": {
+                "type": "git",
+                "url": "https://github.com/example/site-shared",
+                "ref": "refs/heads/main",
+                "rev": "c" * 40,
+                "tree": shared_tree,
+            },
+            "acme-recipes": {
+                "type": "git",
+                "url": "https://github.com/example/acme-recipes",
+                "ref": "refs/heads/main",
+                "rev": "a" * 40,
+                "tree": foreign_tree,
+                "namespace": "acme",
+            },
+        }
+    )
+    (site / "site.lock").write_bytes(lock_bytes)
+
+    diff_obj: dict[str, Any] = {
+        "schema_version": 11,
+        "host": HOST_KEY,
+        "baseline_sha256": "sha256:" + ("31" * 32),
+        "proposed_sha256": "sha256:" + ("41" * 32),
+        "hunks": {
+            "supervision": {
+                "service": {
+                    "com.acme.runner": {
+                        "new": {
+                            "state": "present",
+                            "bundle": "acme--worker",
+                            "run_as": "runner",
+                            "command": ["/opt/acme/bin/runner"],
+                            "working_dir": "/",
+                            "unit": {"launchd": {"domain": "system", "run_at_load": False, "keep_alive": False}},
+                        }
+                    },
+                    "com.example.shared.exporter": {
+                        "new": {
+                            "state": "present",
+                            "bundle": "metrics",
+                            "run_as": "metrics",
+                            "command": ["/opt/homebrew/bin/node_exporter"],
+                            "working_dir": "/",
+                            "unit": {"launchd": {"domain": "system", "run_at_load": False, "keep_alive": False}},
+                        }
+                    },
+                }
+            }
+        },
+    }
+
+    # 1. Exact tree match for both local `foreign/acme/` and pinned `site-shared/`: resolves with verified pins.
+    ok_res = explain_hunks(site, diff_obj, select_all=True, schemas=schemas)
+    assert ok_res.unresolved_count == 0
+    by_id = {e.entry_id: e for e in ok_res.explanations}
+    assert by_id["com.acme.runner"].layer == "foreign-pinned"
+    assert by_id["com.acme.runner"].lock_pin is not None
+    assert by_id["com.acme.runner"].lock_pin.tree == foreign_tree
+    assert by_id["com.acme.runner"].lock_pin.override_tainted is False
+    assert by_id["com.example.shared.exporter"].layer == "site-shared"
+    assert by_id["com.example.shared.exporter"].lock_pin is not None
+    assert by_id["com.example.shared.exporter"].lock_pin.tree == shared_tree
+    assert by_id["com.example.shared.exporter"].lock_pin.override_tainted is False
+
+    # 2. Locally modified `foreign/acme/services.yml` without updating `site.lock`: fails closed!
+    (foreign_dir / "services.yml").write_text(
+        foreign_services_text + "# local uncommitted edit\n", encoding="utf-8"
+    )
+    with pytest.raises(ExplainHunkError) as exc_mod:
+        explain_hunks(site, diff_obj, select_all=True, schemas=schemas)
+    assert exc_mod.value.code == "input_cache_invalid"
+
+    # 3. Restore services.yml, add an extra untracked file in `foreign/acme/`: still fails closed!
+    (foreign_dir / "services.yml").write_text(foreign_services_text, encoding="utf-8")
+    (foreign_dir / "extra.txt").write_text("unpinned\n", encoding="utf-8")
+    with pytest.raises(ExplainHunkError) as exc_extra:
+        explain_hunks(site, diff_obj, select_all=True, schemas=schemas)
+    assert exc_extra.value.code == "input_cache_invalid"
+    (foreign_dir / "extra.txt").unlink()
+
+    # 4. Symlink inside `foreign/acme/`: fails closed!
+    outside = tmp_path / "outside.yml"
+    outside.write_text(foreign_services_text, encoding="utf-8")
+    (foreign_dir / "services.yml").unlink()
+    os.symlink(outside, foreign_dir / "services.yml")
+    with pytest.raises(ExplainHunkError) as exc_sym:
+        explain_hunks(site, diff_obj, select_all=True, schemas=schemas)
+    assert exc_sym.value.code == "input_cache_invalid"
+    (foreign_dir / "services.yml").unlink()
+    (foreign_dir / "services.yml").write_text(foreign_services_text, encoding="utf-8")
+
+    # 5. Locally modified pinned `site-shared/services.yml`: fails closed!
+    (shared_dir / "services.yml").write_text(
+        shared_services_text + "# tampered shared\n", encoding="utf-8"
+    )
+    with pytest.raises(ExplainHunkError) as exc_shared:
+        explain_hunks(site, diff_obj, select_all=True, schemas=schemas)
+    assert exc_shared.value.code == "input_cache_invalid"

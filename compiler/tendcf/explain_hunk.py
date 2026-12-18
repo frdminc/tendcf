@@ -30,8 +30,9 @@ Non-negotiable architectural invariants:
        or inside the site directory (`O_NOFOLLOW`), and path traversal in
        selectors or site files.
      - Emits strictly repo-relative POSIX paths (NEVER absolute host
-       filesystem paths), NEVER reads or echoes `file.source` blob bytes,
-       NEVER echoes env var values, command arguments, or author prose.
+       filesystem paths), NEVER stores or echoes `file.source` blob bytes
+       (hashes strictly in-stream via `O_NOFOLLOW` to verify rendered entry
+       digests), NEVER echoes env var values, command arguments, or author prose.
 
 Standalone CLI entrypoint:
     python -m tendcf.explain_hunk --site <dir> --diff <goal-diff.json> [--hunk <domain>:<entry> | --all] [--plain]
@@ -59,9 +60,19 @@ from typing import Any
 import rfc8785
 import yaml
 
-from .compile import GOAL_FILE_SCHEMA_VERSION, MAX_IDENTIFIER_LENGTH
-from .input_cache import InputCacheError, read_verified_cached_foreign_input
+from .compile import (
+    GOAL_FILE_SCHEMA_VERSION,
+    INTERLOCK_EXPECT_EXIT_DEFAULT,
+    INTERLOCK_TIMEOUT_DEFAULT,
+    MAX_IDENTIFIER_LENGTH,
+)
+from .input_cache import (
+    InputCacheError,
+    read_verified_cached_foreign_input,
+    verify_and_read_tree_fd,
+)
 from .lockfile import (
+    GIT_HASH_RE,
     SITE_LOCK_FILENAME,
     LockedInput,
     LockfileError,
@@ -71,10 +82,14 @@ from .lockfile import (
     open_trusted_dir_fd,
     read_foreign_inputs,
 )
+from .plugins import PluginError, load_plugin
 from .sitemodel import Schemas, SiteModelError
 from .user_scope import (
+    MAX_FILE_BLOB_BYTES,
     HostUser,
     UserScopeError,
+    UserScopeSource,
+    build_deterministic_artifact_tree_tar,
     darwin_norm_key,
     link_writer_conflicts_with_managed_path,
     parse_host_users_mapping,
@@ -1009,6 +1024,7 @@ class ServiceRecord:
     source_file: str
     source_line: int | None
     lock_pin: LockPinInfo | None = None
+    rendered_by_supervisor: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -1021,6 +1037,7 @@ class InterlockRecord:
     source_file: str
     source_line: int | None
     lock_pin: LockPinInfo | None = None
+    rendered_entry_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1045,6 +1062,8 @@ class UserScopeTreeRecord:
     source_file: str
     source_line: int | None
     lock_pin: LockPinInfo | None = None
+    rendered_entry_sha256: str | None = None
+    platforms: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1063,6 +1082,12 @@ class UserScopeFileRecord:
     source_file: str
     source_line: int | None
     lock_pin: LockPinInfo | None = None
+    owner: str | None = None
+    group: str | None = None
+    mode: str | None = None
+    blob_sha256: str | None = None
+    blob_size_bytes: int | None = None
+    platforms: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1083,6 +1108,10 @@ class UserScopeSymlinkRecord:
     source_file: str
     source_line: int | None
     lock_pin: LockPinInfo | None = None
+    owner: str | None = None
+    group: str | None = None
+    rendered_target_sha256: str | None = None
+    platforms: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1098,6 +1127,7 @@ class UserScopeLinkWriterRecord:
     source_file: str
     source_line: int | None
     lock_pin: LockPinInfo | None = None
+    platforms: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1105,6 +1135,7 @@ class DeviceTrustRecord:
     source_file: str
     coverage: str | None
     entries: Mapping[str, frozenset[str]]
+    entry_digests: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -1129,6 +1160,297 @@ class ProvenanceIndex:
     site_lock_sha256: str | None
     lock_pins_by_namespace: Mapping[str, LockPinInfo]
     lock_pins_by_name: Mapping[str, LockPinInfo]
+
+
+def _canonical_obj_sha256(obj: Mapping[str, Any] | None) -> str | None:
+    """Compute canonical RFC 8785 SHA-256 digest (`sha256:<64hex>`) of a mapping, or None."""
+    if not isinstance(obj, Mapping):
+        return None
+    try:
+        canon = rfc8785.dumps(dict(obj))
+    except (TypeError, ValueError):
+        return None
+    return "sha256:" + hashlib.sha256(canon).hexdigest()
+
+
+def _digest_matches_entry(rendered_sha256: str | None, target: Mapping[str, Any] | None) -> bool:
+    """Constant-time check that a rendered entry digest matches a goal-diff hunk side."""
+    if rendered_sha256 is None:
+        return False
+    target_sha = _canonical_obj_sha256(target)
+    if target_sha is None:
+        return False
+    return hmac.compare_digest(rendered_sha256, target_sha)
+
+
+def _canonical_entry_matches(
+    rendered: Mapping[str, Any] | None, target: Mapping[str, Any] | None
+) -> bool:
+    """Constant-time check that a rendered entry mapping matches a goal-diff hunk side."""
+    return _digest_matches_entry(_canonical_obj_sha256(rendered), target)
+
+
+@functools.lru_cache(maxsize=8)
+def _get_supervisor_plugin(name: str) -> Any:
+    return load_plugin("supervisor", name)
+
+
+def _render_service_digests(
+    rec: Mapping[str, Any], *, bundle: str, relpath: str
+) -> dict[str, dict[str, str]]:
+    """Render a cfengine service via the real in-tree supervisor plugin; store digests only (L6)."""
+    if rec.get("managed_by") != "cfengine" or not bundle:
+        return {}
+    out: dict[str, dict[str, str]] = {}
+    if isinstance(rec.get("launchd"), Mapping):
+        try:
+            sup_plugin = _get_supervisor_plugin("launchd")
+        except PluginError:
+            return {}
+        eid, entry, errs = sup_plugin.render_service_entry(
+            dict(rec),
+            bundle=bundle,
+            where=relpath,
+            schema_version=GOAL_FILE_SCHEMA_VERSION,
+        )
+        if not errs and isinstance(eid, str) and eid and isinstance(entry, Mapping):
+            digest = _canonical_obj_sha256(entry)
+            if digest is not None:
+                out["launchd"] = {eid: digest}
+    return out
+
+
+def _render_interlock_digest(
+    il: Mapping[str, Any], *, bundle: str | None, defines_class: str | None
+) -> str | None:
+    """Render an interlock per `compile.py` and return only its canonical SHA-256 digest (L6)."""
+    if not isinstance(bundle, str) or not bundle or not isinstance(defines_class, str) or not defines_class:
+        return None
+    pre = il.get("pre_action")
+    if not isinstance(pre, Mapping):
+        return None
+    cmd = pre.get("command")
+    if not isinstance(cmd, list) or not cmd or not all(isinstance(c, str) for c in cmd):
+        return None
+    expect_exit = pre.get("expect_exit", INTERLOCK_EXPECT_EXIT_DEFAULT)
+    timeout_seconds = pre.get("timeout_seconds", INTERLOCK_TIMEOUT_DEFAULT)
+    if isinstance(expect_exit, bool) or not isinstance(expect_exit, int):
+        return None
+    if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int):
+        return None
+    rendered: dict[str, Any] = {
+        "state": "present",
+        "bundle": bundle,
+        "pre_action": {
+            "command": list(cmd),
+            "expect_exit": expect_exit,
+            "timeout_seconds": timeout_seconds,
+        },
+        "defines_class": defines_class,
+        "blocks": "enclosing-bundle",
+        "report": True,
+    }
+    return _canonical_obj_sha256(rendered)
+
+
+def _hash_user_scope_blob(
+    source: UserScopeSource | None, relpath: str, *, label: str
+) -> tuple[str | None, int | None]:
+    """Stream-hash a confined `file.source` blob into `(sha256:<hex>, size_bytes)` without storing bytes."""
+    if source is None:
+        return None, None
+    full_rel = f"{source.base_rel_prefix}/{relpath}" if source.base_rel_prefix else relpath
+    parts = _validate_confined_relpath(full_rel, label=label)
+    posix_rel = "/".join(parts)
+
+    if source.memory_files is not None:
+        entry = source.memory_files.get(posix_rel)
+        if entry is None:
+            return None, None
+        _, raw = entry
+        if len(raw) > MAX_FILE_BLOB_BYTES:
+            return None, None
+        return "sha256:" + hashlib.sha256(raw).hexdigest(), len(raw)
+
+    if source.root_fd is None:
+        return None, None
+
+    cur_fd = os.dup(source.root_fd)
+    try:
+        for idx, comp in enumerate(parts[:-1]):
+            step_label = "/".join(parts[: idx + 1])
+            try:
+                st = os.lstat(comp, dir_fd=cur_fd)
+            except OSError:
+                return None, None
+            if stat.S_ISLNK(st.st_mode):
+                raise ExplainHunkError("symlink_refused", f"symlink refused at {step_label}")
+            if not stat.S_ISDIR(st.st_mode):
+                return None, None
+            nxt_fd = _open_dir_confined(cur_fd, comp, rel_label=step_label)
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+
+        leaf = parts[-1]
+        try:
+            st_leaf = os.lstat(leaf, dir_fd=cur_fd)
+        except OSError:
+            return None, None
+        if stat.S_ISLNK(st_leaf.st_mode):
+            raise ExplainHunkError("symlink_refused", f"symlink refused at {posix_rel}")
+        if not stat.S_ISREG(st_leaf.st_mode):
+            return None, None
+
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        try:
+            fd = os.open(leaf, flags, dir_fd=cur_fd)
+        except OSError:
+            raise ExplainHunkError("symlink_refused", f"cannot safely open file {posix_rel}") from None
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                return None, None
+            hasher = hashlib.sha256()
+            total = 0
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_FILE_BLOB_BYTES:
+                    return None, None
+                hasher.update(chunk)
+            return "sha256:" + hasher.hexdigest(), total
+        except OSError:
+            return None, None
+        finally:
+            os.close(fd)
+    finally:
+        try:
+            os.close(cur_fd)
+        except OSError:
+            pass
+
+
+def _render_artifact_tree_digest(
+    source: UserScopeSource | None, src_dir_relpath: str, *, label: str
+) -> str | None:
+    """Compute canonical SHA-256 digest of a rendered `artifact-tree` entry without retaining archive bytes."""
+    if source is None:
+        return None
+    try:
+        built = build_deterministic_artifact_tree_tar(source, src_dir_relpath, label=label)
+    except UserScopeError:
+        return None
+    rendered = {
+        "state": "present",
+        "sha256": built.sha256_prefixed,
+        "file_count": built.file_count,
+        "total_bytes": built.total_bytes,
+    }
+    return _canonical_obj_sha256(rendered)
+
+
+def _verify_dir_fd_git_tree(root_fd: int, expected_tree: str, *, rel_label: str) -> None:
+    """Verify a confined directory descriptor matches a Git tree hash (SHA-1 or SHA-256)."""
+    if not isinstance(expected_tree, str) or not GIT_HASH_RE.match(expected_tree):
+        raise ExplainHunkError("lockfile_invalid", f"invalid expected Git tree hash for {rel_label}")
+    hash_fn = hashlib.sha1 if len(expected_tree) == 40 else hashlib.sha256
+    max_entries = 4096
+    max_depth = 32
+    max_file_bytes = 4 * 1024 * 1024
+    max_total_bytes = 32 * 1024 * 1024
+    entry_count = 0
+    total_bytes = 0
+
+    def _walk(cur_fd: int, cur_rel: str, depth: int) -> bytes:
+        nonlocal entry_count, total_bytes
+        if depth > max_depth:
+            raise ExplainHunkError("input_cache_invalid", f"{rel_label}: exceeds maximum tree depth")
+        names = _list_dir_entries_fd(cur_fd, rel_label=cur_rel)
+        if not names:
+            raise ExplainHunkError("input_cache_invalid", f"{rel_label}: empty directory is not a valid Git tree")
+        entry_count += len(names)
+        if entry_count > max_entries:
+            raise ExplainHunkError("input_cache_invalid", f"{rel_label}: exceeds maximum tree entry count")
+        seen_folded: set[str] = set()
+        entries: list[tuple[bytes, bytes, bytes]] = []
+        for name in names:
+            if name.casefold() == ".git":
+                raise ExplainHunkError("input_cache_invalid", f"{rel_label}: forbidden .git entry")
+            folded = name.casefold()
+            if folded in seen_folded:
+                raise ExplainHunkError("input_cache_invalid", f"{rel_label}: case-colliding entries refused")
+            seen_folded.add(folded)
+            child_rel = f"{cur_rel}/{name}"
+            try:
+                st = os.lstat(name, dir_fd=cur_fd)
+            except OSError:
+                raise ExplainHunkError("input_cache_invalid", f"cannot inspect {child_rel}") from None
+            if stat.S_ISLNK(st.st_mode):
+                raise ExplainHunkError("symlink_refused", f"symlink refused at {child_rel}")
+            name_bytes = os.fsencode(name)
+            if stat.S_ISDIR(st.st_mode):
+                child_fd = _open_dir_confined(cur_fd, name, rel_label=child_rel)
+                try:
+                    child_digest = _walk(child_fd, child_rel, depth + 1)
+                finally:
+                    os.close(child_fd)
+                entries.append((b"40000", name_bytes, child_digest))
+            elif stat.S_ISREG(st.st_mode):
+                flags = (
+                    os.O_RDONLY
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_NONBLOCK", 0)
+                    | getattr(os, "O_CLOEXEC", 0)
+                )
+                try:
+                    fd = os.open(name, flags, dir_fd=cur_fd)
+                except OSError:
+                    raise ExplainHunkError("symlink_refused", f"cannot safely open {child_rel}") from None
+                try:
+                    fst = os.fstat(fd)
+                    if not stat.S_ISREG(fst.st_mode):
+                        raise ExplainHunkError("input_cache_invalid", f"non-regular file refused at {child_rel}")
+                    mode_bytes = b"100755" if (fst.st_mode & stat.S_IXUSR) else b"100644"
+                    chunks: list[bytes] = []
+                    fsize = 0
+                    while True:
+                        chunk = os.read(fd, 65536)
+                        if not chunk:
+                            break
+                        fsize += len(chunk)
+                        total_bytes += len(chunk)
+                        if fsize > max_file_bytes or total_bytes > max_total_bytes:
+                            raise ExplainHunkError("size_limit_exceeded", f"{rel_label}: exceeds tree byte limit")
+                        chunks.append(chunk)
+                    raw = b"".join(chunks)
+                finally:
+                    os.close(fd)
+                bh = hash_fn()
+                bh.update(f"blob {len(raw)}\0".encode("ascii"))
+                bh.update(raw)
+                entries.append((mode_bytes, name_bytes, bh.digest()))
+            else:
+                raise ExplainHunkError("input_cache_invalid", f"non-regular entry refused at {child_rel}")
+        ordered = sorted(entries, key=lambda item: item[1] + b"/" if item[0] == b"40000" else item[1])
+        body = b"".join(mode + b" " + name + b"\x00" + digest for mode, name, digest in ordered)
+        th = hash_fn()
+        th.update(f"tree {len(body)}\0".encode("ascii"))
+        th.update(body)
+        return th.digest()
+
+    actual_hex = _walk(root_fd, rel_label, 0).hex()
+    if not hmac.compare_digest(actual_hex, expected_tree):
+        raise ExplainHunkError(
+            "input_cache_invalid",
+            f"cannot verify {rel_label} directory against site.lock tree digest",
+        )
 
 
 def _coverage_from_domain_cfg(cfg: Any) -> str:
@@ -1314,6 +1636,9 @@ def _extract_services_doc(
                             source_file=doc.relpath,
                             source_line=doc.line_of(il),
                             lock_pin=lock_pin,
+                            rendered_entry_sha256=_render_interlock_digest(
+                                il, bundle=eff_bname, defines_class=eff_dc
+                            ),
                         )
                     )
 
@@ -1367,6 +1692,9 @@ def _extract_services_doc(
                 source_file=doc.relpath,
                 source_line=doc.line_of(rec),
                 lock_pin=lock_pin,
+                rendered_by_supervisor=_render_service_digests(
+                    rec, bundle=eff_bundle, relpath=doc.relpath
+                ),
             )
         )
 
@@ -1416,6 +1744,9 @@ def _extract_interlocks_doc(
                 source_file=doc.relpath,
                 source_line=doc.line_of(il),
                 lock_pin=lock_pin,
+                rendered_entry_sha256=_render_interlock_digest(
+                    il, bundle=eff_bundle, defines_class=eff_dc
+                ),
             )
         )
 
@@ -1490,10 +1821,15 @@ def _extract_user_scope_doc(
     user_symlinks: list[UserScopeSymlinkRecord],
     user_link_writers: list[UserScopeLinkWriterRecord],
     layer_fd: int | None = None,
+    user_scope_source: UserScopeSource | None = None,
 ) -> None:
     data = doc.data
     if not isinstance(data, Mapping):
         raise ExplainHunkError("site_file_invalid", f"{doc.relpath} must be a mapping")
+
+    eff_source = user_scope_source
+    if eff_source is None and layer_fd is not None:
+        eff_source = UserScopeSource(label=doc.relpath, root_fd=layer_fd, base_rel_prefix="")
 
     raw_domains = data.get("domains")
     if isinstance(raw_domains, Mapping):
@@ -1541,10 +1877,13 @@ def _extract_user_scope_doc(
         src_dir = trec.get("source_dir")
         if not isinstance(raw_tname, str) or not isinstance(dom, str) or not isinstance(src_dir, str):
             continue
-        # Validate source_dir has no path traversal or symlink escape; never read archive bytes!
+        # Validate source_dir has no path traversal or symlink escape; retain digest only (L6).
         src_dir_clean = "/".join(_validate_confined_relpath(src_dir, label=f"{doc.relpath}:source_dir"))
         if layer_fd is not None:
             _refuse_symlink_if_present(layer_fd, src_dir_clean, label=f"{doc.relpath}:source_dir")
+        tree_digest = _render_artifact_tree_digest(
+            eff_source, src_dir_clean, label=f"{doc.relpath}:artifact_tree"
+        )
         eff_tname = f"{namespace}--{raw_tname}" if namespace is not None else raw_tname
         tree_map[(dom, raw_tname)] = eff_tname
         user_trees.append(
@@ -1559,6 +1898,8 @@ def _extract_user_scope_doc(
                 source_file=doc.relpath,
                 source_line=doc.line_of(trec),
                 lock_pin=lock_pin,
+                rendered_entry_sha256=tree_digest,
+                platforms=_str_list(trec.get("platforms")),
             )
         )
 
@@ -1571,11 +1912,17 @@ def _extract_user_scope_doc(
             continue
         raw_src = frec.get("source")
         src_rel: str | None = None
+        blob_sha256: str | None = None
+        blob_size: int | None = None
         if raw_src is not None:
-            # Validate source relpath & symlink confinement; NEVER open or read blob contents (`L6`).
+            # Validate source relpath & symlink confinement; stream-hash only, never retain blob bytes (`L6`).
             src_rel = "/".join(_validate_confined_relpath(raw_src, label=f"{doc.relpath}:source"))
             if layer_fd is not None:
                 _refuse_symlink_if_present(layer_fd, src_rel, label=f"{doc.relpath}:source")
+            if state == "present":
+                blob_sha256, blob_size = _hash_user_scope_blob(
+                    eff_source, src_rel, label=f"{doc.relpath}:source"
+                )
         raw_bundle = frec.get("bundle") if isinstance(frec.get("bundle"), str) else None
         eff_bundle = bundle_map.get(raw_bundle, raw_bundle) if raw_bundle is not None else None
         user_files.append(
@@ -1594,6 +1941,12 @@ def _extract_user_scope_doc(
                 source_file=doc.relpath,
                 source_line=doc.line_of(frec),
                 lock_pin=lock_pin,
+                owner=frec.get("owner") if isinstance(frec.get("owner"), str) else None,
+                group=frec.get("group") if isinstance(frec.get("group"), str) else None,
+                mode=frec.get("mode") if isinstance(frec.get("mode"), str) else None,
+                blob_sha256=blob_sha256,
+                blob_size_bytes=blob_size,
+                platforms=_str_list(frec.get("platforms")),
             )
         )
 
@@ -1610,6 +1963,7 @@ def _extract_user_scope_doc(
         target_tree: str | None = None
         target_relpath: str | None = None
         has_dev_path = False
+        rendered_target_sha256: str | None = None
         if isinstance(tgt, Mapping):
             if isinstance(tgt.get("tree"), str):
                 raw_tid = tgt["tree"]
@@ -1620,8 +1974,12 @@ def _extract_user_scope_doc(
                     target_relpath = "/".join(
                         _validate_confined_relpath(tgt["relpath"], label=f"{doc.relpath}:target.relpath")
                     )
+                    rendered_target_sha256 = _canonical_obj_sha256(
+                        {"tree": target_tree, "relpath": target_relpath}
+                    )
             elif isinstance(tgt.get("dev_path"), str):
                 has_dev_path = True
+                rendered_target_sha256 = _canonical_obj_sha256({"dev_path": tgt["dev_path"]})
         user_symlinks.append(
             UserScopeSymlinkRecord(
                 domain=dom,
@@ -1640,6 +1998,10 @@ def _extract_user_scope_doc(
                 source_file=doc.relpath,
                 source_line=doc.line_of(srec),
                 lock_pin=lock_pin,
+                owner=srec.get("owner") if isinstance(srec.get("owner"), str) else None,
+                group=srec.get("group") if isinstance(srec.get("group"), str) else None,
+                rendered_target_sha256=rendered_target_sha256,
+                platforms=_str_list(srec.get("platforms")),
             )
         )
 
@@ -1663,6 +2025,7 @@ def _extract_user_scope_doc(
                 source_file=doc.relpath,
                 source_line=doc.line_of(lwrec),
                 lock_pin=lock_pin,
+                platforms=_str_list(lwrec.get("platforms")),
             )
         )
 
@@ -1674,11 +2037,24 @@ def _extract_device_trust_doc(doc: _ParsedSiteDoc) -> DeviceTrustRecord:
     coverage = data.get("coverage") if isinstance(data.get("coverage"), str) else None
     raw_entries = data.get("entries")
     entries: dict[str, frozenset[str]] = {}
+    entry_digests: dict[str, dict[str, str]] = {}
     if isinstance(raw_entries, Mapping):
         for kind, bucket in raw_entries.items():
             if isinstance(kind, str) and isinstance(bucket, Mapping):
                 entries[kind] = frozenset(k for k in bucket.keys() if isinstance(k, str))
-    return DeviceTrustRecord(source_file=doc.relpath, coverage=coverage, entries=entries)
+                digests_for_kind: dict[str, str] = {}
+                for k, v in bucket.items():
+                    if isinstance(k, str) and isinstance(v, Mapping):
+                        d = _canonical_obj_sha256(v)
+                        if d is not None:
+                            digests_for_kind[k] = d
+                entry_digests[kind] = digests_for_kind
+    return DeviceTrustRecord(
+        source_file=doc.relpath,
+        coverage=coverage,
+        entries=entries,
+        entry_digests=entry_digests,
+    )
 
 
 def _load_subdir_docs(
@@ -2024,10 +2400,13 @@ def build_provenance_index(
                     lock_pins_by_ns[locked.namespace] = pin
 
         # 2. Optional `site-shared` layer (in-site `site-shared/` dir and/or `--site-shared`).
+        shared_locked = site_lock.inputs.get("site-shared") if site_lock is not None else None
         shared_pin = lock_pins_by_name.get("site-shared")
         if "site-shared" in root_names:
             shared_fd = _open_dir_confined(site_fd, "site-shared", rel_label="site-shared")
             try:
+                if shared_locked is not None:
+                    _verify_dir_fd_git_tree(shared_fd, shared_locked.tree, rel_label="site-shared")
                 _load_site_layer_dir_fd(
                     shared_fd,
                     layer="site-shared",
@@ -2061,6 +2440,8 @@ def build_provenance_index(
             except LockfileError:
                 raise ExplainHunkError("site_invalid", "cannot open site-shared directory") from None
             try:
+                if shared_locked is not None:
+                    _verify_dir_fd_git_tree(ext_shared_fd, shared_locked.tree, rel_label="site-shared")
                 _load_site_layer_dir_fd(
                     ext_shared_fd,
                     layer="site-shared",
@@ -2086,7 +2467,8 @@ def build_provenance_index(
             finally:
                 os.close(ext_shared_fd)
 
-        # 3. Foreign pinned inputs from `site.lock` (via `--override-input` or verified `--input-cache`).
+        # 3. Foreign pinned inputs from `site.lock` (`--override-input`, verified `--input-cache`,
+        #    or verified in-site `foreign/<ns>/` whose Git tree hash matches `site.lock`).
         override_by_ns: dict[str, OverrideInput] = {}
         if override_tuple:
             if site_lock is None:
@@ -2099,15 +2481,49 @@ def build_provenance_index(
                     )
                 override_by_ns[ov.namespace] = ov
 
+        def _index_foreign_docs(
+            *,
+            ns_name: str,
+            pin_info: LockPinInfo,
+            svc_raw: bytes | None,
+            svc_path: str | None,
+            us_raw: bytes | None,
+            us_path: str | None,
+            us_source: UserScopeSource | None,
+        ) -> None:
+            if svc_raw is not None and svc_path is not None:
+                svc_doc = _strict_parse_site_doc(svc_raw, relpath=svc_path)
+                _extract_services_doc(
+                    svc_doc,
+                    layer="foreign-pinned",
+                    namespace=ns_name,
+                    lock_pin=pin_info,
+                    supervision_domains=supervision_domains,
+                    bundles=bundles,
+                    services=services,
+                    interlocks=interlocks,
+                )
+            if us_raw is not None and us_path is not None:
+                us_doc = _strict_parse_site_doc(us_raw, relpath=us_path)
+                _extract_user_scope_doc(
+                    us_doc,
+                    layer="foreign-pinned",
+                    namespace=ns_name,
+                    lock_pin=pin_info,
+                    user_scope_domains=user_scope_domains,
+                    bundles=bundles,
+                    user_trees=user_trees,
+                    user_files=user_files,
+                    user_symlinks=user_symlinks,
+                    user_link_writers=user_link_writers,
+                    user_scope_source=us_source,
+                )
+
         if site_lock is not None:
             cache_path = Path(input_cache) if input_cache is not None else None
             for ns in site_lock.declared_namespaces():
                 locked = site_lock.foreign_by_namespace[ns]
                 ov = override_by_ns.get(ns)
-                svc_bytes: bytes | None = None
-                svc_rel: str | None = None
-                us_bytes: bytes | None = None
-                us_rel: str | None = None
                 pin = _make_lock_pin(
                     locked,
                     site_lock_sha256=site_lock.sha256,
@@ -2121,13 +2537,21 @@ def build_provenance_index(
                             "input_cache_invalid", f"cannot safely read override foreign input {ns!r}"
                         ) from None
                     try:
-                        svc_bytes = ov_in.services_bytes
-                        us_bytes = ov_in.user_scope_bytes
                         prefix = f"foreign/{ns}/{ov_in.base_rel_prefix}" if ov_in.base_rel_prefix else f"foreign/{ns}"
-                        if svc_bytes is not None:
-                            svc_rel = f"{prefix}/services.yml"
-                        if us_bytes is not None:
-                            us_rel = f"{prefix}/user-scope.yml"
+                        ov_us_source = UserScopeSource(
+                            label=f"foreign/{ns}",
+                            root_fd=ov_in.content_dir_fd,
+                            base_rel_prefix="" if ov_in.content_dir_fd is not None else ov_in.base_rel_prefix,
+                        )
+                        _index_foreign_docs(
+                            ns_name=ns,
+                            pin_info=pin,
+                            svc_raw=ov_in.services_bytes,
+                            svc_path=f"{prefix}/services.yml" if ov_in.services_bytes is not None else None,
+                            us_raw=ov_in.user_scope_bytes,
+                            us_path=f"{prefix}/user-scope.yml" if ov_in.user_scope_bytes is not None else None,
+                            us_source=ov_us_source,
+                        )
                     finally:
                         ov_in.close()
                 elif cache_path is not None:
@@ -2138,15 +2562,24 @@ def build_provenance_index(
                             "input_cache_invalid",
                             f"cannot verify cached foreign input {ns!r} against site.lock",
                         ) from None
-                    svc_bytes = cached.services_bytes
-                    us_bytes = cached.user_scope_bytes
                     prefix = f"foreign/{ns}/{cached.base_rel_prefix}" if cached.base_rel_prefix else f"foreign/{ns}"
-                    if svc_bytes is not None:
-                        svc_rel = f"{prefix}/services.yml"
-                    if us_bytes is not None:
-                        us_rel = f"{prefix}/user-scope.yml"
+                    cached_us_source = UserScopeSource(
+                        label=f"foreign/{ns}",
+                        memory_files=cached.tree_files,
+                        base_rel_prefix=cached.base_rel_prefix,
+                    )
+                    _index_foreign_docs(
+                        ns_name=ns,
+                        pin_info=pin,
+                        svc_raw=cached.services_bytes,
+                        svc_path=f"{prefix}/services.yml" if cached.services_bytes is not None else None,
+                        us_raw=cached.user_scope_bytes,
+                        us_path=f"{prefix}/user-scope.yml" if cached.user_scope_bytes is not None else None,
+                        us_source=cached_us_source,
+                    )
                 else:
-                    # Also support an in-site `foreign/<ns>/` directory if present (strictly O_NOFOLLOW).
+                    # In-site `foreign/<ns>/` fallback: strictly verify Git tree digest against `site.lock`
+                    # in a single confined dir-fd pass before attaching lock pins (fail closed on mismatch).
                     if "foreign" in root_names:
                         foreign_fd = _open_dir_confined(site_fd, "foreign", rel_label="foreign")
                         try:
@@ -2154,60 +2587,42 @@ def build_provenance_index(
                             if ns in f_names:
                                 ns_fd = _open_dir_confined(foreign_fd, ns, rel_label=f"foreign/{ns}")
                                 try:
-                                    _load_site_layer_dir_fd(
+                                    verified = verify_and_read_tree_fd(
                                         ns_fd,
-                                        layer="foreign-pinned",
-                                        rel_prefix=f"foreign/{ns}",
-                                        allow_private_files=False,
+                                        display_root=Path(f"foreign/{ns}"),
+                                        expected_tree=locked.tree,
                                         namespace=ns,
-                                        lock_pin=pin,
-                                        hosts_by_name=hosts_by_name,
-                                        hosts_by_key=hosts_by_key,
-                                        roles=roles,
-                                        supervision_domains=supervision_domains,
-                                        user_scope_domains=user_scope_domains,
-                                        bundles=bundles,
-                                        services=services,
-                                        interlocks=interlocks,
-                                        unit_writers=unit_writers,
-                                        user_trees=user_trees,
-                                        user_files=user_files,
-                                        user_symlinks=user_symlinks,
-                                        user_link_writers=user_link_writers,
-                                        device_trusts=device_trusts,
+                                        input_name=locked.name,
+                                        rev=locked.rev,
                                     )
+                                except (InputCacheError, LockfileError):
+                                    raise ExplainHunkError(
+                                        "input_cache_invalid",
+                                        f"cannot verify local foreign input {ns!r} against site.lock",
+                                    ) from None
                                 finally:
                                     os.close(ns_fd)
+                                prefix = (
+                                    f"foreign/{ns}/{verified.base_rel_prefix}"
+                                    if verified.base_rel_prefix
+                                    else f"foreign/{ns}"
+                                )
+                                verified_us_source = UserScopeSource(
+                                    label=f"foreign/{ns}",
+                                    memory_files=verified.tree_files,
+                                    base_rel_prefix=verified.base_rel_prefix,
+                                )
+                                _index_foreign_docs(
+                                    ns_name=ns,
+                                    pin_info=pin,
+                                    svc_raw=verified.services_bytes,
+                                    svc_path=f"{prefix}/services.yml" if verified.services_bytes is not None else None,
+                                    us_raw=verified.user_scope_bytes,
+                                    us_path=f"{prefix}/user-scope.yml" if verified.user_scope_bytes is not None else None,
+                                    us_source=verified_us_source,
+                                )
                         finally:
                             os.close(foreign_fd)
-                    continue
-
-                if svc_bytes is not None and svc_rel is not None:
-                    svc_doc = _strict_parse_site_doc(svc_bytes, relpath=svc_rel)
-                    _extract_services_doc(
-                        svc_doc,
-                        layer="foreign-pinned",
-                        namespace=ns,
-                        lock_pin=pin,
-                        supervision_domains=supervision_domains,
-                        bundles=bundles,
-                        services=services,
-                        interlocks=interlocks,
-                    )
-                if us_bytes is not None and us_rel is not None:
-                    us_doc = _strict_parse_site_doc(us_bytes, relpath=us_rel)
-                    _extract_user_scope_doc(
-                        us_doc,
-                        layer="foreign-pinned",
-                        namespace=ns,
-                        lock_pin=pin,
-                        user_scope_domains=user_scope_domains,
-                        bundles=bundles,
-                        user_trees=user_trees,
-                        user_files=user_files,
-                        user_symlinks=user_symlinks,
-                        user_link_writers=user_link_writers,
-                    )
     finally:
         os.close(site_fd)
 
@@ -2588,6 +3003,29 @@ def _state_transition_meta(hunk: DiffHunkRef) -> dict[str, Any]:
     return {}
 
 
+def _resolve_user_owner_group(
+    literal_path: str | None,
+    user_slot: str | None,
+    rec_owner: str | None,
+    rec_group: str | None,
+    *,
+    host_users: Mapping[str, HostUser],
+) -> tuple[str | None, str | None]:
+    if literal_path is not None:
+        return rec_owner, rec_group
+    if user_slot is not None:
+        hu = host_users.get(user_slot)
+        if hu is not None:
+            return hu.owner, hu.group
+    return None, None
+
+
+def _platform_allowed(platforms: tuple[str, ...], host_rec: HostRecord | None) -> bool:
+    if not platforms or host_rec is None or not host_rec.platform:
+        return True
+    return host_rec.platform in platforms
+
+
 def _resolve_single_hunk(
     hunk: DiffHunkRef,
     index: ProvenanceIndex,
@@ -2601,8 +3039,10 @@ def _resolve_single_hunk(
     host_line = host_rec.source_line if host_rec is not None else None
     host_roles = host_rec.roles if host_rec is not None else ()
     base_rels: dict[str, Any] = _state_transition_meta(hunk)
+    resolved_rels: dict[str, Any] = dict(base_rels)
     if from_baseline:
-        base_rels["resolved_from_baseline"] = True
+        resolved_rels["resolved_from_baseline"] = True
+    target_entry = hunk.old if from_baseline else hunk.new
 
     def _unresolved(reason: str, *, lock_hint: LockPinInfo | None = None) -> HunkExplanation:
         return HunkExplanation(
@@ -2624,7 +3064,7 @@ def _resolve_single_hunk(
     # 1. Schema migration version_bump (compiler-derived).
     if hunk.operation == "version-bump":
         rels = {
-            **base_rels,
+            **resolved_rels,
             "old_version": hunk.old_version,
             "new_version": hunk.new_version,
         }
@@ -2648,8 +3088,9 @@ def _resolve_single_hunk(
 
     # 2. Coverage changes.
     if hunk.operation == "coverage-change":
+        expected_cov = hunk.old_coverage if from_baseline else hunk.new_coverage
         rels: dict[str, Any] = {
-            **base_rels,
+            **resolved_rels,
             "old_coverage": hunk.old_coverage,
             "new_coverage": hunk.new_coverage,
         }
@@ -2662,6 +3103,10 @@ def _resolve_single_hunk(
             dt_rec = index.device_trusts.get(dt_rel) if dt_rel is not None else None
             if dt_rec is None:
                 return _unresolved("no_matching_device_trust_file")
+            if not from_baseline and hunk.new_coverage == "undeclared":
+                return _unresolved("removed_domain_still_present_in_site_model")
+            if dt_rec.coverage != expected_cov:
+                return _unresolved("rendered_entry_mismatch")
             return HunkExplanation(
                 hunk_index=hunk.hunk_index,
                 key_path=hunk.key_path,
@@ -2681,7 +3126,11 @@ def _resolve_single_hunk(
             )
 
         if hunk.domain == "supervision":
-            if host_rec is not None and host_rec.supervisor == "nixos" and hunk.new_coverage == "deliberately-unmanaged":
+            if host_rec is not None and host_rec.supervisor == "nixos":
+                if not from_baseline and hunk.new_coverage == "undeclared":
+                    return _unresolved("removed_domain_still_present_in_site_model")
+                if expected_cov != "deliberately-unmanaged":
+                    return _unresolved("rendered_entry_mismatch")
                 return HunkExplanation(
                     hunk_index=hunk.hunk_index,
                     key_path=hunk.key_path,
@@ -2705,6 +3154,8 @@ def _resolve_single_hunk(
             for svc in index.services:
                 if svc.managed_by != "cfengine":
                     continue
+                if host_rec is not None and host_rec.platform and svc.platform and svc.platform != host_rec.platform:
+                    continue
                 ok, _, _, rnames = _record_applies_to_host(
                     svc.hosts, svc.role, host_name=effective_host_name, roles=index.roles, host_roles=host_roles
                 )
@@ -2715,6 +3166,10 @@ def _resolve_single_hunk(
                 sdom = next(iter(active_doms))
                 drec = index.supervision_domains.get(sdom)
                 if drec is not None:
+                    if not from_baseline and hunk.new_coverage == "undeclared":
+                        return _unresolved("removed_domain_still_present_in_site_model")
+                    if drec.coverage != expected_cov:
+                        return _unresolved("rendered_entry_mismatch")
                     rlist = tuple(sorted(active_roles))
                     rfiles = tuple(rf for r in rlist if (rf := _role_file_entry(index, r)) is not None)
                     return HunkExplanation(
@@ -2740,6 +3195,10 @@ def _resolve_single_hunk(
                     )
             if len(index.supervision_domains) == 1:
                 drec = next(iter(index.supervision_domains.values()))
+                if not from_baseline and hunk.new_coverage == "undeclared":
+                    return _unresolved("removed_domain_still_present_in_site_model")
+                if drec.coverage != expected_cov:
+                    return _unresolved("rendered_entry_mismatch")
                 return HunkExplanation(
                     hunk_index=hunk.hunk_index,
                     key_path=hunk.key_path,
@@ -2758,7 +3217,12 @@ def _resolve_single_hunk(
                     lock_pin=drec.lock_pin,
                     relationships={**rels, "site_domain": drec.domain_name},
                 )
-            return _unresolved("no_matching_supervision_domain")
+            reason = (
+                "removed_domain_not_in_supplied_site_model"
+                if hunk.new_coverage == "undeclared"
+                else "no_matching_supervision_domain"
+            )
+            return _unresolved(reason)
 
         drec = index.user_scope_domains.get(hunk.domain)
         if drec is None:
@@ -2768,6 +3232,10 @@ def _resolve_single_hunk(
                 else "no_matching_user_scope_domain"
             )
             return _unresolved(reason)
+        if not from_baseline and hunk.new_coverage == "undeclared":
+            return _unresolved("removed_domain_still_present_in_site_model")
+        if drec.coverage != expected_cov:
+            return _unresolved("rendered_entry_mismatch")
         return HunkExplanation(
             hunk_index=hunk.hunk_index,
             key_path=hunk.key_path,
@@ -2796,6 +3264,11 @@ def _resolve_single_hunk(
         )
         dt_rec = index.device_trusts.get(dt_rel) if dt_rel is not None else None
         if dt_rec is not None and hunk.entry_id in dt_rec.entries.get(hunk.kind, frozenset()):
+            if hunk.operation == "remove" and not from_baseline:
+                return _unresolved("removed_entry_still_present_in_site_model")
+            dt_digest = dt_rec.entry_digests.get(hunk.kind, {}).get(hunk.entry_id)
+            if not _digest_matches_entry(dt_digest, target_entry):
+                return _unresolved("rendered_entry_mismatch")
             return HunkExplanation(
                 hunk_index=hunk.hunk_index,
                 key_path=hunk.key_path,
@@ -2811,9 +3284,14 @@ def _resolve_single_hunk(
                 host_file=host_file,
                 host_line=host_line,
                 host_assignment_via="device-trust",
-                relationships=base_rels,
+                relationships=resolved_rels,
             )
         if hunk.kind == "supervisor" and hunk.entry_id == "host" and host_rec is not None and host_rec.supervisor:
+            if hunk.operation == "remove" and not from_baseline:
+                return _unresolved("removed_entry_still_present_in_site_model")
+            synth_sup = {"name": host_rec.supervisor, "state": "present"}
+            if not _canonical_entry_matches(synth_sup, target_entry):
+                return _unresolved("rendered_entry_mismatch")
             return HunkExplanation(
                 hunk_index=hunk.hunk_index,
                 key_path=hunk.key_path,
@@ -2829,9 +3307,14 @@ def _resolve_single_hunk(
                 host_file=host_rec.source_file,
                 host_line=host_rec.source_line,
                 host_assignment_via="compiler-derived",
-                relationships={**base_rels, "derived_from_supervisor": host_rec.supervisor},
+                relationships={**resolved_rels, "derived_from_supervisor": host_rec.supervisor},
             )
-        return _unresolved("no_matching_device_trust_entry")
+        reason = (
+            "removed_entry_not_in_supplied_site_model"
+            if hunk.operation == "remove"
+            else "no_matching_device_trust_entry"
+        )
+        return _unresolved(reason)
 
     # 4. `supervision` domain hunks (`service`, `interlock`, `unit-writer`).
     if hunk.domain == "supervision":
@@ -2854,6 +3337,8 @@ def _resolve_single_hunk(
                 if svc.managed_by != "cfengine":
                     saw_non_cfengine = True
                     continue
+                if host_rec is not None and host_rec.platform and svc.platform and svc.platform != host_rec.platform:
+                    continue
                 ok, inferred_host, via, rnames = _record_applies_to_host(
                     svc.hosts, svc.role, host_name=effective_host_name, roles=index.roles, host_roles=host_roles
                 )
@@ -2868,6 +3353,18 @@ def _resolve_single_hunk(
                 return _unresolved("ambiguous_source_match")
 
             svc, inferred_host, via, rnames = matched_svcs[0]
+            if hunk.operation == "remove" and not from_baseline:
+                return _unresolved("removed_entry_still_present_in_site_model")
+            sup_name = host_rec.supervisor if (host_rec is not None and host_rec.supervisor) else "launchd"
+            rendered_digest = svc.rendered_by_supervisor.get(sup_name, {}).get(hunk.entry_id)
+            bundle_rec = index.bundles.get(("supervision", svc.bundle)) if svc.bundle else None
+            if (
+                bundle_rec is None
+                or (bundle_rec.domain and svc.domain and bundle_rec.domain != svc.domain)
+                or not _digest_matches_entry(rendered_digest, target_entry)
+            ):
+                return _unresolved("rendered_entry_mismatch")
+
             rfiles = tuple(rf for r in rnames if (rf := _role_file_entry(index, r)) is not None)
             linked_interlocks = sorted(
                 il.interlock_id for il in index.interlocks if il.bundle == svc.bundle
@@ -2876,7 +3373,7 @@ def _resolve_single_hunk(
                 w.writer_key for w in index.unit_writers if _writer_key_covers(w.writer_key, hunk.entry_id)
             )
             rels = {
-                **base_rels,
+                **resolved_rels,
                 "service_name": svc.service_name,
                 "linked_interlocks": linked_interlocks,
                 "covering_unit_writers": covering_writers,
@@ -2931,6 +3428,8 @@ def _resolve_single_hunk(
             for svc in index.services:
                 if svc.managed_by != "cfengine" or svc.bundle != il.bundle:
                     continue
+                if host_rec is not None and host_rec.platform and svc.platform and svc.platform != host_rec.platform:
+                    continue
                 ok, inf_h, via, rnames = _record_applies_to_host(
                     svc.hosts, svc.role, host_name=effective_host_name, roles=index.roles, host_roles=host_roles
                 )
@@ -2943,6 +3442,10 @@ def _resolve_single_hunk(
                         via_direct = True
             if effective_host_name is not None and il.bundle is not None and not linked_services:
                 return _unresolved("interlock_bundle_not_selected_for_host")
+            if hunk.operation == "remove" and not from_baseline:
+                return _unresolved("removed_entry_still_present_in_site_model")
+            if not _digest_matches_entry(il.rendered_entry_sha256, target_entry):
+                return _unresolved("rendered_entry_mismatch")
 
             rlist = tuple(sorted(pulled_roles))
             rfiles = tuple(rf for r in rlist if (rf := _role_file_entry(index, r)) is not None)
@@ -2957,7 +3460,7 @@ def _resolve_single_hunk(
             bundle_rec = index.bundles.get(("supervision", il.bundle)) if il.bundle else None
             inferred_host_id = next(iter(inferred_hosts)) if len(inferred_hosts) == 1 else None
             rels = {
-                **base_rels,
+                **resolved_rels,
                 "enclosing_bundle": il.bundle,
                 "linked_services": sorted(linked_services),
                 "defines_class": il.defines_class,
@@ -2997,6 +3500,10 @@ def _resolve_single_hunk(
             if len(matched_ws) > 1:
                 return _unresolved("ambiguous_source_match")
             wrec = matched_ws[0]
+            if hunk.operation == "remove" and not from_baseline:
+                return _unresolved("removed_entry_still_present_in_site_model")
+            if not _canonical_entry_matches({"state": "present", "writer": wrec.writer}, target_entry):
+                return _unresolved("rendered_entry_mismatch")
             covered_svcs: list[str] = []
             for svc in index.services:
                 if svc.managed_by != "cfengine":
@@ -3007,7 +3514,7 @@ def _resolve_single_hunk(
                 if ok and any(_writer_key_covers(wrec.writer_key, eid) for eid in svc.entry_ids):
                     covered_svcs.append(svc.service_name)
             rels = {
-                **base_rels,
+                **resolved_rels,
                 "writer": wrec.writer,
                 "covered_services": sorted(covered_svcs),
             }
@@ -3049,6 +3556,8 @@ def _resolve_single_hunk(
             )
         matched_t: list[tuple[UserScopeTreeRecord, str | None, str | None, tuple[str, ...]]] = []
         for t in by_name:
+            if not _platform_allowed(t.platforms, host_rec):
+                continue
             ok, inf_h, via, rnames = _record_applies_to_host(
                 t.hosts, t.role, host_name=effective_host_name, roles=index.roles, host_roles=host_roles
             )
@@ -3059,6 +3568,10 @@ def _resolve_single_hunk(
         if len(matched_t) > 1:
             return _unresolved("ambiguous_source_match")
         trec, inf_h, via, rnames = matched_t[0]
+        if hunk.operation == "remove" and not from_baseline:
+            return _unresolved("removed_entry_still_present_in_site_model")
+        if not _digest_matches_entry(trec.rendered_entry_sha256, target_entry):
+            return _unresolved("rendered_entry_mismatch")
         rfiles = tuple(rf for r in rnames if (rf := _role_file_entry(index, r)) is not None)
         linked_syms: list[dict[str, Any]] = []
         for srec in index.user_symlinks:
@@ -3073,7 +3586,7 @@ def _resolve_single_hunk(
                 )
         side = hunk.new if hunk.new is not None else hunk.old
         rels = {
-            **base_rels,
+            **resolved_rels,
             "source_dir": trec.source_dir_relpath,
             "linked_symlinks": linked_syms,
         }
@@ -3128,6 +3641,8 @@ def _resolve_single_hunk(
             )
         matched_f: list[tuple[UserScopeFileRecord, bool, str | None, str | None, tuple[str, ...]]] = []
         for frec, by_suffix in candidates_f:
+            if not _platform_allowed(frec.platforms, host_rec):
+                continue
             ok, inf_h, via, rnames = _record_applies_to_host(
                 frec.hosts, frec.role, host_name=effective_host_name, roles=index.roles, host_roles=host_roles
             )
@@ -3138,11 +3653,53 @@ def _resolve_single_hunk(
         if len(matched_f) > 1:
             return _unresolved("ambiguous_source_match")
         frec, by_suffix, inf_h, via, rnames = matched_f[0]
+        if hunk.operation == "remove" and not from_baseline:
+            return _unresolved("removed_entry_still_present_in_site_model")
+        if frec.state == "absent":
+            rendered_file: dict[str, Any] | None = {"state": "absent"}
+        elif frec.state == "present":
+            owner, group = _resolve_user_owner_group(
+                frec.literal_path,
+                frec.user_slot,
+                frec.owner,
+                frec.group,
+                host_users=effective_host_users,
+            )
+            if (
+                frec.bundle is None
+                or owner is None
+                or group is None
+                or frec.mode is None
+                or frec.blob_sha256 is None
+                or frec.blob_size_bytes is None
+                or frec.conflict_policy is None
+            ):
+                rendered_file = None
+            else:
+                rendered_file = {
+                    "state": "present",
+                    "bundle": frec.bundle,
+                    "owner": owner,
+                    "group": group,
+                    "mode": frec.mode,
+                    "content": {
+                        "blob": {
+                            "sha256": frec.blob_sha256,
+                            "size_bytes": frec.blob_size_bytes,
+                        }
+                    },
+                    "conflict_policy": frec.conflict_policy,
+                }
+        else:
+            rendered_file = None
+        if not _canonical_entry_matches(rendered_file, target_entry):
+            return _unresolved("rendered_entry_mismatch")
+
         rfiles = tuple(rf for r in rnames if (rf := _role_file_entry(index, r)) is not None)
         side = hunk.new if hunk.new is not None else hunk.old
-        # L6 invariant: emit source_relpath and digest metadata ONLY — NEVER read or echo blob bytes!
+        # L6 invariant: emit source_relpath and digest metadata ONLY — NEVER store or echo blob bytes!
         rels = {
-            **base_rels,
+            **resolved_rels,
             "source_relpath": frec.source_relpath,
             "conflict_policy": frec.conflict_policy,
         }
@@ -3203,6 +3760,8 @@ def _resolve_single_hunk(
             )
         matched_s: list[tuple[UserScopeSymlinkRecord, bool, str | None, str | None, tuple[str, ...]]] = []
         for srec, by_suffix in candidates_s:
+            if not _platform_allowed(srec.platforms, host_rec):
+                continue
             ok, inf_h, via, rnames = _record_applies_to_host(
                 srec.hosts, srec.role, host_name=effective_host_name, roles=index.roles, host_roles=host_roles
             )
@@ -3213,9 +3772,41 @@ def _resolve_single_hunk(
         if len(matched_s) > 1:
             return _unresolved("ambiguous_source_match")
         srec, by_suffix, inf_h, via, rnames = matched_s[0]
+        if hunk.operation == "remove" and not from_baseline:
+            return _unresolved("removed_entry_still_present_in_site_model")
+        if srec.state == "absent":
+            if not _canonical_entry_matches({"state": "absent"}, target_entry):
+                return _unresolved("rendered_entry_mismatch")
+        elif srec.state == "present":
+            owner, group = _resolve_user_owner_group(
+                srec.literal_path,
+                srec.user_slot,
+                srec.owner,
+                srec.group,
+                host_users=effective_host_users,
+            )
+            if (
+                not isinstance(target_entry, Mapping)
+                or set(target_entry.keys()) != {"state", "bundle", "owner", "group", "target", "conflict_policy"}
+                or target_entry.get("state") != "present"
+                or srec.bundle is None
+                or target_entry.get("bundle") != srec.bundle
+                or owner is None
+                or target_entry.get("owner") != owner
+                or group is None
+                or target_entry.get("group") != group
+                or srec.conflict_policy is None
+                or target_entry.get("conflict_policy") != srec.conflict_policy
+                or not isinstance(target_entry.get("target"), Mapping)
+                or not _digest_matches_entry(srec.rendered_target_sha256, target_entry["target"])
+            ):
+                return _unresolved("rendered_entry_mismatch")
+        else:
+            return _unresolved("rendered_entry_mismatch")
+
         rfiles = tuple(rf for r in rnames if (rf := _role_file_entry(index, r)) is not None)
         rels = {
-            **base_rels,
+            **resolved_rels,
             "conflict_policy": srec.conflict_policy,
         }
         if by_suffix:
@@ -3282,6 +3873,8 @@ def _resolve_single_hunk(
             )
         matched_lw: list[tuple[UserScopeLinkWriterRecord, bool, str | None, str | None, tuple[str, ...]]] = []
         for lwrec, by_suffix in candidates_lw:
+            if not _platform_allowed(lwrec.platforms, host_rec):
+                continue
             ok, inf_h, via, rnames = _record_applies_to_host(
                 lwrec.hosts, lwrec.role, host_name=effective_host_name, roles=index.roles, host_roles=host_roles
             )
@@ -3292,6 +3885,10 @@ def _resolve_single_hunk(
         if len(matched_lw) > 1:
             return _unresolved("ambiguous_source_match")
         lwrec, by_suffix, inf_h, via, rnames = matched_lw[0]
+        if hunk.operation == "remove" and not from_baseline:
+            return _unresolved("removed_entry_still_present_in_site_model")
+        if not _canonical_entry_matches({"state": "present", "writer": lwrec.writer}, target_entry):
+            return _unresolved("rendered_entry_mismatch")
         rfiles = tuple(rf for r in rnames if (rf := _role_file_entry(index, r)) is not None)
         # Note any same-domain managed paths sharing parent directory (structural co-writer relationship).
         lw_parent = darwin_norm_key(hunk.entry_id).rpartition("/")[0]
@@ -3315,7 +3912,7 @@ def _resolve_single_hunk(
                 if darwin_norm_key(dest).rpartition("/")[0] == lw_parent:
                     sibling_entries.append(f"symlink:{srec.source_file}:{srec.source_line}")
         rels = {
-            **base_rels,
+            **resolved_rels,
             "writer": lwrec.writer,
             "same_dir_managed_sources": sorted(sibling_entries),
         }
@@ -3600,10 +4197,12 @@ def explain_hunks(
             effective_host_users=merged_users,
             from_baseline=False,
         )
-        # For removals or domain retreats unresolved in current tree, consult baseline tree if supplied.
+        # For removals or domain retreats absent from current tree, consult baseline tree if supplied.
         if (
             exp.status == "unresolved"
             and baseline_index is not None
+            and exp.unresolved_reason
+            not in ("removed_entry_still_present_in_site_model", "removed_domain_still_present_in_site_model")
             and (href.operation == "remove" or (href.operation == "coverage-change" and href.new_coverage == "undeclared"))
         ):
             base_host_rec = baseline_index.hosts_by_key.get(loaded_diff.host) or (
@@ -3621,7 +4220,7 @@ def explain_hunks(
                 effective_host_users=base_users,
                 from_baseline=True,
             )
-            if base_exp.status == "resolved":
+            if base_exp.status == "resolved" or base_exp.unresolved_reason == "rendered_entry_mismatch":
                 exp = base_exp
         explanations.append(exp)
 
