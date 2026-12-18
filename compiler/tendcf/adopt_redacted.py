@@ -585,11 +585,37 @@ def _rel_hits_home_floor(rel_folded: str) -> bool:
     return False
 
 
+_UNANCHORED_NON_HOME_ROOT_PREFIXES_FOLDED: frozenset[str] = frozenset(
+    {
+        "users",
+        "home",
+        "private",
+        "system",
+        "volumes",
+        ".vol",
+        "etc",
+        "var",
+        "opt",
+        "root",
+        "usr",
+        "bin",
+        "sbin",
+        "lib",
+        "tmp",
+        "dev",
+        "proc",
+        "sys",
+    }
+)
+
+
 def _extract_home_rel_folded(path: str) -> tuple[bool, str]:
     """Return ``(is_privileged, folded_home_rel)`` for a path candidate.
 
     Returns ``(True, "")`` on any unsafe syntax, unresolved Darwin alias,
-    validator state path, non-home absolute path, or forbidden home user.
+    validator state path, non-home absolute path, unanchored OS/home-root
+    prefix (such as ``Users/<user>/...`` or ``home/<user>/...``), or forbidden
+    home user.
     """
     if not isinstance(path, str) or not path or _has_control_chars(path):
         return (True, "")
@@ -636,6 +662,15 @@ def _extract_home_rel_folded(path: str) -> tuple[bool, str]:
             return (True, "")
         return (False, rel)
 
+    # Refuse unanchored OS/home-root paths (e.g. Users/<user>/..., home/<user>/...,
+    # System/Volumes/Data/..., private/..., etc/..., opt/...) and unanchored
+    # system launchd daemon paths so E9/home-scope fences cannot be bypassed.
+    first_seg = norm.split("/", 1)[0]
+    if first_seg in _UNANCHORED_NON_HOME_ROOT_PREFIXES_FOLDED:
+        return (True, "")
+    if norm == "library/launchdaemons" or norm.startswith("library/launchdaemons/"):
+        return (True, "")
+
     return (False, norm)
 
 
@@ -650,12 +685,23 @@ def is_privileged_home_path(path: str) -> bool:
 def _is_system_unit_or_validator_path(path: str) -> bool:
     if not isinstance(path, str) or not path:
         return False
-    if is_darwin_unresolved_alias(path):
+    stripped = path.rstrip("/")
+    if not stripped:
+        return False
+    if is_darwin_unresolved_alias(stripped):
         return True
-    norm = darwin_norm_key(path.rstrip("/") or "/")
+    norm = darwin_norm_key(stripped)
     for sp in (*SYSTEM_VALIDATOR_STATE_PATHS_FOLDED, *_SYSTEM_UNIT_DIR_PREFIXES_FOLDED):
         if norm == sp or norm.startswith(sp + "/") or sp.startswith(norm + "/"):
             return True
+    if not stripped.startswith("/"):
+        anchored_raw = "/" + stripped
+        if is_darwin_unresolved_alias(anchored_raw):
+            return True
+        anchored = darwin_norm_key(anchored_raw)
+        for sp in (*SYSTEM_VALIDATOR_STATE_PATHS_FOLDED, *_SYSTEM_UNIT_DIR_PREFIXES_FOLDED):
+            if anchored == sp or anchored.startswith(sp + "/"):
+                return True
     return False
 
 
@@ -746,11 +792,11 @@ def validate_private_overlay_target(target_path: Path | str) -> PrivateOverlayTa
             slug_candidate = part[len(PRIVATE_PREFIX) :]
             try:
                 validated_slug = validate_site_slug(slug_candidate, label="private target site slug")
-            except WorkspaceError as exc:
+            except WorkspaceError:
                 raise PublicTargetRefusedError(
                     "non_private_target_refused",
-                    f"invalid private site overlay slug: {exc}",
-                ) from exc
+                    "invalid private site overlay slug",
+                ) from None
             if private_idx is not None:
                 raise PublicTargetRefusedError(
                     "target_path_invalid",
@@ -777,11 +823,11 @@ def validate_private_overlay_target(target_path: Path | str) -> PrivateOverlayTa
     if probe.exists() or probe.is_symlink():
         try:
             resolved_probe = probe.resolve(strict=True)
-        except (OSError, RuntimeError) as exc:
+        except (OSError, RuntimeError):
             raise PublicTargetRefusedError(
                 "target_path_invalid",
-                f"cannot resolve target overlay path safely: {exc}",
-            ) from exc
+                "cannot resolve target overlay path safely",
+            ) from None
         _assert_no_public_component(resolved_probe)
 
     # Check private_root itself and every existing child inside it with lstat (zero symlinks).
@@ -791,11 +837,11 @@ def validate_private_overlay_target(target_path: Path | str) -> PrivateOverlayTa
         st_root = os.lstat(cur)
     except FileNotFoundError:
         st_root = None
-    except OSError as exc:
+    except OSError:
         raise PublicTargetRefusedError(
             "target_path_invalid",
-            f"cannot inspect private site root: {exc}",
-        ) from exc
+            "cannot inspect private site root",
+        ) from None
 
     if st_root is not None:
         if stat.S_ISLNK(st_root.st_mode):
@@ -808,7 +854,13 @@ def validate_private_overlay_target(target_path: Path | str) -> PrivateOverlayTa
                 "target_path_invalid",
                 "private site root exists but is not a directory",
             )
-        resolved_private_root = cur.resolve(strict=True)
+        try:
+            resolved_private_root = cur.resolve(strict=True)
+        except (OSError, RuntimeError):
+            raise PublicTargetRefusedError(
+                "target_path_invalid",
+                "cannot resolve private site root safely",
+            ) from None
         _assert_no_public_component(resolved_private_root)
     else:
         resolved_private_root = cur
@@ -819,11 +871,11 @@ def validate_private_overlay_target(target_path: Path | str) -> PrivateOverlayTa
             st_child = os.lstat(cur)
         except FileNotFoundError:
             continue
-        except OSError as exc:
+        except OSError:
             raise PublicTargetRefusedError(
                 "target_path_invalid",
-                f"cannot inspect target overlay path component: {exc}",
-            ) from exc
+                "cannot inspect target overlay path component",
+            ) from None
         if stat.S_ISLNK(st_child.st_mode):
             raise PublicTargetRefusedError(
                 "public_target_refused",
@@ -831,11 +883,11 @@ def validate_private_overlay_target(target_path: Path | str) -> PrivateOverlayTa
             )
         try:
             resolved_child = cur.resolve(strict=True)
-        except (OSError, RuntimeError) as exc:
+        except (OSError, RuntimeError):
             raise PublicTargetRefusedError(
                 "target_path_invalid",
-                f"cannot resolve target overlay path component: {exc}",
-            ) from exc
+                "cannot resolve target overlay path component",
+            ) from None
         _assert_no_public_component(resolved_child)
         if st_root is not None and not resolved_child.is_relative_to(resolved_private_root):
             raise PublicTargetRefusedError(
@@ -868,9 +920,24 @@ def _token_hits_e9_path(token: str) -> bool:
     if not cleaned:
         return False
     folded = canonical_casefold(cleaned)
+    while folded.startswith(("./", "../")):
+        prefix_len = 2 if folded.startswith("./") else 3
+        folded = folded[prefix_len:]
+        cleaned = cleaned[prefix_len:]
+    if not folded:
+        return False
     if folded.startswith("/private/users/") or folded.startswith("/private/home/"):
         return is_privileged_home_path(cleaned[len("/private") :])
-    # Check home-anchored, tilde-anchored, or bare E9 relpaths.
+    if folded.startswith("private/users/") or folded.startswith("private/home/"):
+        return is_privileged_home_path("/" + cleaned[len("private/") :])
+    if (
+        folded.startswith("system/volumes/data/")
+        or folded.startswith("volumes/")
+        or folded == ".vol"
+        or folded.startswith(".vol/")
+    ):
+        return True
+    # Check home-anchored and tilde/$HOME-anchored paths.
     if (
         folded.startswith("/users/")
         or folded.startswith("/home/")
@@ -879,10 +946,15 @@ def _token_hits_e9_path(token: str) -> bool:
         or folded.startswith("${home}/")
     ):
         return is_privileged_home_path(cleaned)
-    # Check bare relative E9 paths (e.g. ".AWS/credentials", "agents.md", ".SSH/config").
-    stripped = folded.lstrip("./") if folded.startswith("./") else folded
-    for hrel in HOME_PRIVILEGED_RELPATHS_FOLDED:
-        if stripped == hrel or stripped.startswith(hrel + "/"):
+    # Check unanchored Darwin/Linux home paths (e.g. "Users/alice/.ssh/config", "home/alice/AGENTS.md").
+    if folded.startswith("users/") or folded.startswith("home/"):
+        m = _HOME_USER_RE.match("/" + folded)
+        if m and m.group(2):
+            return is_privileged_home_path("/" + cleaned)
+        return False
+    # Check bare relative E9 and credential paths (e.g. ".AWS/credentials", "agents.md", ".SSH/config").
+    for hrel in (*HOME_PRIVILEGED_RELPATHS_FOLDED, *_EXTRA_CREDENTIAL_HOME_RELPATHS_FOLDED):
+        if folded == hrel or folded.startswith(hrel + "/"):
             return True
     return False
 
@@ -962,8 +1034,23 @@ def _scan_emitted_key_name(key: str, *, allow_safe_user_path: bool = False) -> N
 # ---------------------------------------------------------------------------
 
 
-def _reject_json_constant(token: str) -> Any:
-    raise ValueError(f"non-standard JSON constant refused: {token!r}")
+class _DuplicateJsonKeyError(ValueError):
+    """Opaque sentinel raised on duplicate JSON keys (never carries raw key bytes)."""
+
+
+class _NonStandardJsonConstantError(ValueError):
+    """Opaque sentinel raised on non-standard JSON constants (NaN / Infinity)."""
+
+
+def _reject_duplicate_keys_opaque(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    try:
+        return _reject_duplicate_keys(pairs)
+    except ValueError:
+        raise _DuplicateJsonKeyError("duplicate JSON object key") from None
+
+
+def _reject_json_constant(_token: str) -> Any:
+    raise _NonStandardJsonConstantError("non-standard JSON constant refused")
 
 
 def _check_depth_and_nodes(value: Any) -> None:
@@ -1001,8 +1088,11 @@ def load_snapshot_file(path: Path | str) -> dict[str, Any]:
     parent = p.parent if str(p.parent) else Path(".")
     try:
         dir_fd, resolved = open_trusted_dir_fd(parent, label="snapshot directory")
-    except LockfileError as exc:
-        raise SnapshotValidationError("snapshot_invalid", f"cannot open snapshot directory: {exc}") from exc
+    except LockfileError:
+        raise SnapshotValidationError(
+            "snapshot_invalid",
+            "cannot open snapshot directory safely (missing, symlink, or unreadable)",
+        ) from None
     try:
         raw = read_regular_file_from_dir_fd(
             dir_fd,
@@ -1011,8 +1101,11 @@ def load_snapshot_file(path: Path | str) -> dict[str, Any]:
             label="host observation snapshot",
             max_bytes=MAX_SNAPSHOT_BYTES,
         )
-    except LockfileError as exc:
-        raise SnapshotValidationError("snapshot_invalid", f"cannot read snapshot file: {exc}") from exc
+    except LockfileError:
+        raise SnapshotValidationError(
+            "snapshot_invalid",
+            "cannot read snapshot file safely (missing, symlink, non-regular, unreadable, or exceeds size limit)",
+        ) from None
     finally:
         os.close(dir_fd)
 
@@ -1022,16 +1115,36 @@ def load_snapshot_file(path: Path | str) -> dict[str, Any]:
         raise SnapshotValidationError("snapshot_invalid", "snapshot file contains NUL bytes")
     try:
         text = raw.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise SnapshotValidationError("snapshot_invalid", "snapshot file is not valid UTF-8") from exc
+    except UnicodeDecodeError:
+        raise SnapshotValidationError("snapshot_invalid", "snapshot file is not valid UTF-8") from None
     try:
         parsed = json.loads(
             text,
-            object_pairs_hook=_reject_duplicate_keys,
+            object_pairs_hook=_reject_duplicate_keys_opaque,
             parse_constant=_reject_json_constant,
         )
-    except (json.JSONDecodeError, ValueError, RecursionError) as exc:
-        raise SnapshotValidationError("snapshot_invalid", f"snapshot JSON is malformed: {exc}") from exc
+    except _DuplicateJsonKeyError:
+        raise SnapshotValidationError(
+            "snapshot_invalid",
+            "snapshot JSON contains duplicate object keys",
+        ) from None
+    except _NonStandardJsonConstantError:
+        raise SnapshotValidationError(
+            "snapshot_invalid",
+            "snapshot JSON contains a non-standard numeric constant",
+        ) from None
+    except json.JSONDecodeError as exc:
+        raise SnapshotValidationError(
+            "snapshot_invalid",
+            f"snapshot JSON is malformed at line {exc.lineno}, column {exc.colno}",
+        ) from None
+    except RecursionError:
+        raise SnapshotValidationError(
+            "snapshot_invalid",
+            "snapshot JSON exceeds maximum parser recursion depth",
+        ) from None
+    except ValueError:
+        raise SnapshotValidationError("snapshot_invalid", "snapshot JSON is malformed") from None
     if not isinstance(parsed, dict):
         raise SnapshotValidationError("snapshot_invalid", "snapshot root must be a JSON object")
     _check_depth_and_nodes(parsed)
@@ -1150,20 +1263,12 @@ def _check_command_no_escalation(argv: Any, *, context: str) -> None:
             )
 
 
-def _validate_service_safety(service_id: str, entry: Mapping[str, Any]) -> None:
-    _scan_emitted_key_name(service_id)
-    _check_domain_not_device_trust(service_id)
-    _check_domain_not_device_trust(entry.get("domain"))
-    _check_kind_not_privileged(entry.get("kind"))
-
-    for acct_key in ("run_as", "user", "owner", "uid", "gid"):
-        if acct_key in entry and _is_forbidden_account(entry[acct_key]):
-            raise PrivilegedAdoptionRefusedError(
-                "privileged_escalation_refused",
-                f"service {service_id!r}: root or system-account execution ({acct_key}) is refused",
-            )
-
-    for priv_key in (
+_ACCOUNT_KEYS_FOLDED: frozenset[str] = frozenset(
+    {"run_as", "runas", "user", "username", "user_name", "owner", "uid", "gid"}
+)
+_GROUP_KEYS_FOLDED: frozenset[str] = frozenset({"group", "groupname", "group_name"})
+_PRIVILEGED_FLAG_KEYS_FOLDED: frozenset[str] = frozenset(
+    {
         "privileged",
         "allow_privileged",
         "setuid",
@@ -1171,84 +1276,204 @@ def _validate_service_safety(service_id: str, entry: Mapping[str, Any]) -> None:
         "sudo",
         "escalate",
         "root_required",
-    ):
-        if priv_key in entry and _is_truthy_privilege_flag(entry[priv_key]):
+    }
+)
+_CAPABILITY_KEYS_FOLDED: frozenset[str] = frozenset(
+    {"capabilities", "ambient_capabilities", "cap_add"}
+)
+_SYSTEM_DOMAIN_KEYS_FOLDED: frozenset[str] = frozenset(
+    {"domain", "launchd_domain", "systemd_domain"}
+)
+_SYSTEM_SCOPE_KEYS_FOLDED: frozenset[str] = frozenset(
+    {"scope", "launchd_scope", "systemd_scope"}
+)
+_SYSTEM_SCOPES_FOLDED: frozenset[str] = frozenset(
+    {"system", "system-agent", "system-daemon"}
+)
+_PATH_FIELDS_FOLDED: frozenset[str] = frozenset(
+    {
+        "working_dir",
+        "workingdirectory",
+        "plist_path",
+        "unit_path",
+        "path",
+        "executable",
+        "program",
+        "dest",
+        "destination",
+        "dev_path",
+        "relpath",
+    }
+)
+_COMMAND_FIELDS_FOLDED: frozenset[str] = frozenset(
+    {
+        "command",
+        "argv",
+        "exec",
+        "exec_start",
+        "execstart",
+        "program_arguments",
+        "programarguments",
+    }
+)
+_PRIVILEGED_FAMILY_NAMES_FOLDED: frozenset[str] = frozenset(
+    {
+        "launchd.daemons",
+        "launchd.system",
+        "systemd.system",
+        "sudoers",
+        "system.sudoers",
+    }
+)
+_FILE_LIKE_FAMILY_NAMES_FOLDED: frozenset[str] = frozenset(
+    {
+        "file",
+        "files",
+        "symlink",
+        "symlinks",
+        "user_scope.files",
+        "user_scope.symlinks",
+        "user-scope.files",
+        "user-scope.symlinks",
+    }
+)
+
+
+def _validate_privilege_fields(
+    entry: Mapping[str, Any],
+    *,
+    context: str,
+    check_nested: bool = False,
+) -> None:
+    """Enforce root/setuid/capability/system-domain/E9/command-escalation refusal on any entry."""
+    for raw_key, val in entry.items():
+        if not isinstance(raw_key, str):
+            continue
+        k = canonical_casefold(raw_key.strip())
+
+        if k == "domain":
+            _check_domain_not_device_trust(val)
+        elif k == "kind":
+            _check_kind_not_privileged(val)
+
+        if k in _ACCOUNT_KEYS_FOLDED and _is_forbidden_account(val):
             raise PrivilegedAdoptionRefusedError(
                 "privileged_escalation_refused",
-                f"service {service_id!r}: privileged flag {priv_key!r} is refused",
+                f"{context}: root or system-account execution ({k}) is refused",
             )
-
-    if "mode" in entry and _mode_is_privileged(entry["mode"]):
-        raise PrivilegedAdoptionRefusedError(
-            "privileged_escalation_refused",
-            f"service {service_id!r}: setuid/setgid/world-writable mode is refused",
-        )
-
-    for cap_key in ("capabilities", "ambient_capabilities", "cap_add"):
-        cap_val = entry.get(cap_key)
-        if cap_val:
+        if k in _GROUP_KEYS_FOLDED and (
+            _is_forbidden_account(val)
+            or (isinstance(val, str) and canonical_casefold(val.strip()) == "wheel")
+        ):
             raise PrivilegedAdoptionRefusedError(
                 "privileged_escalation_refused",
-                f"service {service_id!r}: Linux capabilities ({cap_key}) are refused",
+                f"{context}: privileged group ({k}) is refused",
             )
-
-    if isinstance(entry.get("domain"), str) and canonical_casefold(entry["domain"].strip()) == "system":
-        raise PrivilegedAdoptionRefusedError(
-            "privileged_escalation_refused",
-            f"service {service_id!r}: system-domain service is refused",
-        )
-    if (
-        isinstance(entry.get("launchd_domain"), str)
-        and canonical_casefold(entry["launchd_domain"].strip()) == "system"
-    ):
-        raise PrivilegedAdoptionRefusedError(
-            "privileged_escalation_refused",
-            f"service {service_id!r}: launchd system domain is refused",
-        )
-
-    unit = entry.get("unit")
-    if isinstance(unit, Mapping):
-        launchd = unit.get("launchd")
-        if isinstance(launchd, Mapping):
-            ldom = launchd.get("domain")
-            if isinstance(ldom, str) and canonical_casefold(ldom.strip()) == "system":
+        if k in _PRIVILEGED_FLAG_KEYS_FOLDED and _is_truthy_privilege_flag(val):
+            raise PrivilegedAdoptionRefusedError(
+                "privileged_escalation_refused",
+                f"{context}: privileged flag {k!r} is refused",
+            )
+        if k == "mode" and _mode_is_privileged(val):
+            raise PrivilegedAdoptionRefusedError(
+                "privileged_escalation_refused",
+                f"{context}: setuid/setgid/world-writable mode is refused",
+            )
+        if k in _CAPABILITY_KEYS_FOLDED and val:
+            raise PrivilegedAdoptionRefusedError(
+                "privileged_escalation_refused",
+                f"{context}: Linux capabilities ({k}) are refused",
+            )
+        if (
+            k == "conflict_policy"
+            and isinstance(val, str)
+            and canonical_casefold(val.strip()) == "overwrite"
+        ):
+            raise PrivilegedAdoptionRefusedError(
+                "privileged_escalation_refused",
+                f"{context}: conflict_policy='overwrite' is privileged (M7) and refused",
+            )
+        if (
+            k in _SYSTEM_DOMAIN_KEYS_FOLDED
+            and isinstance(val, str)
+            and canonical_casefold(val.strip()) == "system"
+        ):
+            raise PrivilegedAdoptionRefusedError(
+                "privileged_escalation_refused",
+                f"{context}: system-domain service or unit is refused",
+            )
+        if (
+            k in _SYSTEM_SCOPE_KEYS_FOLDED
+            and isinstance(val, str)
+            and canonical_casefold(val.strip()) in _SYSTEM_SCOPES_FOLDED
+        ):
+            raise PrivilegedAdoptionRefusedError(
+                "privileged_escalation_refused",
+                f"{context}: system-scoped service or launchd agent is refused",
+            )
+        if k in _PATH_FIELDS_FOLDED and isinstance(val, str):
+            if _is_system_unit_or_validator_path(val):
                 raise PrivilegedAdoptionRefusedError(
                     "privileged_escalation_refused",
-                    f"service {service_id!r}: launchd system domain is refused",
+                    f"{context}: privileged system or validator path in {k!r} is refused",
                 )
-        systemd = unit.get("systemd")
-        if isinstance(systemd, Mapping):
-            if "user" in systemd and _is_forbidden_account(systemd["user"]):
-                raise PrivilegedAdoptionRefusedError(
-                    "privileged_escalation_refused",
-                    f"service {service_id!r}: systemd root user is refused",
-                )
-            for up_key in ("unit_path", "path"):
-                if isinstance(systemd.get(up_key), str) and _is_system_unit_or_validator_path(
-                    systemd[up_key]
-                ):
-                    raise PrivilegedAdoptionRefusedError(
-                        "privileged_escalation_refused",
-                        f"service {service_id!r}: system unit path is refused",
-                    )
-
-    for path_key in ("working_dir", "plist_path", "unit_path", "path", "executable"):
-        pval = entry.get(path_key)
-        if isinstance(pval, str):
-            if _is_system_unit_or_validator_path(pval):
-                raise PrivilegedAdoptionRefusedError(
-                    "privileged_escalation_refused",
-                    f"service {service_id!r}: privileged system or validator path in {path_key!r} is refused",
-                )
-            if _token_hits_e9_path(pval):
+            if _token_hits_e9_path(val):
                 raise PrivilegedAdoptionRefusedError(
                     "e9_privileged_path_refused",
-                    f"service {service_id!r}: E9 privileged home path in {path_key!r} is refused",
+                    f"{context}: E9 privileged home path in {k!r} is refused",
                 )
+        if k == "target":
+            if isinstance(val, str):
+                if _is_system_unit_or_validator_path(val):
+                    raise PrivilegedAdoptionRefusedError(
+                        "privileged_escalation_refused",
+                        f"{context}: target hits privileged system or validator path and is refused",
+                    )
+                if _token_hits_e9_path(val):
+                    raise PrivilegedAdoptionRefusedError(
+                        "e9_privileged_path_refused",
+                        f"{context}: target hits E9 privileged home path and is refused",
+                    )
+            elif isinstance(val, Mapping):
+                for tkey in ("dev_path", "path", "relpath"):
+                    tval = val.get(tkey)
+                    if isinstance(tval, str):
+                        if _is_system_unit_or_validator_path(tval):
+                            raise PrivilegedAdoptionRefusedError(
+                                "privileged_escalation_refused",
+                                f"{context}: target.{tkey} hits privileged system or validator path",
+                            )
+                        if _token_hits_e9_path(tval):
+                            raise PrivilegedAdoptionRefusedError(
+                                "e9_privileged_path_refused",
+                                f"{context}: target.{tkey} hits E9 privileged home path",
+                            )
+        if k in _COMMAND_FIELDS_FOLDED:
+            _check_command_no_escalation(val, context=context)
+        if k == "pre_action" and isinstance(val, Mapping) and "command" in val:
+            _check_command_no_escalation(val["command"], context=context)
+        if k == "unit" and isinstance(val, Mapping):
+            _validate_privilege_fields(val, context=context, check_nested=check_nested)
+            for sub_unit_key in ("launchd", "systemd"):
+                sub_unit = val.get(sub_unit_key)
+                if isinstance(sub_unit, Mapping):
+                    _validate_privilege_fields(
+                        sub_unit, context=context, check_nested=check_nested
+                    )
+        elif check_nested:
+            if isinstance(val, Mapping):
+                _validate_privilege_fields(val, context=context, check_nested=True)
+            elif isinstance(val, list):
+                for item in val:
+                    if isinstance(item, Mapping):
+                        _validate_privilege_fields(item, context=context, check_nested=True)
 
-    for cmd_key in ("command", "argv", "exec", "exec_start"):
-        if cmd_key in entry:
-            _check_command_no_escalation(entry[cmd_key], context=f"service {service_id!r}")
+
+def _validate_service_safety(service_id: str, entry: Mapping[str, Any]) -> None:
+    _scan_emitted_key_name(service_id)
+    _check_domain_not_device_trust(service_id)
+    _check_kind_not_privileged(service_id)
+    _validate_privilege_fields(entry, context="service entry", check_nested=False)
 
 
 def _validate_user_scope_path_entry(
@@ -1263,54 +1488,49 @@ def _validate_user_scope_path_entry(
             "e9_privileged_path_refused",
             f"{kind} path hits E9 privileged home floor or non-user-scope surface and is refused",
         )
-    _check_domain_not_device_trust(entry.get("domain"))
-    _check_kind_not_privileged(entry.get("kind"))
+    # Apply sensitive private-path scanning (e.g. Documents/, /credentials) after E9
+    # so E9 paths retain their exact `e9_privileged_path_refused` code.
+    _scan_emitted_key_name(entry_path, allow_safe_user_path=False)
+    _validate_privilege_fields(entry, context=f"{kind} entry", check_nested=False)
 
-    for acct_key in ("owner", "user", "uid"):
-        if acct_key in entry and _is_forbidden_account(entry[acct_key]):
-            raise PrivilegedAdoptionRefusedError(
-                "privileged_escalation_refused",
-                f"{kind} entry specifies forbidden/root {acct_key!r} and is refused",
-            )
 
-    if "mode" in entry and _mode_is_privileged(entry["mode"]):
+def _validate_family_entry_safety(
+    fam_name: str,
+    item_id: str,
+    item_obj: Mapping[str, Any],
+    *,
+    is_file_family: bool,
+) -> None:
+    fam_folded = canonical_casefold(fam_name.strip())
+    if is_file_family:
+        kind = "symlink" if "symlink" in fam_folded else "file"
+        _validate_user_scope_path_entry(item_id, item_obj, kind=kind)
+        _validate_privilege_fields(item_obj, context="drift family entry", check_nested=True)
+        return
+
+    _scan_emitted_key_name(item_id)
+    _check_domain_not_device_trust(item_id)
+    _check_kind_not_privileged(item_id)
+    item_id_folded = canonical_casefold(item_id)
+    if (
+        fam_folded.startswith(("launchd.", "systemd."))
+        and any(tok in item_id_folded for tok in (":system-agent:", ":system-daemon:", ":system:"))
+    ):
         raise PrivilegedAdoptionRefusedError(
             "privileged_escalation_refused",
-            f"{kind} entry specifies setuid/setgid/world-writable mode and is refused",
+            "drift family entry targets a system launchd/systemd scope and is refused",
         )
-
-    if isinstance(entry.get("conflict_policy"), str):
-        if canonical_casefold(entry["conflict_policy"].strip()) == "overwrite":
-            raise PrivilegedAdoptionRefusedError(
-                "privileged_escalation_refused",
-                f"{kind} entry with conflict_policy='overwrite' is privileged (M7) and refused",
-            )
-
-    for priv_key in ("privileged", "allow_privileged", "setuid", "setgid", "sudo"):
-        if priv_key in entry and _is_truthy_privilege_flag(entry[priv_key]):
-            raise PrivilegedAdoptionRefusedError(
-                "privileged_escalation_refused",
-                f"{kind} entry with {priv_key!r} is refused",
-            )
-
-    # Check symlink target / dev_path for E9 or system-validator paths.
-    target = entry.get("target")
-    if isinstance(target, str):
-        if _is_system_unit_or_validator_path(target) or _token_hits_e9_path(target):
-            raise PrivilegedAdoptionRefusedError(
-                "e9_privileged_path_refused",
-                f"{kind} target hits privileged or E9 path and is refused",
-            )
-    elif isinstance(target, Mapping):
-        for tkey in ("dev_path", "path", "relpath"):
-            tval = target.get(tkey)
-            if isinstance(tval, str) and (
-                _is_system_unit_or_validator_path(tval) or _token_hits_e9_path(tval)
-            ):
-                raise PrivilegedAdoptionRefusedError(
-                    "e9_privileged_path_refused",
-                    f"{kind} target.{tkey} hits privileged or E9 path and is refused",
-                )
+    if _is_system_unit_or_validator_path(item_id):
+        raise PrivilegedAdoptionRefusedError(
+            "privileged_escalation_refused",
+            "drift family entry identifier references a privileged system or validator path",
+        )
+    if _token_hits_e9_path(item_id):
+        raise PrivilegedAdoptionRefusedError(
+            "e9_privileged_path_refused",
+            "drift family entry identifier references an E9 privileged home path",
+        )
+    _validate_privilege_fields(item_obj, context="drift family entry", check_nested=True)
 
 
 def _validate_config_tree_safety(node: Any, *, path_prefix: tuple[str, ...] = ()) -> None:
@@ -1360,7 +1580,7 @@ def _normalize_keyed_collection(
             if not isinstance(v, Mapping):
                 raise SnapshotValidationError(
                     "snapshot_invalid",
-                    f"{section_name}[{k!r}] must be a JSON object",
+                    f"{section_name} entry must be a JSON object",
                 )
             if check_darwin_dups:
                 fk = darwin_norm_key(k)
@@ -1422,11 +1642,17 @@ def _normalize_and_validate_snapshot(snapshot: Mapping[str, Any]) -> dict[str, A
 
     # Check envelope safety (e.g. root identity in darwin_drift export).
     identity = snapshot.get("identity")
-    if isinstance(identity, Mapping) and "uid" in identity and _is_forbidden_account(identity["uid"]):
-        raise PrivilegedAdoptionRefusedError(
-            "privileged_escalation_refused",
-            "snapshot identity targets root (uid 0) and is refused",
-        )
+    if isinstance(identity, Mapping):
+        for id_key, id_val in identity.items():
+            if (
+                isinstance(id_key, str)
+                and canonical_casefold(id_key.strip()) in (*_ACCOUNT_KEYS_FOLDED, "account")
+                and _is_forbidden_account(id_val)
+            ):
+                raise PrivilegedAdoptionRefusedError(
+                    "privileged_escalation_refused",
+                    "snapshot identity targets root or system account and is refused",
+                )
 
     # Refuse forbidden top-level keys explicitly before anything else.
     for top_key in snapshot:
@@ -1437,7 +1663,7 @@ def _normalize_and_validate_snapshot(snapshot: Mapping[str, Any]) -> dict[str, A
         if top_key not in _ADOPTABLE_TOP_KEYS and top_key not in _ENVELOPE_TOP_KEYS:
             raise SnapshotValidationError(
                 "snapshot_invalid",
-                f"unsupported top-level snapshot section {top_key!r} (fail-closed)",
+                "unsupported top-level snapshot section (fail-closed)",
             )
 
     normalized: dict[str, Any] = {}
@@ -1490,18 +1716,15 @@ def _normalize_and_validate_snapshot(snapshot: Mapping[str, Any]) -> dict[str, A
                 )
                 for tid, tobj in trees_map.items():
                     _scan_emitted_key_name(tid)
-                    _check_domain_not_device_trust(tobj.get("domain"))
-                    for pk in ("privileged", "allow_privileged"):
-                        if pk in tobj and _is_truthy_privilege_flag(tobj[pk]):
-                            raise PrivilegedAdoptionRefusedError(
-                                "privileged_escalation_refused",
-                                f"artifact-tree {tid!r} marked privileged is refused",
-                            )
+                    _check_domain_not_device_trust(tid)
+                    _validate_privilege_fields(
+                        tobj, context="artifact-tree entry", check_nested=True
+                    )
                 us_norm[sub_key] = trees_map
             else:
                 raise SnapshotValidationError(
                     "snapshot_invalid",
-                    f"unsupported user_scope section {sub_key!r} (fail-closed)",
+                    "unsupported user_scope section (fail-closed)",
                 )
         normalized["user_scope"] = {k: us_norm[k] for k in sorted(us_norm)}
 
@@ -1545,29 +1768,32 @@ def _normalize_and_validate_snapshot(snapshot: Mapping[str, Any]) -> dict[str, A
                 raise SnapshotValidationError("snapshot_invalid", "family names must be non-empty strings")
             _scan_emitted_key_name(fam_name)
             _check_domain_not_device_trust(fam_name)
+            _check_kind_not_privileged(fam_name)
+            fam_folded = canonical_casefold(fam_name.strip())
+            if (
+                fam_folded in _PRIVILEGED_FAMILY_NAMES_FOLDED
+                or fam_folded.startswith("launchd.daemon")
+                or fam_folded.startswith("systemd.system")
+                or fam_folded.endswith(".daemons")
+            ):
+                raise PrivilegedAdoptionRefusedError(
+                    "privileged_escalation_refused",
+                    "privileged system drift family is refused on adopt",
+                )
+            is_file_family = fam_folded in _FILE_LIKE_FAMILY_NAMES_FOLDED
             items_map = _normalize_keyed_collection(
                 fam_items,
-                section_name=f"families.{fam_name}",
-                id_fields=("id", "name", "path"),
+                section_name="families",
+                id_fields=("path", "dest", "destination") if is_file_family else ("id", "name", "path"),
+                check_darwin_dups=is_file_family,
             )
             for item_id, item_obj in items_map.items():
-                _scan_emitted_key_name(item_id)
-                _check_domain_not_device_trust(item_obj.get("domain"))
-                _check_kind_not_privileged(item_obj.get("kind"))
-                if _token_hits_e9_path(item_id):
-                    raise PrivilegedAdoptionRefusedError(
-                        "e9_privileged_path_refused",
-                        f"drift family {fam_name!r} item references an E9 privileged home path",
-                    )
-                for pfield in ("path", "plist_path", "working_dir"):
-                    pv = item_obj.get(pfield)
-                    if isinstance(pv, str) and (
-                        _is_system_unit_or_validator_path(pv) or _token_hits_e9_path(pv)
-                    ):
-                        raise PrivilegedAdoptionRefusedError(
-                            "e9_privileged_path_refused",
-                            f"drift family {fam_name!r} item {pfield!r} hits privileged/E9 path",
-                        )
+                _validate_family_entry_safety(
+                    fam_name,
+                    item_id,
+                    item_obj,
+                    is_file_family=is_file_family,
+                )
             fam_norm[fam_name] = items_map
         normalized["families"] = {k: fam_norm[k] for k in sorted(fam_norm)}
 
@@ -1584,13 +1810,13 @@ def _normalize_and_validate_snapshot(snapshot: Mapping[str, Any]) -> dict[str, A
             if not isinstance(dom_obj, Mapping):
                 raise SnapshotValidationError(
                     "snapshot_invalid",
-                    f"domains[{dom_name!r}] must be a JSON object",
+                    "domain entry must be a JSON object",
                 )
             entries = dom_obj.get("entries", {})
             if not isinstance(entries, Mapping):
                 raise SnapshotValidationError(
                     "snapshot_invalid",
-                    f"domains[{dom_name!r}].entries must be a JSON object",
+                    "domain entries field must be a JSON object",
                 )
             norm_entries: dict[str, Any] = {}
             for kind_name, kind_map in entries.items():
@@ -1600,7 +1826,7 @@ def _normalize_and_validate_snapshot(snapshot: Mapping[str, Any]) -> dict[str, A
                 if kind_name == "service":
                     kmap = _normalize_keyed_collection(
                         kind_map,
-                        section_name=f"domains.{dom_name}.entries.service",
+                        section_name="domains.entries.service",
                         id_fields=("id", "name"),
                     )
                     for sid, sobj in kmap.items():
@@ -1609,7 +1835,7 @@ def _normalize_and_validate_snapshot(snapshot: Mapping[str, Any]) -> dict[str, A
                 elif kind_name in ("file", "symlink"):
                     kmap = _normalize_keyed_collection(
                         kind_map,
-                        section_name=f"domains.{dom_name}.entries.{kind_name}",
+                        section_name=f"domains.entries.{kind_name}",
                         id_fields=("path", "dest", "destination"),
                         check_darwin_dups=True,
                     )
@@ -1619,22 +1845,20 @@ def _normalize_and_validate_snapshot(snapshot: Mapping[str, Any]) -> dict[str, A
                 elif kind_name in ("interlock", "artifact-tree", "unit-writer", "unit-package"):
                     kmap = _normalize_keyed_collection(
                         kind_map,
-                        section_name=f"domains.{dom_name}.entries.{kind_name}",
+                        section_name=f"domains.entries.{kind_name}",
                         id_fields=("id", "name"),
                     )
                     for eid, eobj in kmap.items():
                         _scan_emitted_key_name(eid)
-                        if kind_name == "interlock":
-                            pre = eobj.get("pre_action")
-                            if isinstance(pre, Mapping) and "command" in pre:
-                                _check_command_no_escalation(
-                                    pre["command"], context=f"interlock {eid!r}"
-                                )
+                        _check_domain_not_device_trust(eid)
+                        _validate_privilege_fields(
+                            eobj, context=f"{kind_name} entry", check_nested=True
+                        )
                     norm_entries[kind_name] = kmap
                 else:
                     raise SnapshotValidationError(
                         "snapshot_invalid",
-                        f"unsupported domain entry kind {kind_name!r} in domain {dom_name!r}",
+                        "unsupported domain entry kind (fail-closed)",
                     )
             dom_norm[dom_name] = {"entries": {k: norm_entries[k] for k in sorted(norm_entries)}}
         normalized["domains"] = {k: dom_norm[k] for k in sorted(dom_norm)}
@@ -1667,7 +1891,7 @@ def _parse_include_path(raw_path: str) -> tuple[str, ...]:
         if not raw_parts or any(p == "" for p in raw_parts):
             raise SnapshotValidationError(
                 "include_path_invalid",
-                f"malformed JSON Pointer in include_value_paths: {raw_path!r}",
+                "malformed JSON Pointer in include_value_paths",
             )
         segs = tuple(p.replace("~1", "/").replace("~0", "~") for p in raw_parts)
     else:
@@ -1675,7 +1899,7 @@ def _parse_include_path(raw_path: str) -> tuple[str, ...]:
         if not raw_parts or any(p == "" for p in raw_parts):
             raise SnapshotValidationError(
                 "include_path_invalid",
-                f"malformed dotted key path in include_value_paths: {raw_path!r}",
+                "malformed dotted key path in include_value_paths",
             )
         segs = tuple(raw_parts)
     return segs
@@ -1726,7 +1950,7 @@ def _redact_node(
         if key_segments in allowlist:
             raise SnapshotValidationError(
                 "include_path_container_refused",
-                f"include_value_paths entry {_escape_json_pointer(key_segments)!r} targets an object; "
+                "include_value_paths entry targets an object; "
                 "only explicit scalar leaf key paths may be included",
             )
         out: dict[str, Any] = {}
@@ -1734,11 +1958,7 @@ def _redact_node(
             v = node[k]
             if not isinstance(k, str):
                 raise SnapshotValidationError("snapshot_invalid", "mapping keys must be strings")
-            is_user_path_key = bool(
-                key_segments
-                and key_segments[-1] in ("files", "symlinks", "file", "symlink")
-            )
-            _scan_emitted_key_name(k, allow_safe_user_path=is_user_path_key)
+            _scan_emitted_key_name(k, allow_safe_user_path=False)
             out[k] = _redact_node(
                 v,
                 key_segments=(*key_segments, k),
@@ -1751,7 +1971,7 @@ def _redact_node(
         if key_segments in allowlist:
             raise SnapshotValidationError(
                 "include_path_container_refused",
-                f"include_value_paths entry {_escape_json_pointer(key_segments)!r} targets an array; "
+                "include_value_paths entry targets an array; "
                 "only explicit scalar leaf key paths may be included",
             )
         return [
@@ -1769,16 +1989,15 @@ def _redact_node(
         matched_allowlist.add(key_segments)
         err_code = scan_value_for_secrets_or_private_paths(node, key_segments=key_segments)
         if err_code is not None:
-            pointer = _escape_json_pointer(key_segments)
             if err_code == "e9_privileged_path_refused":
                 raise PrivilegedAdoptionRefusedError(
                     err_code,
-                    f"explicitly requested value at {pointer!r} references an E9 privileged path "
+                    "explicitly requested value references an E9 privileged path "
                     "(inclusion refused; value omitted)",
                 )
             raise SecretValueRefusedError(
                 err_code,
-                f"explicitly requested value at {pointer!r} failed secret/private-path scan "
+                "explicitly requested value failed secret/private-path scan "
                 "(inclusion refused; value omitted)",
             )
         return {
@@ -1839,10 +2058,9 @@ def emit_redacted_adopt_candidate(
 
     unmatched = allowlist - matched_allowlist
     if unmatched:
-        first_missing = sorted(_escape_json_pointer(s) for s in unmatched)[0]
         raise SnapshotValidationError(
             "include_path_not_found",
-            f"include_value_paths entry {first_missing!r} did not match any scalar leaf in snapshot",
+            "include_value_paths entry did not match any scalar leaf in snapshot",
         )
 
     source_sha = "sha256:" + hashlib.sha256(rfc8785.dumps(normalized)).hexdigest()
@@ -1937,7 +2155,10 @@ def emit_redacted_adopt_file(
     if fmt is None:
         fmt = "yaml" if out_p.suffix.lower() in (".yml", ".yaml") else "json"
     if fmt not in ("json", "yaml"):
-        raise SnapshotValidationError("snapshot_invalid", f"unsupported output format {fmt!r}")
+        raise SnapshotValidationError(
+            "snapshot_invalid",
+            "unsupported output format (expected 'json' or 'yaml')",
+        )
 
     rendered = result.to_yaml() if fmt == "yaml" else result.to_json()
     _atomic_write_private_file(out_p, rendered)

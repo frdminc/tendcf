@@ -905,3 +905,316 @@ def test_strict_snapshot_loader_refuses_symlinks_duplicate_keys_and_nan(tmp_path
             target_site_path=site,
         )
     assert exc_dup.value.code == "duplicate_entry_id"
+
+
+# ---------------------------------------------------------------------------
+# 7. Hardening regressions (L6 opaque diagnostics, drift families, unanchored E9)
+# ---------------------------------------------------------------------------
+
+
+def test_l6_duplicate_json_key_and_parser_errors_never_echo_secrets_or_paths(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    site = _make_private_site(tmp_path)
+    secret_key = "ghp_" + "DupKeySec9" * 3
+    private_sentinel = "PRIVATE_PATH_SENTINEL_1034"
+    secret_dir = tmp_path / private_sentinel
+    secret_dir.mkdir(parents=True, exist_ok=True)
+
+    # Duplicate key carrying secret material must NEVER leak in exception, cause, or CLI stderr.
+    dup_file = secret_dir / "dup-secret.json"
+    dup_file.write_text(
+        '{"config": {"' + secret_key + '": 1, "' + secret_key + '": 2}}',
+        encoding="utf-8",
+    )
+    with pytest.raises(SnapshotValidationError) as exc_dup:
+        load_snapshot_file(dup_file)
+    assert exc_dup.value.code == "snapshot_invalid"
+    assert secret_key not in str(exc_dup.value)
+    assert private_sentinel not in str(exc_dup.value)
+    assert exc_dup.value.__cause__ is None
+
+    rc = main(["--snapshot", str(dup_file), "--target-site", str(site)])
+    assert rc == EXIT_REFUSED
+    stderr_out = capsys.readouterr().err
+    assert "snapshot_invalid" in stderr_out
+    assert secret_key not in stderr_out
+    assert private_sentinel not in stderr_out
+
+    # Missing file and symlink file inside a private-named dir must NEVER leak path components.
+    missing_file = secret_dir / "missing.json"
+    with pytest.raises(SnapshotValidationError) as exc_missing:
+        load_snapshot_file(missing_file)
+    assert private_sentinel not in str(exc_missing.value)
+    assert exc_missing.value.__cause__ is None
+
+    sym_file = secret_dir / "link.json"
+    sym_file.symlink_to(dup_file)
+    with pytest.raises(SnapshotValidationError) as exc_sym:
+        load_snapshot_file(sym_file)
+    assert private_sentinel not in str(exc_sym.value)
+    assert exc_sym.value.__cause__ is None
+
+    # Malformed JSON containing a sentinel must NEVER leak sentinel bytes.
+    bad_json = secret_dir / "bad.json"
+    bad_json.write_text('{"config": {"' + private_sentinel + '": }}', encoding="utf-8")
+    with pytest.raises(SnapshotValidationError) as exc_bad:
+        load_snapshot_file(bad_json)
+    assert private_sentinel not in str(exc_bad.value)
+    assert exc_bad.value.__cause__ is None
+
+
+def test_l6_validation_diagnostics_never_echo_untrusted_keys_or_target_paths(
+    tmp_path: Path,
+) -> None:
+    site = _make_private_site(tmp_path)
+    sentinel = "OPAQUE_KEY_SENTINEL_L6_9912"
+
+    # Unsupported top-level key, user_scope key, non-object entry, domain kind, privileged service id.
+    bad_snapshots: list[dict[str, Any]] = [
+        {sentinel: {"a": 1}},
+        {"user_scope": {sentinel: {}}},
+        {"services": {sentinel: "not-an-object"}},
+        {"services": {sentinel: {"run_as": "root"}}},
+        {"families": {sentinel: "not-a-collection"}},
+        {"domains": {sentinel: "not-an-object"}},
+        {"domains": {sentinel: {"entries": "not-an-object"}}},
+        {"domains": {sentinel: {"entries": {sentinel: {}}}}},
+    ]
+    for snap in bad_snapshots:
+        with pytest.raises((SnapshotValidationError, PrivilegedAdoptionRefusedError)) as exc_info:
+            emit_redacted_adopt_candidate(snap, target_site_path=site)
+        assert sentinel not in str(exc_info.value)
+
+    # include_value_paths errors (malformed, container, missing, secret scan) never echo sentinel.
+    base_snap = {"config": {sentinel: {"nested": "val", "tok": "ghp_" + "A1b2C3d4" * 4}}}
+    for bad_inc in (
+        f"/{sentinel}//nested",
+        f"{sentinel}..nested",
+        f"config.{sentinel}",
+        f"config.{sentinel}.nonexistent",
+        f"config.{sentinel}.tok",
+    ):
+        with pytest.raises((SnapshotValidationError, SecretValueRefusedError)) as exc_inc:
+            emit_redacted_adopt_candidate(
+                base_snap, target_site_path=site, include_value_paths=[bad_inc]
+            )
+        assert sentinel not in str(exc_inc.value)
+
+    # Invalid private target slug and dangling symlink never echo sentinel/path.
+    with pytest.raises(PublicTargetRefusedError) as exc_slug:
+        validate_private_overlay_target(tmp_path / f"tendcf-private-{sentinel}")
+    assert sentinel not in str(exc_slug.value)
+
+    dangling = site / f"dangling-{sentinel}"
+    dangling.symlink_to(tmp_path / f"nonexistent-{sentinel}")
+    with pytest.raises(PublicTargetRefusedError) as exc_dangle:
+        validate_private_overlay_target(dangling)
+    assert sentinel not in str(exc_dangle.value)
+
+
+@pytest.mark.parametrize(
+    "priv_family_snap",
+    [
+        # Codex P2 exact reproducer (dict & list forms)
+        {"families": {"launchd.agents": {"com.example.svc": {"run_as": "root"}}}},
+        {"families": {"launchd.agents": [{"id": "com.example.svc", "run_as": "root"}]}},
+        {"families": {"launchd.agents": [{"id": "com.example.svc", "UserName": "root"}]}},
+        {"families": {"launchd.agents": [{"id": "com.example.svc", "user": "_www"}]}},
+        {"families": {"launchd.agents": [{"id": "com.example.svc", "group": "wheel"}]}},
+        {"families": {"launchd.agents": [{"id": "com.example.svc", "uid": 0}]}},
+        {"families": {"launchd.agents": [{"id": "com.example.svc", "gid": 0}]}},
+        {"families": {"launchd.agents": [{"id": "com.example.svc", "privileged": True}]}},
+        {"families": {"launchd.agents": [{"id": "com.example.svc", "allow_privileged": True}]}},
+        {"families": {"launchd.agents": [{"id": "com.example.svc", "setuid": True}]}},
+        {"families": {"launchd.agents": [{"id": "com.example.svc", "setgid": True}]}},
+        {"families": {"launchd.agents": [{"id": "com.example.svc", "sudo": True}]}},
+        {"families": {"launchd.agents": [{"id": "com.example.svc", "mode": "4755"}]}},
+        {"families": {"launchd.agents": [{"id": "com.example.svc", "capabilities": ["CAP_NET_BIND_SERVICE"]}]}},
+        {"families": {"launchd.agents": [{"id": "com.example.svc", "cap_add": ["SYS_ADMIN"]}]}},
+        {"families": {"launchd.agents": [{"id": "com.example.svc", "domain": "system"}]}},
+        {"families": {"launchd.agents": [{"id": "com.example.svc", "launchd_domain": "system"}]}},
+        {"families": {"launchd.agents": [{"id": "com.example.svc", "scope": "system-agent"}]}},
+        {"families": {"launchd.agents": [{"id": "com.example.svc", "scope": "system-daemon"}]}},
+        {"families": {"launchd.agents": [{"id": "launchd.agents:system-agent:com.example.svc", "status": "drifted"}]}},
+        {"families": {"launchd.agents": [{"id": "com.example.svc", "unit": {"launchd": {"domain": "system"}}}]}},
+        {"families": {"launchd.agents": [{"id": "com.example.svc", "program_arguments": ["/usr/bin/sudo", "/bin/sh"]}]}},
+        {"families": {"launchd.agents": [{"id": "com.example.svc", "plist_path": "/Library/LaunchDaemons/com.evil.plist"}]}},
+        {"families": {"launchd.agents": [{"id": "com.example.svc", "plist_path": "Library/LaunchDaemons/com.evil.plist"}]}},
+        {"families": {"launchd.agents": [{"id": "com.example.svc", "observed": {"run_as": "root"}}]}},
+        {"families": {"launchd.agents": [{"id": "com.example.svc", "conflict_policy": "overwrite"}]}},
+        # Privileged family names
+        {"families": {"launchd.daemons": [{"id": "com.example.daemon", "status": "drifted"}]}},
+        {"families": {"systemd.system": [{"id": "evil.service", "status": "drifted"}]}},
+        {"families": {"link-writer": [{"id": "w1", "writer": "paseo"}]}},
+        {"families": {"advisor-key": [{"id": "k1", "state": "present"}]}},
+        # File-like drift family safety
+        {"families": {"files": {"Users/alice/.ssh/config": {"owner": "alice"}}}},
+        {"families": {"files": {"/etc/hosts": {"owner": "alice"}}}},
+        {"families": {"files": {"/Users/alice/.config/app/f": {"conflict_policy": "overwrite"}}}},
+        # Artifact-tree / domain non-service entries also enforce full privilege checks
+        {"user_scope": {"artifact_trees": {"t1": {"run_as": "root"}}}},
+        {"domains": {"app": {"entries": {"artifact-tree": {"t1": {"capabilities": ["CAP_SYS_ADMIN"]}}}}}},
+    ],
+)
+def test_drift_family_and_nested_entry_privilege_checks_hard_refused(
+    tmp_path: Path, priv_family_snap: dict[str, Any]
+) -> None:
+    site = _make_private_site(tmp_path)
+    with pytest.raises(PrivilegedAdoptionRefusedError) as exc_info:
+        emit_redacted_adopt_candidate(priv_family_snap, target_site_path=site)
+    assert exc_info.value.code in (
+        "privileged_escalation_refused",
+        "privileged_kind_refused",
+        "e9_privileged_path_refused",
+        "device_trust_refused",
+    )
+
+
+def test_benign_user_launchd_agent_family_is_accepted_and_redacted(tmp_path: Path) -> None:
+    site = _make_private_site(tmp_path)
+    snap = {
+        "families": {
+            "launchd.agents": [
+                {
+                    "id": "launchd.agents:user-agent:com.example.sync",
+                    "scope": "user-agent",
+                    "run_as": "alice",
+                    "status": "drifted",
+                    "program_arguments": ["/usr/bin/true", "--flag"],
+                }
+            ]
+        }
+    }
+    res = emit_redacted_adopt_candidate(snap, target_site_path=site)
+    assert "user-agent" not in res.to_json().replace("launchd.agents:user-agent:com.example.sync", "")
+    assert "--flag" not in res.to_json()
+
+
+@pytest.mark.parametrize(
+    "unanchored_path",
+    [
+        "Users/alice/.ssh/config",
+        "Users/alice/.aws/credentials",
+        "Users/alice/Library/LaunchAgents/com.evil.plist",
+        "Users/alice/AGENTS.md",
+        "USERS/alice/.SSH/id_ed25519",
+        unicodedata.normalize("NFD", "Users/alice/.SSH/config"),
+        "home/alice/.ssh/config",
+        "home/alice/.aws/credentials",
+        "home/alice/.config/systemd/user/app.service",
+        "home/alice/CLAUDE.md",
+        "Users/alice/.config/myapp/settings.toml",
+        "home/alice/.config/myapp/settings.toml",
+        "Users/root/.config/myapp/settings.toml",
+        "private/Users/alice/.ssh/config",
+        "System/Volumes/Data/Users/alice/.ssh/config",
+        "Volumes/MacHD/Users/alice/.config/myapp/a.conf",
+        ".vol/12345/67890",
+        "etc/shadow",
+        "var/db/sudo-ask/grant",
+        "opt/tendcf/config.json",
+        "Library/LaunchDaemons/com.evil.plist",
+    ],
+)
+def test_unanchored_darwin_linux_home_and_system_paths_hard_refused(
+    tmp_path: Path, unanchored_path: str
+) -> None:
+    assert is_privileged_home_path(unanchored_path), f"Not refused: {unanchored_path!r}"
+    site = _make_private_site(tmp_path)
+    for snap in (
+        {"user_scope": {"files": {unanchored_path: {"state": "present", "owner": "alice"}}}},
+        {"user_scope": {"symlinks": {unanchored_path: {"state": "present", "owner": "alice", "target": "x"}}}},
+        {"files": {unanchored_path: {"state": "present", "owner": "alice"}}},
+        {"domains": {"user": {"entries": {"file": {unanchored_path: {"state": "present", "owner": "alice"}}}}}},
+    ):
+        with pytest.raises(PrivilegedAdoptionRefusedError) as exc_info:
+            emit_redacted_adopt_candidate(snap, target_site_path=site)
+        assert exc_info.value.code == "e9_privileged_path_refused"
+
+
+@pytest.mark.parametrize(
+    "bad_token",
+    [
+        "Users/alice/.ssh/config",
+        "Users/alice/Library/LaunchAgents/com.evil.plist",
+        "Users/alice/AGENTS.md",
+        "home/alice/CLAUDE.md",
+        "private/Users/alice/AGENTS.md",
+        "System/Volumes/Data/Users/alice/AGENTS.md",
+        "./.ssh/config",
+        "./.zshrc",
+        "./.claude/settings.json",
+        "../.ssh/config",
+    ],
+)
+def test_unanchored_and_dot_slash_e9_paths_refused_in_config_and_values(
+    tmp_path: Path, bad_token: str
+) -> None:
+    site = _make_private_site(tmp_path)
+
+    # Refused as a config key (even in default mode).
+    with pytest.raises((PrivilegedAdoptionRefusedError, SecretValueRefusedError)):
+        emit_redacted_adopt_candidate({"config": {bad_token: "x"}}, target_site_path=site)
+
+    # Refused as an explicitly included scalar value without echoing.
+    with pytest.raises((PrivilegedAdoptionRefusedError, SecretValueRefusedError)) as exc_val:
+        emit_redacted_adopt_candidate(
+            {"config": {"app": {"ref": bad_token}}},
+            target_site_path=site,
+            include_value_paths=["config.app.ref"],
+        )
+    assert bad_token not in str(exc_val.value)
+
+    # Refused as a symlink target.
+    with pytest.raises(PrivilegedAdoptionRefusedError):
+        emit_redacted_adopt_candidate(
+            {
+                "user_scope": {
+                    "symlinks": {
+                        "/Users/alice/.config/myapp/link": {
+                            "owner": "alice",
+                            "target": bad_token,
+                        }
+                    }
+                }
+            },
+            target_site_path=site,
+        )
+
+
+def test_private_user_data_paths_and_safe_home_relative_paths(tmp_path: Path) -> None:
+    site = _make_private_site(tmp_path)
+
+    # Private user-data paths (Documents/, /credentials) are refused even under /Users/alice/.
+    for private_path in (
+        "/Users/alice/Documents/notes.txt",
+        "/Users/alice/.config/myapp/credentials",
+    ):
+        with pytest.raises(SecretValueRefusedError) as exc_priv:
+            emit_redacted_adopt_candidate(
+                {"user_scope": {"files": {private_path: {"owner": "alice", "mode": "0644"}}}},
+                target_site_path=site,
+            )
+        assert exc_priv.value.code == "secret_in_key_or_path_refused"
+
+    # True home-relative safe path and benign two-segment config values remain accepted.
+    res = emit_redacted_adopt_candidate(
+        {
+            "user_scope": {
+                "files": {
+                    ".config/myapp/settings.toml": {"owner": "alice", "mode": "0644"},
+                }
+            },
+            "config": {
+                "routes": {
+                    "landing": "home/dashboard",
+                    "profile": "users/profile",
+                }
+            },
+        },
+        target_site_path=site,
+        include_value_paths=["config.routes.landing", "config.routes.profile"],
+    )
+    assert res.document["candidate"]["config"]["routes"]["landing"]["value"] == "home/dashboard"
+    assert res.document["candidate"]["config"]["routes"]["profile"]["value"] == "users/profile"
