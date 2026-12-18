@@ -1589,7 +1589,7 @@ def _validate_pilot_allowlist_doc(pa: Any, *, expected_host_id: str) -> None:
     if len(pa["allowed_domains"]) > PILOT_MAX_DOMAINS:
         raise _bad_config("exceeds pilot_allowlist.allowed_domains limit")
     for dom in pa["allowed_domains"]:
-        if not PILOT_IDENTIFIER_RE.match(dom) or dom in PILOT_RESERVED_DOMAINS:
+        if not 1 <= len(dom) <= 64 or not PILOT_IDENTIFIER_RE.match(dom) or dom in PILOT_RESERVED_DOMAINS:
             raise _bad_config("has an invalid or reserved domain in pilot_allowlist.allowed_domains")
     for kind in pa["allowed_kinds"]:
         if kind not in PILOT_KIND_UNIVERSE:
@@ -1635,20 +1635,27 @@ def _validate_pilot_allowlist_doc(pa: Any, *, expected_host_id: str) -> None:
         for pb_p, pb_s in writers[i + 1 :]:
             if pa_p == pb_p and (pa_s.startswith(pb_s) or pb_s.startswith(pa_s)):
                 raise _bad_config("has overlapping writer patterns in pilot_allowlist")
+    pa_bytes = _pilot_allowlist_canonical_bytes(pa)
+    if len(pa_bytes) > PILOT_MAX_ALLOWLIST_BYTES:
+        raise _bad_config("exceeds pilot_allowlist byte limit")
+
+
+def _pilot_allowlist_canonical_bytes(pa: Dict[str, Any]) -> bytes:
+    """Canonical serialized bytes matching `v11_contract.PilotAllowlist.canonical_bytes()` (omits empty optional lists)."""
     pa_canonical_doc: Dict[str, Any] = {
-        "allowed_dest_prefixes": list(dests),
+        "allowed_dest_prefixes": list(pa["allowed_dest_prefixes"]),
         "allowed_domains": list(pa["allowed_domains"]),
         "allowed_kinds": list(pa["allowed_kinds"]),
         "host_id": pa["host_id"],
         "owner_user": pa["owner_user"],
     }
+    absents = pa.get("allowed_absent_prefixes", [])
+    writers_raw = pa.get("allowed_writer_patterns", [])
     if absents:
         pa_canonical_doc["allowed_absent_prefixes"] = list(absents)
     if writers_raw:
         pa_canonical_doc["allowed_writer_patterns"] = list(writers_raw)
-    pa_bytes = json.dumps(pa_canonical_doc, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
-    if len(pa_bytes) > PILOT_MAX_ALLOWLIST_BYTES:
-        raise _bad_config("exceeds pilot_allowlist byte limit")
+    return json.dumps(pa_canonical_doc, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
 
 
 def _committed_markers_fd(fd: int) -> List[str]:
@@ -1720,7 +1727,7 @@ def check_state(state_dir: str) -> Tuple[Dict[str, Any], List[Dict[str, str]]]:
                 findings.append({"code": "pin_%s_missing" % n, "detail": "device-config.json does not pin %s to true" % n})
         pa = cfg.get("pilot_allowlist")
         if isinstance(pa, dict):
-            pa_canonical = json.dumps(pa, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+            pa_canonical = _pilot_allowlist_canonical_bytes(pa)
             facts["pilot_allowlist_present"] = True
             facts["pilot_allowlist_sha256"] = _sha256(pa_canonical)
             facts["pilot_allowlist_owner_user"] = pa.get("owner_user")
@@ -2680,6 +2687,9 @@ def inspect_job(
         report["pins"] = {n: False for n in PIN_NAMES}
         report["pilot_allowlist_present"] = False
         report["pilot_allowlist_sha256"] = None
+        report["pilot_allowlist_owner_user"] = None
+        report["pilot_allowlist_domains"] = None
+        report["pilot_allowlist_kinds"] = None
     uniq: Dict[Tuple[str, str], Dict[str, str]] = {}
     for f in findings:
         uniq[(f["code"], f["detail"])] = f

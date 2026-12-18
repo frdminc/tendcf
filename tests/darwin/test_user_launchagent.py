@@ -4762,14 +4762,74 @@ class PilotAllowlistIntegrationTests(Base):
     def test_empty_optional_lists_and_safe_unicode_match_validator_parity(self) -> None:
         dv = import_real_validator()
         self.assertIsNotNone(dv)
+        v11_spec = importlib.util.spec_from_file_location("_ula_v11c_sha_parity", REPO / "tools" / "v11_contract.py")
+        assert v11_spec is not None and v11_spec.loader is not None
+        v11c = importlib.util.module_from_spec(v11_spec)
+        sys.modules["_ula_v11c_sha_parity"] = v11c
+        v11_spec.loader.exec_module(v11c)
         for pa in (
+            dict(PILOT_ALLOWLIST),
             {**PILOT_ALLOWLIST, "allowed_absent_prefixes": [], "allowed_writer_patterns": []},
+            {
+                **PILOT_ALLOWLIST,
+                "allowed_absent_prefixes": [".claude/skills/legacy-ade"],
+                "allowed_writer_patterns": [".claude/skills/paseo*"],
+            },
             {**PILOT_ALLOWLIST, "allowed_dest_prefixes": [".config/caf\u00e9"]},
         ):
             with self.subTest(pa=pa):
                 raw = canonical({**DEVICE_CONFIG, "pilot_allowlist": pa})
                 dv.DeviceConfig.from_bytes(raw)
                 ula.parse_device_config(raw)
+                expected_sha = hashlib.sha256(v11c.PilotAllowlist.from_doc(pa).canonical_bytes()).hexdigest()
+                self.fx.write_device_config(pilot_allowlist=pa)
+                self.assertEqual(run(self.fx.job_argv("install", "--replace"))[0], 0)
+                rc, out, _err = run(["inspect"])
+                self.assertEqual(rc, 0)
+                rep = json.loads(out)
+                self.assertEqual(rep["pilot_allowlist_sha256"], expected_sha)
+
+    def test_domain_length_64_accepted_and_65_refused_through_install_and_inspect(self) -> None:
+        dv = import_real_validator()
+        self.assertIsNotNone(dv)
+        pa64 = {**PILOT_ALLOWLIST, "allowed_domains": ["a" * 64]}
+        dv.DeviceConfig.from_bytes(canonical({**DEVICE_CONFIG, "pilot_allowlist": pa64}))
+        self.fx.write_device_config(pilot_allowlist=pa64)
+        self.assertEqual(run(self.fx.job_argv("install"))[0], 0)
+        rc, out, _err = run(["inspect"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(json.loads(out)["u2a_ready"])
+
+        pa65 = {**PILOT_ALLOWLIST, "allowed_domains": ["a" * 65]}
+        with self.assertRaises(dv.DeviceValidateError):
+            dv.DeviceConfig.from_bytes(canonical({**DEVICE_CONFIG, "pilot_allowlist": pa65}))
+        self.fx.write_device_config(pilot_allowlist=pa65)
+        rc_i, _out_i, err_i = run(self.fx.job_argv("install", "--replace"))
+        self.assertEqual((rc_i, refusal_code(err_i)), (1, "device_config_invalid"))
+        rc_insp, out_insp, _err_insp = run(["inspect"])
+        self.assertEqual(rc_insp, 1)
+        rep = json.loads(out_insp)
+        self.assertFalse(rep["u2a_ready"])
+        self.assertIn("device_config_invalid", [f["code"] for f in rep["findings"]])
+
+    def test_inspect_includes_pilot_allowlist_owner_user_when_plist_missing_or_invalid(self) -> None:
+        rc, out, _err = run(["inspect"])
+        self.assertEqual(rc, 1)
+        rep = json.loads(out)
+        self.assertIn("pilot_allowlist_owner_user", rep)
+        self.assertIsNone(rep["pilot_allowlist_owner_user"])
+        self.assertFalse(rep["pilot_allowlist_present"])
+        self.assertIsNone(rep["pilot_allowlist_sha256"])
+
+        os.makedirs(self.fx.home + "/Library/LaunchAgents", mode=0o700, exist_ok=True)
+        self.fx.write(self.fx.plist_path(), "not-a-plist", 0o600)
+        rc2, out2, _err2 = run(["inspect"])
+        self.assertEqual(rc2, 1)
+        rep2 = json.loads(out2)
+        self.assertIn("pilot_allowlist_owner_user", rep2)
+        self.assertIsNone(rep2["pilot_allowlist_owner_user"])
+        self.assertFalse(rep2["pilot_allowlist_present"])
+        self.assertIsNone(rep2["pilot_allowlist_sha256"])
 
     def test_missing_pilot_allowlist_blocks_install_and_u2a_ready(self) -> None:
         doc = {k: v for k, v in DEVICE_CONFIG.items() if k != "pilot_allowlist"}
