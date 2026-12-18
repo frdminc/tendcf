@@ -597,7 +597,7 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
                     ipaddress.ip_address(ip)
                 except ValueError:
                     return None
-                cand = vmssh.Target(ip, ctx.state_dir / "known_hosts", identity=identity, no_agent=True)
+                cand = vmssh.Target(ip, str(ctx.state_dir / "known_hosts"), identity=str(identity), no_agent=True)
                 probe = s1.rssh(ctx, cand, ["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"], timeout=30)
                 return cand if probe.rc == 0 and probe.stdout.strip() else None
 
