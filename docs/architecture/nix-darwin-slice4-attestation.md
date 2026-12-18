@@ -193,7 +193,7 @@ The builder keyring binds each `builder_id` to one or more canonical `ed25519:<6
 1. **Universal binding and policy guards (all statuses):**
    - `host_id`, `system_arch`, `darwin_configuration_attr`, and `attestation_sha256` MUST match the `VerifiedAttestation` in constant time.
    - `cf_execd_enabled == false`, `root_reevaluation_performed == false`, and `homebrew_casks_attested == false`.
-   - `recorded_utc` MUST be valid RFC 3339 UTC, not earlier than `attestation.issued_utc`, and not ahead of `now_utc` by more than 60 seconds.
+   - `recorded_utc` MUST be valid RFC 3339 UTC, not earlier than `attestation.issued_utc`, and not ahead of `now_utc` (defaulting to current UTC when omitted) by more than 60 seconds.
 2. **Certified forward activation (`status = "activated"` -> `certified_success = true`):**
    - `build_succeeded == true`.
    - `activated_store_path == attestation.darwin_system_store_path`.

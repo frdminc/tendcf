@@ -1287,6 +1287,123 @@ class TestDarwinAttestCli:
         assert rc_store == 1
         assert json.loads(capsys.readouterr().out)["code"] == "store-path-mismatch"
 
+    @pytest.mark.parametrize(
+        ("plan_bytes", "expected_code"),
+        [
+            (b"{not valid json", "json-malformed"),
+            (b'{"plan_format":1,"plan_format":1}', "json-duplicate-key"),
+            (b"[1, 2, 3]", "json-malformed"),
+            (b"\xef\xbb\xbf{}", "json-malformed"),
+            (b'{"plan_format":1}', "plan-invalid"),
+        ],
+    )
+    def test_cli_malformed_duplicate_key_and_invalid_plan_emit_structured_json_refusal(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        plan_bytes: bytes,
+        expected_code: str,
+    ) -> None:
+        seed, pub_id = _ephemeral_builder_identity()
+        unsigned = _sample_attestation_unsigned(pub_id)
+        signed = _sign_attestation(unsigned, seed)
+        verified = da.verify_builder_attestation(
+            signed,
+            trusted_builder_keys={"darwin-builder-1": pub_id},
+            now_utc=_now(),
+            expected_binding=_expected_from_doc(unsigned),
+        )
+
+        att_path = tmp_path / "attestation.json"
+        keyring_path = tmp_path / "keyring.json"
+        plan_path = tmp_path / "bad-plan.json"
+        receipt_path = tmp_path / "receipt.json"
+        att_path.write_bytes(rfc8785.dumps(signed))
+        keyring_path.write_text(
+            json.dumps({"keyring_version": 1, "builders": {"darwin-builder-1": [pub_id]}}),
+            encoding="utf-8",
+        )
+        plan_path.write_bytes(plan_bytes)
+        receipt_path.write_text(json.dumps(_sample_receipt(verified)), encoding="utf-8")
+
+        rc_att = da.main(
+            [
+                "verify-attestation",
+                "--attestation",
+                str(att_path),
+                "--keyring",
+                str(keyring_path),
+                "--plan",
+                str(plan_path),
+                "--now-utc",
+                "2026-12-18T12:00:00Z",
+            ]
+        )
+        assert rc_att == 1
+        out_att = json.loads(capsys.readouterr().out)
+        assert out_att["status"] == "refused"
+        assert out_att["code"] == expected_code
+
+        rc_rec = da.main(
+            [
+                "verify-receipt",
+                "--attestation",
+                str(att_path),
+                "--keyring",
+                str(keyring_path),
+                "--plan",
+                str(plan_path),
+                "--receipt",
+                str(receipt_path),
+                "--now-utc",
+                "2026-12-18T12:00:00Z",
+            ]
+        )
+        assert rc_rec == 1
+        out_rec = json.loads(capsys.readouterr().out)
+        assert out_rec["status"] == "refused"
+        assert out_rec["code"] == expected_code
+
+    def test_cli_subprocess_malformed_plan_has_no_traceback(self, tmp_path: Path) -> None:
+        seed, pub_id = _ephemeral_builder_identity()
+        unsigned = _sample_attestation_unsigned(pub_id)
+        signed = _sign_attestation(unsigned, seed)
+
+        att_path = tmp_path / "attestation.json"
+        keyring_path = tmp_path / "keyring.json"
+        plan_path = tmp_path / "dup-plan.json"
+        att_path.write_bytes(rfc8785.dumps(signed))
+        keyring_path.write_text(
+            json.dumps({"keyring_version": 1, "builders": {"darwin-builder-1": [pub_id]}}),
+            encoding="utf-8",
+        )
+        plan_path.write_bytes(b'{"a":1,"a":2}')
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "tendcf.darwin_attest",
+                "verify-attestation",
+                "--attestation",
+                str(att_path),
+                "--keyring",
+                str(keyring_path),
+                "--plan",
+                str(plan_path),
+                "--now-utc",
+                "2026-12-18T12:00:00Z",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 1
+        assert proc.stderr == ""
+        payload = json.loads(proc.stdout)
+        assert payload["status"] == "refused"
+        assert payload["code"] == "json-duplicate-key"
+
 
 class TestAdditionalBoundaryHardening:
     def test_json_bom_nul_non_nfc_control_and_in_memory_nan_rejected(self) -> None:
@@ -1405,3 +1522,80 @@ class TestAdditionalBoundaryHardening:
                 expected_binding=_expected_from_doc(unsigned),
             )
         assert exc_r.value.code == "signature-invalid"
+
+    def test_receipt_future_timestamp_enforced_when_now_utc_omitted(self) -> None:
+        seed, pub_id = _ephemeral_builder_identity()
+        now_real = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+        issued_str = (now_real - datetime.timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        expires_str = (now_real + datetime.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        unsigned = _sample_attestation_unsigned(pub_id, issued_utc=issued_str, expires_utc=expires_str)
+        verified = da.verify_builder_attestation(
+            _sign_attestation(unsigned, seed),
+            trusted_builder_keys={"darwin-builder-1": pub_id},
+            now_utc=now_real,
+            expected_binding=_expected_from_doc(unsigned),
+        )
+
+        # Far-future receipt must NEVER certify success when now_utc is omitted.
+        far_future = (now_real + datetime.timedelta(days=365)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        res_far = da.evaluate_activation_receipt(
+            _sample_receipt(verified, recorded_utc=far_future),
+            verified_attestation=verified,
+        )
+        assert res_far.status == "refused"
+        assert res_far.certified_success is False
+        assert any(d.code == "receipt-future-timestamp" for d in res_far.diagnostics)
+
+        # Modest future skew (> 60s) must also fail closed when now_utc is omitted.
+        skewed_future = (now_real + datetime.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        res_skew = da.evaluate_activation_receipt(
+            _sample_receipt(verified, recorded_utc=skewed_future),
+            verified_attestation=verified,
+        )
+        assert res_skew.status == "refused"
+        assert res_skew.certified_success is False
+        assert any(d.code == "receipt-future-timestamp" for d in res_skew.diagnostics)
+
+        # Future-dated rollback receipt also fails closed when now_utc is omitted.
+        prior_nar = _sha256_label("future-rb-prior-nar")
+        res_rb_fut = da.evaluate_activation_receipt(
+            _sample_receipt(
+                verified,
+                status="rolled_back",
+                profile_generation_id=3,
+                previous_generation_id=4,
+                activated_store_path=PRIOR_STORE_PATH,
+                observed_closure_nar_sha256=prior_nar,
+                managed_state_verdict="clean",
+                recorded_utc=skewed_future,
+                rollback={
+                    "target_generation_id": 3,
+                    "failed_generation_id": 4,
+                    "target_store_path": PRIOR_STORE_PATH,
+                    "target_closure_nar_sha256": prior_nar,
+                },
+            ),
+            verified_attestation=verified,
+        )
+        assert res_rb_fut.status == "refused"
+        assert res_rb_fut.rollback_verified is False
+        assert any(d.code == "receipt-future-timestamp" for d in res_rb_fut.diagnostics)
+
+        # Valid recent receipt (>= issued_utc and <= current UTC) certifies cleanly without now_utc.
+        recent_str = (now_real - datetime.timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        res_ok = da.evaluate_activation_receipt(
+            _sample_receipt(verified, recorded_utc=recent_str),
+            verified_attestation=verified,
+        )
+        assert res_ok.status == "activated"
+        assert res_ok.certified_success is True
+        assert res_ok.diagnostics == ()
+
+        # Explicit naive now_utc fails closed immediately.
+        with pytest.raises(da.DarwinAttestationError) as exc_naive:
+            da.evaluate_activation_receipt(
+                _sample_receipt(verified, recorded_utc=recent_str),
+                verified_attestation=verified,
+                now_utc=datetime.datetime(2026, 12, 18, 12, 0, 0),
+            )
+        assert exc_naive.value.code == "timestamp-invalid"

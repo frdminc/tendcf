@@ -51,6 +51,7 @@ from .darwin_target import (
     CONFIGURATION_RE,
     HOMEBREW_CLEANUP_INERT,
     MAX_ITEMS,
+    MAX_JSON_BYTES,
     PLAN_FORMAT,
     SHA256_RE,
     SYSTEMS,
@@ -77,6 +78,7 @@ ATTESTATION_DOMAIN_PREFIX = b"tendcf.darwin-builder-attestation.v1\n"
 MAX_ATTESTATION_BYTES = 256 * 1024
 MAX_RECEIPT_BYTES = 256 * 1024
 MAX_KEYRING_BYTES = 64 * 1024
+MAX_PLAN_BYTES = MAX_JSON_BYTES
 MAX_JSON_DEPTH = 16
 MAX_CLOSURE_PATH_COUNT = 1_000_000
 MAX_BUILDERS = 64
@@ -1244,6 +1246,10 @@ def evaluate_activation_receipt(
     and post-check ``managed_state_verdict == "clean"`` ALL match the verified
     attestation with ``cf_execd_enabled=False``, ``root_reevaluation_performed=False``,
     and ``homebrew_casks_attested=False``.
+
+    ``now_utc`` defaults to the current UTC clock when omitted so receipt
+    future-timestamp skew bounds (``max_future_skew_seconds``) are always enforced
+    fail-closed while preserving explicit ``now_utc`` injection for deterministic tests.
     """
     if not isinstance(verified_attestation, VerifiedAttestation):
         raise DarwinAttestationError(
@@ -1263,6 +1269,9 @@ def evaluate_activation_receipt(
             expected_rollback_closure_nar_sha256, SHA256_RE, field="expected_rollback_closure_nar_sha256"
         )
     _require_exact_int(max_future_skew_seconds, field="max_future_skew_seconds", minimum=0, maximum=3600)
+    now_dt = (
+        datetime.datetime.now(datetime.timezone.utc) if now_utc is None else _normalize_now_utc(now_utc)
+    )
 
     receipt = parse_activation_receipt(receipt_input)
     att = verified_attestation.attestation
@@ -1307,13 +1316,11 @@ def evaluate_activation_receipt(
             "receipt-predates-attestation",
             f"receipt recorded_utc {receipt.recorded_utc!r} predates attestation issued_utc {att.issued_utc!r}",
         )
-    if now_utc is not None:
-        now_dt = _normalize_now_utc(now_utc)
-        if (recorded_dt - now_dt).total_seconds() > max_future_skew_seconds:
-            add_diag(
-                "receipt-future-timestamp",
-                f"receipt recorded_utc {receipt.recorded_utc!r} is ahead of now_utc beyond {max_future_skew_seconds}s",
-            )
+    if (recorded_dt - now_dt).total_seconds() > max_future_skew_seconds:
+        add_diag(
+            "receipt-future-timestamp",
+            f"receipt recorded_utc {receipt.recorded_utc!r} is ahead of now_utc beyond {max_future_skew_seconds}s",
+        )
 
     profile_ahead = (
         receipt.profile_generation_id is not None
@@ -1636,16 +1643,16 @@ def _emit_json(data: Mapping[str, Any]) -> None:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entry point: exit 0 verified/certified, 1 refused (parse/validation/policy/crypto), 2 I/O or usage error."""
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     try:
         att_bytes = read_file_bytes(Path(args.attestation), label="attestation", max_bytes=MAX_ATTESTATION_BYTES)
         keyring_bytes = read_file_bytes(Path(args.keyring), label="keyring", max_bytes=MAX_KEYRING_BYTES)
-        plan_obj: dict[str, Any] | None = None
+        plan_bytes: bytes | None = None
         if args.plan is not None:
-            plan_bytes = read_file_bytes(Path(args.plan), label="plan")
-            plan_obj = parse_strict_json_object(plan_bytes, label="plan")
+            plan_bytes = read_file_bytes(Path(args.plan), label="plan", max_bytes=MAX_PLAN_BYTES)
         receipt_bytes: bytes | None = None
         if args.command == "verify-receipt":
             receipt_bytes = read_file_bytes(Path(args.receipt), label="receipt", max_bytes=MAX_RECEIPT_BYTES)
@@ -1658,6 +1665,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     try:
+        plan_obj: dict[str, Any] | None = (
+            parse_strict_json_object(plan_bytes, label="plan", max_bytes=MAX_PLAN_BYTES)
+            if plan_bytes is not None
+            else None
+        )
         keyring = parse_builder_keyring(keyring_bytes)
         expected_binding = _build_expected_binding_from_args(args)
         verified = verify_builder_attestation(
