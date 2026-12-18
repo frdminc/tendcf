@@ -379,7 +379,7 @@ class FakeLinuxSystemdGuest:
                     return obs1_linux.CmdResult(0, ("loaded\n" if self.execd_loaded else "not-found\n"), "")
                 return obs1_linux.CmdResult(0, "not-found\n", "")
             if "reset-failed" in argv:
-                if not self.fail_cleanup:
+                if not self.fail_cleanup and self.reset_failed_rc == 0:
                     self.canary_failed = False
                 return obs1_linux.CmdResult(
                     self.reset_failed_rc,
@@ -640,6 +640,14 @@ class TestLinuxVmObs1(unittest.TestCase):
             '{"files":[{}]}',
             '{"files":[{"a":1}]}',
             '{"files":[[]]}',
+            '{"files":[["a"]]}',
+            '{"files":[["a",1]]}',
+            '{"files":[["a",1,2,3]]}',
+            '{"files":[["",1,2]]}',
+            '{"files":[["a.out",true,2]]}',
+            '{"files":[["a.out",1,false]]}',
+            '{"files":[["a.out",-1,2]]}',
+            '{"files":[["a.out",1,-1]]}',
             '{"files":[5]}',
             '{"files":[[5,1,2]]}',
             '{"files":5}',
@@ -664,9 +672,15 @@ class TestLinuxVmObs1(unittest.TestCase):
             "{}",
             '{"newest":5}',
             '{"newest":{}}',
-            '{"newest":{"file":123,"lines":[]}}',
-            '{"newest":{"file":"a.out","lines":"not-a-list"}}',
-            '{"newest":{"file":"a.out","lines":[1]}}',
+            '{"newest":{"file":"","lines":[],"total_lines":0}}',
+            '{"newest":{"file":"a.out","lines":[]}}',
+            '{"newest":{"file":"a.out","lines":[],"total_lines":true}}',
+            '{"newest":{"file":"a.out","lines":["x"],"total_lines":0}}',
+            '{"newest":{"file":"a.out","lines":["x"],"total_lines":5}}',
+            json.dumps({"newest": {"file": "a.out", "lines": ["x"] * 81, "total_lines": 81}}),
+            '{"newest":{"file":123,"lines":[],"total_lines":0}}',
+            '{"newest":{"file":"a.out","lines":"not-a-list","total_lines":0}}',
+            '{"newest":{"file":"a.out","lines":[1],"total_lines":1}}',
         ]
         for stdout in bad_read_outputs:
             with self.subTest(read_stdout=stdout):
@@ -685,6 +699,9 @@ class TestLinuxVmObs1(unittest.TestCase):
             host._read_new_execd_output([]),
             {"file": "cf_1", "lines": ["ok"], "total_lines": 1},
         )
+        truncated = {"file": "cf_2", "lines": ["ln"] * 80, "total_lines": 120}
+        host.run_cmd = lambda *_a, **_k: obs1_linux.CmdResult(0, json.dumps({"newest": truncated}), "")
+        self.assertEqual(host._read_new_execd_output([]), truncated)
 
     def test_execd_no_output_file_branch_records_execd_output_kept_false(self) -> None:
         # Issue #153 item 6: real cf-execd unlinks empty output files when cf-agent emits zero
@@ -893,6 +910,56 @@ class TestLinuxVmObs1(unittest.TestCase):
         self.assertTrue(res_absent["canary_removed"])
         self.assertIsNone(res_absent["error"])
 
+        # Persistently failed unit (reset-failed fails and fails to clear ActiveState=failed):
+        # final read-only observer still catches LoadState=loaded / ActiveState=failed.
+        guest_stuck_failed = FakeLinuxSystemdGuest(
+            self.golden, self.good_inv, self.pin, canary_failed=True, reset_failed_rc=1
+        )
+        guest_stuck_failed.unit_bytes = self.golden
+        res_stuck = obs1_linux._cleanup_system_state(
+            str(obs1_linux.LINUX_INSTALLER), guest_stuck_failed.run_cmd
+        )
+        self.assertFalse(res_stuck["canary_removed"])
+        self.assertTrue(res_stuck["execd_removed"])
+
+        # Outer timeout (StepFail) or launch OSError on optional reset-failed must NOT skip
+        # disable, rm, daemon-reload, or the strict final observer.
+        for injected_exc in (
+            obs1_linux.StepFail("command timed out after 60s: systemctl reset-failed"),
+            OSError("exec failed"),
+        ):
+            with self.subTest(reset_exc=type(injected_exc).__name__):
+                guest_to = FakeLinuxSystemdGuest(
+                    self.golden, self.good_inv, self.pin, canary_failed=False
+                )
+                guest_to.unit_bytes = self.golden
+                orig_to_run = guest_to.run_cmd
+
+                def _raise_on_reset(
+                    argv: list[str],
+                    _orig: Any = orig_to_run,
+                    _exc: BaseException = injected_exc,
+                    **kw: Any,
+                ) -> obs1_linux.CmdResult:
+                    if "/usr/bin/systemctl" in argv and "reset-failed" in argv:
+                        raise _exc
+                    return _orig(argv, **kw)
+
+                res_to = obs1_linux._cleanup_system_state(
+                    str(obs1_linux.LINUX_INSTALLER), _raise_on_reset
+                )
+                self.assertTrue(res_to["canary_removed"])
+                self.assertTrue(res_to["execd_removed"])
+                self.assertIsNone(res_to["error"])
+                self.assertIsNone(guest_to.unit_bytes)
+                ops_to = [
+                    cmd[cmd.index("/usr/bin/systemctl") + 1]
+                    for cmd in guest_to.commands
+                    if "/usr/bin/systemctl" in cmd
+                ]
+                self.assertIn("disable", ops_to)
+                self.assertIn("daemon-reload", ops_to)
+
     def test_interrupt_or_failure_during_enable_still_drains_execd_in_cleanup(self) -> None:
         # Issue #153 item 5 (Codex P2): execd_enabled_during_run must be armed BEFORE calling
         # `tendcf-install.sh enable` so interrupt or mid-enable failure still drains cf-agent.
@@ -933,6 +1000,35 @@ class TestLinuxVmObs1(unittest.TestCase):
             any("/usr/bin/ps" in cmd for cmd in post_uninstall_cmds2),
             "expected cleanup to drain execd after failed enable/disable",
         )
+
+        # Isolate disable rc=0 + drained=False: cleanup must still run a second drain after uninstall.
+        guest_undrained = FakeLinuxSystemdGuest(self.golden, self.good_inv, self.pin)
+        drain_calls: list[int] = []
+
+        def _fake_drain(*_a: Any, **_kw: Any) -> dict[str, Any]:
+            drain_calls.append(1)
+            if len(drain_calls) == 1:
+                return {"drained": False, "error": "timed out waiting for cf-agent"}
+            return {"drained": True, "error": None}
+
+        with mock.patch.object(obs1_linux, "wait_execd_drained", side_effect=_fake_drain):
+            rc3, _ = self._run_fake(guest_undrained)
+        self.assertEqual(rc3, 1)
+        self.assertEqual(len(drain_calls), 2)
+
+        # Contrast: when disable exits 0 AND wait_execd_drained returns drained=True, cleanup must
+        # NOT run a redundant post-uninstall drain.
+        guest_clean = FakeLinuxSystemdGuest(self.golden, self.good_inv, self.pin)
+        clean_drain_calls: list[int] = []
+
+        def _clean_drain(*_a: Any, **_kw: Any) -> dict[str, Any]:
+            clean_drain_calls.append(1)
+            return {"drained": True, "error": None}
+
+        with mock.patch.object(obs1_linux, "wait_execd_drained", side_effect=_clean_drain):
+            rc4, _ = self._run_fake(guest_clean)
+        self.assertEqual(rc4, 0)
+        self.assertEqual(len(clean_drain_calls), 1)
 
     def test_wait_execd_drained_cgroup_and_ps_fallback(self) -> None:
         clock = FakeClock()

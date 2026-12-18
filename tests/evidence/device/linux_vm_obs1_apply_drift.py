@@ -775,7 +775,16 @@ class LinuxSystemdHost:
             )
         names: list[str] = []
         for row in doc["files"]:
-            if not isinstance(row, list) or not row or not isinstance(row[0], str):
+            if (
+                not isinstance(row, list)
+                or len(row) != 3
+                or not isinstance(row[0], str)
+                or not row[0]
+                or type(row[1]) is not int
+                or row[1] < 0
+                or type(row[2]) is not int
+                or row[2] < 0
+            ):
                 raise StepFail(
                     f"cf-execd outputs list returned malformed file row: {clip(repr(row), 200)}"
                 )
@@ -808,11 +817,18 @@ class LinuxSystemdHost:
         newest = doc["newest"]
         if newest is None:
             return None
+        lines = newest.get("lines") if isinstance(newest, dict) else None
+        total_lines = newest.get("total_lines") if isinstance(newest, dict) else None
         if (
             not isinstance(newest, dict)
             or not isinstance(newest.get("file"), str)
-            or not isinstance(newest.get("lines"), list)
-            or not all(isinstance(line, str) for line in newest["lines"])
+            or not newest["file"]
+            or not isinstance(lines, list)
+            or len(lines) > 80
+            or not all(isinstance(line, str) for line in lines)
+            or type(total_lines) is not int
+            or total_lines < len(lines)
+            or (len(lines) < 80 and total_lines != len(lines))
         ):
             raise StepFail(
                 f"cf-execd outputs read returned malformed newest entry: {clip(repr(newest), 200)}"
@@ -1559,9 +1575,13 @@ def _cleanup_system_state(
 
     # Stop canary first (so an unlinked unit file still stops the live process; L2),
     # clear any failed state (best-effort; reset-failed may exit non-zero when the
-    # unit is absent or not failed), then disable/remove.
+    # unit is absent or not failed, and a timeout/launch error must not skip
+    # disable, removal, daemon-reload, or the strict final observer), then disable/remove.
     run_cmd(sudo_argv(["/usr/bin/systemctl", "stop", CANARY_UNIT], timeout=60), timeout=60)
-    run_cmd(sudo_argv(["/usr/bin/systemctl", "reset-failed", CANARY_UNIT], timeout=60), timeout=60)
+    try:
+        run_cmd(sudo_argv(["/usr/bin/systemctl", "reset-failed", CANARY_UNIT], timeout=60), timeout=60)
+    except (StepFail, OSError):
+        pass
     run_cmd(sudo_argv(["/usr/bin/systemctl", "disable", "--now", CANARY_UNIT], timeout=60), timeout=60)
     rm = run_cmd(sudo_argv(["/bin/rm", "-f", CANARY_UNIT_PATH], timeout=60), timeout=60)
     if rm.rc != 0:
