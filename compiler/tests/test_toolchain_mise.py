@@ -209,7 +209,7 @@ def test_render_all_four_backends_and_multiplatform_locks() -> None:
     assert rendered.domain_name == DEFAULT_DOMAIN
     assert rendered.domain_doc["coverage"] == DEFAULT_COVERAGE == "not-yet-migrated"
     assert rendered.tool_count == 4
-    assert rendered.platforms == ("linux-aarch64", "linux-x86_64", "macos-arm64")
+    assert rendered.platforms == ("linux-arm64", "linux-x64", "macos-arm64")
     assert rendered.config_path == "/Users/alice/.config/mise/config.toml"
     assert rendered.lock_path == "/Users/alice/.config/mise/mise.lock"
 
@@ -223,17 +223,23 @@ def test_render_all_four_backends_and_multiplatform_locks() -> None:
     }
 
     lock = tomllib.loads(rendered.mise_lock_bytes.decode("utf-8"))
-    assert set(lock["tools"]) == set(cfg["tools"])
+    assert set(lock["tools"]) == {
+        "aqua:BurntSushi/ripgrep",
+        "python",
+        "github:sharkdp/fd",
+        "vfox:nodejs",
+    }
     rg_lock = lock["tools"]["aqua:BurntSushi/ripgrep"][0]
     assert rg_lock["version"] == "14.1.1"
     assert rg_lock["backend"] == "aqua:BurntSushi/ripgrep"
     # Bare 64-hex input is canonicalized to `sha256:<64-hex>` in mise.lock.
     assert rg_lock["platforms"]["macos-arm64"]["checksum"] == f"sha256:{BARE_HEX}"
-    assert set(rg_lock["platforms"]) == {"macos-arm64", "linux-x86_64", "linux-aarch64"}
+    assert set(rg_lock["platforms"]) == {"macos-arm64", "linux-x64", "linux-arm64"}
 
-    py_lock = lock["tools"]["core:python"][0]
+    py_lock = lock["tools"]["python"][0]
+    assert py_lock["backend"] == "core:python"
     assert py_lock["platforms"]["macos-arm64"]["size"] == 24500123
-    assert "size" not in py_lock["platforms"]["linux-x86_64"]
+    assert "size" not in py_lock["platforms"]["linux-x64"]
 
 
 def test_aqua_subpath_and_vfox_owner_repo_and_prerelease_versions() -> None:
@@ -924,6 +930,78 @@ def test_loader_rejects_duplicate_keys_and_symlinks(tmp_path: Path) -> None:
     os.symlink(good_json, sym_json)
     with pytest.raises(UnsafePathError, match="symlink"):
         load_declarations_file(sym_json)
+
+
+def test_core_tool_lock_keys_and_platform_alias_canonicalization() -> None:
+    """Core tools emit short lock keys (`[[tools.node]]` with `backend = \"core:node\"`)
+    and platform aliases (`linux-x86_64`, `linux-aarch64`, `macos-x86_64`, `*-musl`)
+    canonicalize to mise's actual lockfile keys; non-canonical locks fail verification."""
+    doc = {
+        "required_platforms": ["linux-x86_64", "linux-aarch64", "macos-x86_64"],
+        "tools": {
+            "core:node": {
+                "version": "22.12.0",
+                "platforms": {
+                    "linux-x86_64": {"url": "https://nodejs.org/dist/v22.12.0/node-v22.12.0-linux-x64.tar.xz", "checksum": SHA_A},
+                    "linux-aarch64": {"url": "https://nodejs.org/dist/v22.12.0/node-v22.12.0-linux-arm64.tar.xz", "checksum": SHA_B},
+                    "macos-x86_64": {"url": "https://nodejs.org/dist/v22.12.0/node-v22.12.0-darwin-x64.tar.gz", "checksum": SHA_C},
+                },
+            },
+            "github:sharkdp/fd": {
+                "version": "v10.2.0",
+                "platforms": {
+                    "linux-x64": {"url": "https://github.com/sharkdp/fd/releases/download/v10.2.0/fd-x64.tar.gz", "checksum": SHA_A},
+                    "linux-arm64": {"url": "https://github.com/sharkdp/fd/releases/download/v10.2.0/fd-arm64.tar.gz", "checksum": SHA_B},
+                    "macos-x64": {"url": "https://github.com/sharkdp/fd/releases/download/v10.2.0/fd-macos-x64.tar.gz", "checksum": SHA_C},
+                },
+            },
+        },
+    }
+    rendered = compile_toolchain_mise(doc, _mac_target())
+    assert rendered.platforms == ("linux-arm64", "linux-x64", "macos-x64")
+    lock_text = rendered.mise_lock_bytes.decode("utf-8")
+    assert "[[tools.node]]\n" in lock_text
+    assert 'backend = "core:node"\n' in lock_text
+    assert "[tools.node.platforms.linux-x64]\n" in lock_text
+    assert "[tools.node.platforms.linux-arm64]\n" in lock_text
+    assert "[tools.node.platforms.macos-x64]\n" in lock_text
+    assert "linux-x86_64" not in lock_text
+    assert "linux-aarch64" not in lock_text
+    assert "macos-x86_64" not in lock_text
+
+    # Consistency verifier accepts canonical mise.lock and rejects non-canonical keys/platforms.
+    ver_ok = verify_rendered_lock_bytes(
+        rendered.mise_toml_bytes,
+        rendered.mise_lock_bytes,
+        expected_config_sha256=rendered.mise_toml_sha256,
+        expected_lock_sha256=rendered.mise_lock_sha256,
+    )
+    assert ver_ok.ok is True
+    assert ver_ok.status == "verified"
+
+    bad_core_key_lock = lock_text.replace("[[tools.node]]", '[[tools."core:node"]]').replace(
+        "[tools.node.platforms.", '[tools."core:node".platforms.'
+    ).encode("utf-8")
+    bad_core_sha = f"sha256:{hashlib.sha256(bad_core_key_lock).hexdigest()}"
+    ver_bad_core = verify_rendered_lock_bytes(
+        rendered.mise_toml_bytes,
+        bad_core_key_lock,
+        expected_config_sha256=rendered.mise_toml_sha256,
+        expected_lock_sha256=bad_core_sha,
+    )
+    assert ver_bad_core.ok is False
+    assert ver_bad_core.status == "invalid"
+
+    bad_plat_lock = lock_text.replace(".platforms.linux-x64]", ".platforms.linux-x86_64]").encode("utf-8")
+    bad_plat_sha = f"sha256:{hashlib.sha256(bad_plat_lock).hexdigest()}"
+    ver_bad_plat = verify_rendered_lock_bytes(
+        rendered.mise_toml_bytes,
+        bad_plat_lock,
+        expected_config_sha256=rendered.mise_toml_sha256,
+        expected_lock_sha256=bad_plat_sha,
+    )
+    assert ver_bad_plat.ok is False
+    assert ver_bad_plat.status == "invalid"
 
 
 def test_cli_render_and_verify_roundtrip_and_module_entrypoint(

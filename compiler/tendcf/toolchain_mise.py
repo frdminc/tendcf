@@ -98,20 +98,33 @@ ALLOWED_PLATFORMS: frozenset[str] = frozenset(
     }
 )
 
-# Canonical platform equivalence groups so one tool cannot lock contradictory
-# aliases for the same OS+arch (e.g., both `linux-x64` and `linux-x86_64`).
+# Canonical platform lock keys used by `mise install --locked` (`mise.lock`).
+CANONICAL_MISE_PLATFORMS: frozenset[str] = frozenset(
+    {
+        "macos-arm64",
+        "macos-x64",
+        "linux-x64",
+        "linux-arm64",
+        "linux-x64-musl",
+        "linux-arm64-musl",
+    }
+)
+
+# Canonical platform mapping: normalizes accepted aliases (such as `linux-x86_64`
+# and `linux-aarch64`) to mise's actual lockfile keys and catches contradictory
+# alias pairs targeting the same OS+arch.
 _PLATFORM_CANONICAL_GROUP: Mapping[str, str] = {
     "macos-arm64": "macos-arm64",
-    "macos-x64": "macos-x86_64",
-    "macos-x86_64": "macos-x86_64",
-    "linux-x64": "linux-x86_64",
-    "linux-x86_64": "linux-x86_64",
-    "linux-arm64": "linux-aarch64",
-    "linux-aarch64": "linux-aarch64",
-    "linux-x64-musl": "linux-x86_64-musl",
-    "linux-x86_64-musl": "linux-x86_64-musl",
-    "linux-arm64-musl": "linux-aarch64-musl",
-    "linux-aarch64-musl": "linux-aarch64-musl",
+    "macos-x64": "macos-x64",
+    "macos-x86_64": "macos-x64",
+    "linux-x64": "linux-x64",
+    "linux-x86_64": "linux-x64",
+    "linux-arm64": "linux-arm64",
+    "linux-aarch64": "linux-arm64",
+    "linux-x64-musl": "linux-x64-musl",
+    "linux-x86_64-musl": "linux-x64-musl",
+    "linux-arm64-musl": "linux-arm64-musl",
+    "linux-aarch64-musl": "linux-arm64-musl",
 }
 
 ALLOWED_COVERAGES: frozenset[str] = frozenset({"not-yet-migrated", "comprehensive"})
@@ -346,6 +359,10 @@ class ToolSpec:
             return self.alias
         return self.package.rsplit("/", 1)[-1]
 
+    @property
+    def lock_key(self) -> str:
+        return canonical_lock_tool_key(self.spec)
+
 
 @dataclass(frozen=True)
 class ToolchainTarget:
@@ -545,8 +562,21 @@ def validate_pinned_version(version: Any, *, label: str = "version") -> str:
     return version
 
 
+def canonical_lock_tool_key(spec: str) -> str:
+    """Return mise's canonical `mise.lock` `[tools.<key>]` table name for a validated spec.
+
+    Mise resolves `core:<tool>` tools to short names in `mise.lock` (e.g.,
+    `[[tools.node]]` with `backend = "core:node"`), while non-core backends
+    (`aqua:...`, `github:...`, `vfox:...`) keep their full backend-prefixed key.
+    """
+    _, backend, package = validate_tool_spec(spec, label="lock_key")
+    if backend == "core":
+        return package
+    return spec
+
+
 def validate_platform_name(platform: Any, *, label: str = "platform") -> str:
-    """Validate a canonical `mise.lock` target platform key."""
+    """Validate an accepted input target platform name."""
     if not isinstance(platform, str) or not platform:
         raise MissingPlatformLockError(f"{label}: platform key must be a non-empty string")
     _check_safe_nfc_ascii_or_repertoire(platform, label=label, exc_cls=MissingPlatformLockError)
@@ -555,6 +585,12 @@ def validate_platform_name(platform: Any, *, label: str = "platform") -> str:
             f"{label}: unsupported platform {platform!r}; allowed: {sorted(ALLOWED_PLATFORMS)}"
         )
     return platform
+
+
+def canonicalize_platform_name(platform: Any, *, label: str = "platform") -> str:
+    """Validate and canonicalize a platform name to mise's `mise.lock` platform key."""
+    validated = validate_platform_name(platform, label=label)
+    return _PLATFORM_CANONICAL_GROUP[validated]
 
 
 def validate_artifact_url(url: Any, *, label: str = "url") -> str:
@@ -806,35 +842,37 @@ def _validate_target(target: ToolchainTarget) -> tuple[str, str, str | None]:
 # ---------------------------------------------------------------------------
 
 
-def _parse_single_platform_lock(platform_key: Any, raw_entry: Any, *, tool_label: str) -> PlatformLock:
-    plat = validate_platform_name(platform_key, label=f"{tool_label} platform")
+def _parse_single_platform_lock(platform_key: Any, raw_entry: Any, *, tool_label: str) -> tuple[str, PlatformLock]:
+    raw_plat = validate_platform_name(platform_key, label=f"{tool_label} platform")
+    canon_plat = _PLATFORM_CANONICAL_GROUP[raw_plat]
     if isinstance(raw_entry, PlatformLock):
-        if raw_entry.platform != plat:
+        entry_plat = validate_platform_name(raw_entry.platform, label=f"{tool_label} PlatformLock.platform")
+        if _PLATFORM_CANONICAL_GROUP[entry_plat] != canon_plat:
             raise ToolConflictError(
-                f"{tool_label}: PlatformLock.platform {raw_entry.platform!r} != key {plat!r}"
+                f"{tool_label}: PlatformLock.platform {raw_entry.platform!r} != key {raw_plat!r}"
             )
-        url = validate_artifact_url(raw_entry.url, label=f"{tool_label}[{plat}].url")
-        checksum = validate_sha256_checksum(raw_entry.checksum, label=f"{tool_label}[{plat}].checksum")
+        url = validate_artifact_url(raw_entry.url, label=f"{tool_label}[{raw_plat}].url")
+        checksum = validate_sha256_checksum(raw_entry.checksum, label=f"{tool_label}[{raw_plat}].checksum")
         size_bytes = raw_entry.size_bytes
     elif isinstance(raw_entry, Mapping):
         for k in raw_entry:
             if k in FORBIDDEN_D13_R5_KEYS:
-                raise CoveragePolicyError(f"{tool_label}[{plat}]: forbidden key {k!r} (D13/R5)")
+                raise CoveragePolicyError(f"{tool_label}[{raw_plat}]: forbidden key {k!r} (D13/R5)")
         extra = set(raw_entry) - {"url", "checksum", "size_bytes"}
         if extra:
             raise ToolchainMiseError(
-                f"{tool_label}[{plat}]: unexpected lock keys {sorted(extra)}"
+                f"{tool_label}[{raw_plat}]: unexpected lock keys {sorted(extra)}"
             )
-        url = validate_artifact_url(raw_entry.get("url"), label=f"{tool_label}[{plat}].url")
-        checksum = validate_sha256_checksum(raw_entry.get("checksum"), label=f"{tool_label}[{plat}].checksum")
+        url = validate_artifact_url(raw_entry.get("url"), label=f"{tool_label}[{raw_plat}].url")
+        checksum = validate_sha256_checksum(raw_entry.get("checksum"), label=f"{tool_label}[{raw_plat}].checksum")
         size_bytes = raw_entry.get("size_bytes")
     else:
-        raise MissingPlatformLockError(f"{tool_label}[{plat}]: lock entry must be a mapping or PlatformLock")
+        raise MissingPlatformLockError(f"{tool_label}[{raw_plat}]: lock entry must be a mapping or PlatformLock")
 
     if size_bytes is not None:
         if not _is_exact_int(size_bytes) or size_bytes <= 0:
-            raise ToolchainMiseError(f"{tool_label}[{plat}].size_bytes must be a positive integer")
-    return PlatformLock(platform=plat, url=url, checksum=checksum, size_bytes=size_bytes)
+            raise ToolchainMiseError(f"{tool_label}[{raw_plat}].size_bytes must be a positive integer")
+    return raw_plat, PlatformLock(platform=canon_plat, url=url, checksum=checksum, size_bytes=size_bytes)
 
 
 def _normalize_tool_platforms(
@@ -851,26 +889,27 @@ def _normalize_tool_platforms(
     seen_folded: dict[str, str] = {}
     seen_groups: dict[str, str] = {}
     for pkey, pval in raw_platforms.items():
-        plock = _parse_single_platform_lock(pkey, pval, tool_label=tool_label)
-        p_cf = canonical_casefold(plock.platform)
+        raw_plat, plock = _parse_single_platform_lock(pkey, pval, tool_label=tool_label)
+        p_cf = canonical_casefold(raw_plat)
         if p_cf in seen_folded:
             raise ToolConflictError(
-                f"{tool_label}: duplicate/case-colliding platform {plock.platform!r} vs {seen_folded[p_cf]!r}"
+                f"{tool_label}: duplicate/case-colliding platform {raw_plat!r} vs {seen_folded[p_cf]!r}"
             )
-        seen_folded[p_cf] = plock.platform
-        pgroup = _PLATFORM_CANONICAL_GROUP[plock.platform]
+        seen_folded[p_cf] = raw_plat
+        pgroup = plock.platform
         if pgroup in seen_groups:
             raise ToolConflictError(
-                f"{tool_label}: conflicting alias platforms {plock.platform!r} and {seen_groups[pgroup]!r} "
+                f"{tool_label}: conflicting alias platforms {raw_plat!r} and {seen_groups[pgroup]!r} "
                 f"both target {pgroup!r}"
             )
-        seen_groups[pgroup] = plock.platform
-        normalized[plock.platform] = plock
+        seen_groups[pgroup] = raw_plat
+        normalized[pgroup] = plock
 
     for req in sorted(required_platforms):
-        if req not in normalized:
+        req_canon = canonicalize_platform_name(req, label="required_platforms")
+        if req_canon not in normalized:
             raise MissingPlatformLockError(
-                f"{tool_label}: missing lock entry for required platform {req!r} "
+                f"{tool_label}: missing lock entry for required platform {req_canon!r} "
                 f"(present: {sorted(normalized)})"
             )
     return dict(sorted(normalized.items(), key=lambda kv: kv[0].encode("utf-8")))
@@ -927,7 +966,7 @@ def parse_tool_declarations(
     req_plats_set: set[str] = set()
     if required_platforms is not None:
         for p in required_platforms:
-            req_plats_set.add(validate_platform_name(p, label="required_platforms"))
+            req_plats_set.add(canonicalize_platform_name(p, label="required_platforms"))
 
     raw_items: list[tuple[str, Any]] = []
     if isinstance(data, Mapping):
@@ -950,7 +989,7 @@ def parse_tool_declarations(
                 if not isinstance(doc_reqs, list) or not doc_reqs:
                     raise MissingPlatformLockError("required_platforms must be a non-empty list")
                 for p in doc_reqs:
-                    req_plats_set.add(validate_platform_name(p, label="required_platforms"))
+                    req_plats_set.add(canonicalize_platform_name(p, label="required_platforms"))
             tools_node = data["tools"]
         else:
             tools_node = data
@@ -990,6 +1029,7 @@ def parse_tool_declarations(
     parsed: list[ToolSpec] = []
     seen_specs_cf: dict[str, ToolSpec] = {}
     seen_logical_cf: dict[str, ToolSpec] = {}
+    seen_lock_key_cf: dict[str, ToolSpec] = {}
 
     for idx_label, item in raw_items:
         ts = _coerce_tool_item(item, idx_label=idx_label, required_platforms=req_plats)
@@ -1011,6 +1051,14 @@ def parse_tool_declarations(
                 "use a single backend/declaration or a distinct explicit alias"
             )
         seen_logical_cf[logical_cf] = ts
+
+        lock_key_cf = canonical_casefold(ts.lock_key)
+        if lock_key_cf in seen_lock_key_cf:
+            prev = seen_lock_key_cf[lock_key_cf]
+            raise ToolConflictError(
+                f"lockfile key collision on {ts.lock_key!r}: {ts.spec!r} conflicts with {prev.spec!r}"
+            )
+        seen_lock_key_cf[lock_key_cf] = ts
         parsed.append(ts)
 
     parsed.sort(key=lambda t: t.spec.encode("utf-8"))
@@ -1053,6 +1101,16 @@ def render_mise_toml(tools: Sequence[ToolSpec]) -> bytes:
     return raw
 
 
+_TOML_BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _toml_table_key(key: str) -> str:
+    """Format a TOML table key segment (bare when strictly alphanumeric/`_`/`-`, else quoted)."""
+    if _TOML_BARE_KEY_RE.match(key):
+        return key
+    return _toml_quote(key)
+
+
 def render_mise_lock(tools: Sequence[ToolSpec]) -> bytes:
     """Render deterministic, digest-bound `mise.lock` UTF-8 bytes."""
     validated = parse_tool_declarations(tools)
@@ -1061,15 +1119,15 @@ def render_mise_lock(tools: Sequence[ToolSpec]) -> bytes:
         "# Digest-bound lockfile for `mise install --locked` (D13/R5).",
     ]
     for ts in validated:
-        quoted_tool = _toml_quote(ts.spec)
+        lock_key_toml = _toml_table_key(ts.lock_key)
         lines.append("")
-        lines.append(f"[[tools.{quoted_tool}]]")
+        lines.append(f"[[tools.{lock_key_toml}]]")
         lines.append(f"version = {_toml_quote(ts.version)}")
         lines.append(f"backend = {_toml_quote(ts.spec)}")
         for plat in sorted(ts.platforms.keys(), key=lambda p: p.encode("utf-8")):
             plock = ts.platforms[plat]
             lines.append("")
-            lines.append(f"[tools.{quoted_tool}.platforms.{plat}]")
+            lines.append(f"[tools.{lock_key_toml}.platforms.{plat}]")
             lines.append(f"url = {_toml_quote(plock.url)}")
             lines.append(f"checksum = {_toml_quote(plock.checksum)}")
             if plock.size_bytes is not None:
@@ -1213,17 +1271,20 @@ def _verify_parsed_toml_lock_consistency(config_bytes: bytes, lock_bytes: bytes)
         findings.append("mise.lock [tools] must be a non-empty table")
         return findings
 
+    expected_lock_keys: set[str] = set()
     for spec, ver in sorted(cfg_tools.items()):
         try:
             validate_tool_spec(spec, label=f"mise.toml tools[{spec!r}]")
             validate_pinned_version(ver, label=f"mise.toml tools[{spec!r}]")
+            lock_key = canonical_lock_tool_key(spec)
         except ToolchainMiseError as exc:
             findings.append(str(exc))
             continue
 
-        lock_entries = lock_tools.get(spec)
+        expected_lock_keys.add(lock_key)
+        lock_entries = lock_tools.get(lock_key)
         if not isinstance(lock_entries, list) or len(lock_entries) != 1 or not isinstance(lock_entries[0], dict):
-            findings.append(f"mise.lock missing exact single lock entry for tool {spec!r}")
+            findings.append(f"mise.lock missing exact single lock entry for tool {spec!r} (key {lock_key!r})")
             continue
         entry = lock_entries[0]
         if entry.get("version") != ver:
@@ -1244,6 +1305,11 @@ def _verify_parsed_toml_lock_consistency(config_bytes: bytes, lock_bytes: bytes)
                 continue
             try:
                 validate_platform_name(plat, label=f"mise.lock {spec}")
+                if plat not in CANONICAL_MISE_PLATFORMS:
+                    raise MissingPlatformLockError(
+                        f"mise.lock {spec}: non-canonical platform key {plat!r} "
+                        f"(expected {_PLATFORM_CANONICAL_GROUP[plat]!r})"
+                    )
                 validate_artifact_url(pbody.get("url"), label=f"mise.lock {spec}[{plat}].url")
                 raw_ck = pbody.get("checksum")
                 if not isinstance(raw_ck, str) or not _SHA256_PREFIXED_RE.match(raw_ck):
@@ -1253,7 +1319,7 @@ def _verify_parsed_toml_lock_consistency(config_bytes: bytes, lock_bytes: bytes)
             except ToolchainMiseError as exc:
                 findings.append(str(exc))
 
-    extra_locked = sorted(set(lock_tools) - set(cfg_tools))
+    extra_locked = sorted(set(lock_tools) - expected_lock_keys)
     if extra_locked:
         findings.append(f"mise.lock contains undeclared tool(s) absent from mise.toml: {extra_locked}")
 
