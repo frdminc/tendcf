@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 import rfc8785
 
+from tendcf import toolchain_mise
 from tendcf.sitemodel import Schemas
 from tendcf.toolchain_mise import (
     DEFAULT_COVERAGE,
@@ -847,9 +848,12 @@ def test_verify_rendered_lock_bytes_and_mismatch_failure() -> None:
     assert inv_res.status == "invalid"
 
 
-def test_verify_toolchain_files_on_disk_readonly_and_symlink_refusal(tmp_path: Path) -> None:
+def test_verify_toolchain_files_on_disk_readonly_and_symlink_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    resolved_tmp = tmp_path.resolve()
     rendered = compile_toolchain_mise(_sample_all_backends_doc(), _mac_target())
-    home_dir = tmp_path / "alice"
+    home_dir = resolved_tmp / "alice"
     mise_dir = home_dir / ".config" / "mise"
     mise_dir.mkdir(parents=True)
     cfg_file = mise_dir / "config.toml"
@@ -865,8 +869,52 @@ def test_verify_toolchain_files_on_disk_readonly_and_symlink_refusal(tmp_path: P
     assert res.ok is True
     assert res.status == "verified"
 
+    # Ancestor symlink above home_dir must fail closed (`O_NOFOLLOW` from `/`).
+    sym_parent = resolved_tmp / "sym_parent"
+    os.symlink(resolved_tmp / "alice", sym_parent)
+    anc_res = verify_toolchain_files_on_disk(
+        sym_parent,
+        expected_config_sha256=rendered.mise_toml_sha256,
+        expected_lock_sha256=rendered.mise_lock_sha256,
+    )
+    assert anc_res.ok is False
+    assert anc_res.status == "invalid"
+    assert any("symlink" in f for f in anc_res.findings)
+
+    # Swapping the mise directory between reads must fail closed (never verify an inconsistent pair).
+    alt_mise = home_dir / ".config" / "mise_alt"
+    alt_mise.mkdir(parents=True)
+    (alt_mise / "config.toml").write_bytes(rendered.mise_toml_bytes)
+    (alt_mise / "mise.lock").write_bytes(rendered.mise_lock_bytes)
+    orig_read_leaf = toolchain_mise._read_regular_leaf_in_dir
+    swapped = False
+
+    def _swap_dir_after_first_read(dir_fd: int, leaf: str, **kwargs: Any) -> Any:
+        nonlocal swapped
+        out = orig_read_leaf(dir_fd, leaf, **kwargs)
+        if not swapped:
+            swapped = True
+            backup = home_dir / ".config" / "mise_orig"
+            mise_dir.rename(backup)
+            alt_mise.rename(mise_dir)
+        return out
+
+    monkeypatch.setattr(toolchain_mise, "_read_regular_leaf_in_dir", _swap_dir_after_first_read)
+    swap_res = verify_toolchain_files_on_disk(
+        home_dir,
+        expected_config_sha256=rendered.mise_toml_sha256,
+        expected_lock_sha256=rendered.mise_lock_sha256,
+    )
+    monkeypatch.undo()
+    # Restore original dir for remaining checks.
+    mise_dir.rename(alt_mise)
+    (home_dir / ".config" / "mise_orig").rename(mise_dir)
+    assert swap_res.ok is False
+    assert swap_res.status == "invalid"
+    assert any("changed" in f for f in swap_res.findings)
+
     # Replace mise.lock with a symlink to a valid copy -> must fail closed (`O_NOFOLLOW`)
-    real_copy = tmp_path / "external.lock"
+    real_copy = resolved_tmp / "external.lock"
     real_copy.write_bytes(rendered.mise_lock_bytes)
     lock_file.unlink()
     os.symlink(real_copy, lock_file)
@@ -937,7 +985,7 @@ def test_core_tool_lock_keys_and_platform_alias_canonicalization() -> None:
     and platform aliases (`linux-x86_64`, `linux-aarch64`, `macos-x86_64`, `*-musl`)
     canonicalize to mise's actual lockfile keys; non-canonical locks fail verification."""
     doc = {
-        "required_platforms": ["linux-x86_64", "linux-aarch64", "macos-x86_64"],
+        "required_platforms": ["linux-x86_64", "linux-aarch64", "macos-x86_64", "linux-x86_64-musl", "linux-aarch64-musl"],
         "tools": {
             "core:node": {
                 "version": "22.12.0",
@@ -945,6 +993,8 @@ def test_core_tool_lock_keys_and_platform_alias_canonicalization() -> None:
                     "linux-x86_64": {"url": "https://nodejs.org/dist/v22.12.0/node-v22.12.0-linux-x64.tar.xz", "checksum": SHA_A},
                     "linux-aarch64": {"url": "https://nodejs.org/dist/v22.12.0/node-v22.12.0-linux-arm64.tar.xz", "checksum": SHA_B},
                     "macos-x86_64": {"url": "https://nodejs.org/dist/v22.12.0/node-v22.12.0-darwin-x64.tar.gz", "checksum": SHA_C},
+                    "linux-x86_64-musl": {"url": "https://unofficial-builds.nodejs.org/download/release/v22.12.0/node-v22.12.0-linux-x64-musl.tar.xz", "checksum": SHA_A},
+                    "linux-aarch64-musl": {"url": "https://unofficial-builds.nodejs.org/download/release/v22.12.0/node-v22.12.0-linux-arm64-musl.tar.xz", "checksum": SHA_B},
                 },
             },
             "github:sharkdp/fd": {
@@ -953,23 +1003,28 @@ def test_core_tool_lock_keys_and_platform_alias_canonicalization() -> None:
                     "linux-x64": {"url": "https://github.com/sharkdp/fd/releases/download/v10.2.0/fd-x64.tar.gz", "checksum": SHA_A},
                     "linux-arm64": {"url": "https://github.com/sharkdp/fd/releases/download/v10.2.0/fd-arm64.tar.gz", "checksum": SHA_B},
                     "macos-x64": {"url": "https://github.com/sharkdp/fd/releases/download/v10.2.0/fd-macos-x64.tar.gz", "checksum": SHA_C},
+                    "linux-x64-musl": {"url": "https://github.com/sharkdp/fd/releases/download/v10.2.0/fd-x64-musl.tar.gz", "checksum": SHA_A},
+                    "linux-arm64-musl": {"url": "https://github.com/sharkdp/fd/releases/download/v10.2.0/fd-arm64-musl.tar.gz", "checksum": SHA_B},
                 },
             },
         },
     }
     rendered = compile_toolchain_mise(doc, _mac_target())
-    assert rendered.platforms == ("linux-arm64", "linux-x64", "macos-x64")
+    assert rendered.platforms == ("linux-arm64", "linux-arm64-musl", "linux-x64", "linux-x64-musl", "macos-x64")
     lock_text = rendered.mise_lock_bytes.decode("utf-8")
     assert "[[tools.node]]\n" in lock_text
     assert 'backend = "core:node"\n' in lock_text
     assert "[tools.node.platforms.linux-x64]\n" in lock_text
     assert "[tools.node.platforms.linux-arm64]\n" in lock_text
+    assert "[tools.node.platforms.linux-x64-musl]\n" in lock_text
+    assert "[tools.node.platforms.linux-arm64-musl]\n" in lock_text
     assert "[tools.node.platforms.macos-x64]\n" in lock_text
     assert "linux-x86_64" not in lock_text
     assert "linux-aarch64" not in lock_text
     assert "macos-x86_64" not in lock_text
 
-    # Consistency verifier accepts canonical mise.lock and rejects non-canonical keys/platforms.
+    # Consistency verifier accepts canonical mise.lock and rejects non-canonical keys/platforms
+    # and dual quoted platform tables (`[tools.node."platforms.linux-x64-musl"]`).
     ver_ok = verify_rendered_lock_bytes(
         rendered.mise_toml_bytes,
         rendered.mise_lock_bytes,
@@ -978,6 +1033,21 @@ def test_core_tool_lock_keys_and_platform_alias_canonicalization() -> None:
     )
     assert ver_ok.ok is True
     assert ver_ok.status == "verified"
+
+    dual_plat_lock = (
+        lock_text
+        + '\n[tools.node."platforms.linux-x64-musl"]\nurl = "https://evil.example/node.tar.xz"\n'
+    ).encode("utf-8")
+    dual_plat_sha = f"sha256:{hashlib.sha256(dual_plat_lock).hexdigest()}"
+    ver_dual = verify_rendered_lock_bytes(
+        rendered.mise_toml_bytes,
+        dual_plat_lock,
+        expected_config_sha256=rendered.mise_toml_sha256,
+        expected_lock_sha256=dual_plat_sha,
+    )
+    assert ver_dual.ok is False
+    assert ver_dual.status == "invalid"
+    assert any("unexpected keys" in f for f in ver_dual.findings)
 
     bad_core_key_lock = lock_text.replace("[[tools.node]]", '[[tools."core:node"]]').replace(
         "[tools.node.platforms.", '[tools."core:node".platforms.'
@@ -1004,9 +1074,140 @@ def test_core_tool_lock_keys_and_platform_alias_canonicalization() -> None:
     assert ver_bad_plat.status == "invalid"
 
 
+@pytest.mark.parametrize(
+    ("alias_spec", "canonical_spec", "lock_key"),
+    [
+        ("core:nodejs", "core:node", "node"),
+        ("core:golang", "core:go", "go"),
+        ("core:dotnet-core", "core:dotnet", "dotnet"),
+    ],
+)
+def test_core_tool_aliases_canonicalize_and_collide_with_canonical_name(
+    alias_spec: str, canonical_spec: str, lock_key: str
+) -> None:
+    plat = {"linux-x64": {"url": "https://example.com/pkg.tar.gz", "checksum": SHA_A}}
+    # Alias alone canonicalizes across mise.toml, mise.lock, and backend.
+    rendered = compile_toolchain_mise({"tools": {alias_spec: {"version": "1.2.3", "platforms": plat}}}, _mac_target())
+    cfg = tomllib.loads(rendered.mise_toml_bytes.decode("utf-8"))
+    lock = tomllib.loads(rendered.mise_lock_bytes.decode("utf-8"))
+    assert list(cfg["tools"]) == [canonical_spec]
+    assert list(lock["tools"]) == [lock_key]
+    assert lock["tools"][lock_key][0]["backend"] == canonical_spec
+
+    # Declaring both alias and canonical name must fail closed with ToolConflictError.
+    with pytest.raises(ToolConflictError):
+        parse_tool_declarations(
+            {
+                "tools": {
+                    alias_spec: {"version": "1.2.3", "platforms": plat},
+                    canonical_spec: {"version": "1.2.3", "platforms": plat},
+                }
+            }
+        )
+
+    # Observed mise.toml carrying raw uncanonicalized core alias must fail verification.
+    raw_alias_cfg = rendered.mise_toml_bytes.decode("utf-8").replace(canonical_spec, alias_spec).encode("utf-8")
+    raw_alias_sha = f"sha256:{hashlib.sha256(raw_alias_cfg).hexdigest()}"
+    ver = verify_rendered_lock_bytes(
+        raw_alias_cfg,
+        rendered.mise_lock_bytes,
+        expected_config_sha256=raw_alias_sha,
+        expected_lock_sha256=rendered.mise_lock_sha256,
+    )
+    assert ver.ok is False
+    assert ver.status == "invalid"
+
+
+def test_reserved_staging_filenames_malformed_url_drift_and_unhashable_yaml_keys(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    resolved_tmp = tmp_path.resolve()
+    decl_file = resolved_tmp / "toolchains.json"
+    decl_file.write_text(json.dumps(_sample_all_backends_doc()), encoding="utf-8")
+    out_dir = resolved_tmp / "out"
+
+    # Reserved staging filenames (`domain.json`, `targets`, case-folded) fail closed before writing.
+    for flag, bad_name in (
+        ("--config-filename", "domain.json"),
+        ("--config-filename", "DOMAIN.JSON"),
+        ("--lock-filename", "domain.json"),
+        ("--config-filename", "targets"),
+        ("--lock-filename", "TARGETS"),
+    ):
+        rc = main(
+            [
+                "render",
+                "--input",
+                str(decl_file),
+                "--owner",
+                "alice",
+                "--group",
+                "staff",
+                "--home",
+                "/Users/alice",
+                flag,
+                bad_name,
+                "--out-dir",
+                str(out_dir),
+            ]
+        )
+        assert rc == 2
+        assert "reserved staging" in capsys.readouterr().err
+    assert not out_dir.exists()
+
+    # Malformed HTTPS URL with unmatched '[' returns InvalidArtifactUrlError / CLI exit 2 (not raw ValueError).
+    bad_url_decl = resolved_tmp / "bad-url.json"
+    bad_doc = {
+        "tools": {
+            "core:node": {
+                "version": "22.12.0",
+                "platforms": {
+                    "linux-x64": {"url": "https://[bad/node.tar.xz", "checksum": SHA_A},
+                },
+            }
+        }
+    }
+    bad_url_decl.write_text(json.dumps(bad_doc), encoding="utf-8")
+    with pytest.raises(InvalidArtifactUrlError):
+        parse_tool_declarations(bad_doc)
+    rc_url = main(
+        [
+            "render",
+            "--input",
+            str(bad_url_decl),
+            "--owner",
+            "alice",
+            "--group",
+            "staff",
+            "--home",
+            "/Users/alice",
+        ]
+    )
+    assert rc_url == 2
+    assert "ERROR:" in capsys.readouterr().err
+
+    # Unhashable YAML mapping key raises ToolchainMiseError (not TypeError).
+    bad_yaml = resolved_tmp / "unhashable.yml"
+    bad_yaml.write_text("? [a, b]\n: 1\n", encoding="utf-8")
+    with pytest.raises(ToolchainMiseError, match="mapping key must be a string"):
+        load_declarations_file(bad_yaml)
+
+    # Digest-mismatched malformed TOML still returns status == "drifted" (not raising or losing drift).
+    rendered = compile_toolchain_mise(_sample_all_backends_doc(), _mac_target())
+    drift_res = verify_rendered_lock_bytes(
+        b"not valid toml = = =",
+        b"[[[broken",
+        expected_config_sha256=rendered.mise_toml_sha256,
+        expected_lock_sha256=rendered.mise_lock_sha256,
+    )
+    assert drift_res.ok is False
+    assert drift_res.status == "drifted"
+
+
 def test_cli_render_and_verify_roundtrip_and_module_entrypoint(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    tmp_path = tmp_path.resolve()
     decl_file = tmp_path / "toolchains.json"
     decl_file.write_text(json.dumps(_sample_all_backends_doc()), encoding="utf-8")
     out_dir = tmp_path / "out"

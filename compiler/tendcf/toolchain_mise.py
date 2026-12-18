@@ -82,6 +82,18 @@ MISE_WRITER_NAME = "mise"
 
 SUPPORTED_BACKENDS: frozenset[str] = frozenset({"core", "aqua", "github", "vfox"})
 
+# Mise's built-in core tool aliases (mise v2026.12.11 crates/mise-config/src/tools.rs).
+# Canonicalized before uniqueness checks, TOML rendering, and lock verification so
+# aliases cannot collide silently or emit unresolvable lock keys.
+_CORE_TOOL_ALIASES: Mapping[str, str] = {
+    "nodejs": "node",
+    "golang": "go",
+    "dotnet-core": "dotnet",
+}
+
+# Staging output names reserved by `--out-dir` (`domain.json`, `targets/...`).
+_RESERVED_STAGING_NAMES_FOLDED: frozenset[str] = frozenset({"domain.json", "targets"})
+
 ALLOWED_PLATFORMS: frozenset[str] = frozenset(
     {
         "macos-arm64",
@@ -515,8 +527,13 @@ def validate_tool_spec(spec: Any, *, label: str = "tool") -> tuple[str, str, str
         raise UnsupportedBackendError(
             f"{label}: invalid package segments in {spec!r} (must be safe ASCII identifiers)"
         )
-    if backend == "core" and len(parts) != 1:
-        raise UnsupportedBackendError(f"{label}: 'core:' tool {spec!r} must be a single name (no '/')")
+    if backend == "core":
+        if len(parts) != 1:
+            raise UnsupportedBackendError(f"{label}: 'core:' tool {spec!r} must be a single name (no '/')")
+        alias_target = _CORE_TOOL_ALIASES.get(package.lower())
+        if alias_target is not None:
+            package = alias_target
+            spec = f"core:{package}"
     if backend == "aqua" and not (2 <= len(parts) <= 4):
         raise UnsupportedBackendError(
             f"{label}: 'aqua:' tool {spec!r} must be '<owner>/<repo>' or '<owner>/<repo>/<subpath>'"
@@ -606,7 +623,10 @@ def validate_artifact_url(url: Any, *, label: str = "url") -> str:
         raise InvalidArtifactUrlError(
             f"{label}: artifact URL {url!r} must start with lowercase 'https://'"
         )
-    parsed = urlsplit(url)
+    try:
+        parsed = urlsplit(url)
+    except ValueError as exc:
+        raise InvalidArtifactUrlError(f"{label}: malformed artifact URL {url!r}: {exc}") from exc
     if parsed.scheme != "https":
         raise InvalidArtifactUrlError(
             f"{label}: artifact URL {url!r} must use 'https://' (got scheme {parsed.scheme!r})"
@@ -786,6 +806,12 @@ def _validate_target(target: ToolchainTarget) -> tuple[str, str, str | None]:
         raise UnsafePathError(
             f"config_filename {cfg_name!r} and lock_filename {lock_name!r} collide under Darwin case-folding"
         )
+    for fname_label, fname in (("config_filename", cfg_name), ("lock_filename", lock_name)):
+        if canonical_casefold(fname) in _RESERVED_STAGING_NAMES_FOLDED:
+            raise UnsafePathError(
+                f"{fname_label} {fname!r} collides with reserved staging output name "
+                f"({sorted(_RESERVED_STAGING_NAMES_FOLDED)})"
+            )
 
     cfg_rel = f"{target.toolchain_root_rel}/{cfg_name}"
     lock_rel = f"{target.toolchain_root_rel}/{lock_name}"
@@ -1257,14 +1283,27 @@ def _verify_parsed_toml_lock_consistency(config_bytes: bytes, lock_bytes: bytes)
     except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         return [f"mise.lock is not valid UTF-8 TOML: {exc}"]
 
+    extra_cfg_top = set(cfg_doc) - {"settings", "tools"}
+    if extra_cfg_top:
+        findings.append(f"mise.toml contains unexpected top-level keys: {sorted(extra_cfg_top)}")
+
     settings = cfg_doc.get("settings")
-    if not isinstance(settings, dict) or settings.get("locked") is not True or settings.get("lockfile") is not True:
-        findings.append("mise.toml [settings] must enforce locked = true and lockfile = true")
+    if (
+        not isinstance(settings, dict)
+        or set(settings) != {"locked", "lockfile"}
+        or settings.get("locked") is not True
+        or settings.get("lockfile") is not True
+    ):
+        findings.append("mise.toml [settings] must contain exact keys locked = true and lockfile = true")
 
     cfg_tools = cfg_doc.get("tools")
     if not isinstance(cfg_tools, dict) or not cfg_tools:
         findings.append("mise.toml [tools] must be a non-empty table")
         return findings
+
+    extra_lock_top = set(lock_doc) - {"tools"}
+    if extra_lock_top:
+        findings.append(f"mise.lock contains unexpected top-level keys: {sorted(extra_lock_top)}")
 
     lock_tools = lock_doc.get("tools")
     if not isinstance(lock_tools, dict) or not lock_tools:
@@ -1274,7 +1313,11 @@ def _verify_parsed_toml_lock_consistency(config_bytes: bytes, lock_bytes: bytes)
     expected_lock_keys: set[str] = set()
     for spec, ver in sorted(cfg_tools.items()):
         try:
-            validate_tool_spec(spec, label=f"mise.toml tools[{spec!r}]")
+            canon_spec, _, _ = validate_tool_spec(spec, label=f"mise.toml tools[{spec!r}]")
+            if canon_spec != spec:
+                raise ToolConflictError(
+                    f"mise.toml tools[{spec!r}]: non-canonical core alias (expected {canon_spec!r})"
+                )
             validate_pinned_version(ver, label=f"mise.toml tools[{spec!r}]")
             lock_key = canonical_lock_tool_key(spec)
         except ToolchainMiseError as exc:
@@ -1287,6 +1330,11 @@ def _verify_parsed_toml_lock_consistency(config_bytes: bytes, lock_bytes: bytes)
             findings.append(f"mise.lock missing exact single lock entry for tool {spec!r} (key {lock_key!r})")
             continue
         entry = lock_entries[0]
+        extra_entry_keys = set(entry) - {"version", "backend", "platforms"}
+        if extra_entry_keys:
+            findings.append(
+                f"tool {spec!r}: mise.lock entry contains unexpected keys {sorted(extra_entry_keys)}"
+            )
         if entry.get("version") != ver:
             findings.append(
                 f"tool {spec!r}: mise.lock version {entry.get('version')!r} != mise.toml version {ver!r}"
@@ -1303,6 +1351,15 @@ def _verify_parsed_toml_lock_consistency(config_bytes: bytes, lock_bytes: bytes)
             if not isinstance(pbody, dict):
                 findings.append(f"tool {spec!r}[{plat}]: lock platform entry must be a table")
                 continue
+            extra_plat_keys = set(pbody) - {"url", "checksum", "size"}
+            if extra_plat_keys:
+                findings.append(
+                    f"tool {spec!r}[{plat}]: unexpected platform lock keys {sorted(extra_plat_keys)}"
+                )
+            if "size" in pbody:
+                sz = pbody["size"]
+                if not _is_exact_int(sz) or sz <= 0:
+                    findings.append(f"tool {spec!r}[{plat}].size must be a positive integer")
             try:
                 validate_platform_name(plat, label=f"mise.lock {spec}")
                 if plat not in CANONICAL_MISE_PLATFORMS:
@@ -1378,17 +1435,28 @@ def verify_rendered_lock_bytes(
     if not lock_match:
         findings.append(f"mise.lock digest mismatch: observed {lock_sha} != expected {exp_lock}")
 
+    if not cfg_match or not lock_match:
+        res = LockVerificationResult(
+            ok=False,
+            status="drifted",
+            config_sha256=cfg_sha,
+            lock_sha256=lock_sha,
+            expected_config_sha256=exp_cfg,
+            expected_lock_sha256=exp_lock,
+            findings=tuple(findings),
+        )
+        if strict:
+            res.assert_verified()
+        return res
+
     struct_findings = _verify_parsed_toml_lock_consistency(
         bytes(observed_config_bytes), bytes(observed_lock_bytes)
     )
     findings.extend(struct_findings)
 
-    if cfg_match and lock_match and not struct_findings:
+    if not struct_findings:
         status = "verified"
         ok = True
-    elif not cfg_match or not lock_match:
-        status = "drifted"
-        ok = False
     else:
         status = "invalid"
         ok = False
@@ -1407,15 +1475,10 @@ def verify_rendered_lock_bytes(
     return res
 
 
-def _read_regular_file_nofollow(
-    root_dir: Path,
-    rel_parts: tuple[str, ...],
-    *,
-    max_bytes: int = MAX_FILE_BLOB_BYTES,
-) -> tuple[bytes | None, str | None]:
-    """Read `rel_parts` strictly under `root_dir` using `O_NOFOLLOW` on every segment.
+def _open_pinned_dir_nofollow(parts: tuple[str, ...]) -> tuple[int | None, tuple[int, int] | None, str | None]:
+    """Walk an absolute POSIX path from `/` using `O_NOFOLLOW | O_DIRECTORY` on every component.
 
-    Returns `(data, error_message)`. Missing file returns `(None, None)`.
+    Returns `(dir_fd, (st_dev, st_ino), error_message)`. Missing directory returns `(None, None, None)`.
     """
     dir_flags = (
         os.O_RDONLY
@@ -1423,6 +1486,45 @@ def _read_regular_file_nofollow(
         | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_CLOEXEC", 0)
     )
+    open_fds: list[int] = []
+    try:
+        try:
+            cur_fd = os.open("/", dir_flags)
+        except OSError as exc:
+            return None, None, f"cannot open filesystem root '/': {exc}"
+        open_fds.append(cur_fd)
+        for comp in parts:
+            try:
+                nxt_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                return None, None, None
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    return None, None, f"refused symlink or non-directory component {comp!r}"
+                return None, None, f"cannot open directory component {comp!r}: {exc}"
+            open_fds.append(nxt_fd)
+            cur_fd = nxt_fd
+        fst = os.fstat(cur_fd)
+        if not stat.S_ISDIR(fst.st_mode):
+            return None, None, "pinned path is not a directory"
+        # Hand ownership of final cur_fd to caller; close intermediate ancestors.
+        open_fds.pop()
+        return cur_fd, (fst.st_dev, fst.st_ino), None
+    finally:
+        for fd in reversed(open_fds):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _read_regular_leaf_in_dir(
+    dir_fd: int,
+    leaf: str,
+    *,
+    max_bytes: int = MAX_FILE_BLOB_BYTES,
+) -> tuple[bytes | None, tuple[int, int] | None, str | None]:
+    """Read a regular non-symlink file `leaf` directly inside pinned `dir_fd`."""
     file_flags = (
         os.O_RDONLY
         | getattr(os, "O_NOFOLLOW", 0)
@@ -1430,45 +1532,19 @@ def _read_regular_file_nofollow(
         | getattr(os, "O_CLOEXEC", 0)
     )
     try:
-        st_root = os.lstat(root_dir)
+        leaf_fd = os.open(leaf, file_flags, dir_fd=dir_fd)
     except FileNotFoundError:
-        return None, None
+        return None, None, None
     except OSError as exc:
-        return None, f"cannot stat root directory {root_dir}: {exc}"
-    if stat.S_ISLNK(st_root.st_mode) or not stat.S_ISDIR(st_root.st_mode):
-        return None, f"refused symlink or non-directory root {root_dir}"
-
-    open_fds: list[int] = []
+        if exc.errno == errno.ELOOP:
+            return None, None, f"refused symlink file {leaf!r}"
+        return None, None, f"cannot open file {leaf!r}: {exc}"
     try:
-        cur_fd = os.open(os.fspath(root_dir), dir_flags)
-        open_fds.append(cur_fd)
-        for comp in rel_parts[:-1]:
-            try:
-                nxt_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
-            except FileNotFoundError:
-                return None, None
-            except OSError as exc:
-                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                    return None, f"refused symlink or non-directory component {comp!r}"
-                return None, f"cannot open directory component {comp!r}: {exc}"
-            open_fds.append(nxt_fd)
-            cur_fd = nxt_fd
-
-        leaf = rel_parts[-1]
-        try:
-            leaf_fd = os.open(leaf, file_flags, dir_fd=cur_fd)
-        except FileNotFoundError:
-            return None, None
-        except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                return None, f"refused symlink file {leaf!r}"
-            return None, f"cannot open file {leaf!r}: {exc}"
-        open_fds.append(leaf_fd)
         fst = os.fstat(leaf_fd)
         if not stat.S_ISREG(fst.st_mode):
-            return None, f"refused non-regular file {leaf!r}"
+            return None, None, f"refused non-regular file {leaf!r}"
         if fst.st_size > max_bytes:
-            return None, f"file {leaf!r} exceeds maximum {max_bytes} bytes"
+            return None, None, f"file {leaf!r} exceeds maximum {max_bytes} bytes"
         chunks: list[bytes] = []
         total = 0
         while True:
@@ -1477,15 +1553,75 @@ def _read_regular_file_nofollow(
                 break
             total += len(chunk)
             if total > max_bytes:
-                return None, f"file {leaf!r} grew past maximum {max_bytes} bytes while reading"
+                return None, None, f"file {leaf!r} grew past maximum {max_bytes} bytes while reading"
             chunks.append(chunk)
-        return b"".join(chunks), None
+        return b"".join(chunks), (fst.st_dev, fst.st_ino), None
+    except OSError as exc:
+        return None, None, f"cannot read file {leaf!r}: {exc}"
     finally:
-        for fd in reversed(open_fds):
+        try:
+            os.close(leaf_fd)
+        except OSError:
+            pass
+
+
+def _read_pair_pinned_nofollow(
+    home_str: str,
+    root_parts: tuple[str, ...],
+    cfg_name: str,
+    lock_name: str,
+    *,
+    max_bytes: int = MAX_FILE_BLOB_BYTES,
+) -> tuple[bytes | None, bytes | None, list[str]]:
+    """Pin `<home_dir>/<toolchain_root_rel>` once from `/` without following any symlink,
+    read both config and lock files from that single pinned directory, and revalidate
+    both directory path and file identities after reading."""
+    home_parts = tuple(p for p in home_str.split("/") if p)
+    full_dir_parts = home_parts + root_parts
+    dir_fd, dir_id, dir_err = _open_pinned_dir_nofollow(full_dir_parts)
+    if dir_err is not None:
+        return None, None, [dir_err]
+    if dir_fd is None:
+        return None, None, []
+    try:
+        cfg_bytes, cfg_id, cfg_err = _read_regular_leaf_in_dir(dir_fd, cfg_name, max_bytes=max_bytes)
+        lock_bytes, lock_id, lock_err = _read_regular_leaf_in_dir(dir_fd, lock_name, max_bytes=max_bytes)
+        errs = [e for e in (cfg_err, lock_err) if e is not None]
+        if errs:
+            return cfg_bytes, lock_bytes, errs
+
+        # Revalidate both file identities inside the pinned dir and re-walk from `/`
+        # to prove neither directory nor files were swapped between reads.
+        for name, expected_id in ((cfg_name, cfg_id), (lock_name, lock_id)):
+            if expected_id is None:
+                continue
             try:
-                os.close(fd)
-            except OSError:
-                pass
+                st_after = os.lstat(name, dir_fd=dir_fd)
+            except OSError as exc:
+                errs.append(f"file {name!r} changed or disappeared during verification: {exc}")
+                continue
+            if not stat.S_ISREG(st_after.st_mode) or (st_after.st_dev, st_after.st_ino) != expected_id:
+                errs.append(f"file {name!r} identity changed during verification")
+
+        re_fd, re_dir_id, re_dir_err = _open_pinned_dir_nofollow(full_dir_parts)
+        try:
+            if re_dir_err is not None:
+                errs.append(f"toolchain directory changed during verification: {re_dir_err}")
+            elif re_dir_id != dir_id:
+                errs.append("toolchain directory path identity changed during verification")
+        finally:
+            if re_fd is not None:
+                try:
+                    os.close(re_fd)
+                except OSError:
+                    pass
+
+        return cfg_bytes, lock_bytes, errs
+    finally:
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
 
 
 def verify_toolchain_files_on_disk(
@@ -1500,8 +1636,9 @@ def verify_toolchain_files_on_disk(
 ) -> LockVerificationResult:
     """Read-only verification of `<home_dir>/<toolchain_root_rel>/{config,lock}` against expected digests.
 
-    Performs zero mutations, refuses symlinks and path traversal, and enforces
-    the privileged home path floor (`E9`).
+    Performs zero mutations, refuses symlinks across every ancestor and leaf, pins the
+    common toolchain directory once before reading both files, revalidates identities
+    after reading, and enforces the privileged home path floor (`E9`).
     """
     exp_cfg = validate_sha256_checksum(expected_config_sha256, label="expected_config_sha256")
     exp_lock = validate_sha256_checksum(expected_lock_sha256, label="expected_lock_sha256")
@@ -1509,6 +1646,13 @@ def verify_toolchain_files_on_disk(
     home_str = os.fspath(home_dir)
     if not isinstance(home_str, str) or not home_str:
         raise UnsafePathError("home_dir must be a non-empty path")
+    if "\x00" in home_str or "\\" in home_str:
+        raise UnsafePathError(f"home_dir {home_str!r} contains forbidden NUL or backslash")
+    raw_home_segs = [s for s in home_str.split("/") if s]
+    if any(seg in (".", "..") for seg in raw_home_segs):
+        raise UnsafePathError(f"home_dir {home_str!r} must not contain '.' or '..' traversal segments")
+    if not home_str.startswith("/"):
+        raise UnsafePathError(f"home_dir {home_str!r} must be an absolute path")
     if is_darwin_unresolved_alias(home_str):
         raise UnsafePathError(f"home_dir {home_str!r} uses an unresolved Darwin alias prefix")
     root_err = validate_rel_path(toolchain_root_rel, label="toolchain_root_rel")
@@ -1526,12 +1670,11 @@ def verify_toolchain_files_on_disk(
         raise UnsafePathError("config_filename and lock_filename collide")
 
     root_parts = tuple(toolchain_root_rel.split("/"))
-    home_path = Path(home_str)
-    cfg_bytes, cfg_err = _read_regular_file_nofollow(home_path, (*root_parts, cfg_name))
-    lock_bytes, lock_err = _read_regular_file_nofollow(home_path, (*root_parts, lock_name))
+    cfg_bytes, lock_bytes, errs = _read_pair_pinned_nofollow(
+        home_str, root_parts, cfg_name, lock_name
+    )
 
-    if cfg_err is not None or lock_err is not None:
-        errs = tuple(e for e in (cfg_err, lock_err) if e is not None)
+    if errs:
         res = LockVerificationResult(
             ok=False,
             status="invalid",
@@ -1539,7 +1682,7 @@ def verify_toolchain_files_on_disk(
             lock_sha256=(f"sha256:{hashlib.sha256(lock_bytes).hexdigest()}" if lock_bytes is not None else None),
             expected_config_sha256=exp_cfg,
             expected_lock_sha256=exp_lock,
-            findings=errs,
+            findings=tuple(errs),
         )
         if strict:
             res.assert_verified()
@@ -1569,6 +1712,11 @@ def _construct_unique_mapping(
     mapping: dict[Any, Any] = {}
     for key_node, value_node in node.value:
         key = loader.construct_object(key_node, deep=deep)
+        if not isinstance(key, str):
+            raise ToolchainMiseError(
+                f"YAML mapping key must be a string at line {key_node.start_mark.line + 1} "
+                f"(got {type(key).__name__})"
+            )
         if key in mapping:
             raise ToolConflictError(f"duplicate YAML key {key!r} at line {key_node.start_mark.line + 1}")
         mapping[key] = loader.construct_object(value_node, deep=deep)
@@ -1628,6 +1776,8 @@ def load_declarations_file(path: Path) -> Any:
                 )
             chunks.append(chunk)
         raw = b"".join(chunks)
+    except OSError as exc:
+        raise ToolchainMiseError(f"cannot read declarations file {path}: {exc}") from exc
     finally:
         os.close(fd)
 
@@ -1730,7 +1880,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             config_filename=args.config_filename if args.config_filename is not None else DEFAULT_CONFIG_FILENAME,
             lock_filename=args.lock_filename if args.lock_filename is not None else DEFAULT_LOCK_FILENAME,
         )
-    except ToolchainMiseError as exc:
+    except (ToolchainMiseError, OSError) as exc:
         print(f"toolchain_mise verify: ERROR: {exc}", file=sys.stderr)
         return 2
 
