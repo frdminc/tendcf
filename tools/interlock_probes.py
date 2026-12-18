@@ -53,7 +53,7 @@ import json
 import math
 import os
 import re
-import select
+import selectors
 import socket
 import stat
 import subprocess
@@ -645,6 +645,12 @@ class PeerTrustKeyring:
                     f"REFUSED: peer {peer_id!r} 'keyids' must be a non-empty list",
                     reason_code="invalid_keyring",
                 )
+            for kid in raw_keyids:
+                if type(kid) is not str or not kid:
+                    raise InterlockSpecError(
+                        f"REFUSED: peer {peer_id!r} 'keyids' entries must be non-empty strings",
+                        reason_code="invalid_keyring",
+                    )
             if len(raw_keyids) != len(set(raw_keyids)):
                 raise InterlockSpecError(
                     f"REFUSED: peer {peer_id!r} contains duplicate keyids",
@@ -656,6 +662,12 @@ class PeerTrustKeyring:
                     f"REFUSED: peer {peer_id!r} 'allowed_roles' must be a list",
                     reason_code="invalid_keyring",
                 )
+            for role in raw_roles:
+                if type(role) is not str or not role:
+                    raise InterlockSpecError(
+                        f"REFUSED: peer {peer_id!r} 'allowed_roles' entries must be non-empty strings",
+                        reason_code="invalid_keyring",
+                    )
             out[peer_id] = TrustedPeer(
                 peer_id=peer_id,
                 keyids=frozenset(raw_keyids),
@@ -1445,8 +1457,10 @@ def _connect_probe_nonblocking(
         if err == 0:
             return
         if err in (errno.EINPROGRESS, errno.EAGAIN, errno.EWOULDBLOCK):
-            _, writable, _ = select.select([], [sock], [], timeout_seconds)
-            if not writable:
+            with selectors.DefaultSelector() as selector:
+                selector.register(sock, selectors.EVENT_WRITE)
+                events = selector.select(timeout=timeout_seconds)
+            if not events:
                 raise _ProbeOutcome("inconclusive", timeout_reason)
             so_err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
             if so_err == 0:

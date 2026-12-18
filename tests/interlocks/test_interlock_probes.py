@@ -537,9 +537,12 @@ class TestUnixSocketListeningProbe(unittest.TestCase):
         # Deterministic timeout -> inconclusive
         fake_sock = mock.MagicMock()
         fake_sock.connect_ex.return_value = errno.EINPROGRESS
+        fake_selector = mock.MagicMock()
+        fake_selector.__enter__.return_value = fake_selector
+        fake_selector.select.return_value = []
         with (
             mock.patch.object(PROBES.socket, "socket", return_value=fake_sock),
-            mock.patch.object(PROBES.select, "select", return_value=([], [], [])),
+            mock.patch.object(PROBES.selectors, "DefaultSelector", return_value=fake_selector),
         ):
             res_to = PROBES.evaluate_probe(
                 PROBES.UnixSocketListeningProbe(id="u-to", path=str(stale_path), timeout_seconds=0.1)
@@ -574,15 +577,87 @@ class TestTcpLoopbackListeningProbe(unittest.TestCase):
         # Deterministic timeout -> inconclusive
         fake_sock = mock.MagicMock()
         fake_sock.connect_ex.return_value = errno.EINPROGRESS
+        fake_selector = mock.MagicMock()
+        fake_selector.__enter__.return_value = fake_selector
+        fake_selector.select.return_value = []
         with (
             mock.patch.object(PROBES.socket, "socket", return_value=fake_sock),
-            mock.patch.object(PROBES.select, "select", return_value=([], [], [])),
+            mock.patch.object(PROBES.selectors, "DefaultSelector", return_value=fake_selector),
         ):
             res_to = PROBES.evaluate_probe(
                 PROBES.TcpLoopbackListeningProbe(id="t3", host="127.0.0.1", port=port, timeout_seconds=0.1)
             )
         self.assertEqual(res_to.verdict, "inconclusive")
         self.assertEqual(res_to.reason_code, "tcp_connect_timeout")
+
+    def test_high_fd_tcp_probe_supports_descriptors_above_fd_setsize(self) -> None:
+        import fcntl
+        import resource
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if hard != resource.RLIM_INFINITY and hard <= 1050:
+            self.skipTest(f"RLIMIT_NOFILE hard limit ({hard}) too low for >1024 fd test")
+        if soft != resource.RLIM_INFINITY and soft <= 1050:
+            target_soft = 2048 if hard == resource.RLIM_INFINITY else min(hard, 2048)
+            try:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (target_soft, hard))
+            except (OSError, ValueError) as exc:
+                self.skipTest(f"unable to raise RLIMIT_NOFILE soft limit: {exc}")
+            self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        srv.listen(4)
+        self.addCleanup(srv.close)
+
+        orig_socket = socket.socket
+        observed_fds: list[int] = []
+
+        def _high_fd_socket(family: int = -1, sock_type: int = -1, proto: int = -1, fileno: int | None = None) -> socket.socket:
+            if fileno is not None:
+                return orig_socket(family, sock_type, proto, fileno)
+            low = orig_socket(family, sock_type, proto)
+            try:
+                high_fd = fcntl.fcntl(low.fileno(), fcntl.F_DUPFD_CLOEXEC, 1024)
+            except BaseException:
+                low.close()
+                raise
+            orig_fd = low.detach()
+            os.close(orig_fd)
+            high_sock = orig_socket(fileno=high_fd)
+            observed_fds.append(high_sock.fileno())
+            return high_sock
+
+        spec = PROBES.BundleInterlockSpec(
+            bundle="high-fd-bundle",
+            probes=(
+                PROBES.TcpLoopbackListeningProbe(
+                    id="tcp-high-fd",
+                    host="127.0.0.1",
+                    port=port,
+                    timeout_seconds=1.0,
+                ),
+            ),
+        )
+        with mock.patch.object(PROBES.socket, "socket", side_effect=_high_fd_socket):
+            report_ok = PROBES.evaluate_bundle(spec)
+        self.assertEqual(len(observed_fds), 1)
+        self.assertGreaterEqual(observed_fds[0], 1024)
+        self.assertEqual(report_ok.action, "proceed")
+        self.assertEqual(report_ok.probes[0].verdict, "satisfied")
+        self.assertEqual(report_ok.probes[0].reason_code, "ok")
+
+        # Also verify closed port with a high-numbered fd returns defer cleanly (no ValueError)
+        srv.close()
+        with mock.patch.object(PROBES.socket, "socket", side_effect=_high_fd_socket):
+            report_closed = PROBES.evaluate_bundle(spec)
+        self.assertEqual(len(observed_fds), 2)
+        self.assertGreaterEqual(observed_fds[1], 1024)
+        self.assertEqual(report_closed.action, "defer")
+        self.assertEqual(report_closed.probes[0].verdict, "defer")
+        self.assertEqual(report_closed.probes[0].reason_code, "tcp_port_not_listening")
 
     def test_ipv6_loopback_spec_and_optional_listener(self) -> None:
         spec = PROBES.parse_bundle_spec(
@@ -1381,6 +1456,91 @@ class TestAdditionalHardeningEdgeCases(unittest.TestCase):
             rc_shell = PROBES.main(["evaluate", "--spec", str(spec_path), "--allow-cmd", "/bin/sh"])
         self.assertEqual(rc_shell, 2)
         self.assertEqual(json.loads(buf2.getvalue())["reason_code"], "shell_interpreter_refused")
+
+    def test_keyring_rejects_unhashable_and_non_string_elements_with_spec_error(self) -> None:
+        import contextlib
+        import io
+
+        _, valid_keyid = _mk_peer_key(0x5A)
+
+        class _UnhashableStr(str):
+            __hash__ = None  # type: ignore[assignment]
+
+        bad_keyid_elements: list[Any] = [
+            {"k": "v"},
+            ["nested"],
+            "",
+            123,
+            None,
+            True,
+            _UnhashableStr(valid_keyid),
+        ]
+        for bad in bad_keyid_elements:
+            with self.subTest(field="keyids", bad=bad):
+                with self.assertRaises(PROBES.InterlockSpecError) as ctx:
+                    PROBES.PeerTrustKeyring.from_dict(
+                        {
+                            "schema_version": 1,
+                            "peers": {"peer-alpha": {"keyids": [bad], "allowed_roles": ["db"]}},
+                        }
+                    )
+                self.assertEqual(ctx.exception.reason_code, "invalid_keyring")
+
+        bad_role_elements: list[Any] = [
+            {"role": "db"},
+            ["db"],
+            "",
+            123,
+            None,
+            True,
+            _UnhashableStr("db"),
+        ]
+        for bad in bad_role_elements:
+            with self.subTest(field="allowed_roles", bad=bad):
+                with self.assertRaises(PROBES.InterlockSpecError) as ctx:
+                    PROBES.PeerTrustKeyring.from_dict(
+                        {
+                            "schema_version": 1,
+                            "peers": {"peer-alpha": {"keyids": [valid_keyid], "allowed_roles": [bad]}},
+                        }
+                    )
+                self.assertEqual(ctx.exception.reason_code, "invalid_keyring")
+
+        # JSON bytes and CLI paths must emit structured error + exit code 2 (not TypeError / exit 1)
+        root = _canonical_tempdir(self)
+        spec_path = root / "spec.json"
+        spec_path.write_bytes(
+            json.dumps(
+                {
+                    "bundle": "demo",
+                    "probes": [{"id": "p1", "kind": "file-exists", "path": str(spec_path)}],
+                }
+            ).encode("utf-8")
+        )
+        for label, payload in (
+            ("unhashable-keyid-obj", {"schema_version": 1, "peers": {"peer-alpha": {"keyids": [{"k": 1}]}}}),
+            ("unhashable-keyid-arr", {"schema_version": 1, "peers": {"peer-alpha": {"keyids": [["x"]]}}}),
+            (
+                "unhashable-role-obj",
+                {
+                    "schema_version": 1,
+                    "peers": {"peer-alpha": {"keyids": [valid_keyid], "allowed_roles": [{"r": 1}]}},
+                },
+            ),
+        ):
+            raw_bytes = json.dumps(payload).encode("utf-8")
+            with self.subTest(cli_case=label):
+                with self.assertRaises(PROBES.InterlockSpecError) as ctx:
+                    PROBES.PeerTrustKeyring.from_json_bytes(raw_bytes)
+                self.assertEqual(ctx.exception.reason_code, "invalid_keyring")
+
+                kr_path = root / f"{label}.json"
+                kr_path.write_bytes(raw_bytes)
+                stderr_buf = io.StringIO()
+                with contextlib.redirect_stderr(stderr_buf):
+                    rc = PROBES.main(["evaluate", "--spec", str(spec_path), "--peer-keyring", str(kr_path)])
+                self.assertEqual(rc, 2)
+                self.assertEqual(json.loads(stderr_buf.getvalue())["reason_code"], "invalid_keyring")
 
 
 if __name__ == "__main__":
