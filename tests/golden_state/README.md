@@ -1,6 +1,8 @@
 # Golden-State Verification Harness (`tests/golden_state/`)
 
-Hermetic, pure-stdlib differential verification harness for Issue `#164`: translates representative **Podman** and **Nix** configurations into Schema `v11` `tendcf` inputs, converges a clean target home through the real Stage 4 device pipeline (`tools/v11_device_stage4.py`), and proves exact equivalence against the native golden filesystem state.
+Hermetic, pure-stdlib **synthetic-parity** differential verification harness for Issue `#164`: validates representative **Podman** and **Nix** Schema `v11` goal-file fixtures, converges a clean target home through the real Stage 4 TUF + device pipeline (`tools/v11_device_stage4.py`), and proves exact filesystem equivalence against hand-built synthetic golden trees representing the expected Podman and Nix outputs.
+
+> **Scope note:** Neither `fixtures/nix/config.nix` nor the `user-scope.yml` fixtures drive live translation in this slice, and live Podman/Nix daemon execution and native-output capture remain deferred follow-ups under `#164` (see [Deferred follow-ups](#deferred-follow-ups-under-164) below).
 
 ## Running the suite
 
@@ -29,7 +31,7 @@ python3 -I -S tests/golden_state/golden_state.py compare <golden_dir> <target_di
 - `quadlets/app-cache.container`, `quadlets/app-net.network`, `quadlets/app-data.volume` — Quadlet units packaged as deterministic USTAR `artifact-tree` `podman-quadlets` and exposed via digest-bound symlinks under `.config/containers/systemd/`.
 - `user-scope.yml` — Site Model authoring fixture validating against [`schema/user-scope.schema.json`](../../schema/user-scope.schema.json).
 - `goal-file-user-scope.json` — Canonical JCS Schema `v11` goal file (`supervisor: launchd`, State 1) binding exact SHA-256 digests and sizes to `files/` and the deterministic `quadlets/` USTAR archive, plus a `third-party` `link-writer` claim.
-- `goal-file-systemd-units.json` — Canonical JCS Schema `v11` goal file (`supervisor: systemd`) expressing the Quadlet-generated `podman-app-cache.service` unit, `podman-info-ready` interlock, and `podman-app-*` `cfengine` `unit-writer` claim.
+- `goal-file-systemd-units.json` — Canonical JCS Schema `v11` system-scope fixture (`supervisor: systemd`, `wanted_by: "multi-user.target"`) expressing a representative `podman-app-cache.service` unit, `podman-info-ready` interlock, and `podman-app-*` `cfengine` `unit-writer` claim (distinct from the rootless user-scope `quadlets/app-cache.container` fixture whose `[Install]` specifies `WantedBy=default.target`).
 
 ### Nix fixtures (`fixtures/nix/`)
 
@@ -42,7 +44,7 @@ python3 -I -S tests/golden_state/golden_state.py compare <golden_dir> <target_di
 
 ## Metadata and digest comparison rules
 
-`golden_state.py` traverses trees strictly without following symlinks (`os.lstat`, `os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC`) and fails closed (`UnsupportedFileTypeError`) on unexpected FIFOs, sockets, or device nodes:
+`golden_state.py` traverses trees strictly through pinned directory file descriptors (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, `os.listdir(dir_fd)`, `os.lstat(..., dir_fd=...)`, `os.open(..., O_NOFOLLOW, dir_fd=...)`, `os.readlink(..., dir_fd=...)`) with inode/metadata consistency re-checks, and fails closed (`UnsupportedFileTypeError` / `GoldenStateError`) on unexpected FIFOs, sockets, device nodes, or concurrent replacements. CLI exits `0` on match, `1` on drift, and `2` on operational/input error:
 
 1. **Structural presence & entry type:** Reports `missing`, `extra`, and `type_mismatch` (`regular`, `dir`, `symlink`) without ever dereferencing symlinks during tree walking.
 2. **Permissions (`stat.S_IMODE`):** Verifies exact permission bits on regular files (`0600` vs `0644` vs `0755`) and directories (`0755` vs `0700`).
@@ -54,3 +56,11 @@ python3 -I -S tests/golden_state/golden_state.py compare <golden_dir> <target_di
 
 - **Darwin-first user scope (Schema `v11`, State 1):** [`schema/goal-file.schema.json`](../../schema/goal-file.schema.json) currently admits `artifact-tree`, `file`, `symlink`, and `link-writer` exclusively on `launchd` hosts. On `systemd` and `runit` hosts those four kinds remain structurally forbidden until State 2 widens Linux user-scope support under a counted schema version bump (`v12+`). Accordingly, `fixtures/podman/goal-file-user-scope.json` and `fixtures/nix/goal-file-user-scope.json` validate on `launchd`, while `fixtures/podman/goal-file-systemd-units.json` validates Podman Quadlet-generated systemd `service` + `interlock` + `unit-writer` entries on `systemd`.
 - **NixOS passthrough boundary preserved:** Per [`docs/architecture/nixos-passthrough-plan.md`](../../docs/architecture/nixos-passthrough-plan.md), live NixOS hosts declare `supervisor: nixos` with `supervision.coverage: deliberately-unmanaged` and forbid CFEngine-managed systemd units and user-scope entries. `fixtures/nix/goal-file-nixos-passthrough.json` and the negative boundary tests in `test_golden_state.py` pin this refusal without weakening it; declarative Nix dotfile convergence is tested in isolated disposable directories / `launchd` user-scope fixtures.
+
+## Deferred follow-ups under #164
+
+The following items remain deferred to subsequent slices under `#164`:
+
+- Live compiler translation of `fixtures/nix/config.nix` and `user-scope.yml` into goal files directly inside the differential test harness.
+- Executing real `podman` / Quadlet generator and `nix` / `home-manager` binaries in disposable VMs or containers to capture genuinely tool-generated native golden trees for comparison against `tendcf` convergence.
+- Linux user-scope (`systemd` / `runit`) golden-state convergence once State 2 widens Schema `v12+` beyond `launchd`.

@@ -1005,8 +1005,27 @@ class TestGoldenStateComparatorDiscriminators(unittest.TestCase):
                     os.utime(base / rel, ns=(base_ns, base_ns))
                 os.utime(base / ".config/containers/app.container", ns=(base_ns, base_ns), follow_symlinks=False)
 
-            # Shift target mtime by 10 seconds -> fails exact / 1s tolerance, passes 30s tolerance.
+            # Shift target mtime by 10 seconds -> compare_trees(check_mtime=True) auto-selects exact capture.
             os.utime(t_file, ns=(base_ns + 10_000_000_000, base_ns + 10_000_000_000))
+            diff_default_exact = _GS.compare_trees(
+                golden,
+                target,
+                check_mtime=True,
+                mtime_tolerance_ns=1_000_000_000,
+            )
+            self.assertFalse(diff_default_exact.ok)
+            self.assertEqual(
+                [(i.kind, i.relpath) for i in diff_default_exact.items],
+                [("mtime_mismatch", ".config/containers/containers.conf")],
+            )
+            with self.assertRaises(_GS.GoldenStateError):
+                _GS.compare_trees(golden, target, mtime_mode="normalize", check_mtime=True)
+            norm_g = _GS.capture_golden_tree(golden, mtime_mode="normalize")
+            norm_t = _GS.capture_golden_tree(target, mtime_mode="normalize")
+            diff_unavail = _GS.compare_manifests(norm_g, norm_t, check_mtime=True)
+            self.assertFalse(diff_unavail.ok)
+            self.assertGreater(diff_unavail.summary_by_kind().get("mtime_mismatch", 0), 0)
+
             diff_fail = _GS.compare_trees(
                 golden,
                 target,
@@ -1045,36 +1064,211 @@ class TestGoldenStateComparatorDiscriminators(unittest.TestCase):
                 _GS.capture_golden_tree(sym_root)
 
     def test_manifest_deserialization_rejects_malformed_inputs(self) -> None:
+        valid_reg = {
+            "relpath": "a.txt",
+            "file_type": "regular",
+            "mode": "0644",
+            "owner": "op",
+            "group": "staff",
+            "size": 1,
+            "sha256": "sha256:" + "0" * 64,
+        }
         with self.assertRaises(_GS.GoldenStateError):
             _GS.GoldenManifest.from_json("{not valid json")
         with self.assertRaises(_GS.GoldenStateError):
-            _GS.GoldenManifest.from_dict({"schema_version": 99, "root_label": "x", "entries": {}})
-        with self.assertRaises(_GS.GoldenStateError):
-            _GS.GoldenManifest.from_dict(
-                {
-                    "schema_version": 1,
-                    "root_label": "x",
-                    "entries": {
-                        "a": {
-                            "relpath": "b",
-                            "file_type": "regular",
-                            "mode": "0644",
-                            "owner": "op",
-                            "group": "staff",
-                        }
-                    },
-                }
+            _GS.GoldenManifest.from_json(
+                '{"schema_version": 1, "schema_version": 1, "root_label": "x", "entries": {}}'
             )
-        with self.assertRaises(_GS.GoldenStateError):
-            _GS.GoldenEntry.from_dict(
-                {
-                    "relpath": "p",
-                    "file_type": "fifo",
-                    "mode": "0644",
-                    "owner": "op",
-                    "group": "staff",
-                }
+        bad_manifests = [
+            {"schema_version": 99, "root_label": "x", "entries": {}},
+            {"schema_version": True, "root_label": "x", "entries": {}},
+            {"schema_version": 1, "entries": {}},  # missing root_label
+            {"schema_version": 1, "root_label": "", "entries": {}},
+            {"schema_version": 1, "root_label": "x", "entries": {}, "extra": 1},
+            {"schema_version": 1, "root_label": "x", "entries": {"a": {**valid_reg, "relpath": "b"}}},
+            {"schema_version": 1, "root_label": "x", "entries": {"/abs": {**valid_reg, "relpath": "/abs"}}},
+            {"schema_version": 1, "root_label": "x", "entries": {"../up": {**valid_reg, "relpath": "../up"}}},
+            {"schema_version": 1, "root_label": "x", "entries": {"": {**valid_reg, "relpath": ""}}},
+        ]
+        for raw in bad_manifests:
+            with self.subTest(raw=raw), self.assertRaises(_GS.GoldenStateError):
+                _GS.GoldenManifest.from_dict(raw)
+
+        bad_entries = [
+            {**valid_reg, "file_type": "fifo"},
+            {**valid_reg, "size": True},
+            {**valid_reg, "mtime_ns": False},
+            {**valid_reg, "mode": "010000"},
+            {**valid_reg, "mode": 0o10000},
+            {**valid_reg, "sha256": "not-a-digest"},
+            {**valid_reg, "unknown_field": 123},
+            {k: v for k, v in valid_reg.items() if k != "size"},  # missing size on regular
+            {k: v for k, v in valid_reg.items() if k != "owner"},  # missing required field
+            {**valid_reg, "owner": 1000},
+            {"relpath": "d", "file_type": "dir", "mode": "0755", "owner": "op", "group": "staff", "size": 0},
+            {"relpath": "l", "file_type": "symlink", "mode": "0777", "owner": "op", "group": "staff"},  # missing target
+            {
+                "relpath": "l",
+                "file_type": "symlink",
+                "mode": "0777",
+                "owner": "op",
+                "group": "staff",
+                "symlink_target": "/store/dir",
+                "target_kind": "dir",
+                "target_sha256": "sha256:" + "a" * 64,
+            },
+            {
+                "relpath": "l",
+                "file_type": "symlink",
+                "mode": "0777",
+                "owner": "op",
+                "group": "staff",
+                "symlink_target": "/store/file",
+                "target_kind": "regular",
+            },
+        ]
+        for raw_entry in bad_entries:
+            with self.subTest(raw_entry=raw_entry), self.assertRaises(_GS.GoldenStateError):
+                _GS.GoldenEntry.from_dict(raw_entry)
+
+    def test_symlink_target_content_fails_closed_on_dangling_out_of_store_and_missing_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            outside = root / "outside"
+            outside.mkdir(mode=0o755)
+            (outside / "secret.txt").write_bytes(b"secret\n")
+            store = root / "store"
+            store.mkdir(mode=0o755)
+            (store / "sub").mkdir(mode=0o755)
+            (store / "real.txt").write_bytes(b"ok\n")
+
+            # 1. Two identical dangling symlinks must NOT pass verify_symlink_target_content=True.
+            g_dang = root / "g_dang"
+            t_dang = root / "t_dang"
+            for d in (g_dang, t_dang):
+                d.mkdir(mode=0o755)
+                os.symlink(os.fspath(store / "does-not-exist"), os.fspath(d / "broken"))
+            with self.assertRaises(_GS.GoldenStateError):
+                _GS.compare_trees(
+                    g_dang,
+                    t_dang,
+                    golden_symlink_prefix_map={os.fspath(store): "<STORE>"},
+                    target_symlink_prefix_map={os.fspath(store): "<STORE>"},
+                    verify_symlink_target_content=True,
+                )
+
+            # 2. Symlink resolving outside allowed store roots fails closed.
+            t_esc = root / "t_esc"
+            t_esc.mkdir(mode=0o755)
+            os.symlink(os.fspath(outside / "secret.txt"), os.fspath(t_esc / "escape"))
+            with self.assertRaises(_GS.GoldenStateError):
+                _GS.capture_golden_tree(
+                    t_esc,
+                    symlink_prefix_map={os.fspath(store): "<STORE>"},
+                    verify_symlink_target_content=True,
+                )
+
+            # 3. Symlink to FIFO fails closed with UnsupportedFileTypeError.
+            os.mkfifo(os.fspath(store / "fifo"))
+            t_fifo = root / "t_fifo"
+            t_fifo.mkdir(mode=0o755)
+            os.symlink(os.fspath(store / "fifo"), os.fspath(t_fifo / "to_fifo"))
+            with self.assertRaises(_GS.UnsupportedFileTypeError):
+                _GS.capture_golden_tree(
+                    t_fifo,
+                    symlink_prefix_map={os.fspath(store): "<STORE>"},
+                    verify_symlink_target_content=True,
+                )
+
+            # 4. Intentional directory symlink matches directory symlink and mismatches regular target.
+            g_dir = root / "g_dir"
+            t_dir = root / "t_dir"
+            t_reg = root / "t_reg"
+            for d in (g_dir, t_dir, t_reg):
+                d.mkdir(mode=0o755)
+                os.chmod(d, 0o755)
+            os.symlink(os.fspath(store / "sub"), os.fspath(g_dir / "link"))
+            os.symlink(os.fspath(store / "sub"), os.fspath(t_dir / "link"))
+            os.symlink(os.fspath(store / "real.txt"), os.fspath(t_reg / "link"))
+            _GS.compare_trees(
+                g_dir,
+                t_dir,
+                golden_symlink_prefix_map={os.fspath(store): "<STORE>"},
+                target_symlink_prefix_map={os.fspath(store): "<STORE>"},
+                verify_symlink_target_content=True,
+            ).assert_match()
+            diff_kind = _GS.compare_trees(
+                g_dir,
+                t_reg,
+                golden_symlink_prefix_map={os.fspath(store): "<STORE>"},
+                target_symlink_prefix_map={os.fspath(store): "<STORE>"},
+                verify_symlink_target_content=True,
             )
+            self.assertFalse(diff_kind.ok)
+            self.assertIn("symlink_target_kind_mismatch", diff_kind.summary_by_kind())
+
+            # 5. Manifests without target_sha256/target_kind evidence fail check_symlink_target_content=True.
+            m1 = _GS.capture_golden_tree(g_dir, verify_symlink_target_content=False)
+            m2 = _GS.capture_golden_tree(t_dir, verify_symlink_target_content=False)
+            diff_unver = _GS.compare_manifests(m1, m2, check_symlink_target_content=True)
+            self.assertFalse(diff_unver.ok)
+            self.assertIn("symlink_content_unverifiable", diff_unver.summary_by_kind())
+
+    def test_pinned_dirfd_traversal_and_concurrent_replacement_fail_closed(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tree = root / "tree"
+            sub = tree / "sub"
+            sub.mkdir(parents=True, mode=0o755)
+            f = sub / "data.txt"
+            f.write_bytes(b"hello\n")
+
+            # 1. Verify capture uses pinned dir_fd (int) for listdir and relative lstat/open.
+            listdir_args: list[object] = []
+            real_listdir = os.listdir
+
+            def spy_listdir(arg):
+                listdir_args.append(arg)
+                return real_listdir(arg)
+
+            with mock.patch("os.listdir", side_effect=spy_listdir):
+                _GS.capture_golden_tree(tree)
+            self.assertTrue(listdir_args)
+            self.assertTrue(all(isinstance(a, int) for a in listdir_args), listdir_args)
+
+            # 2. Simulate concurrent swap of file during read (inode/size replacement -> GoldenStateError).
+            real_open = os.open
+
+            def swap_on_file_open(path, flags, *args, **kwargs):
+                if path == "data.txt" and kwargs.get("dir_fd") is not None:
+                    # Atomically replace data.txt with a new inode before opening.
+                    tmp_new = sub / "replacement.tmp"
+                    tmp_new.write_bytes(b"swapped-payload\n")
+                    os.replace(os.fspath(tmp_new), os.fspath(f))
+                return real_open(path, flags, *args, **kwargs)
+
+            with mock.patch("os.open", side_effect=swap_on_file_open):
+                with self.assertRaises(_GS.GoldenStateError):
+                    _GS.capture_golden_tree(tree)
+
+            # 3. Simulate concurrent replacement of subdir with symlink before open -> GoldenStateError.
+            outside = root / "outside"
+            outside.mkdir(mode=0o755)
+            tree2 = root / "tree2"
+            sub2 = tree2 / "sub2"
+            sub2.mkdir(parents=True, mode=0o755)
+
+            def swap_dir_to_symlink(path, flags, *args, **kwargs):
+                if path == "sub2" and kwargs.get("dir_fd") is not None:
+                    sub2.rmdir()
+                    os.symlink(os.fspath(outside), os.fspath(sub2))
+                return real_open(path, flags, *args, **kwargs)
+
+            with mock.patch("os.open", side_effect=swap_dir_to_symlink):
+                with self.assertRaises(_GS.GoldenStateError):
+                    _GS.capture_golden_tree(tree2)
 
     def test_cli_capture_and_compare_exit_codes(self) -> None:
         import contextlib
@@ -1101,6 +1295,19 @@ class TestGoldenStateComparatorDiscriminators(unittest.TestCase):
                 rc_fail = _GS.main(["compare", os.fspath(golden), os.fspath(target)])
             self.assertEqual(rc_fail, 1)
             self.assertIn("[extra]", buf_fail.getvalue())
+
+            missing = Path(td) / "does-not-exist"
+            err_cap = io.StringIO()
+            with contextlib.redirect_stderr(err_cap):
+                rc_err_cap = _GS.main(["capture", os.fspath(missing)])
+            self.assertEqual(rc_err_cap, 2)
+            self.assertIn("ERROR:", err_cap.getvalue())
+
+            err_cmp = io.StringIO()
+            with contextlib.redirect_stderr(err_cmp):
+                rc_err_cmp = _GS.main(["compare", os.fspath(missing), os.fspath(target)])
+            self.assertEqual(rc_err_cmp, 2)
+            self.assertIn("ERROR:", err_cmp.getvalue())
 
 
 if __name__ == "__main__":
