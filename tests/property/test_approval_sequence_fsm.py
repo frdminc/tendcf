@@ -207,21 +207,29 @@ def _make_baseline_goal(*, schema_version: int = 9) -> dict[str, Any]:
     }
 
 
-def _classify_goal_pair(baseline: dict[str, Any], proposed: dict[str, Any]) -> tuple[str, bool]:
-    """Independently classify `(baseline, proposed)` into `(ceremony_class, carved_out)`
-    for the synthetic FSM goal shapes, even after baseline drift."""
+def _classify_goal_pair(
+    baseline: dict[str, Any], proposed: dict[str, Any]
+) -> tuple[str, bool, frozenset[str]]:
+    """Independently classify `(baseline, proposed)` into
+    `(owner_ceremony_class, carved_out, diff_classes)` for the synthetic FSM goal
+    shapes, preserving mixed ordinary+privileged hunk classes even after baseline
+    drift."""
     base_dt = baseline["domains"]["device-trust"]["entries"]
     prop_dt = proposed["domains"]["device-trust"]["entries"]
+    base_sup = baseline["domains"]["supervision"]["entries"]
+    prop_sup = proposed["domains"]["supervision"]["entries"]
     carved_out = (
         base_dt.get("policy-tree") != prop_dt.get("policy-tree")
         or base_dt.get("advisor-key") != prop_dt.get("advisor-key")
         or base_dt.get("trust-policy") != prop_dt.get("trust-policy")
     )
-    if carved_out:
-        return "privileged", True
+    diff_classes: set[str] = set()
     if base_dt != prop_dt:
-        return "privileged", False
-    return "ordinary", False
+        diff_classes.add("privileged")
+    if base_sup != prop_sup:
+        diff_classes.add("ordinary")
+    owner_class = "privileged" if ("privileged" in diff_classes or carved_out) else "ordinary"
+    return owner_class, carved_out, frozenset(diff_classes)
 
 
 def _mutate_goal(baseline: dict[str, Any], *, change_kind: str, rev: int) -> tuple[dict[str, Any], str, bool]:
@@ -521,7 +529,7 @@ class ApprovalLifecycleStateMachine(RuleBasedStateMachine):
         writes_before = self.store.write_count
         consumes_before = self.store.nonce_consume_count
         act_before = self.enforcer.actuation_count
-        prompts_before = getattr(self.enforcer, "prompt_count", 0)
+        prompts_before = self.enforcer.prompt_count
 
         unsigned = copy.deepcopy(cap.unsigned)
         not_after_dt = cap.not_after
@@ -572,7 +580,7 @@ class ApprovalLifecycleStateMachine(RuleBasedStateMachine):
             assert expected.zero_write is True
             assert self.store.nonce_consume_count == consumes_before
             assert self.enforcer.actuation_count == act_before
-            assert getattr(self.enforcer, "prompt_count", 0) == prompts_before
+            assert self.enforcer.prompt_count == prompts_before
             self._assert_zero_mutation(snap_before, writes_before)
         else:
             with pytest.raises(AE.EnforcementError) as exc:
@@ -580,7 +588,7 @@ class ApprovalLifecycleStateMachine(RuleBasedStateMachine):
             assert exc.value.code == expected.error_code
             assert self.store.nonce_consume_count == consumes_before
             assert self.enforcer.actuation_count == act_before
-            assert getattr(self.enforcer, "prompt_count", 0) == prompts_before
+            assert self.enforcer.prompt_count == prompts_before
             if expected.zero_write:
                 self._assert_zero_mutation(snap_before, writes_before)
 
@@ -660,9 +668,11 @@ class ApprovalLifecycleStateMachine(RuleBasedStateMachine):
         if target_persisted_reject and matching_rejects:
             prop_sha = matching_rejects[0]
             proposed = self.goals_by_hash[prop_sha]
-            derived_class, carved_out = _classify_goal_pair(base, proposed)
+            derived_class, carved_out, diff_classes = _classify_goal_pair(base, proposed)
+            mixed_class = len(diff_classes) != 1
         else:
             proposed, prop_sha, derived_class, carved_out = self._next_proposal(change_kind)
+            mixed_class = False
 
         grant = self.oracle.grants.get(grant_id)
         if grant is not None and grant.grant_state == "active":
@@ -720,6 +730,7 @@ class ApprovalLifecycleStateMachine(RuleBasedStateMachine):
             derived_class=derived_class,
             carved_out=carved_out,
             now_dt=self.now_utc,
+            mixed_class=mixed_class,
             display_confirmed=display_confirmed,
             now_mono=self.now_mono if display_confirmed else None,
             boot_epoch=self.boot_epoch if display_confirmed else None,
@@ -776,7 +787,10 @@ class ApprovalLifecycleStateMachine(RuleBasedStateMachine):
 
     @precondition(
         lambda self: any(
-            g.grant_state == "active" and not g.tombstoned and bool(g.covered_signers)
+            g.grant_state == "active"
+            and not g.tombstoned
+            and bool(g.covered_signers)
+            and not self.oracle._is_expired(g.not_after, self.now_utc)
             for g in self.oracle.grants.values()
         )
     )
@@ -796,7 +810,10 @@ class ApprovalLifecycleStateMachine(RuleBasedStateMachine):
         live = sorted(
             (gid, g)
             for gid, g in self.oracle.grants.items()
-            if g.grant_state == "active" and not g.tombstoned and bool(g.covered_signers)
+            if g.grant_state == "active"
+            and not g.tombstoned
+            and bool(g.covered_signers)
+            and not self.oracle._is_expired(g.not_after, self.now_utc)
         )
         actionable = [
             item for item in live if item[1].mode in ("standing-approval", "hold-window")
@@ -829,6 +846,16 @@ class ApprovalLifecycleStateMachine(RuleBasedStateMachine):
         writes_before = self.store.write_count
         act_before = self.enforcer.actuation_count
 
+        if u["baseline_sha256"] == self.oracle.applied_baseline_sha256:
+            replay_derived, replay_carved, replay_classes = _classify_goal_pair(
+                self._current_baseline(), cap.proposed_goal
+            )
+            replay_mixed = len(replay_classes) != 1
+        else:
+            replay_derived = cap.derived_class
+            replay_carved = cap.carved_out
+            replay_mixed = False
+
         expected = self.oracle.process_standing_application(
             signer=u["signer"],
             grant_id=u["grant_id"],
@@ -838,9 +865,10 @@ class ApprovalLifecycleStateMachine(RuleBasedStateMachine):
             baseline_sha256=u["baseline_sha256"],
             proposed_sha256=u["proposed_sha256"],
             asserted_class=u["ceremony_class"],
-            derived_class=cap.derived_class,
-            carved_out=cap.carved_out,
+            derived_class=replay_derived,
+            carved_out=replay_carved,
             now_dt=self.now_utc,
+            mixed_class=replay_mixed,
         )
 
         # A previously consumed (applied/held) standing application MUST NEVER re-apply.
@@ -1007,14 +1035,14 @@ class ApprovalLifecycleStateMachine(RuleBasedStateMachine):
             if hold.baseline_sha256 != base_sha and verdict != "reject":
                 proposed, prop_sha, derived_class, carved_out = self._next_proposal(change_kind)
             elif hold.baseline_sha256 == base_sha:
-                derived_class, carved_out = _classify_goal_pair(base, proposed)
+                derived_class, carved_out, _ = _classify_goal_pair(base, proposed)
             else:
                 derived_class = hold.ceremony_class
                 carved_out = False
         elif target_mode == "persisted-reject" and matching_rejects:
             prop_sha = matching_rejects[0]
             proposed = self.goals_by_hash[prop_sha]
-            derived_class, carved_out = _classify_goal_pair(base, proposed)
+            derived_class, carved_out, _ = _classify_goal_pair(base, proposed)
         else:
             proposed, prop_sha, derived_class, carved_out = self._next_proposal(change_kind)
 
@@ -1098,7 +1126,7 @@ class ApprovalLifecycleStateMachine(RuleBasedStateMachine):
                 if expected.decision == "rejected":
                     # Re-derive class against the CURRENT baseline so a stale hold rejected
                     # after baseline drift never poisons later re-accept attempts.
-                    rej_class, rej_carved = _classify_goal_pair(base, proposed)
+                    rej_class, rej_carved, _ = _classify_goal_pair(base, proposed)
                     self.rejected_targets[prop_sha] = (base_sha, rej_class, rej_carved)
             self.captured_per_changes.append(
                 _CapturedPerChange(
@@ -2204,9 +2232,243 @@ def test_stale_hold_reject_and_persisted_reject_reaccept_rederives_class() -> No
             use_stale_nonce=False,
         )
         assert m.enforcer.actuation_count == 2
+        assert m.store.snapshot()["applied_baseline_sha256"] == hold_prop_sha
         m.store_matches_independent_oracle()
     finally:
         m.teardown()
+
+
+def test_mixed_class_persisted_reject_standing_application_refused_before_veto() -> None:
+    """PR #226 Astra R2 P1 #1 reproducer: when a rejected ordinary hold is later targeted
+    after a privileged supervisor change, the diff changes BOTH service and supervisor
+    (mixed-class); both production and the independent oracle must return
+    `mixed_class_application` before `persisted_reject_active`."""
+    m = ApprovalLifecycleStateMachine()
+    try:
+        m.enroll_standing_grant(
+            grant_id="grant-a",
+            mode="hold-window",
+            grant_class="ordinary",
+            developer_mode=False,
+            signer_choice="covered1",
+            hold_seconds=30,
+            expiry_delta_s=600,
+            gen_delta=1,
+            owner_key=KEY_OWNER,
+            use_insufficient_ceremony=False,
+        )
+        m.redeliver_or_attack_enrollment(idx=0, variant="exact-redelivery")
+        m.apply_live_standing_grant(
+            grant_idx=0,
+            signer_idx=0,
+            display_confirmed=False,
+            target_persisted_reject=False,
+        )
+        assert len(m.oracle.pending_holds) == 1
+        hold_prop_sha = sorted(m.oracle.pending_holds)[0]
+
+        # Move baseline via a fresh privileged supervisor change.
+        m.per_change_verdict(
+            verdict="accept",
+            change_kind="privileged-supervisor",
+            target_mode="fresh",
+            signer=KEY_OWNER,
+            seq_mode="next",
+            use_stale_nonce=False,
+        )
+        # Reject the now-stale pending ordinary hold (records persisted reject).
+        m.per_change_verdict(
+            verdict="reject",
+            change_kind="ordinary",
+            target_mode="pending-hold",
+            signer=KEY_OWNER,
+            seq_mode="next",
+            use_stale_nonce=False,
+        )
+        assert hold_prop_sha in m.oracle.persisted_rejects
+
+        # Verify independently that current baseline -> hold_prop_sha is mixed-class.
+        owner_cls, carved_out, diff_classes = _classify_goal_pair(
+            m._current_baseline(), m.goals_by_hash[hold_prop_sha]
+        )
+        assert owner_cls == "privileged"
+        assert carved_out is False
+        assert diff_classes == frozenset({"ordinary", "privileged"})
+
+        # Astra R2 exact step: apply_live_standing_grant targeting the persisted reject
+        # must assert mixed_class_application in both enforcer and oracle (not persisted_reject_active).
+        m.apply_live_standing_grant(
+            grant_idx=0,
+            signer_idx=0,
+            display_confirmed=False,
+            target_persisted_reject=True,
+        )
+        m.store_matches_independent_oracle()
+    finally:
+        m.teardown()
+
+
+def test_reused_target_downgrade_rederives_ordinary_and_reaccepts_exact_hash() -> None:
+    """PR #226 Astra R2 P1 #1 downgrade pair: construct two goals with identical
+    supervisors and differing service commands, reject while supervisor differs
+    (privileged), then restore the supervisor so the reused target downgrades to
+    ordinary and assert the exact reused target hash after acceptance."""
+    with tempfile.TemporaryDirectory(prefix="tendcf-fsm-downgrade-") as td:
+        tmp = Path(td)
+        store_dir = tmp / "store"
+        anchor_path = tmp / "anchor" / "hw.anchor"
+        now = T_BASE
+
+        base0 = _make_baseline_goal(schema_version=9)
+        # Target goal shares base0's exact supervisor ("launchd") and differs ONLY in service command.
+        target_goal = copy.deepcopy(base0)
+        target_goal["domains"]["supervision"]["entries"]["service"]["com.tendcf.fsm.svc"]["command"] = [
+            "/usr/bin/echo",
+            "downgrade-target",
+        ]
+        target_sha = AE.canonical_sha256(target_goal)
+
+        # Intermediate baseline changes the supervisor so (base1 -> target_goal) is privileged (mixed).
+        base1 = copy.deepcopy(base0)
+        base1["domains"]["device-trust"]["entries"]["supervisor"]["host"] = {
+            "name": "launchd-alt",
+            "state": "present",
+        }
+        base1_sha = AE.canonical_sha256(base1)
+
+        # Restored baseline restores exact supervisor "launchd" while keeping a different service command,
+        # so (base2 -> target_goal) has equal supervisors and differs ONLY in service command (ordinary!).
+        base2 = copy.deepcopy(base0)
+        base2["domains"]["supervision"]["entries"]["service"]["com.tendcf.fsm.svc"]["command"] = [
+            "/usr/bin/echo",
+            "restored-baseline",
+        ]
+        base2_sha = AE.canonical_sha256(base2)
+
+        assert _classify_goal_pair(base1, target_goal) == (
+            "privileged",
+            False,
+            frozenset({"ordinary", "privileged"}),
+        )
+        assert _classify_goal_pair(base2, target_goal) == (
+            "ordinary",
+            False,
+            frozenset({"ordinary"}),
+        )
+
+        store = AE.ReplayStore.provision(
+            store_dir, KEY_HOST, anchor=AE.FileRollbackAnchor(anchor_path), baseline_goal=base1
+        )
+        enf = AE.ApprovalEnforcer(KEY_HOST, store)
+
+        # 1. Owner rejects target_goal while baseline is base1 (class = privileged).
+        n1 = enf.issue_per_change_nonce(
+            proposed_sha256=target_sha,
+            ceremony_class="privileged",
+            now_utc=now,
+            nonce_ttl_seconds=300,
+        )
+        r1 = _sign_record(
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": KEY_HOST,
+                "signer": KEY_OWNER,
+                "sig_alg": "ed25519",
+                "baseline_sha256": base1_sha,
+                "proposed_sha256": target_sha,
+                "nonce": n1,
+                "approval_seq": 1,
+                "verdict": "reject",
+                "ceremony_class": "privileged",
+                "refused": ["temporarily-rejected"],
+            },
+            KEY_TO_SEED[KEY_OWNER],
+        )
+        assert enf.process_per_change(r1, proposed_goal=target_goal, now_utc=now).decision == "rejected"
+        assert target_sha in store.snapshot()["persisted_rejects"]
+
+        # 2. Owner accepts base2 (restores supervisor back to "launchd").
+        n2 = enf.issue_per_change_nonce(
+            proposed_sha256=base2_sha,
+            ceremony_class="privileged",
+            now_utc=now,
+            nonce_ttl_seconds=300,
+        )
+        r2 = _sign_record(
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": KEY_HOST,
+                "signer": KEY_OWNER,
+                "sig_alg": "ed25519",
+                "baseline_sha256": base1_sha,
+                "proposed_sha256": base2_sha,
+                "nonce": n2,
+                "approval_seq": 2,
+                "verdict": "accept",
+                "ceremony_class": "privileged",
+            },
+            KEY_TO_SEED[KEY_OWNER],
+        )
+        assert enf.process_per_change(r2, proposed_goal=base2, now_utc=now).decision == "applied"
+        assert store.snapshot()["applied_baseline_sha256"] == base2_sha
+
+        # 3. Negative check: stale 'privileged' class for target_goal now fails ceremony_class_mismatch!
+        n3_stale = enf.issue_per_change_nonce(
+            proposed_sha256=target_sha,
+            ceremony_class="privileged",
+            now_utc=now,
+            nonce_ttl_seconds=300,
+        )
+        r3_stale = _sign_record(
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": KEY_HOST,
+                "signer": KEY_OWNER,
+                "sig_alg": "ed25519",
+                "baseline_sha256": base2_sha,
+                "proposed_sha256": target_sha,
+                "nonce": n3_stale,
+                "approval_seq": 3,
+                "verdict": "accept",
+                "ceremony_class": "privileged",
+            },
+            KEY_TO_SEED[KEY_OWNER],
+        )
+        with pytest.raises(AE.EnforcementError) as exc_stale:
+            enf.process_per_change(r3_stale, proposed_goal=target_goal, now_utc=now)
+        assert exc_stale.value.code == "ceremony_class_mismatch"
+
+        # 4. Positive check: downgraded 'ordinary' class succeeds and installs exact target_sha!
+        n3_ok = enf.issue_per_change_nonce(
+            proposed_sha256=target_sha,
+            ceremony_class="ordinary",
+            now_utc=now,
+            nonce_ttl_seconds=300,
+        )
+        r3_ok = _sign_record(
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": KEY_HOST,
+                "signer": KEY_OWNER,
+                "sig_alg": "ed25519",
+                "baseline_sha256": base2_sha,
+                "proposed_sha256": target_sha,
+                "nonce": n3_ok,
+                "approval_seq": 3,
+                "verdict": "accept",
+                "ceremony_class": "ordinary",
+            },
+            KEY_TO_SEED[KEY_OWNER],
+        )
+        res_ok = enf.process_per_change(r3_ok, proposed_goal=target_goal, now_utc=now)
+        assert res_ok.decision == "applied"
+        assert store.snapshot()["applied_baseline_sha256"] == target_sha
+        assert target_sha not in store.snapshot()["persisted_rejects"]
+        assert enf.actuation_count == 2
 
 
 def test_competing_modes_hold_lifecycle_veto_reload_equivocation_same_mark_and_r10() -> None:
@@ -2303,18 +2565,46 @@ def test_competing_modes_hold_lifecycle_veto_reload_equivocation_same_mark_and_r
         assert res_hold.decision == "held"
         assert res_hold.hold_seconds == 120
 
-        # Hold timing: unconfirmed -> confirm -> monotonic rollback -> reboot reset -> re-confirm -> complete.
-        with pytest.raises(AE.EnforcementError):
+        # Hold timing: unconfirmed -> confirm -> monotonic rollback -> reboot reset -> re-confirm -> early +35s refused -> +120s complete.
+        assert enf.actuation_count == 0
+        assert store.snapshot()["grants"]["g-approve"]["application_seq_mark"] == 1
+        with pytest.raises(AE.EnforcementError) as exc_unconf:
             enf.complete_hold_window(prop1_sha, proposed_goal=prop1, now_mono=mono + 200.0, boot_epoch=boot, now_utc=now)
+        assert exc_unconf.value.code == "hold_display_unconfirmed"
+        assert enf.actuation_count == 0
+        assert store.snapshot()["grants"]["g-approve"]["application_seq_mark"] == 1
+
         enf.confirm_hold_displayed(prop1_sha, now_mono=mono, boot_epoch=boot)
-        with pytest.raises(AE.EnforcementError):
+        with pytest.raises(AE.EnforcementError) as exc_rb:
             enf.complete_hold_window(prop1_sha, proposed_goal=prop1, now_mono=mono - 5.0, boot_epoch=boot, now_utc=now)
-        # Reboot invalidates displayed confirmation; must re-confirm before completing.
-        with pytest.raises(AE.EnforcementError):
+        assert exc_rb.value.code == "monotonic_clock_rollback"
+        assert enf.actuation_count == 0
+        assert store.snapshot()["grants"]["g-approve"]["application_seq_mark"] == 1
+
+        # Reboot invalidates displayed confirmation and resets display state; must re-confirm before completing.
+        with pytest.raises(AE.EnforcementError) as exc_reboot:
             enf.complete_hold_window(prop1_sha, proposed_goal=prop1, now_mono=500.0, boot_epoch="boot-b", now_utc=now)
+        assert exc_reboot.value.code == "monotonic_boot_epoch_mismatch"
+        reset_hold = store.snapshot()["pending_holds"][prop1_sha]
+        assert reset_hold["displayed"] is False
+        assert reset_hold["first_shown_mono"] is None
+        assert reset_hold["boot_epoch"] is None
+        assert enf.actuation_count == 0
+
         enf.confirm_hold_displayed(prop1_sha, now_mono=500.0, boot_epoch="boot-b")
-        done = enf.complete_hold_window(prop1_sha, proposed_goal=prop1, now_mono=625.0, boot_epoch="boot-b", now_utc=now)
+        # Early completion at +35s (past 30s short hold, before 120s winning hold) MUST fail closed!
+        with pytest.raises(AE.EnforcementError) as exc_early:
+            enf.complete_hold_window(prop1_sha, proposed_goal=prop1, now_mono=535.0, boot_epoch="boot-b", now_utc=now)
+        assert exc_early.value.code == "hold_window_not_elapsed"
+        assert enf.actuation_count == 0
+        assert store.snapshot()["grants"]["g-approve"]["application_seq_mark"] == 1
+        assert prop1_sha in store.snapshot()["pending_holds"]
+
+        # Exact +120s completion succeeds.
+        done = enf.complete_hold_window(prop1_sha, proposed_goal=prop1, now_mono=620.0, boot_epoch="boot-b", now_utc=now)
         assert done.decision == "applied"
+        assert enf.actuation_count == 1
+        assert prop1_sha not in store.snapshot()["pending_holds"]
         assert store.snapshot()["grants"]["g-approve"]["application_seq_mark"] == 1
 
         # 2. Reload store and verify same-mark refusal on a VALID current baseline (not baseline mismatch!).
@@ -2393,6 +2683,70 @@ def test_competing_modes_hold_lifecycle_veto_reload_equivocation_same_mark_and_r
         with pytest.raises(AE.EnforcementError) as exc_veto:
             reloaded_enf2.process_standing_application(vetoed_app_raw, proposed_goal=prop2, now_utc=now)
         assert exc_veto.value.code == "persisted_reject_active"
+
+        # 3b. Competing standing-refusal dominates standing-approval/hold-window with zero reservation.
+        ref_not_after = _fmt_not_after(now + datetime.timedelta(seconds=3600))
+        ref_nonce = reloaded_enf2.issue_enrollment_nonce(
+            grant_id="g-refuse",
+            mode="standing-refusal",
+            covered_signers=[KEY_COVERED],
+            grant_class="ordinary",
+            developer_mode=False,
+            ceremony_level="ordinary",
+            hold_seconds=None,
+            not_after=ref_not_after,
+            now_utc=now,
+            nonce_ttl_seconds=300,
+        )
+        ref_enr = _sign_record(
+            {
+                "schema_version": 9,
+                "record_kind": "standing-enrollment",
+                "host": KEY_HOST,
+                "signer": KEY_OWNER,
+                "sig_alg": "ed25519",
+                "grant_id": "g-refuse",
+                "generation": 1,
+                "grant_state": "active",
+                "nonce": ref_nonce,
+                "mode": "standing-refusal",
+                "covered_signers": [KEY_COVERED],
+                "class": "ordinary",
+                "developer_mode": False,
+                "not_after": ref_not_after,
+            },
+            KEY_TO_SEED[KEY_OWNER],
+        )
+        assert reloaded_enf2.process_enrollment(ref_enr, now_utc=now).status == "accepted"
+        prop3, _, _ = _mutate_goal(prop1, change_kind="ordinary", rev=3)
+        prop3_sha = AE.canonical_sha256(prop3)
+        refused_app_raw = _sign_record(
+            {
+                "schema_version": 9,
+                "record_kind": "standing-application",
+                "host": KEY_HOST,
+                "signer": KEY_COVERED,
+                "sig_alg": "ed25519",
+                "grant_id": "g-approve",
+                "generation": 1,
+                "enrollment_nonce": enonce_a,
+                "application_seq": 2,
+                "baseline_sha256": prop1_sha,
+                "proposed_sha256": prop3_sha,
+                "ceremony_class": "ordinary",
+            },
+            KEY_TO_SEED[KEY_COVERED],
+        )
+        snap_before_ref = reloaded_store2.snapshot()
+        writes_before_ref = reloaded_store2.write_count
+        with pytest.raises(AE.EnforcementError) as exc_ref:
+            reloaded_enf2.process_standing_application(refused_app_raw, proposed_goal=prop3, now_utc=now)
+        assert exc_ref.value.code == "standing_refusal"
+        assert reloaded_enf2.actuation_count == 0
+        assert reloaded_store2.write_count == writes_before_ref
+        assert reloaded_store2.snapshot() == snap_before_ref
+        assert reloaded_store2.snapshot()["grants"]["g-approve"]["application_seq_mark"] == 1
+        assert reloaded_store2.snapshot()["pending_holds"] == {}
 
         # 4. R10: pre-loss signed standing application must fail after wipe/re-provision + same-ID re-enrollment.
         fresh_dir = tmp / "store-recovered"

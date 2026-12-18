@@ -453,6 +453,7 @@ class ApprovalSequenceOracle:
         derived_class: str,
         carved_out: bool,
         now_dt: datetime.datetime,
+        mixed_class: bool = False,
         display_confirmed: bool = False,
         now_mono: float | None = None,
         boot_epoch: str | None = None,
@@ -467,6 +468,8 @@ class ApprovalSequenceOracle:
             return OracleOutcome(ok=False, error_code="baseline_sha256_mismatch", zero_write=True)
         if carved_out:
             return OracleOutcome(ok=False, error_code="carve_out_device_trust", zero_write=True)
+        if mixed_class:
+            return OracleOutcome(ok=False, error_code="mixed_class_application", zero_write=True)
         if asserted_class != derived_class:
             return OracleOutcome(ok=False, error_code="ceremony_class_mismatch", zero_write=True)
         if signer in self.owner_keys:
