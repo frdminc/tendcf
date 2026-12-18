@@ -2297,6 +2297,45 @@ def stage_nix_module_tree(
     return snapshot.staging_root, snapshot.entry_nix
 
 
+def _resolve_safe_temp_base(allowed_dir: Path, lib_dir: Path) -> Path:
+    """Resolve a writable temporary parent directory without creating probe files,
+    failing closed with zero filesystem creations if the selected candidate equals
+    or lies inside `allowed_dir` or `lib_dir`."""
+    candidates: list[str] = []
+    if tempfile.tempdir is not None:
+        raw_td = os.fsdecode(tempfile.tempdir)
+        if raw_td:
+            candidates.append(raw_td)
+    else:
+        for env_name in ("TMPDIR", "TEMP", "TMP"):
+            val = os.environ.get(env_name)
+            if val:
+                candidates.append(val)
+        candidates.extend(("/tmp", "/var/tmp", "/usr/tmp", os.getcwd()))
+    for raw in candidates:
+        cand = Path(raw)
+        try:
+            st = cand.stat()
+        except OSError:
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            continue
+        resolved = cand.resolve()
+        if resolved == allowed_dir or resolved.is_relative_to(allowed_dir):
+            raise NixEvalError(
+                f"temporary staging directory {resolved} overlaps recipe directory {allowed_dir}; "
+                "set TMPDIR outside the recipe tree"
+            )
+        if resolved == lib_dir or resolved.is_relative_to(lib_dir):
+            raise NixEvalError(
+                f"temporary staging directory {resolved} overlaps Nix module library directory {lib_dir}; "
+                "set TMPDIR outside the module library"
+            )
+        if os.access(resolved, os.W_OK | os.X_OK):
+            return resolved
+    raise NixEvalError("no writable temporary directory available for Nix module staging")
+
+
 def eval_nix_module_file(
     module_file: Path | str,
     *,
@@ -2319,18 +2358,8 @@ def eval_nix_module_file(
     """
     allowed_dir, _ = _resolve_recipe_paths(module_file, recipe_dir=recipe_dir)
     lib_dir = nix_module_lib_dir()
-    temp_base = Path(tempfile.gettempdir()).resolve()
-    if temp_base == allowed_dir or temp_base.is_relative_to(allowed_dir):
-        raise NixEvalError(
-            f"temporary staging directory {temp_base} overlaps recipe directory {allowed_dir}; "
-            "set TMPDIR outside the recipe tree"
-        )
-    if temp_base == lib_dir or temp_base.is_relative_to(lib_dir):
-        raise NixEvalError(
-            f"temporary staging directory {temp_base} overlaps Nix module library directory {lib_dir}; "
-            "set TMPDIR outside the module library"
-        )
-    with tempfile.TemporaryDirectory(prefix="tendcf-nix-mod.") as td:
+    temp_base = _resolve_safe_temp_base(allowed_dir, lib_dir)
+    with tempfile.TemporaryDirectory(prefix="tendcf-nix-mod.", dir=str(temp_base)) as td:
         os.chmod(td, 0o700)
         snapshot = stage_nix_module_snapshot(
             module_file,

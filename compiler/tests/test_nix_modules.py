@@ -637,20 +637,44 @@ def test_stage_and_eval_reject_overlapping_staging_and_recipe_trees(
             nested_mod, recipe_dir=nested_recipe, staging_root=empty_parent_check
         )
 
-    # 3a. eval_nix_module_file when TMPDIR points inside recipe_dir must fail before creating a subdir.
-    monkeypatch.setenv("TMPDIR", str(nested_stage))
-    monkeypatch.setattr(tempfile, "tempdir", None)
-    with pytest.raises(nix_plugin.NixEvalError, match="overlaps recipe directory"):
-        nix_plugin.eval_nix_module_file(mod, recipe_dir=recipe_dir)
-    assert list(nested_stage.iterdir()) == []
+    # 3. eval_nix_module_file when TMPDIR equals or lies under recipe_dir OR lib_dir MUST fail
+    # closed with ZERO O_CREAT and ZERO mkdir syscalls (no tempfile.gettempdir() probe writes!).
+    lib_dir = nix_plugin.nix_module_lib_dir()
+    lib_subdir = lib_dir / "lib"
+    assert lib_subdir.is_dir()
 
-    # 3b. eval_nix_module_file when TMPDIR equals recipe_dir must also fail with zero new files.
-    before_entries = sorted(p.name for p in recipe_dir.iterdir())
-    monkeypatch.setenv("TMPDIR", str(recipe_dir))
-    monkeypatch.setattr(tempfile, "tempdir", None)
-    with pytest.raises(nix_plugin.NixEvalError, match="overlaps recipe directory"):
-        nix_plugin.eval_nix_module_file(mod, recipe_dir=recipe_dir)
-    assert sorted(p.name for p in recipe_dir.iterdir()) == before_entries
+    orig_open = os.open
+    orig_mkdir = os.mkdir
+    creations: list[tuple[str, Any]] = []
+
+    def _tracking_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        if flags & os.O_CREAT:
+            creations.append(("O_CREAT", os.fsdecode(path)))
+        return orig_open(path, flags, *args, **kwargs)
+
+    def _tracking_mkdir(path: Any, *args: Any, **kwargs: Any) -> None:
+        creations.append(("mkdir", os.fsdecode(path)))
+        return orig_mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", _tracking_open)
+    monkeypatch.setattr(os, "mkdir", _tracking_mkdir)
+    try:
+        for bad_tmp, expected_msg in (
+            (nested_stage, "overlaps recipe directory"),
+            (recipe_dir, "overlaps recipe directory"),
+            (lib_dir, "overlaps Nix module library directory"),
+            (lib_subdir, "overlaps Nix module library directory"),
+        ):
+            creations.clear()
+            monkeypatch.setenv("TMPDIR", str(bad_tmp))
+            monkeypatch.setattr(tempfile, "tempdir", None)
+            with pytest.raises(nix_plugin.NixEvalError, match=expected_msg):
+                nix_plugin.eval_nix_module_file(mod, recipe_dir=recipe_dir)
+            assert creations == [], f"unexpected filesystem creations for TMPDIR={bad_tmp}: {creations}"
+    finally:
+        monkeypatch.setattr(os, "open", orig_open)
+        monkeypatch.setattr(os, "mkdir", orig_mkdir)
+    assert list(nested_stage.iterdir()) == []
 
     # 4. Valid temporary checkout inside TMPDIR/src MUST SUCCEED because TemporaryDirectory
     # creates a sibling TMPDIR/tendcf-nix-mod.* outside TMPDIR/src (Finding #4).
