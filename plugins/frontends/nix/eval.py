@@ -2302,6 +2302,7 @@ def _resolve_safe_temp_base(allowed_dir: Path, lib_dir: Path) -> Path:
     failing closed with zero filesystem creations if the selected candidate equals
     or lies inside `allowed_dir` or `lib_dir`."""
     candidates: list[str] = []
+    include_cwd_fallback = False
     if tempfile.tempdir is not None:
         raw_td = os.fsdecode(tempfile.tempdir)
         if raw_td:
@@ -2311,15 +2312,20 @@ def _resolve_safe_temp_base(allowed_dir: Path, lib_dir: Path) -> Path:
             val = os.environ.get(env_name)
             if val:
                 candidates.append(val)
-        candidates.extend(("/tmp", "/var/tmp", "/usr/tmp", os.getcwd()))
-    for raw in candidates:
+        candidates.extend(("/tmp", "/var/tmp", "/usr/tmp"))
+        include_cwd_fallback = True
+
+    def _iter_candidates() -> list[str]:
+        return candidates
+
+    def _check_candidate(raw: str) -> Path | None:
         cand = Path(raw)
         try:
             st = cand.stat()
         except OSError:
-            continue
+            return None
         if not stat.S_ISDIR(st.st_mode):
-            continue
+            return None
         resolved = cand.resolve()
         if resolved == allowed_dir or resolved.is_relative_to(allowed_dir):
             raise NixEvalError(
@@ -2333,6 +2339,21 @@ def _resolve_safe_temp_base(allowed_dir: Path, lib_dir: Path) -> Path:
             )
         if os.access(resolved, os.W_OK | os.X_OK):
             return resolved
+        return None
+
+    for raw in _iter_candidates():
+        chosen = _check_candidate(raw)
+        if chosen is not None:
+            return chosen
+    if include_cwd_fallback:
+        try:
+            cwd = os.getcwd()
+        except OSError:
+            cwd = ""
+        if cwd:
+            chosen = _check_candidate(cwd)
+            if chosen is not None:
+                return chosen
     raise NixEvalError("no writable temporary directory available for Nix module staging")
 
 

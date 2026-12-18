@@ -700,6 +700,25 @@ def test_stage_and_eval_reject_overlapping_staging_and_recipe_trees(
     assert not seen_stage[0].is_relative_to(recipe_dir.resolve())
     assert not recipe_dir.resolve().is_relative_to(seen_stage[0])
 
+    # 5. Valid absolute TMPDIR/src MUST ALSO succeed when the process working directory has
+    # been unlinked (PR #227 Astra R3 Low #6: defer os.getcwd() fallback and ignore OSError).
+    orig_cwd = os.getcwd()
+    vanished_cwd = tmp_path / "vanished-cwd"
+    vanished_cwd.mkdir()
+    try:
+        os.chdir(vanished_cwd)
+        vanished_cwd.rmdir()
+        monkeypatch.setenv("TMPDIR", str(temp_parent.resolve()))
+        monkeypatch.setattr(tempfile, "tempdir", None)
+        res_vanished = nix_plugin.eval_nix_module_file(
+            mod.resolve(),
+            recipe_dir=recipe_dir.resolve(),
+            nix_instantiate=fake_nix.resolve(),
+        )
+        assert res_vanished == {"ok": True}
+    finally:
+        os.chdir(orig_cwd)
+
 
 # --- Real-Nix end-to-end tests (execute when nix-instantiate is available) ---
 
