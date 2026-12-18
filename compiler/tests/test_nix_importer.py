@@ -34,7 +34,8 @@ from tendcf.nix_importer import (
     write_import_output,
 )
 from tendcf.nix_subset import validate_closure
-from tendcf.sitemodel import Document, Schemas, SiteModel, validate_site_model
+from tendcf.plugins import load_plugin
+from tendcf.sitemodel import OPTIONAL_SITE_FILES, Document, Schemas, SiteModel, validate_site_model
 
 COMPILER = Path(__file__).resolve().parent.parent
 REPO_ROOT = COMPILER.parent
@@ -169,7 +170,20 @@ def test_darwin_user_agents_and_home_files_positive_import(schemas: Schemas) -> 
     )
 
     _validate_result_against_schemas(result, schemas)
-    assert result.not_carried == ()
+    assert [(e.option_path, e.reason) for e in result.not_carried] == [
+        (
+            "launchd.user.agents.calendar_batch.serviceConfig.StartCalendarInterval",
+            "unsupported_family",
+        ),
+        (
+            "launchd.user.agents.sync_agent.serviceConfig.StartCalendarInterval",
+            "unsupported_family",
+        ),
+        (
+            "launchd.user.agents.sync_agent.serviceConfig.StartInterval",
+            "unsupported_family",
+        ),
+    ]
     assert result.nix_module is not None
     _validate_nix_subset(result.nix_module)
 
@@ -1158,7 +1172,15 @@ def test_cli_round_trip_stdout_and_output_dir(tmp_path: Path, schemas: Schemas) 
             "detail": "root system LaunchDaemon refused in user-scope import",
             "option_path": "launchd.daemons.ignored-root",
             "reason": "privileged_scope_refused",
-        }
+        },
+        {
+            "detail": (
+                "launchd StartInterval schedule is not modeled in services.schema.json "
+                "and does not survive compilation into a launchd plist"
+            ),
+            "option_path": "launchd.user.agents.cli-demo.serviceConfig.StartInterval",
+            "reason": "unsupported_family",
+        },
     ]
 
     # 2. Subprocess CLI invocation writing `--output-dir` in YAML format + site.nix.
@@ -1189,7 +1211,7 @@ def test_cli_round_trip_stdout_and_output_dir(tmp_path: Path, schemas: Schemas) 
     summary = json.loads(proc_dir.stdout)
     assert summary["services_imported"] == 1
     assert summary["files_imported"] == 1
-    assert summary["not_carried_count"] == 1
+    assert summary["not_carried_count"] == 2
 
     # Schema-validate every emitted YAML file on disk.
     model = SiteModel(
@@ -1303,3 +1325,295 @@ def test_cli_main_in_process_and_write_import_output_symlink_refusal(
     with pytest.raises(NixImportError) as exc_plat:
         import_nix_snapshot({}, platform="windows")
     assert exc_plat.value.code == "invalid_option"
+
+
+# ---------------------------------------------------------------------------
+# Regression tests: PR #259 hardening (quoted-key secrets, launchd schedules,
+# and repeated --output-dir reconciliation)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "template"),
+    [
+        (".config/synthetic-app/creds.json", '{{"password": "{secret}"}}'),
+        (".config/synthetic-app/nested.json", '{{"auth": {{"apiKey": "{secret}"}}}}'),
+        (".config/synthetic-app/hyphen.json", '{{"auth": {{"client-secret": "{secret}"}}}}'),
+        (".config/synthetic-app/unicode.json", '{{"\\u0070assword": "{secret}"}}'),
+        (
+            ".config/synthetic-app/dupkey.json",
+            '{{"password": "{secret}", "password": ""}}',
+        ),
+        (".config/synthetic-app/container.json", '{{"secrets": {{"upstream": "{secret}"}}}}'),
+        (".config/synthetic-app/list.json", '{{"tokens": ["{secret}"]}}'),
+        (".config/synthetic-app/dq.toml", '"password" = "{secret}"\n'),
+        (".config/synthetic-app/sq.toml", "'api_token' = '{secret}'\n"),
+        (".config/synthetic-app/dotted.toml", 'auth."client-secret" = "{secret}"\n'),
+        (".config/synthetic-app/inline.toml", 'auth = {{ "password" = "{secret}" }}\n'),
+        (".config/synthetic-app/dq.yml", '"password": "{secret}"\n'),
+        (".config/synthetic-app/sq.yml", "'client-secret': '{secret}'\n"),
+        (".config/synthetic-app/flow.yml", '{{ "api_key": "{secret}" }}\n'),
+        (".config/synthetic-app/block.yml", '"password": |\n  {secret}\n'),
+        (".config/synthetic-app/seq.yml", '- "password": "{secret}"\n'),
+        (".config/synthetic-app/jsonc.jsonc", '// synthetic comment\n{{"password": "{secret}",}}\n'),
+    ],
+)
+def test_l6_secret_in_structured_and_quoted_key_files_refused_without_raw_echo(
+    rel_path: str,
+    template: str,
+) -> None:
+    sentinel = "synthetic-quoted-secret-sentinel-8811-never-echo"
+    file_text = template.format(secret=sentinel)
+    snapshot = {"home": {"file": {rel_path: {"text": file_text}}}}
+
+    with pytest.raises(SecretFieldRefusedError) as exc:
+        import_nix_snapshot(snapshot, platform="darwin", scope="user")
+    assert exc.value.code == "secret_field_refused"
+    assert sentinel not in str(exc.value)
+
+
+def test_l6_secret_quoted_json_not_carried_policy_excludes_without_echo(schemas: Schemas) -> None:
+    sentinel = "synthetic-json-not-carried-sentinel-9922-never-echo"
+    snapshot = {
+        "home": {
+            "file": {
+                ".config/synthetic-app/creds.json": {
+                    "text": json.dumps({"password": sentinel}),
+                },
+                ".config/synthetic-app/safe.json": {
+                    "text": json.dumps(
+                        {
+                            "host": "app.example.invalid",
+                            "password_required": False,
+                            "password_min_length": 12,
+                            "password": "",
+                            "password_policy": {"hash_algo": "argon2"},
+                        }
+                    ),
+                },
+            }
+        }
+    }
+
+    result = import_nix_snapshot(
+        snapshot,
+        options=ImportOptions(platform="darwin", scope="user", secret_policy="not_carried"),
+    )
+    _validate_result_against_schemas(result, schemas)
+    assert sorted(result.staged_files.keys()) == ["files/home/.config/synthetic-app/safe.json"]
+    assert [(e.option_path, e.reason) for e in result.not_carried] == [
+        ("home.file..config/synthetic-app/creds.json.text", "secret_field_refused")
+    ]
+    assert sentinel not in result.to_json()
+    assert sentinel not in result.to_yaml()
+    assert result.nix_module is not None
+    assert sentinel not in result.nix_module
+
+
+def test_l6_yaml_alias_payload_does_not_expand_and_still_catches_quoted_secret() -> None:
+    sentinel = "synthetic-yaml-alias-secret-sentinel-7733-never-echo"
+    yaml_with_alias = (
+        "a: &a [x, x, x, x]\n"
+        "b: &b [*a, *a, *a, *a]\n"
+        f'"password": "{sentinel}"\n'
+    )
+    snapshot = {"home": {"file": {".config/synthetic-app/alias.yml": {"text": yaml_with_alias}}}}
+
+    with pytest.raises(SecretFieldRefusedError) as exc:
+        import_nix_snapshot(snapshot, platform="darwin", scope="user")
+    assert exc.value.code == "secret_field_refused"
+    assert sentinel not in str(exc.value)
+
+
+def test_launchd_periodic_only_schedules_reported_not_carried_and_compile_truthfully(
+    schemas: Schemas,
+) -> None:
+    snapshot = {
+        "launchd": {
+            "user": {
+                "agents": {
+                    "interval-only": {
+                        "serviceConfig": {
+                            "Label": "com.example.synthetic.interval-only",
+                            "ProgramArguments": ["/usr/local/bin/interval-job"],
+                            "StartInterval": 600,
+                        }
+                    },
+                    "calendar-only": {
+                        "serviceConfig": {
+                            "Label": "com.example.synthetic.calendar-only",
+                            "ProgramArguments": ["/usr/local/bin/calendar-job"],
+                            "StartCalendarInterval": {"Hour": 4, "Minute": 30},
+                        }
+                    },
+                }
+            }
+        }
+    }
+
+    result = import_nix_snapshot(
+        snapshot,
+        platform="darwin",
+        scope="user",
+        host="mac-sched.example.invalid",
+        user="alice",
+    )
+    _validate_result_against_schemas(result, schemas)
+
+    assert [(e.option_path, e.reason) for e in result.not_carried] == [
+        (
+            "launchd.user.agents.calendar-only.serviceConfig.StartCalendarInterval",
+            "unsupported_family",
+        ),
+        (
+            "launchd.user.agents.interval-only.serviceConfig.StartInterval",
+            "unsupported_family",
+        ),
+    ]
+    assert result.schedules == {
+        "calendar-only": {"start_calendar_interval": [{"Hour": 4, "Minute": 30}]},
+        "interval-only": {"start_interval": 600},
+    }
+
+    # Confirm the launchd supervisor renderer indeed omits schedule fields (leaving
+    # both run_at_load and keep_alive false), proving why not_carried reporting is mandatory.
+    launchd_plugin = load_plugin("supervisor", "launchd", tendcf_root=REPO_ROOT)
+    for svc in result.services_doc["services"]:
+        entry_id, entry_doc, errors = launchd_plugin.render_service_entry(
+            svc,
+            bundle=svc["bundle"],
+            where="services.yml",
+            schema_version=9,
+        )
+        assert errors == []
+        assert entry_id == svc["launchd"]["label"]
+        assert entry_doc is not None
+        assert entry_doc["unit"]["launchd"]["run_at_load"] is False
+        assert entry_doc["unit"]["launchd"]["keep_alive"] is False
+
+
+def test_write_import_output_reconciles_stale_user_scope_and_staged_files_on_repeat(
+    tmp_path: Path,
+    schemas: Schemas,
+) -> None:
+    out_dir = tmp_path / "reused-out"
+    out_dir.mkdir()
+    unrelated = out_dir / "README.txt"
+    unrelated.write_text("operator-note\n", encoding="utf-8")
+
+    # Run 1: snapshot with two managed home files, YAML output + site.nix.
+    snap_with_files = {
+        "launchd": {
+            "user": {
+                "agents": {
+                    "demo": {
+                        "serviceConfig": {
+                            "Label": "com.example.synthetic.demo",
+                            "ProgramArguments": ["/usr/local/bin/demo"],
+                            "RunAtLoad": True,
+                        }
+                    }
+                }
+            }
+        },
+        "home": {
+            "file": {
+                ".config/synthetic/a.toml": {"text": "a = 1\n"},
+                ".config/synthetic/b.toml": {"text": "b = 2\n"},
+            }
+        },
+    }
+    res1 = import_nix_snapshot(snap_with_files, platform="darwin", scope="user")
+    _validate_result_against_schemas(res1, schemas)
+    write_import_output(res1, out_dir, output_format="yaml", write_nix=True)
+
+    user_scope_file = out_dir / OPTIONAL_SITE_FILES["user_scope"]
+    assert user_scope_file.is_file()
+    assert (out_dir / "site.nix").is_file()
+    assert (out_dir / "files/home/.config/synthetic/a.toml").is_file()
+    assert (out_dir / "files/home/.config/synthetic/b.toml").is_file()
+
+    # Run 2: repeat into the same --output-dir with ZERO managed files -> stale
+    # user-scope.yml and staged files/ tree MUST be removed.
+    snap_no_files = {
+        "launchd": {
+            "user": {
+                "agents": {
+                    "demo": {
+                        "serviceConfig": {
+                            "Label": "com.example.synthetic.demo",
+                            "ProgramArguments": ["/usr/local/bin/demo"],
+                            "RunAtLoad": True,
+                        }
+                    }
+                }
+            }
+        }
+    }
+    res2 = import_nix_snapshot(snap_no_files, platform="darwin", scope="user")
+    _validate_result_against_schemas(res2, schemas)
+    write_import_output(res2, out_dir, output_format="yaml", write_nix=True)
+
+    assert not user_scope_file.exists()
+    assert not (out_dir / "files").exists()
+    assert unrelated.read_text(encoding="utf-8") == "operator-note\n"
+
+    # Run 3: repeat with ONE replacement file and write_nix=False -> stale site.nix
+    # is removed and only the replacement staged file exists.
+    snap_one_file = {
+        "home": {
+            "file": {
+                ".config/synthetic/c.toml": {"text": "c = 3\n"},
+            }
+        }
+    }
+    res3 = import_nix_snapshot(snap_one_file, platform="darwin", scope="user")
+    _validate_result_against_schemas(res3, schemas)
+    write_import_output(res3, out_dir, output_format="yaml", write_nix=False)
+
+    assert user_scope_file.is_file()
+    assert not (out_dir / "site.nix").exists()
+    assert not (out_dir / "files/home/.config/synthetic/a.toml").exists()
+    assert not (out_dir / "files/home/.config/synthetic/b.toml").exists()
+    assert (out_dir / "files/home/.config/synthetic/c.toml").read_text(encoding="utf-8") == "c = 3\n"
+
+    # Run 4: switch format from YAML to JSON with zero files -> stale .yml Site Model
+    # files (including user-scope.yml) and files/ are removed cleanly.
+    write_import_output(res2, out_dir, output_format="json", write_nix=False)
+    for stem in ("services", "roles", "launchd-writers", "user-scope"):
+        assert not (out_dir / f"{stem}.yml").exists()
+    assert (out_dir / "services.json").is_file()
+    assert (out_dir / "roles.json").is_file()
+    assert (out_dir / "launchd-writers.json").is_file()
+    assert not (out_dir / "user-scope.json").exists()
+    assert not (out_dir / "files").exists()
+    assert unrelated.read_text(encoding="utf-8") == "operator-note\n"
+
+
+def test_write_import_output_refuses_symlinked_stale_artifacts_before_mutation(
+    tmp_path: Path,
+) -> None:
+    sentinel_target = tmp_path / "outside-target.txt"
+    sentinel_target.write_text("do-not-delete\n", encoding="utf-8")
+
+    # 1. Symlinked stale user-scope.yml is refused without unlinking target.
+    out_a = tmp_path / "out-symlink-us"
+    out_a.mkdir()
+    (out_a / "user-scope.yml").symlink_to(sentinel_target)
+    res_empty = import_nix_snapshot({}, platform="darwin", scope="user")
+    with pytest.raises(UnsafePathError) as exc_us:
+        write_import_output(res_empty, out_a, output_format="yaml")
+    assert exc_us.value.code == "symlink_refused"
+    assert sentinel_target.read_text(encoding="utf-8") == "do-not-delete\n"
+    assert not (out_a / "services.yml").exists()
+
+    # 2. Symlinked staged file inside files/ is refused without unlinking target.
+    out_b = tmp_path / "out-symlink-staged"
+    nested = out_b / "files" / "home"
+    nested.mkdir(parents=True)
+    (nested / "evil.conf").symlink_to(sentinel_target)
+    with pytest.raises(UnsafePathError) as exc_staged:
+        write_import_output(res_empty, out_b, output_format="yaml")
+    assert exc_staged.value.code == "symlink_refused"
+    assert sentinel_target.read_text(encoding="utf-8") == "do-not-delete\n"
+    assert not (out_b / "services.yml").exists()

@@ -39,6 +39,7 @@ import re
 import shlex
 import stat
 import sys
+import tomllib
 from typing import Any
 import unicodedata
 
@@ -171,11 +172,36 @@ _SECRET_VALUE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"[a-z][a-z0-9+.-]*://[^/\s:@]{1,64}:[^/\s@]{3,}@"),
 )
 
+_CAMEL_BOUNDARY_1_RE = re.compile(r"([a-z0-9])([A-Z])")
+_CAMEL_BOUNDARY_2_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
+_NON_ALNUM_RUN_RE = re.compile(r"[^A-Za-z0-9]+")
+
+_SECRET_CONTAINER_KEYS: frozenset[str] = frozenset(
+    {
+        "SECRET",
+        "SECRETS",
+        "TOKEN",
+        "TOKENS",
+        "PASSWORD",
+        "PASSWORDS",
+        "CREDENTIAL",
+        "CREDENTIALS",
+        "API_KEY",
+        "API_KEYS",
+        "AUTH_KEY",
+        "AUTH_KEYS",
+        "PRIVATE_KEY",
+        "PRIVATE_KEYS",
+    }
+)
+
+_NON_SECRET_UNQUOTED_LITERALS: frozenset[str] = frozenset({"true", "false", "null", "none"})
+
 _SECRET_FILE_ASSIGN_RE = re.compile(
-    r"(?im)^\s*(?:export\s+)?[A-Za-z0-9_.-]*"
-    r"(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|"
-    r"client[_-]?secret|access[_-]?key|signing[_-]?key|auth[_-]?key|credential)"
-    r"[A-Za-z0-9_.-]*\s*[:=]\s*[\"']?([^\s\"'#]{4,})"
+    r"(?m)(?:^\s*(?:-\s+)?(?:export\s+)?|[{,\[;]\s*)"
+    r"(?:(?:[A-Za-z0-9_-]+\.)*(?:\"([^\r\n\"]{1,128})\"|'([^\r\n']{1,128})')|([A-Za-z0-9_.-]{1,128}))"
+    r"\s*[:=]\s*"
+    r"(?:\"((?:[^\"\\\r\n]|\\.){1,})\"|'((?:[^'\\\r\n]|\\.){1,})'|([^\s\"'#,;}\]]{4,}))"
 )
 
 # Calendar interval ranges per launchd.plist(5).
@@ -891,8 +917,39 @@ def _is_validator_etc_relpath(relpath: str) -> bool:
     return False
 
 
+class _NoAliasSafeLoader(yaml.SafeLoader):
+    """YAML SafeLoader subclass that refuses anchors/aliases and caps node count during secret scanning."""
+
+    _max_nodes = 10_000
+
+    def __init__(self, stream: str) -> None:
+        super().__init__(stream)
+        self._node_count = 0
+
+    def compose_node(self, parent: yaml.Node | None, index: Any) -> yaml.Node:
+        if self.check_event(yaml.AliasEvent):
+            raise yaml.YAMLError("YAML aliases are disallowed during secret scan")
+        self._node_count += 1
+        if self._node_count > self._max_nodes:
+            raise yaml.YAMLError("YAML node limit exceeded during secret scan")
+        return super().compose_node(parent, index)
+
+
+def _normalize_secret_key(key: str) -> str:
+    split_camel = _CAMEL_BOUNDARY_1_RE.sub(r"\1_\2", key)
+    split_camel = _CAMEL_BOUNDARY_2_RE.sub(r"\1_\2", split_camel)
+    return _NON_ALNUM_RUN_RE.sub("_", split_camel).strip("_").upper()
+
+
 def _looks_like_secret_key(key: str) -> bool:
-    return bool(_SECRET_KEY_TOKEN_RE.search(key.upper()))
+    normalized = _normalize_secret_key(key)
+    if not normalized:
+        return False
+    return bool(_SECRET_KEY_TOKEN_RE.search(normalized))
+
+
+def _is_secret_container_key(key: str) -> bool:
+    return _normalize_secret_key(key) in _SECRET_CONTAINER_KEYS
 
 
 def _looks_like_secret_value(value: str) -> bool:
@@ -902,10 +959,159 @@ def _looks_like_secret_value(value: str) -> bool:
     return False
 
 
+def _structured_has_nonempty_str(value: Any, *, depth: int = 0) -> bool:
+    if depth > MAX_JSON_DEPTH:
+        return True
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, (list, tuple)):
+        return any(_structured_has_nonempty_str(item, depth=depth + 1) for item in value)
+    if isinstance(value, Mapping):
+        return any(_structured_has_nonempty_str(v, depth=depth + 1) for v in value.values())
+    return False
+
+
+def _structured_pair_contains_secret(key: Any, value: Any, *, depth: int = 0) -> bool:
+    if depth > MAX_JSON_DEPTH:
+        return True
+    if isinstance(key, str) and _looks_like_secret_key(key):
+        if isinstance(value, str) and value.strip():
+            return True
+        if isinstance(value, (list, tuple)) and _structured_has_nonempty_str(value, depth=depth + 1):
+            return True
+        if isinstance(value, Mapping) and _is_secret_container_key(key):
+            if _structured_has_nonempty_str(value, depth=depth + 1):
+                return True
+    return _structured_value_contains_secret(value, depth=depth + 1)
+
+
+def _structured_value_contains_secret(value: Any, *, depth: int = 0) -> bool:
+    if depth > MAX_JSON_DEPTH:
+        return True
+    if isinstance(value, str):
+        return _looks_like_secret_value(value)
+    if isinstance(value, (list, tuple)):
+        return any(_structured_value_contains_secret(item, depth=depth + 1) for item in value)
+    if isinstance(value, Mapping):
+        return any(
+            _structured_pair_contains_secret(k, v, depth=depth + 1)
+            for k, v in value.items()
+        )
+    return False
+
+
+def _json_text_contains_secret(text: str) -> bool:
+    stripped = text.lstrip()
+    if not stripped or stripped[0] not in "{[":
+        return False
+    found = False
+
+    def _inspect_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        nonlocal found
+        if not found:
+            for key, val in pairs:
+                if _structured_pair_contains_secret(key, val):
+                    found = True
+                    break
+        return dict(pairs)
+
+    try:
+        parsed = json.loads(text, object_pairs_hook=_inspect_pairs)
+    except (json.JSONDecodeError, ValueError, RecursionError):
+        return False
+    if found:
+        return True
+    return _structured_value_contains_secret(parsed)
+
+
+def _toml_text_contains_secret(text: str) -> bool:
+    if "=" not in text:
+        return False
+    try:
+        parsed = tomllib.loads(text)
+    except (tomllib.TOMLDecodeError, ValueError, RecursionError):
+        return False
+    return _structured_value_contains_secret(parsed)
+
+
+def _yaml_node_has_nonempty_str(node: yaml.Node, *, depth: int = 0) -> bool:
+    if depth > MAX_JSON_DEPTH:
+        return True
+    if isinstance(node, yaml.ScalarNode):
+        return node.tag == "tag:yaml.org,2002:str" and bool(node.value.strip())
+    if isinstance(node, yaml.SequenceNode):
+        return any(_yaml_node_has_nonempty_str(item, depth=depth + 1) for item in node.value)
+    if isinstance(node, yaml.MappingNode):
+        return any(_yaml_node_has_nonempty_str(val, depth=depth + 1) for _, val in node.value)
+    return False
+
+
+def _yaml_node_contains_secret(node: yaml.Node, *, depth: int = 0) -> bool:
+    if depth > MAX_JSON_DEPTH:
+        return True
+    if isinstance(node, yaml.ScalarNode):
+        return node.tag == "tag:yaml.org,2002:str" and _looks_like_secret_value(node.value)
+    if isinstance(node, yaml.SequenceNode):
+        return any(_yaml_node_contains_secret(item, depth=depth + 1) for item in node.value)
+    if isinstance(node, yaml.MappingNode):
+        for key_node, val_node in node.value:
+            if isinstance(key_node, yaml.ScalarNode) and key_node.tag == "tag:yaml.org,2002:str":
+                key_str = key_node.value
+                if _looks_like_secret_key(key_str):
+                    if isinstance(val_node, yaml.ScalarNode):
+                        if val_node.tag == "tag:yaml.org,2002:str" and val_node.value.strip():
+                            return True
+                    elif isinstance(val_node, yaml.SequenceNode):
+                        if _yaml_node_has_nonempty_str(val_node, depth=depth + 1):
+                            return True
+                    elif isinstance(val_node, yaml.MappingNode) and _is_secret_container_key(key_str):
+                        if _yaml_node_has_nonempty_str(val_node, depth=depth + 1):
+                            return True
+            if _yaml_node_contains_secret(key_node, depth=depth + 1):
+                return True
+            if _yaml_node_contains_secret(val_node, depth=depth + 1):
+                return True
+    return False
+
+
+def _yaml_text_contains_secret(text: str) -> bool:
+    if ":" not in text:
+        return False
+    try:
+        for doc_node in yaml.compose_all(text, Loader=_NoAliasSafeLoader):
+            if doc_node is not None and _yaml_node_contains_secret(doc_node):
+                return True
+    except (yaml.YAMLError, ValueError, RecursionError):
+        return False
+    return False
+
+
+def _regex_file_assign_contains_secret(text: str) -> bool:
+    for match in _SECRET_FILE_ASSIGN_RE.finditer(text):
+        key = match.group(1) or match.group(2) or match.group(3)
+        if key is None or not _looks_like_secret_key(key):
+            continue
+        quoted_val = match.group(4) or match.group(5)
+        if quoted_val is not None:
+            if quoted_val.strip():
+                return True
+            continue
+        unquoted_val = match.group(6)
+        if unquoted_val is not None and unquoted_val.lower() not in _NON_SECRET_UNQUOTED_LITERALS:
+            return True
+    return False
+
+
 def _file_text_contains_secret(text: str) -> bool:
     if _looks_like_secret_value(text):
         return True
-    return bool(_SECRET_FILE_ASSIGN_RE.search(text))
+    if _json_text_contains_secret(text):
+        return True
+    if _toml_text_contains_secret(text):
+        return True
+    if _yaml_text_contains_secret(text):
+        return True
+    return _regex_file_assign_contains_secret(text)
 
 
 def _sanitize_identifier(raw_name: str, *, option_path: str) -> str:
@@ -1464,6 +1670,11 @@ class _ImporterState:
                 )
                 sched_entry["start_interval"] = interval
                 notes_parts.append(f"start_interval={interval}")
+                self.add_not_carried(
+                    f"{sc_path}.StartInterval",
+                    "unsupported_family",
+                    "launchd StartInterval schedule is not modeled in services.schema.json and does not survive compilation into a launchd plist",
+                )
 
             if "StartCalendarInterval" in sc and sc["StartCalendarInterval"] is not None:
                 cal = self._parse_start_calendar_interval(
@@ -1472,6 +1683,11 @@ class _ImporterState:
                 sched_entry["start_calendar_interval"] = cal
                 notes_parts.append(
                     "start_calendar_interval=" + json.dumps(cal, sort_keys=True, separators=(",", ":"))
+                )
+                self.add_not_carried(
+                    f"{sc_path}.StartCalendarInterval",
+                    "unsupported_family",
+                    "launchd StartCalendarInterval schedule is not modeled in services.schema.json and does not survive compilation into a launchd plist",
                 )
 
             working_dir: str | None = None
@@ -3037,10 +3253,104 @@ def import_nix_file(
     )
 
 
+_IMPORTER_SITE_DOC_STEMS: tuple[str, ...] = (
+    "services",
+    "roles",
+    "launchd-writers",
+    "user-scope",
+)
+
+
+def _assert_no_symlink_components(root: Path, rel_path: str) -> None:
+    """Refuse any existing symlink component along `root / rel_path`."""
+    current = root
+    for part in Path(rel_path).parts:
+        current = current / part
+        if current.is_symlink():
+            raise UnsafePathError(
+                f"refusing to traverse or write through symlink: {rel_path}",
+                code="symlink_refused",
+            )
+
+
+def _verify_regular_output_path(path: Path) -> None:
+    """Fail closed if an importer output file path is a symlink or directory."""
+    if path.is_symlink():
+        raise UnsafePathError(
+            f"refusing to touch symlinked output path: {path.name}",
+            code="symlink_refused",
+        )
+    if path.exists() and path.is_dir():
+        raise UnsafePathError(
+            f"refusing to overwrite directory at output file path: {path.name}",
+            code="unsafe_path",
+        )
+
+
+def _verify_symlink_free_dir(directory: Path) -> None:
+    """Verify `directory` (if present) is a real directory containing zero symlinks."""
+    if directory.is_symlink():
+        raise UnsafePathError(
+            f"refusing to touch symlinked output directory: {directory.name}",
+            code="symlink_refused",
+        )
+    if not directory.exists():
+        return
+    if not directory.is_dir():
+        raise UnsafePathError(
+            f"expected directory at staged output path: {directory.name}",
+            code="unsafe_path",
+        )
+    for dirpath, dirnames, filenames in os.walk(directory, topdown=True, followlinks=False):
+        base = Path(dirpath)
+        for name in dirnames:
+            if (base / name).is_symlink():
+                raise UnsafePathError(
+                    f"refusing to traverse symlinked staged directory: {name}",
+                    code="symlink_refused",
+                )
+        for name in filenames:
+            if (base / name).is_symlink():
+                raise UnsafePathError(
+                    f"refusing to touch symlinked staged file: {name}",
+                    code="symlink_refused",
+                )
+
+
+def _remove_verified_file(path: Path) -> None:
+    _verify_regular_output_path(path)
+    if path.exists():
+        path.unlink()
+
+
+def _remove_verified_dir(directory: Path) -> None:
+    _verify_symlink_free_dir(directory)
+    if not directory.exists():
+        return
+    for dirpath, dirnames, filenames in os.walk(directory, topdown=False, followlinks=False):
+        base = Path(dirpath)
+        for name in filenames:
+            target = base / name
+            if target.is_symlink():
+                raise UnsafePathError(
+                    f"refusing to remove symlinked staged file: {name}",
+                    code="symlink_refused",
+                )
+            target.unlink()
+        for name in dirnames:
+            target = base / name
+            if target.is_symlink():
+                raise UnsafePathError(
+                    f"refusing to remove symlinked staged directory: {name}",
+                    code="symlink_refused",
+                )
+            target.rmdir()
+    directory.rmdir()
+
+
 def _write_regular_file(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.is_symlink():
-        raise UnsafePathError(f"refusing to write through symlink: {path.name}", code="symlink_refused")
+    _verify_regular_output_path(path)
     path.write_text(content, encoding="utf-8")
 
 
@@ -3051,16 +3361,57 @@ def write_import_output(
     output_format: str = "yaml",
     write_nix: bool = True,
 ) -> dict[str, Path]:
-    """Write Site Model documents, `not-carried.json`, staged files, and optional `site.nix`."""
+    """Write Site Model documents, `not-carried.json`, staged files, and optional `site.nix`.
+
+    Reconciles previously generated importer outputs in `output_dir` so repeated
+    imports into an existing directory never retain stale `user-scope.*`,
+    alternate-format Site Model files, `site.nix`, or obsolete `files/` entries.
+    """
     if output_format not in {"yaml", "json"}:
         raise NixImportError(f"unsupported output format {output_format!r}", code="invalid_option")
     out_root = Path(output_dir)
     if out_root.is_symlink():
         raise UnsafePathError("output directory must not be a symlink", code="symlink_refused")
+    if out_root.exists() and not out_root.is_dir():
+        raise UnsafePathError("output directory path is not a directory", code="unsafe_path")
     out_root.mkdir(parents=True, exist_ok=True)
     resolved_root = out_root.resolve(strict=True)
 
     ext = "yml" if output_format == "yaml" else "json"
+    other_ext = "json" if ext == "yml" else "yml"
+
+    # Fail-closed preflight before mutating disk state: verify no importer-owned
+    # output path or staged file path traverses a symlink or escapes `resolved_root`.
+    for stem in _IMPORTER_SITE_DOC_STEMS:
+        _verify_regular_output_path(resolved_root / f"{stem}.{ext}")
+        _verify_regular_output_path(resolved_root / f"{stem}.{other_ext}")
+    _verify_regular_output_path(resolved_root / "not-carried.json")
+    _verify_regular_output_path(resolved_root / "site.nix")
+    staged_root = resolved_root / "files"
+    _verify_symlink_free_dir(staged_root)
+
+    staged_targets: list[tuple[str, Path, str]] = []
+    for rel_path, content in sorted(result.staged_files.items()):
+        _validate_rel_path(rel_path, option_path=f"staged_files.{rel_path}")
+        _assert_no_symlink_components(resolved_root, rel_path)
+        dest = (resolved_root / rel_path).resolve(strict=False)
+        try:
+            dest.relative_to(resolved_root)
+        except ValueError as exc:
+            raise UnsafePathError(
+                f"staged file escapes output directory: {rel_path}",
+                code="unsafe_path",
+            ) from exc
+        staged_targets.append((rel_path, dest, content))
+
+    # Reconcile stale importer outputs from previous runs in the same directory.
+    for stem in _IMPORTER_SITE_DOC_STEMS:
+        _remove_verified_file(resolved_root / f"{stem}.{other_ext}")
+    if result.user_scope_doc is None:
+        _remove_verified_file(resolved_root / f"user-scope.{ext}")
+    if not (write_nix and result.nix_module is not None):
+        _remove_verified_file(resolved_root / "site.nix")
+    _remove_verified_dir(staged_root)
 
     def _serialize(doc: dict[str, Any]) -> str:
         if output_format == "yaml":
@@ -3100,16 +3451,8 @@ def write_import_output(
         _write_regular_file(nix_dest, result.nix_module)
         written["site_nix"] = nix_dest
 
-    for rel_path, content in sorted(result.staged_files.items()):
-        _validate_rel_path(rel_path, option_path=f"staged_files.{rel_path}")
-        dest = (resolved_root / rel_path).resolve(strict=False)
-        try:
-            dest.relative_to(resolved_root)
-        except ValueError as exc:
-            raise UnsafePathError(
-                f"staged file escapes output directory: {rel_path}",
-                code="unsafe_path",
-            ) from exc
+    for rel_path, dest, content in staged_targets:
+        _assert_no_symlink_components(resolved_root, rel_path)
         _write_regular_file(dest, content)
         written[f"staged:{rel_path}"] = dest
 
