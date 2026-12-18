@@ -81,22 +81,26 @@ _ROLLBACK_REFUSAL_CODES = frozenset(
         "anchor_authority_mismatch",
     }
 )
-_EPHEMERAL_PREFIXES_LOWER = (
+_EPHEMERAL_ROOTS_LOWER = (
     "/tmp",
-    "/private/tmp",
     "/var/tmp",
-    "/private/var/tmp",
     "/var/folders",
-    "/private/var/folders",
-    "/system/volumes/data/tmp",
-    "/system/volumes/data/private/tmp",
-    "/system/volumes/data/var/tmp",
-    "/system/volumes/data/private/var/tmp",
-    "/system/volumes/data/private/var/folders",
-    "/dev/shm",
-    "/run",
     "/var/run",
-    "/private/var/run",
+    "/run",
+    "/dev/shm",
+)
+_EPHEMERAL_PREFIXES_LOWER = tuple(
+    sorted(
+        {
+            pref
+            for root in _EPHEMERAL_ROOTS_LOWER
+            for pref in (
+                (root, f"/private{root}", f"/system/volumes/data{root}", f"/system/volumes/data/private{root}")
+                if root.startswith(("/tmp", "/var/"))
+                else (root,)
+            )
+        }
+    )
 )
 
 
@@ -493,14 +497,14 @@ def _inspect_darwin_apfs_volume(path: Path) -> dict[str, Any]:
                     container_uuid = cu
                 for vol in cont.get("Volumes", []):
                     if vol.get("APFSVolumeUUID") == vol_uuid:
-                        raw_roles = vol.get("Roles")
-                        if raw_roles is None:
-                            roles = []
-                        elif isinstance(raw_roles, list) and all(isinstance(r, str) for r in raw_roles):
-                            roles = list(raw_roles)
+                        # macOS diskutil apfs list explicitly emits `"Roles": []` for unroled APFS volumes;
+                        # never treat an omitted or non-list Roles field as an empty role list.
+                        if "Roles" in vol and isinstance(vol["Roles"], list) and all(isinstance(r, str) for r in vol["Roles"]):
+                            roles = list(vol["Roles"])
+                            found_in_apfs_list = True
                         else:
                             roles = None
-                        found_in_apfs_list = roles is not None
+                            found_in_apfs_list = False
                         break
 
     is_primary_boot_data = bool(
@@ -740,8 +744,11 @@ def build_volume_plan(
             "a=plistlib.loads(os.environ[\"AFTER_PLIST\"].encode()); "
             "cs=lambda p: [c for c in p.get(\"Containers\",[]) if c.get(\"ContainerReference\")==sys.argv[1]]; "
             "bc,ac=cs(b),cs(a); assert len(bc)==1 and len(ac)==1, (len(bc),len(ac)); "
-            "u=lambda c: [v.get(\"APFSVolumeUUID\") for v in c[0].get(\"Volumes\",[])]; "
-            "bu,au=u(bc),u(ac); assert all(isinstance(x,str) and x for x in bu+au); "
+            "bv,av=bc[0].get(\"Volumes\"),ac[0].get(\"Volumes\"); "
+            "assert isinstance(bv,list) and isinstance(av,list); "
+            "bu=[v.get(\"APFSVolumeUUID\") if isinstance(v,dict) else None for v in bv]; "
+            "au=[v.get(\"APFSVolumeUUID\") if isinstance(v,dict) else None for v in av]; "
+            "assert all(isinstance(x,str) and x for x in bu+au); "
             "added=set(au)-set(bu); assert len(added)==1, added; uid=next(iter(added)); "
             "d=plistlib.loads(subprocess.check_output([\"/usr/sbin/diskutil\",\"info\",\"-plist\",uid])); "
             "assert d.get(\"VolumeUUID\")==uid and d.get(\"APFSContainerReference\")==sys.argv[1] and d.get(\"Internal\") is True and "

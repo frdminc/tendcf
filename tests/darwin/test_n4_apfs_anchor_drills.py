@@ -126,6 +126,16 @@ class N4VolumePlanTests(unittest.TestCase):
             N4.select_new_apfs_volume(
                 {"Containers": []}, after, expected_container="disk3", expected_name="TendcfAnchor", expected_mount="/Volumes/TendcfAnchor", info_by_uuid=good_info
             )
+        # Missing or malformed Volumes key in before/after container refused
+        for bad_b, bad_a in (
+            ({"Containers": [{"ContainerReference": "disk3"}]}, after),
+            ({"Containers": [{"ContainerReference": "disk3", "Volumes": "not-a-list"}]}, after),
+            (before, {"Containers": [{"ContainerReference": "disk3"}]}),
+        ):
+            with self.assertRaises(RuntimeError):
+                N4.select_new_apfs_volume(
+                    bad_b, bad_a, expected_container="disk3", expected_name="TendcfAnchor", expected_mount="/Volumes/TendcfAnchor", info_by_uuid=good_info
+                )
         # Multiple added volumes refused
         after_two = {
             "Containers": [
@@ -203,6 +213,8 @@ class N4VolumePlanTests(unittest.TestCase):
                 }
             ).decode("utf-8")
             missing_before_xml = plistlib.dumps({"Containers": []}).decode("utf-8")
+            missing_vols_xml = plistlib.dumps({"Containers": [{"ContainerReference": "disk3"}]}).decode("utf-8")
+            bad_vols_xml = plistlib.dumps({"Containers": [{"ContainerReference": "disk3", "Volumes": "bad"}]}).decode("utf-8")
 
             def _run_verifier(b_xml: str, a_xml: str, mode: str) -> subprocess.CompletedProcess[str]:
                 bash_bin = N4.shutil.which("bash") or "/bin/bash"
@@ -226,6 +238,8 @@ class N4VolumePlanTests(unittest.TestCase):
             self.assertEqual(ok.stdout, "/Volumes/TendcfAnchor")
             self.assertNotEqual(_run_verifier(before_xml, after_one_xml, "bad_uuid").returncode, 0)
             self.assertNotEqual(_run_verifier(missing_before_xml, after_one_xml, "ok").returncode, 0)
+            self.assertNotEqual(_run_verifier(missing_vols_xml, after_one_xml, "ok").returncode, 0)
+            self.assertNotEqual(_run_verifier(bad_vols_xml, after_one_xml, "ok").returncode, 0)
             self.assertNotEqual(_run_verifier(before_xml, after_two_xml, "ok").returncode, 0)
 
     def test_cli_plan_volume_json_under_isolated_python(self) -> None:
@@ -308,11 +322,14 @@ class N4SecurityAndHygieneTests(unittest.TestCase):
             self.assertIn("already exists", str(cm_ex.exception))
             self.assertEqual(existing.read_bytes(), b"{}")
 
-            # Case-variant, Data-alias, and /dev/shm ephemeral paths refused for both manifest and state-parent!
+            # Case-variant, Data-alias (both bare and /private), and /dev/shm ephemeral paths refused for both manifest and state-parent!
             for bad_eph in (
                 Path("/PRIVATE/TMP/tendcf-n4-bad.json"),
                 Path("/dev/shm/sub/tendcf-n4-bad.json"),
                 Path("/System/Volumes/Data/private/tmp/sub/tendcf-n4-bad.json"),
+                Path("/System/Volumes/Data/var/folders/sub/tendcf-n4-bad.json"),
+                Path("/System/Volumes/Data/var/run/sub/tendcf-n4-bad.json"),
+                Path("/SYSTEM/VOLUMES/DATA/PRIVATE/VAR/RUN/sub/tendcf-n4-bad.json"),
             ):
                 with self.assertRaises(RuntimeError, msg=str(bad_eph)) as cm_eph:
                     N4._check_not_ephemeral_persistent_path(bad_eph, label="test")
@@ -398,7 +415,7 @@ class N4SecurityAndHygieneTests(unittest.TestCase):
         data_uuid = "00000000-0000-0000-0000-000000000001"
         anc_uuid = "00000000-0000-0000-0000-000000000002"
 
-        def _make_fake_run(cont_ref: str, *, anchor_roles: list[str] | None, include_anchor: bool):
+        def _make_fake_run(cont_ref: str, *, anchor_roles: list[str] | None, include_anchor: bool, omit_anchor_roles: bool = False):
             def _fake_run(argv, **kw):
                 if argv[0].endswith("df"):
                     p = argv[-1]
@@ -429,7 +446,10 @@ class N4SecurityAndHygieneTests(unittest.TestCase):
                 if argv[1] == "apfs":
                     vols = [{"APFSVolumeUUID": data_uuid, "Roles": ["Data"]}]
                     if include_anchor:
-                        vols.append({"APFSVolumeUUID": anc_uuid, "Roles": anchor_roles or []})
+                        anc_entry: dict[str, object] = {"APFSVolumeUUID": anc_uuid}
+                        if not omit_anchor_roles:
+                            anc_entry["Roles"] = anchor_roles if anchor_roles is not None else []
+                        vols.append(anc_entry)
                     return subprocess.CompletedProcess(
                         argv,
                         0,
@@ -471,7 +491,14 @@ class N4SecurityAndHygieneTests(unittest.TestCase):
                 an_bad_role = N4._inspect_darwin_apfs_volume(Path("/Volumes/TendcfAnchor/tendcf-anchor"))
                 self.assertFalse(an_bad_role["is_dedicated_anchor"])
 
-            # 3. Missing anchor membership in `diskutil apfs list` is REFUSED!
+            # 3. Omitted `Roles` key in APFS inventory is REFUSED (never coerced to [])!
+            with mock.patch.object(N4.subprocess, "run", side_effect=_make_fake_run("disk3", anchor_roles=None, include_anchor=True, omit_anchor_roles=True)):
+                an_omitted = N4._inspect_darwin_apfs_volume(Path("/Volumes/TendcfAnchor/tendcf-anchor"))
+                self.assertFalse(an_omitted["found_in_apfs_list"])
+                self.assertFalse(an_omitted["is_dedicated_anchor"])
+                self.assertFalse(an_omitted["has_volume_identity"])
+
+            # 4. Missing anchor membership in `diskutil apfs list` is REFUSED!
             with mock.patch.object(N4.subprocess, "run", side_effect=_make_fake_run("disk3", anchor_roles=[], include_anchor=False)):
                 an_missing = N4._inspect_darwin_apfs_volume(Path("/Volumes/TendcfAnchor/tendcf-anchor"))
                 self.assertFalse(an_missing["found_in_apfs_list"])
