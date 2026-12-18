@@ -624,6 +624,7 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
                 "info = plistlib.loads(subprocess.check_output(['/usr/sbin/diskutil', 'info', '-plist', df])); "
                 "cont = info['APFSContainerReference']; "
                 f"subprocess.check_call(['sudo', '-n', '/usr/sbin/diskutil', 'apfs', 'addVolume', cont, 'APFS', '{CANARY_ANCHOR_VOL}', '-quota', '256m']); "
+                f"subprocess.check_call(['sudo', '-n', '/bin/chmod', '0755', '/Volumes/{CANARY_ANCHOR_VOL}']); "
                 f"subprocess.check_call(['sudo', '-n', '/usr/bin/tmutil', 'addexclusion', '-v', '/Volumes/{CANARY_ANCHOR_VOL}']); "
                 f"subprocess.check_call(['sudo', '-n', '/usr/bin/touch', '/Volumes/{CANARY_ANCHOR_VOL}/.metadata_never_index']); "
                 f"subprocess.check_call(['sudo', '-n', '/bin/mkdir', '-p', '{GUEST_ANCHOR_DIR}']); "
