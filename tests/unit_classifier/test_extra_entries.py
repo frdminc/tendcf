@@ -471,6 +471,199 @@ class TestUnitClassifierIntegration(unittest.TestCase):
         self.assertEqual(dev["migration_completion_pct"], 33.33)
         self.assertEqual(report["summary"]["not_yet_migrated_backlog"], 2)
 
+    def test_direct_unit_classifier_not_run_fails_closed_for_launchd_file_only_capsule(self) -> None:
+        # Hermetic reproduction of P1: launchd goal with comprehensive file-only
+        # capsule domain and direct unit_classifier output (extra_scan='not-run').
+        goal = _make_goal(
+            supervisor="launchd",
+            extra_domains={
+                "capsule": {
+                    "coverage": "comprehensive",
+                    "entries": {
+                        "file": {
+                            "/Users/alice/.config/app/main.conf": _v11_file(),
+                        }
+                    },
+                }
+            },
+        )
+        uc_out = uc.classify(FakeSystem(), uc.load_claims(goal))
+        self.assertEqual(uc_out["summary"]["extra_scan"], "not-run")
+
+        report = ee.build_extra_entries_report(goal, uc_out)
+        self.assertEqual(report["overall_status"], "violation")
+        cap = report["domains"]["capsule"]
+        self.assertEqual(cap["extra_scan"], "not-run")
+        self.assertIsNone(cap["extra_entries"])
+        self.assertEqual(cap["unknown_entries"], 1)
+        self.assertEqual(cap["domain_status"], "violation")
+        self.assertIsNone(cap["migration_completion_pct"])
+        self.assertIsNone(report["summary"]["migration_completion_pct"])
+        self.assertIn(
+            {
+                "category": "scan_incomplete",
+                "kind": "domain",
+                "entry_id": "capsule",
+                "reason_code": "domain_inventory_missing",
+            },
+            cap["findings"],
+        )
+
+        # Also verify the real v11 launchd example fails closed across all non-unmanaged domains.
+        v11_goal = ee.load_json_file(_REPO_ROOT / "examples" / "v11" / "goal-file.json")
+        v11_uc = uc.classify(FakeSystem(), uc.load_claims(v11_goal))
+        self.assertEqual(v11_uc["summary"]["extra_scan"], "not-run")
+        v11_report = ee.build_extra_entries_report(v11_goal, v11_uc)
+        self.assertEqual(v11_report["overall_status"], "violation")
+        for dname in ("supervision", "ade-capsule", "dev-links"):
+            dom_out = v11_report["domains"][dname]
+            self.assertEqual(dom_out["extra_scan"], "not-run", msg=dname)
+            self.assertIsNone(dom_out["extra_entries"], msg=dname)
+            self.assertEqual(dom_out["domain_status"], "violation", msg=dname)
+            self.assertGreaterEqual(dom_out["unknown_entries"], 1, msg=dname)
+
+    def test_direct_unit_classifier_complete_fails_closed_for_unscanned_and_mixed_domains(self) -> None:
+        # (a) Systemd goal with clean service-only supervision + unscanned path domains.
+        goal = _make_goal(
+            supervisor="systemd",
+            extra_domains={
+                "supervision": {
+                    "coverage": "comprehensive",
+                    "entries": {
+                        "service": {"app-web.service": _systemd_service()},
+                        "unit-writer": {"app-*": {"state": "present", "writer": "cfengine"}},
+                    },
+                },
+                "capsule": {
+                    "coverage": "comprehensive",
+                    "entries": {
+                        "file": {"/etc/app/main.conf": _v11_file(owner="root")},
+                    },
+                },
+                "dev-links": {
+                    "coverage": "not-yet-migrated",
+                    "entries": {
+                        "symlink": {"/usr/local/bin/dev-tool": _v11_symlink(owner="root")},
+                    },
+                },
+                "vendor-os": {"coverage": "deliberately-unmanaged"},
+            },
+        )
+        sys_env = FakeSystem()
+        sys_env.local("app-web.service")
+        uc_out = uc.classify(sys_env, uc.load_claims(goal))
+        self.assertEqual(uc_out["summary"]["extra_scan"], "complete")
+
+        report = ee.build_extra_entries_report(goal, uc_out)
+        self.assertEqual(report["overall_status"], "violation")
+        self.assertEqual(report["domains"]["supervision"]["domain_status"], "clean")
+        self.assertEqual(report["domains"]["supervision"]["extra_scan"], "complete")
+        self.assertEqual(report["domains"]["supervision"]["extra_entries"], 0)
+        for unscanned in ("capsule", "dev-links"):
+            dom = report["domains"][unscanned]
+            self.assertEqual(dom["extra_scan"], "not-run", msg=unscanned)
+            self.assertIsNone(dom["extra_entries"], msg=unscanned)
+            self.assertEqual(dom["unknown_entries"], 1, msg=unscanned)
+            self.assertEqual(dom["domain_status"], "violation", msg=unscanned)
+        self.assertEqual(report["domains"]["vendor-os"]["domain_status"], "unmanaged")
+        self.assertIsNone(report["summary"]["migration_completion_pct"])
+
+        # Combining unit_classifier with per-domain normalized path scans covers all domains cleanly.
+        combined_inv = {
+            "inventory_version": 1,
+            "supervisor": "systemd",
+            "unit_classifier": uc_out,
+            "domains": {
+                "capsule": {
+                    "scan_status": "complete",
+                    "entries": [
+                        {"id": "/etc/app/main.conf", "kind": "file", "writer": "tendcf"}
+                    ],
+                },
+                "dev-links": {
+                    "scan_status": "complete",
+                    "entries": [
+                        {"id": "/usr/local/bin/dev-tool", "kind": "symlink", "writer": "tendcf"}
+                    ],
+                },
+            },
+        }
+        combined_report = ee.build_extra_entries_report(goal, combined_inv)
+        self.assertEqual(combined_report["overall_status"], "burning-down")
+        self.assertEqual(combined_report["domains"]["supervision"]["domain_status"], "clean")
+        self.assertEqual(combined_report["domains"]["capsule"]["domain_status"], "clean")
+        self.assertEqual(combined_report["domains"]["dev-links"]["domain_status"], "burning-down")
+
+        # (b) Mixed domain declaring both service and file entries cannot be marked
+        # complete by service-only unit_classifier output (direct OR embedded).
+        mixed_goal = _make_goal(
+            supervisor="systemd",
+            extra_domains={
+                "supervision": {
+                    "coverage": "comprehensive",
+                    "entries": {
+                        "service": {"app-web.service": _systemd_service()},
+                        "unit-writer": {"app-*": {"state": "present", "writer": "cfengine"}},
+                        "file": {"/etc/app/main.conf": _v11_file(owner="root")},
+                    },
+                }
+            },
+        )
+        mixed_uc = uc.classify(sys_env, uc.load_claims(mixed_goal))
+        self.assertEqual(mixed_uc["summary"]["extra_scan"], "complete")
+
+        for inv in (
+            mixed_uc,
+            {"inventory_version": 1, "supervisor": "systemd", "unit_classifier": mixed_uc},
+        ):
+            mixed_rep = ee.build_extra_entries_report(mixed_goal, inv)
+            self.assertEqual(mixed_rep["overall_status"], "violation")
+            sup = mixed_rep["domains"]["supervision"]
+            self.assertEqual(sup["extra_scan"], "incomplete")
+            self.assertIsNone(sup["extra_entries"])
+            self.assertEqual(sup["unknown_entries"], 1)
+            self.assertEqual(sup["domain_status"], "violation")
+            self.assertIn(
+                {
+                    "category": "scan_incomplete",
+                    "kind": "domain",
+                    "entry_id": "supervision",
+                    "reason_code": "path_inventory_missing",
+                },
+                sup["findings"],
+            )
+
+    def test_direct_unit_classifier_not_run_non_supervision_service_domain_fails_closed(self) -> None:
+        goal = _make_goal(
+            supervisor="launchd",
+            extra_domains={
+                "workloads": {
+                    "coverage": "comprehensive",
+                    "entries": {
+                        "service": {"com.example.worker": _launchd_service()},
+                    },
+                }
+            },
+        )
+        uc_out = uc.classify(FakeSystem(), uc.load_claims(goal))
+        self.assertEqual(uc_out["summary"]["extra_scan"], "not-run")
+        report = ee.build_extra_entries_report(goal, uc_out)
+        self.assertEqual(report["overall_status"], "violation")
+        wl = report["domains"]["workloads"]
+        self.assertEqual(wl["extra_scan"], "not-run")
+        self.assertIsNone(wl["extra_entries"])
+        self.assertEqual(wl["unknown_entries"], 1)
+        self.assertEqual(wl["domain_status"], "violation")
+        self.assertIn(
+            {
+                "category": "scan_incomplete",
+                "kind": "domain",
+                "entry_id": "workloads",
+                "reason_code": "scan_not_run_for_comprehensive_domain",
+            },
+            wl["findings"],
+        )
+
 
 # ---------------------------------------------------------------------------
 # 2. All Three Coverage Modes & Exact Counters
@@ -862,6 +1055,212 @@ class TestBurndownComparison(unittest.TestCase):
         with self.assertRaises(ee.InvalidInputError) as ctx:
             ee.compare_burndown(r1, r2)
         self.assertEqual(ctx.exception.reason_code, "host_mismatch")
+
+    def test_burndown_detects_new_unattributed_extra_and_cli_exits_violation(self) -> None:
+        # Hermetic reproduction of P2: clean snapshot vs snapshot with a newly
+        # observed unattributed tendcf-managed file outside declared domains.
+        goal = _make_goal(
+            supervisor="launchd",
+            extra_domains={
+                "capsule": {
+                    "coverage": "comprehensive",
+                    "entries": {
+                        "file": {"/Users/alice/.config/app/main.conf": _v11_file()},
+                    },
+                }
+            },
+        )
+        r_clean = ee.build_extra_entries_report(
+            goal,
+            {
+                "inventory_version": 1,
+                "supervisor": "launchd",
+                "entries": [
+                    {"id": "/Users/alice/.config/app/main.conf", "kind": "file", "writer": "tendcf"}
+                ],
+            },
+        )
+        self.assertEqual(r_clean["overall_status"], "clean")
+        self.assertNotIn("undeclared_domains", r_clean)
+
+        r_unattr = ee.build_extra_entries_report(
+            goal,
+            {
+                "inventory_version": 1,
+                "supervisor": "launchd",
+                "entries": [
+                    {"id": "/Users/alice/.config/app/main.conf", "kind": "file", "writer": "tendcf"},
+                    {
+                        "id": "/Users/alice/.outside/stray.conf",
+                        "kind": "file",
+                        "writer": "tendcf",
+                        "managed_by_tendcf": True,
+                    },
+                ],
+            },
+        )
+        self.assertEqual(r_unattr["overall_status"], "violation")
+        self.assertIn("undeclared_domains", r_unattr)
+        self.assertEqual(r_unattr["summary"]["total_extra_entries"], 1)
+        self.assertEqual(r_unattr["summary"]["migration_completion_pct"], 50.0)
+
+        diff = ee.compare_burndown(r_clean, r_unattr)
+        self.assertTrue(diff["has_regressions"])
+        self.assertEqual(diff["overall_trend"], "regression")
+        self.assertFalse(diff["summary"]["full_migration_complete"])
+        self.assertEqual(diff["summary"]["previous_undeclared_findings"], 0)
+        self.assertEqual(diff["summary"]["current_undeclared_findings"], 1)
+        self.assertEqual(diff["summary"]["undeclared_findings_delta"], 1)
+        self.assertEqual(diff["summary"]["extra_entries_delta"], 1)
+        self.assertEqual(diff["summary"]["current_extra_entries_total"], 1)
+        self.assertEqual(diff["summary"]["current_migration_completion_pct"], 50.0)
+        self.assertIn(
+            {"domain": "undeclared", "reason_code": "undeclared_extra_entries_increased"},
+            diff["regressions"],
+        )
+        self.assertEqual(diff["undeclared_domains"]["undeclared"]["current_extra_entries"], 1)
+
+        # CLI `diff` MUST also exit with EXIT_VIOLATION (1), never 0!
+        script = str(_TOOLS_DIR / "extra_entries.py")
+        with tempfile.TemporaryDirectory() as td:
+            before_p = Path(td) / "before.json"
+            after_p = Path(td) / "after.json"
+            before_p.write_text(json.dumps(r_clean), encoding="utf-8")
+            after_p.write_text(json.dumps(r_unattr), encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-S",
+                    "-W",
+                    "error",
+                    script,
+                    "diff",
+                    "--before",
+                    str(before_p),
+                    "--after",
+                    str(after_p),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, ee.EXIT_VIOLATION, msg=(proc.stdout, proc.stderr))
+            cli_diff = json.loads(proc.stdout)
+            self.assertTrue(cli_diff["has_regressions"])
+            self.assertFalse(cli_diff["summary"]["full_migration_complete"])
+
+    def test_burndown_unattributed_unknown_persisting_cleared_and_inconsistent_reports(self) -> None:
+        goal = _make_goal(
+            supervisor="launchd",
+            extra_domains={
+                "capsule": {
+                    "coverage": "comprehensive",
+                    "entries": {
+                        "file": {"/Users/alice/.config/app/main.conf": _v11_file()},
+                    },
+                }
+            },
+        )
+        r_clean = ee.build_extra_entries_report(
+            goal,
+            {
+                "inventory_version": 1,
+                "supervisor": "launchd",
+                "entries": [
+                    {"id": "/Users/alice/.config/app/main.conf", "kind": "file", "writer": "tendcf"}
+                ],
+            },
+        )
+        r_unk = ee.build_extra_entries_report(
+            goal,
+            {
+                "inventory_version": 1,
+                "supervisor": "launchd",
+                "entries": [
+                    {"id": "/Users/alice/.config/app/main.conf", "kind": "file", "writer": "tendcf"},
+                    {
+                        "id": "/Users/alice/.outside/mystery.conf",
+                        "kind": "file",
+                        "ownership_known": False,
+                    },
+                ],
+            },
+        )
+        self.assertEqual(r_unk["overall_status"], "violation")
+        self.assertIsNone(r_unk["summary"]["migration_completion_pct"])
+
+        # (a) Clean -> unattributed unknown entry: regression + incomplete totals.
+        diff_unk = ee.compare_burndown(r_clean, r_unk)
+        self.assertTrue(diff_unk["has_regressions"])
+        self.assertEqual(diff_unk["overall_trend"], "regression")
+        self.assertFalse(diff_unk["summary"]["full_migration_complete"])
+        self.assertIsNone(diff_unk["summary"]["current_extra_entries_total"])
+        self.assertIsNone(diff_unk["summary"]["current_migration_completion_pct"])
+        self.assertIn(
+            {"domain": "undeclared", "reason_code": "undeclared_unknown_entries_present"},
+            diff_unk["regressions"],
+        )
+
+        # (b) Persisting or partially-reduced unattributed extras still block completion.
+        r_two_unattr = ee.build_extra_entries_report(
+            goal,
+            {
+                "inventory_version": 1,
+                "supervisor": "launchd",
+                "entries": [
+                    {"id": "/Users/alice/.config/app/main.conf", "kind": "file", "writer": "tendcf"},
+                    {"id": "/Users/alice/.outside/stray1.conf", "kind": "file", "writer": "tendcf"},
+                    {"id": "/Users/alice/.outside/stray2.conf", "kind": "file", "writer": "tendcf"},
+                ],
+            },
+        )
+        r_one_unattr = ee.build_extra_entries_report(
+            goal,
+            {
+                "inventory_version": 1,
+                "supervisor": "launchd",
+                "entries": [
+                    {"id": "/Users/alice/.config/app/main.conf", "kind": "file", "writer": "tendcf"},
+                    {"id": "/Users/alice/.outside/stray1.conf", "kind": "file", "writer": "tendcf"},
+                ],
+            },
+        )
+        diff_partial = ee.compare_burndown(r_two_unattr, r_one_unattr)
+        self.assertTrue(diff_partial["has_regressions"])
+        self.assertFalse(diff_partial["summary"]["full_migration_complete"])
+        self.assertEqual(diff_partial["summary"]["undeclared_findings_delta"], -1)
+        self.assertIn(
+            {"domain": "undeclared", "reason_code": "undeclared_extra_entries_present"},
+            diff_partial["regressions"],
+        )
+
+        # (c) Clearing all unattributed extras reaches completed + full_migration_complete.
+        diff_cleared = ee.compare_burndown(r_one_unattr, r_clean)
+        self.assertFalse(diff_cleared["has_regressions"])
+        self.assertTrue(diff_cleared["summary"]["full_migration_complete"])
+        self.assertEqual(diff_cleared["overall_trend"], "completed")
+        self.assertEqual(diff_cleared["summary"]["undeclared_findings_delta"], -1)
+        self.assertEqual(diff_cleared["summary"]["extra_entries_delta"], -1)
+        self.assertEqual(diff_cleared["summary"]["extra_entries_reduced"], 1)
+
+        # (d) Tampered report claiming overall_status='clean' while undeclared_domains exists fails closed.
+        tampered = json.loads(json.dumps(r_one_unattr))
+        tampered["overall_status"] = "clean"
+        with self.assertRaises(ee.InvalidInputError) as ctx_tampered:
+            ee.compare_burndown(r_clean, tampered)
+        self.assertEqual(ctx_tampered.exception.reason_code, "inconsistent_report")
+
+        # (e) Report with unexplained overall_status='violation' fails closed (never clean/complete).
+        opaque_viol = json.loads(json.dumps(r_clean))
+        opaque_viol["overall_status"] = "violation"
+        diff_viol = ee.compare_burndown(r_clean, opaque_viol)
+        self.assertTrue(diff_viol["has_regressions"])
+        self.assertFalse(diff_viol["summary"]["full_migration_complete"])
+        self.assertIn(
+            {"domain": "__overall__", "reason_code": "overall_status_violation"},
+            diff_viol["regressions"],
+        )
 
 
 # ---------------------------------------------------------------------------

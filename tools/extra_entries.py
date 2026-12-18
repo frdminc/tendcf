@@ -68,6 +68,20 @@ VALID_EXTRA_SCAN: frozenset[str] = frozenset({"complete", "incomplete", "not-run
 VALID_DOMAIN_STATUSES: frozenset[str] = frozenset(
     {"clean", "burning-down", "unmanaged", "violation"}
 )
+VALID_OVERALL_STATUSES: frozenset[str] = frozenset(
+    {"clean", "burning-down", "violation"}
+)
+VALID_UNDECLARED_FINDING_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "extra_entry",
+        "unknown_entry",
+        "two_writers",
+        "unmet_absence",
+        "scan_incomplete",
+        "extra",
+        "incomplete",
+    }
+)
 VALID_OBSERVED_KINDS: frozenset[str] = frozenset({"service", "file", "symlink"})
 VALID_STATE_KINDS: frozenset[str] = frozenset(
     {
@@ -630,6 +644,7 @@ def validate_goal_file(goal_doc: Any) -> dict[str, Any]:
             "unit_packages": unit_packages,
             "link_writers": link_writers,
             "scoped_dirs": scoped_dirs,
+            "entry_kinds": frozenset(raw_entries.keys()) if raw_entries is not None else frozenset(),
         }
 
     # Detect contradictory service declarations across domains (present vs absent).
@@ -1306,6 +1321,20 @@ def _uc_reason_code(verdict: str, rule: int | None) -> str:
     return fallback.get(verdict, "unit_classifier_unknown")
 
 
+def _domain_has_service_scope(dom: Mapping[str, Any]) -> bool:
+    return any(k == "service" for k, _ in dom["declared"]) or bool(
+        dom["unit_writers"] or dom["unit_packages"]
+    )
+
+
+def _domain_has_path_scope(dom: Mapping[str, Any]) -> bool:
+    return (
+        any(k in ("file", "symlink") for k, _ in dom["declared"])
+        or bool(dom["link_writers"])
+        or ("artifact-tree" in dom["entry_kinds"])
+    )
+
+
 def build_extra_entries_report(goal_doc: Any, inventory_doc: Any) -> dict[str, Any]:
     """Compute a deterministic, L6-opaque per-domain extra-entry report."""
     goal = validate_goal_file(goal_doc)
@@ -1331,7 +1360,8 @@ def build_extra_entries_report(goal_doc: Any, inventory_doc: Any) -> dict[str, A
             "observed_present_keys": set(),
             "seen_obs_keys": set(),
             "findings": [],
-            "scanned": False,
+            "service_scanned": False,
+            "path_scanned": False,
         }
 
     undeclared_domains: dict[str, list[dict[str, str]]] = {}
@@ -1362,56 +1392,34 @@ def build_extra_entries_report(goal_doc: Any, inventory_doc: Any) -> dict[str, A
             )
 
     # 1. Process unit_classifier output (if direct or embedded).
+    # unit_classifier inspects service units only; it never scans file/symlink paths.
     uc = inv["unit_classifier"]
     if uc is not None:
         uc_scan = uc["extra_scan"]
         uc_dom = uc["domain"]
-        if uc_dom in acc:
-            if acc[uc_dom]["coverage"] != "deliberately-unmanaged":
-                acc[uc_dom]["extra_scan"] = uc_scan
-            acc[uc_dom]["scanned"] = True
+        uc_touched_domains: set[str] = set()
+        if uc_dom in acc and uc_dom != "device-trust":
+            dom_uc = goal["domains"][uc_dom]
+            if not (_domain_has_path_scope(dom_uc) and not _domain_has_service_scope(dom_uc)):
+                acc[uc_dom]["service_scanned"] = True
+                uc_touched_domains.add(uc_dom)
+                if acc[uc_dom]["coverage"] != "deliberately-unmanaged":
+                    acc[uc_dom]["extra_scan"] = uc_scan
         for dname, dom in goal["domains"].items():
             if dname == "device-trust":
                 continue
-            has_svc_scope = any(k == "service" for k, _ in dom["declared"]) or bool(
-                dom["unit_writers"] or dom["unit_packages"]
-            )
-            if has_svc_scope:
-                acc[dname]["scanned"] = True
+            if _domain_has_service_scope(dom):
+                acc[dname]["service_scanned"] = True
+                uc_touched_domains.add(dname)
                 if acc[dname]["coverage"] != "deliberately-unmanaged" and uc_scan != "complete":
                     acc[dname]["extra_scan"] = uc_scan
 
-        if uc_scan == "incomplete":
-            has_unit_incompletes = any(u["verdict"] == "incomplete" for u in uc["units"])
-            target_dom = uc_dom if uc_dom in acc else ("supervision" if "supervision" in acc else None)
-            if target_dom is not None and not has_unit_incompletes:
-                acc[target_dom]["extra_scan"] = "incomplete"
-                acc[target_dom]["unknown_entries"] += 1
-                _add_finding(
-                    target_dom,
-                    category="scan_incomplete",
-                    kind="domain",
-                    entry_id=target_dom,
-                    reason_code="unit_classifier_scan_incomplete",
-                )
-        elif uc_scan == "not-run":
-            target_dom = uc_dom if uc_dom in acc else ("supervision" if "supervision" in acc else None)
-            if target_dom is not None and acc[target_dom]["coverage"] != "deliberately-unmanaged":
-                acc[target_dom]["extra_scan"] = "not-run"
-                acc[target_dom]["unknown_entries"] += 1
-                rc = (
-                    "scan_not_run_for_comprehensive_domain"
-                    if acc[target_dom]["coverage"] == "comprehensive"
-                    else "scan_not_run_for_burndown_domain"
-                )
-                _add_finding(
-                    target_dom,
-                    category="scan_incomplete",
-                    kind="domain",
-                    entry_id=target_dom,
-                    reason_code=rc,
-                )
-
+        uc_undeclared_cat = {
+            "extra": "extra_entry",
+            "two-writers": "two_writers",
+            "unmet-absence": "unmet_absence",
+            "incomplete": "unknown_entry",
+        }
         for u in uc["units"]:
             uid = u["id"]
             names = u["names"]
@@ -1422,7 +1430,7 @@ def build_extra_entries_report(goal_doc: Any, inventory_doc: Any) -> dict[str, A
                 if verdict != "clean":
                     undeclared_domains.setdefault("undeclared", []).append(
                         {
-                            "category": verdict.replace("-", "_"),
+                            "category": uc_undeclared_cat.get(verdict, "unknown_entry"),
                             "kind": "service",
                             "entry_id": uid,
                             "reason_code": _uc_reason_code(verdict, rule),
@@ -1430,7 +1438,8 @@ def build_extra_entries_report(goal_doc: Any, inventory_doc: Any) -> dict[str, A
                     )
                 continue
 
-            acc[dname]["scanned"] = True
+            acc[dname]["service_scanned"] = True
+            uc_touched_domains.add(dname)
             dom = goal["domains"][dname]
             matched_decl_key: tuple[str, str] | None = None
             for n in names:
@@ -1484,6 +1493,39 @@ def build_extra_entries_report(goal_doc: Any, inventory_doc: Any) -> dict[str, A
                     reason_code=_uc_reason_code(verdict, rule),
                 )
 
+        if uc_scan == "incomplete":
+            for dname in sorted(uc_touched_domains):
+                if acc[dname]["coverage"] == "deliberately-unmanaged":
+                    continue
+                acc[dname]["extra_scan"] = "incomplete"
+                if not any(f["category"] == "unknown_entry" for f in acc[dname]["findings"]):
+                    acc[dname]["unknown_entries"] += 1
+                    _add_finding(
+                        dname,
+                        category="scan_incomplete",
+                        kind="domain",
+                        entry_id=dname,
+                        reason_code="unit_classifier_scan_incomplete",
+                    )
+        elif uc_scan == "not-run":
+            for dname in sorted(uc_touched_domains):
+                if acc[dname]["coverage"] == "deliberately-unmanaged":
+                    continue
+                acc[dname]["extra_scan"] = "not-run"
+                acc[dname]["unknown_entries"] += 1
+                rc = (
+                    "scan_not_run_for_comprehensive_domain"
+                    if acc[dname]["coverage"] == "comprehensive"
+                    else "scan_not_run_for_burndown_domain"
+                )
+                _add_finding(
+                    dname,
+                    category="scan_incomplete",
+                    kind="domain",
+                    entry_id=dname,
+                    reason_code=rc,
+                )
+
     # 2. Process normalized inventory (global incomplete, per-domain buckets, flat entries).
     if inv["mode"] == "normalized":
         if inv["scan_status"] == "incomplete":
@@ -1505,13 +1547,15 @@ def build_extra_entries_report(goal_doc: Any, inventory_doc: Any) -> dict[str, A
         # Mark host-wide flat entries scan across all domains.
         if inv["has_flat_entries"]:
             for dname in acc:
-                acc[dname]["scanned"] = True
+                acc[dname]["service_scanned"] = True
+                acc[dname]["path_scanned"] = True
 
         # Process explicit per-domain inventory buckets.
         all_obs_entries: list[tuple[str | None, dict[str, Any]]] = []
         for dname, dscan in inv["domain_scans"].items():
             if dname in acc:
-                acc[dname]["scanned"] = True
+                acc[dname]["service_scanned"] = True
+                acc[dname]["path_scanned"] = True
                 if acc[dname]["coverage"] != "deliberately-unmanaged":
                     if dscan["scan_status"] != "complete":
                         acc[dname]["extra_scan"] = dscan["scan_status"]
@@ -1544,17 +1588,33 @@ def build_extra_entries_report(goal_doc: Any, inventory_doc: Any) -> dict[str, A
 
             if target_dom is None or target_dom not in acc:
                 bucket_name = target_dom if target_dom is not None else "undeclared"
-                if obs["present"] or not obs["ownership_known"]:
+                is_unknown = (
+                    not obs["ownership_known"]
+                    or "unknown" in obs["writers"]
+                    or obs["verdict"] == "incomplete"
+                )
+                if is_unknown:
                     undeclared_domains.setdefault(bucket_name, []).append(
                         {
-                            "category": "unknown_entry" if not obs["ownership_known"] else "extra_entry",
+                            "category": "unknown_entry",
                             "kind": obs["kind"],
                             "entry_id": obs["id"],
-                            "reason_code": (
-                                "ownership_unknown"
-                                if not obs["ownership_known"]
-                                else "undeclared_domain_entry"
-                            ),
+                            "reason_code": "ownership_unknown",
+                        }
+                    )
+                elif obs["present"]:
+                    if obs["verdict"] == "two-writers":
+                        cat, rc = "two_writers", "upstream_two_writers"
+                    elif obs["verdict"] == "unmet-absence":
+                        cat, rc = "unmet_absence", "tombstone_still_present"
+                    else:
+                        cat, rc = "extra_entry", "undeclared_domain_entry"
+                    undeclared_domains.setdefault(bucket_name, []).append(
+                        {
+                            "category": cat,
+                            "kind": obs["kind"],
+                            "entry_id": obs["id"],
+                            "reason_code": rc,
                         }
                     )
                 continue
@@ -1566,7 +1626,10 @@ def build_extra_entries_report(goal_doc: Any, inventory_doc: Any) -> dict[str, A
                     f"duplicate observed {obs['kind']} entry in domain '{target_dom}'",
                 )
             acc[target_dom]["seen_obs_keys"].add(obs_key)
-            acc[target_dom]["scanned"] = True
+            if obs["kind"] == "service":
+                acc[target_dom]["service_scanned"] = True
+            else:
+                acc[target_dom]["path_scanned"] = True
 
             dom = goal["domains"][target_dom]
             bucket, reason_code = _classify_normalized_entry(obs, dom, global_claims, supervisor)
@@ -1646,23 +1709,54 @@ def build_extra_entries_report(goal_doc: Any, inventory_doc: Any) -> dict[str, A
         dom = goal["domains"][dname]
         cov = st["coverage"]
 
-        # If a non-unmanaged state domain was never covered by any scan in a
-        # per-domain-only normalized inventory, fail closed (never claim 0 extras).
-        if (
-            inv["mode"] == "normalized"
-            and dname != "device-trust"
-            and cov != "deliberately-unmanaged"
-            and not st["scanned"]
-        ):
-            st["extra_scan"] = "not-run"
-            st["unknown_entries"] += 1
-            _add_finding(
-                dname,
-                category="scan_incomplete",
-                kind="domain",
-                entry_id=dname,
-                reason_code="domain_inventory_missing",
+        # Fail closed for ANY non-unmanaged state domain whose declared entry
+        # kinds were not covered by the supplied inventory (normalized OR direct
+        # unit_classifier): never claim complete or 0 extra entries without a scan.
+        if dname != "device-trust" and cov != "deliberately-unmanaged":
+            has_svc_scope = _domain_has_service_scope(dom)
+            has_path_scope = _domain_has_path_scope(dom)
+            missing_svc_scan = has_svc_scope and not st["service_scanned"]
+            missing_path_scan = has_path_scope and not st["path_scanned"]
+            no_scan_at_all = not st["service_scanned"] and not st["path_scanned"]
+            has_scan_incomplete = any(
+                f["category"] == "scan_incomplete" for f in st["findings"]
             )
+
+            if no_scan_at_all:
+                if st["extra_scan"] == "complete":
+                    st["extra_scan"] = "not-run"
+                if not has_scan_incomplete:
+                    st["unknown_entries"] += 1
+                    _add_finding(
+                        dname,
+                        category="scan_incomplete",
+                        kind="domain",
+                        entry_id=dname,
+                        reason_code="domain_inventory_missing",
+                    )
+            else:
+                if missing_path_scan:
+                    if st["extra_scan"] == "complete":
+                        st["extra_scan"] = "incomplete"
+                    st["unknown_entries"] += 1
+                    _add_finding(
+                        dname,
+                        category="scan_incomplete",
+                        kind="domain",
+                        entry_id=dname,
+                        reason_code="path_inventory_missing",
+                    )
+                if missing_svc_scan:
+                    if st["extra_scan"] == "complete":
+                        st["extra_scan"] = "incomplete"
+                    st["unknown_entries"] += 1
+                    _add_finding(
+                        dname,
+                        category="scan_incomplete",
+                        kind="domain",
+                        entry_id=dname,
+                        reason_code="service_inventory_missing",
+                    )
 
         # Compute missing_present for declared present entries not observed on host.
         missing_present = 0
@@ -1779,15 +1873,28 @@ def build_extra_entries_report(goal_doc: Any, inventory_doc: Any) -> dict[str, A
             pct_migrated_total += st["matched_present"]
             pct_extra_total += extra_entries_out
 
-    if not any_incomplete_non_unmanaged:
-        summary["migration_completion_pct"] = _compute_migration_pct(
-            pct_migrated_total, pct_extra_total
-        )
-
     undeclared_out = {
         k: sorted(v, key=lambda f: (f["category"], f["kind"], f["entry_id"], f["reason_code"]))
         for k, v in sorted(undeclared_domains.items())
     }
+    for findings in undeclared_out.values():
+        for f in findings:
+            cat = f["category"]
+            if cat == "extra_entry":
+                summary["total_extra_entries"] += 1
+                pct_extra_total += 1
+            elif cat in ("unknown_entry", "scan_incomplete"):
+                summary["total_unknown_entries"] += 1
+                any_incomplete_non_unmanaged = True
+            elif cat == "two_writers":
+                summary["total_two_writers"] += 1
+            elif cat == "unmet_absence":
+                summary["total_unmet_absence"] += 1
+
+    if not any_incomplete_non_unmanaged:
+        summary["migration_completion_pct"] = _compute_migration_pct(
+            pct_migrated_total, pct_extra_total
+        )
 
     if summary["domains_violation"] > 0 or undeclared_out:
         overall_status = "violation"
@@ -1831,6 +1938,9 @@ def _validate_report_for_diff(report: Any, label: str) -> dict[str, Any]:
     supervisor = report.get("supervisor")
     if not isinstance(supervisor, str) or supervisor not in VALID_SUPERVISORS:
         raise InvalidInputError("invalid_report", f"{label}.supervisor is invalid")
+    overall_status = report.get("overall_status")
+    if not isinstance(overall_status, str) or overall_status not in VALID_OVERALL_STATUSES:
+        raise InvalidInputError("invalid_report", f"{label}.overall_status is invalid")
     domains = report.get("domains")
     if not isinstance(domains, dict) or not domains:
         raise InvalidInputError("invalid_report", f"{label}.domains must be a non-empty object")
@@ -1892,10 +2002,85 @@ def _validate_report_for_diff(report: Any, label: str) -> dict[str, Any]:
             **counts,
         }
 
+    norm_undeclared: dict[str, list[dict[str, str]]] = {}
+    if "undeclared_domains" in report:
+        raw_undeclared = report["undeclared_domains"]
+        if not isinstance(raw_undeclared, dict):
+            raise InvalidInputError(
+                "invalid_report", f"{label}.undeclared_domains must be an object"
+            )
+        cat_alias = {"extra": "extra_entry", "incomplete": "unknown_entry"}
+        allowed_kinds = VALID_OBSERVED_KINDS | {"domain"}
+        expected_fkeys = {"category", "kind", "entry_id", "reason_code"}
+        for bucket, raw_findings in sorted(raw_undeclared.items()):
+            if not isinstance(bucket, str) or len(bucket) > 64 or not _IDENTIFIER_RE.match(bucket):
+                raise InvalidInputError(
+                    "invalid_report",
+                    f"{label}.undeclared_domains contains an invalid bucket name",
+                )
+            if not isinstance(raw_findings, list):
+                raise InvalidInputError(
+                    "invalid_report",
+                    f"{label}.undeclared_domains.{bucket} must be an array",
+                )
+            norm_list: list[dict[str, str]] = []
+            for idx, item in enumerate(raw_findings):
+                if not isinstance(item, dict) or set(item.keys()) != expected_fkeys:
+                    raise InvalidInputError(
+                        "invalid_report",
+                        f"{label}.undeclared_domains.{bucket}[{idx}] must be a finding object",
+                    )
+                cat = item["category"]
+                if not isinstance(cat, str) or cat not in VALID_UNDECLARED_FINDING_CATEGORIES:
+                    raise InvalidInputError(
+                        "invalid_report",
+                        f"{label}.undeclared_domains.{bucket}[{idx}].category is invalid",
+                    )
+                kind = item["kind"]
+                if not isinstance(kind, str) or kind not in allowed_kinds:
+                    raise InvalidInputError(
+                        "invalid_report",
+                        f"{label}.undeclared_domains.{bucket}[{idx}].kind is invalid",
+                    )
+                eid = _check_safe_string(
+                    item["entry_id"], f"{label}.undeclared_domains.{bucket}[{idx}].entry_id"
+                )
+                rc = item["reason_code"]
+                if not isinstance(rc, str) or not _REASON_CODE_RE.match(rc):
+                    raise InvalidInputError(
+                        "invalid_report",
+                        f"{label}.undeclared_domains.{bucket}[{idx}].reason_code is invalid",
+                    )
+                norm_list.append(
+                    {
+                        "category": cat_alias.get(cat, cat),
+                        "kind": kind,
+                        "entry_id": eid,
+                        "reason_code": rc,
+                    }
+                )
+            if norm_list:
+                norm_undeclared[bucket] = norm_list
+
+    any_domain_violation = any(d["domain_status"] == "violation" for d in norm_domains.values())
+    any_domain_burning = any(d["domain_status"] == "burning-down" for d in norm_domains.values())
+    if (any_domain_violation or norm_undeclared) and overall_status != "violation":
+        raise InvalidInputError(
+            "inconsistent_report",
+            f"{label}.overall_status must be 'violation' when violations or undeclared findings exist",
+        )
+    if any_domain_burning and overall_status == "clean":
+        raise InvalidInputError(
+            "inconsistent_report",
+            f"{label}.overall_status cannot be 'clean' while domains are burning-down",
+        )
+
     return {
         "host": host,
         "supervisor": supervisor,
+        "overall_status": overall_status,
         "domains": norm_domains,
+        "undeclared_domains": norm_undeclared,
     }
 
 
@@ -2081,6 +2266,78 @@ def compare_burndown(previous_report: Any, current_report: Any) -> dict[str, Any
             "regressions": dom_regressions,
         }
 
+    # Evaluate unattributed / undeclared-domain inventory findings so violations
+    # outside the declared domain map can never silently vanish across snapshots.
+    all_undeclared_buckets = sorted(
+        set(prev["undeclared_domains"].keys()) | set(curr["undeclared_domains"].keys())
+    )
+    undeclared_diff: dict[str, dict[str, Any]] = {}
+    prev_undeclared_total = 0
+    curr_undeclared_total = 0
+
+    for bucket in all_undeclared_buckets:
+        p_list = prev["undeclared_domains"].get(bucket, [])
+        c_list = curr["undeclared_domains"].get(bucket, [])
+        p_ext = sum(1 for f in p_list if f["category"] == "extra_entry")
+        c_ext = sum(1 for f in c_list if f["category"] == "extra_entry")
+        p_unk = sum(1 for f in p_list if f["category"] in ("unknown_entry", "scan_incomplete"))
+        c_unk = sum(1 for f in c_list if f["category"] in ("unknown_entry", "scan_incomplete"))
+        p_tw = sum(1 for f in p_list if f["category"] == "two_writers")
+        c_tw = sum(1 for f in c_list if f["category"] == "two_writers")
+        p_ua = sum(1 for f in p_list if f["category"] == "unmet_absence")
+        c_ua = sum(1 for f in c_list if f["category"] == "unmet_absence")
+
+        prev_undeclared_total += len(p_list)
+        curr_undeclared_total += len(c_list)
+        prev_total_extra += p_ext
+        curr_total_extra += c_ext
+        if p_unk > 0:
+            prev_has_incomplete = True
+        if c_unk > 0:
+            curr_has_incomplete = True
+
+        bucket_regressions: list[str] = []
+        if c_ext > p_ext:
+            bucket_regressions.append("undeclared_extra_entries_increased")
+        elif c_ext > 0:
+            bucket_regressions.append("undeclared_extra_entries_present")
+        if c_unk > 0:
+            bucket_regressions.append("undeclared_unknown_entries_present")
+        if c_tw > 0:
+            bucket_regressions.append("undeclared_two_writers_present")
+        if c_ua > 0:
+            bucket_regressions.append("undeclared_unmet_absence_present")
+
+        bucket_regressions = sorted(set(bucket_regressions))
+        for rc in bucket_regressions:
+            regressions_all.append({"domain": bucket, "reason_code": rc})
+
+        undeclared_diff[bucket] = {
+            "previous_findings": len(p_list),
+            "current_findings": len(c_list),
+            "findings_delta": len(c_list) - len(p_list),
+            "previous_extra_entries": p_ext,
+            "current_extra_entries": c_ext,
+            "previous_unknown_entries": p_unk,
+            "current_unknown_entries": c_unk,
+            "previous_two_writers": p_tw,
+            "current_two_writers": c_tw,
+            "previous_unmet_absence": p_ua,
+            "current_unmet_absence": c_ua,
+            "regressions": bucket_regressions,
+        }
+
+    curr_has_domain_violation = any(
+        cdom["domain_status"] == "violation" for cdom in curr["domains"].values()
+    )
+    if (
+        curr["overall_status"] == "violation"
+        and not curr_has_domain_violation
+        and not curr["undeclared_domains"]
+        and not regressions_all
+    ):
+        regressions_all.append({"domain": "__overall__", "reason_code": "overall_status_violation"})
+
     prev_total_extra_out: int | None = None if prev_has_incomplete else prev_total_extra
     curr_total_extra_out: int | None = None if curr_has_incomplete else curr_total_extra
     total_extra_delta: int | None = None
@@ -2108,6 +2365,8 @@ def compare_burndown(previous_report: Any, current_report: Any) -> dict[str, Any
     full_migration_complete = (
         not regressions_all
         and not curr_has_incomplete
+        and curr["overall_status"] == "clean"
+        and not curr["undeclared_domains"]
         and all(
             (
                 cdom["coverage"] == "deliberately-unmanaged"
@@ -2123,16 +2382,23 @@ def compare_burndown(previous_report: Any, current_report: Any) -> dict[str, Any
         )
     )
 
+    undeclared_cleared = prev_undeclared_total > 0 and curr_undeclared_total == 0
+    undeclared_reduced = curr_undeclared_total < prev_undeclared_total
+
     if regressions_all:
         overall_trend = "regression"
-    elif counts_trend["domains_completed"] > 0 and full_migration_complete:
+    elif (counts_trend["domains_completed"] > 0 or undeclared_cleared) and full_migration_complete:
         overall_trend = "completed"
-    elif counts_trend["domains_progressed"] > 0 or counts_trend["domains_completed"] > 0:
+    elif (
+        counts_trend["domains_progressed"] > 0
+        or counts_trend["domains_completed"] > 0
+        or undeclared_reduced
+    ):
         overall_trend = "progress"
     else:
         overall_trend = "steady"
 
-    return {
+    result: dict[str, Any] = {
         "diff_version": DIFF_VERSION,
         "report_kind": "extra-entries-diff",
         "host": curr["host"],
@@ -2145,6 +2411,9 @@ def compare_burndown(previous_report: Any, current_report: Any) -> dict[str, Any
             "current_extra_entries_total": curr_total_extra_out,
             "extra_entries_delta": total_extra_delta,
             "extra_entries_reduced": total_extra_reduced,
+            "previous_undeclared_findings": prev_undeclared_total,
+            "current_undeclared_findings": curr_undeclared_total,
+            "undeclared_findings_delta": curr_undeclared_total - prev_undeclared_total,
             "previous_migration_completion_pct": prev_overall_pct,
             "current_migration_completion_pct": curr_overall_pct,
             "migration_completion_pct_delta": overall_pct_delta,
@@ -2153,6 +2422,9 @@ def compare_burndown(previous_report: Any, current_report: Any) -> dict[str, Any
         },
         "domains": domains_diff,
     }
+    if undeclared_diff:
+        result["undeclared_domains"] = undeclared_diff
+    return result
 
 
 # ---------------------------------------------------------------------------
