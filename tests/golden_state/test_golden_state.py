@@ -1079,7 +1079,14 @@ class TestGoldenStateComparatorDiscriminators(unittest.TestCase):
             _GS.GoldenManifest.from_json(
                 '{"schema_version": 1, "schema_version": 1, "root_label": "x", "entries": {}}'
             )
+        # 5000-digit integer exceeds CPython's 4300-digit int-str limit; must raise GoldenStateError.
+        with self.assertRaises(_GS.GoldenStateError):
+            _GS.GoldenManifest.from_json(
+                '{"schema_version": ' + ("9" * 5000) + ', "root_label": "x", "entries": {}}'
+            )
         bad_manifests = [
+            {1: "bad", "schema_version": 1, "root_label": "x", "entries": {}},
+            {"schema_version": 1, "root_label": "x", "entries": {1: valid_reg, "a.txt": valid_reg}},
             {"schema_version": 99, "root_label": "x", "entries": {}},
             {"schema_version": True, "root_label": "x", "entries": {}},
             {"schema_version": 1, "entries": {}},  # missing root_label
@@ -1095,6 +1102,7 @@ class TestGoldenStateComparatorDiscriminators(unittest.TestCase):
                 _GS.GoldenManifest.from_dict(raw)
 
         bad_entries = [
+            {1: "bad", **valid_reg},
             {**valid_reg, "file_type": "fifo"},
             {**valid_reg, "size": True},
             {**valid_reg, "mtime_ns": False},
@@ -1152,6 +1160,22 @@ class TestGoldenStateComparatorDiscriminators(unittest.TestCase):
                 _GS.compare_trees(
                     g_dang,
                     t_dang,
+                    golden_symlink_prefix_map={os.fspath(store): "<STORE>"},
+                    target_symlink_prefix_map={os.fspath(store): "<STORE>"},
+                    verify_symlink_target_content=True,
+                )
+
+            # 1b. Dangling link with non-existent intermediate component `store/missing/../real.txt`
+            # must NOT collapse to `store/real.txt` under strict resolution.
+            g_dotdot = root / "g_dotdot"
+            t_dotdot = root / "t_dotdot"
+            for d in (g_dotdot, t_dotdot):
+                d.mkdir(mode=0o755)
+                os.symlink(os.fspath(store / "missing" / ".." / "real.txt"), os.fspath(d / "broken_dotdot"))
+            with self.assertRaises(_GS.GoldenStateError):
+                _GS.compare_trees(
+                    g_dotdot,
+                    t_dotdot,
                     golden_symlink_prefix_map={os.fspath(store): "<STORE>"},
                     target_symlink_prefix_map={os.fspath(store): "<STORE>"},
                     verify_symlink_target_content=True,
@@ -1269,6 +1293,53 @@ class TestGoldenStateComparatorDiscriminators(unittest.TestCase):
             with mock.patch("os.open", side_effect=swap_dir_to_symlink):
                 with self.assertRaises(_GS.GoldenStateError):
                     _GS.capture_golden_tree(tree2)
+
+            # 4. Simulate concurrent replacement of subdir AFTER open (during recursion) -> GoldenStateError.
+            tree3 = root / "tree3"
+            sub3 = tree3 / "sub3"
+            sub3.mkdir(parents=True, mode=0o755)
+            (sub3 / "inner.txt").write_bytes(b"inner\n")
+            swapped_dir = {"done": False}
+
+            def swap_dir_after_open(arg):
+                names = real_listdir(arg)
+                if not swapped_dir["done"] and "inner.txt" in names:
+                    swapped_dir["done"] = True
+                    moved = tree3 / "sub3.old"
+                    os.rename(os.fspath(sub3), os.fspath(moved))
+                    sub3.mkdir(mode=0o755)
+                    os.chmod(sub3, 0o755)
+                return names
+
+            with mock.patch("os.listdir", side_effect=swap_dir_after_open):
+                with self.assertRaises(_GS.GoldenStateError):
+                    _GS.capture_golden_tree(tree3)
+
+            # 5. Simulate concurrent replacement of symlink AFTER readlink (during payload verification).
+            store4 = root / "store4"
+            store4.mkdir(mode=0o755)
+            (store4 / "a.txt").write_bytes(b"alpha\n")
+            (store4 / "b.txt").write_bytes(b"beta\n")
+            tree4 = root / "tree4"
+            tree4.mkdir(mode=0o755)
+            link4 = tree4 / "cfg.link"
+            os.symlink(os.fspath(store4 / "a.txt"), os.fspath(link4))
+            real_inspect = _GS._inspect_dereferenced_symlink_target
+
+            def swap_link_during_payload(*args, **kwargs):
+                res = real_inspect(*args, **kwargs)
+                tmp_link = tree4 / "cfg.link.new"
+                os.symlink(os.fspath(store4 / "b.txt"), os.fspath(tmp_link))
+                os.replace(os.fspath(tmp_link), os.fspath(link4))
+                return res
+
+            with mock.patch.object(_GS, "_inspect_dereferenced_symlink_target", side_effect=swap_link_during_payload):
+                with self.assertRaises(_GS.GoldenStateError):
+                    _GS.capture_golden_tree(
+                        tree4,
+                        symlink_prefix_map={os.fspath(store4): "<STORE>"},
+                        verify_symlink_target_content=True,
+                    )
 
     def test_cli_capture_and_compare_exit_codes(self) -> None:
         import contextlib

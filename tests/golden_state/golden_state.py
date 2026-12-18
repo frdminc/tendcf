@@ -101,6 +101,13 @@ def _validate_nonempty_str(val: Any, field_name: str, context: str) -> str:
     return val
 
 
+def _validate_str_keys(mapping: Mapping[Any, Any], context: str) -> list[str]:
+    keys: list[str] = []
+    for k in mapping.keys():
+        if not isinstance(k, str):
+            raise GoldenStateError(f"non-string key {k!r} in {context}")
+        keys.append(k)
+    return sorted(keys)
 def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for k, v in pairs:
@@ -168,15 +175,16 @@ class GoldenEntry:
     def from_dict(cls, raw: Mapping[str, Any]) -> GoldenEntry:
         if not isinstance(raw, Mapping):
             raise GoldenStateError("manifest entry must be an object")
-        for req in _ENTRY_COMMON_REQUIRED:
-            if req not in raw:
+        raw_keys = set(_validate_str_keys(raw, "manifest entry"))
+        for req in sorted(_ENTRY_COMMON_REQUIRED):
+            if req not in raw_keys:
                 raise GoldenStateError(f"manifest entry missing required field {req!r}")
         relpath = _validate_relpath(raw["relpath"])
         file_type = raw["file_type"]
         if not isinstance(file_type, str) or file_type not in _ENTRY_ALLOWED_BY_TYPE:
             raise GoldenStateError(f"unsupported file_type {file_type!r} for {relpath!r}")
         allowed_keys = _ENTRY_ALLOWED_BY_TYPE[file_type]
-        unknown = sorted(set(raw.keys()) - allowed_keys)
+        unknown = sorted(raw_keys - allowed_keys)
         if unknown:
             raise GoldenStateError(
                 f"unknown or incompatible field(s) {unknown!r} on {file_type!r} entry {relpath!r}"
@@ -272,10 +280,11 @@ class GoldenManifest:
     def from_dict(cls, raw: Mapping[str, Any]) -> GoldenManifest:
         if not isinstance(raw, Mapping):
             raise GoldenStateError("manifest root must be an object")
-        unknown = sorted(set(raw.keys()) - _MANIFEST_KEYS)
+        raw_keys = set(_validate_str_keys(raw, "manifest root"))
+        unknown = sorted(raw_keys - _MANIFEST_KEYS)
         if unknown:
             raise GoldenStateError(f"unknown manifest top-level field(s): {unknown!r}")
-        missing = sorted(_MANIFEST_KEYS - set(raw.keys()))
+        missing = sorted(_MANIFEST_KEYS - raw_keys)
         if missing:
             raise GoldenStateError(f"manifest missing required top-level field(s): {missing!r}")
         sv = raw["schema_version"]
@@ -288,7 +297,7 @@ class GoldenManifest:
         if not isinstance(entries_raw, Mapping):
             raise GoldenStateError("manifest 'entries' must be an object")
         entries: dict[str, GoldenEntry] = {}
-        for relpath in sorted(entries_raw):
+        for relpath in _validate_str_keys(entries_raw, "manifest entries"):
             _validate_relpath(relpath)
             entry = GoldenEntry.from_dict(entries_raw[relpath])
             if entry.relpath != relpath:
@@ -308,7 +317,9 @@ class GoldenManifest:
             raise GoldenStateError("manifest JSON input must be a string")
         try:
             raw = json.loads(text, object_pairs_hook=_reject_duplicate_json_keys)
-        except json.JSONDecodeError as exc:
+        except GoldenStateError:
+            raise
+        except (json.JSONDecodeError, ValueError, RecursionError) as exc:
             raise GoldenStateError(f"invalid manifest JSON: {exc}") from exc
         if not isinstance(raw, Mapping):
             raise GoldenStateError("manifest JSON root must be an object")
@@ -429,80 +440,201 @@ def _hash_regular_file_at(dir_fd: int, name: str, rel: str, expected_st: os.stat
         os.close(fd)
 
 
+def _open_pinned_relative(
+    base_dir_fd: int,
+    rel_parts: Sequence[str],
+    *,
+    rel_label: str,
+    want_dir: bool,
+) -> tuple[int, os.stat_result]:
+    """Traverse `rel_parts` step-by-step from a pinned `base_dir_fd` using O_NOFOLLOW."""
+    if not rel_parts:
+        try:
+            st = os.fstat(base_dir_fd)
+            dup_fd = os.dup(base_dir_fd)
+        except OSError as exc:
+            raise GoldenStateError(f"cannot inspect pinned base for {rel_label}: {exc}") from exc
+        if want_dir and not stat.S_ISDIR(st.st_mode):
+            os.close(dup_fd)
+            raise GoldenStateError(f"pinned base for {rel_label} is not a directory")
+        return dup_fd, st
+
+    cur_fd = base_dir_fd
+    owns_cur = False
+    try:
+        for comp in rel_parts[:-1]:
+            if comp in ("", ".", "..") or "/" in comp:
+                raise GoldenStateError(f"invalid path component {comp!r} resolving {rel_label}")
+            try:
+                nxt_fd = os.open(comp, _O_DIR_NOFOLLOW, dir_fd=cur_fd)
+            except OSError as exc:
+                raise GoldenStateError(
+                    f"cannot traverse component {comp!r} for symlink target {rel_label}: {exc}"
+                ) from exc
+            if owns_cur:
+                os.close(cur_fd)
+            cur_fd = nxt_fd
+            owns_cur = True
+
+        leaf = rel_parts[-1]
+        if leaf in ("", ".", "..") or "/" in leaf:
+            raise GoldenStateError(f"invalid leaf component {leaf!r} resolving {rel_label}")
+        try:
+            leaf_lstat = os.lstat(leaf, dir_fd=cur_fd)
+        except OSError as exc:
+            raise GoldenStateError(f"cannot lstat symlink target {rel_label}: {exc}") from exc
+        if stat.S_ISLNK(leaf_lstat.st_mode):
+            raise GoldenStateError(f"symlink target {rel_label} became a symlink during pinned open")
+        flags = _O_DIR_NOFOLLOW if want_dir else _O_REG_NOFOLLOW
+        if not want_dir and not stat.S_ISREG(leaf_lstat.st_mode):
+            raise UnsupportedFileTypeError(
+                f"symlink {rel_label} resolves to unsupported target type (mode={oct(leaf_lstat.st_mode)})"
+            )
+        try:
+            leaf_fd = os.open(leaf, flags, dir_fd=cur_fd)
+        except OSError as exc:
+            raise GoldenStateError(f"cannot open symlink target {rel_label} without following links: {exc}") from exc
+        try:
+            fst = os.fstat(leaf_fd)
+            if not _same_inode_meta(leaf_lstat, fst):
+                raise GoldenStateError(f"concurrent modification opening symlink target {rel_label}")
+            if want_dir and not stat.S_ISDIR(fst.st_mode):
+                raise GoldenStateError(f"symlink target {rel_label} is not a directory")
+            if not want_dir and not stat.S_ISREG(fst.st_mode):
+                raise UnsupportedFileTypeError(
+                    f"symlink {rel_label} target is not a regular file (mode={oct(fst.st_mode)})"
+                )
+            return leaf_fd, fst
+        except BaseException:
+            os.close(leaf_fd)
+            raise
+    finally:
+        if owns_cur:
+            os.close(cur_fd)
+
+
 def _inspect_dereferenced_symlink_target(
-    link_full_path: Path,
+    parent_real_path: Path,
     raw_target: str,
     rel: str,
     *,
-    allowed_roots: Sequence[Path] | None = None,
+    pinned_allowed_roots: Sequence[tuple[Path, int]] | None = None,
 ) -> tuple[str, str | None]:
-    """Verify and hash a symlink's resolved target fail-closed.
+    """Verify and hash a symlink's resolved target fail-closed via strict resolution
+    and pinned dir_fd traversal from allowed target roots.
 
     Returns ``("regular", "sha256:<hex>")`` for regular targets and ``("dir", None)``
-    for intentional directory targets. Dangling, unreadable, special-file, or
-    out-of-store targets raise ``GoldenStateError`` / ``UnsupportedFileTypeError``.
+    for intentional directory targets. Dangling (including ``missing/../real``),
+    unreadable, special-file, or out-of-store targets raise ``GoldenStateError`` /
+    ``UnsupportedFileTypeError``.
     """
-    resolved = Path(os.path.realpath(os.fspath(link_full_path)))
-    if allowed_roots is not None:
-        if not any(resolved.is_relative_to(ar) for ar in allowed_roots):
+    candidate = Path(raw_target) if os.path.isabs(raw_target) else (parent_real_path / raw_target)
+    try:
+        resolved = Path(os.path.realpath(os.fspath(candidate), strict=True))
+    except OSError as exc:
+        raise GoldenStateError(
+            f"symlink {rel} -> {raw_target!r} is dangling or unreachable: {exc}"
+        ) from exc
+
+    base_fd: int | None = None
+    owns_base_fd = False
+    rel_parts: tuple[str, ...]
+    if pinned_allowed_roots is not None:
+        matched_fd: int | None = None
+        matched_rel: tuple[str, ...] = ()
+        for root_path, root_fd in pinned_allowed_roots:
+            if resolved.is_relative_to(root_path):
+                matched_fd = root_fd
+                matched_rel = resolved.relative_to(root_path).parts
+                break
+        if matched_fd is None:
             raise GoldenStateError(
                 f"symlink {rel} -> {raw_target!r} resolves to {resolved}, outside allowed target roots"
             )
-    try:
-        target_lstat = os.lstat(os.fspath(resolved))
-    except OSError as exc:
-        raise GoldenStateError(
-            f"symlink {rel} -> {raw_target!r} target {resolved} is unreachable or dangling: {exc}"
-        ) from exc
-    if stat.S_ISLNK(target_lstat.st_mode):
-        raise GoldenStateError(f"symlink {rel} target {resolved} did not resolve past symlink")
-    if stat.S_ISDIR(target_lstat.st_mode):
+        base_fd = matched_fd
+        rel_parts = matched_rel
+    else:
         try:
-            dfd = os.open(os.fspath(resolved), _O_DIR_NOFOLLOW)
+            base_fd = os.open("/", _O_DIR_NOFOLLOW)
         except OSError as exc:
-            raise GoldenStateError(f"cannot open symlink directory target {resolved} for {rel}: {exc}") from exc
+            raise GoldenStateError(f"cannot pin filesystem root for {rel}: {exc}") from exc
+        owns_base_fd = True
+        rel_parts = resolved.relative_to("/").parts
+
+    try:
+        # Determine leaf kind from pinned traversal of parent directory first.
+        if not rel_parts:
+            leaf_st = os.fstat(base_fd)
+            if stat.S_ISDIR(leaf_st.st_mode):
+                return "dir", None
+            raise GoldenStateError(f"symlink {rel} resolved root is not a directory")
+
+        # Peek at leaf type via pinned traversal before opening.
+        parent_fd = base_fd
+        owns_parent_fd = False
         try:
-            fst = os.fstat(dfd)
-            if not stat.S_ISDIR(fst.st_mode) or not _same_inode_meta(target_lstat, fst):
-                raise GoldenStateError(f"concurrent modification on symlink directory target for {rel}")
+            for comp in rel_parts[:-1]:
+                if comp in ("", ".", "..") or "/" in comp:
+                    raise GoldenStateError(f"invalid path component {comp!r} resolving {rel}")
+                try:
+                    nxt = os.open(comp, _O_DIR_NOFOLLOW, dir_fd=parent_fd)
+                except OSError as exc:
+                    raise GoldenStateError(f"cannot traverse {comp!r} for symlink {rel}: {exc}") from exc
+                if owns_parent_fd:
+                    os.close(parent_fd)
+                parent_fd = nxt
+                owns_parent_fd = True
+            try:
+                leaf_lstat = os.lstat(rel_parts[-1], dir_fd=parent_fd)
+            except OSError as exc:
+                raise GoldenStateError(f"symlink {rel} target {resolved} is unreachable: {exc}") from exc
+            if stat.S_ISLNK(leaf_lstat.st_mode):
+                raise GoldenStateError(f"symlink {rel} target {resolved} became a symlink during inspection")
+            if stat.S_ISDIR(leaf_lstat.st_mode):
+                dfd, fst = _open_pinned_relative(parent_fd, (rel_parts[-1],), rel_label=rel, want_dir=True)
+                os.close(dfd)
+                if not _same_inode_meta(leaf_lstat, fst):
+                    raise GoldenStateError(f"concurrent modification on symlink directory target for {rel}")
+                return "dir", None
+            if not stat.S_ISREG(leaf_lstat.st_mode):
+                raise UnsupportedFileTypeError(
+                    f"symlink {rel} resolves to unsupported target type at {resolved} (mode={oct(leaf_lstat.st_mode)})"
+                )
+            fd, fst1 = _open_pinned_relative(parent_fd, (rel_parts[-1],), rel_label=rel, want_dir=False)
+            try:
+                if fst1.st_size != leaf_lstat.st_size or not _same_inode_meta(leaf_lstat, fst1):
+                    raise GoldenStateError(f"concurrent modification opening symlink target for {rel}")
+                digest = hashlib.sha256()
+                total_read = 0
+                while True:
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    total_read += len(chunk)
+                fst2 = os.fstat(fd)
+                if (
+                    not _same_inode_meta(fst1, fst2)
+                    or fst2.st_size != fst1.st_size
+                    or fst2.st_mtime_ns != fst1.st_mtime_ns
+                    or total_read != fst2.st_size
+                ):
+                    raise GoldenStateError(f"concurrent modification reading symlink target for {rel}")
+                try:
+                    post_leaf_st = os.lstat(rel_parts[-1], dir_fd=parent_fd)
+                except OSError as exc:
+                    raise GoldenStateError(f"symlink target {rel} disappeared during read: {exc}") from exc
+                if not _same_inode_meta(fst2, post_leaf_st):
+                    raise GoldenStateError(f"symlink target {rel} replaced during read")
+                return "regular", "sha256:" + digest.hexdigest()
+            finally:
+                os.close(fd)
         finally:
-            os.close(dfd)
-        return "dir", None
-    if not stat.S_ISREG(target_lstat.st_mode):
-        raise UnsupportedFileTypeError(
-            f"symlink {rel} resolves to unsupported target type at {resolved} (mode={oct(target_lstat.st_mode)})"
-        )
-    try:
-        fd = os.open(os.fspath(resolved), _O_REG_NOFOLLOW)
-    except OSError as exc:
-        raise GoldenStateError(f"cannot open symlink target {resolved} for {rel}: {exc}") from exc
-    try:
-        fst1 = os.fstat(fd)
-        if not stat.S_ISREG(fst1.st_mode):
-            raise UnsupportedFileTypeError(
-                f"symlink {rel} target {resolved} is not a regular file when opened (mode={oct(fst1.st_mode)})"
-            )
-        if not _same_inode_meta(target_lstat, fst1) or fst1.st_size != target_lstat.st_size:
-            raise GoldenStateError(f"concurrent modification opening symlink target for {rel}")
-        digest = hashlib.sha256()
-        total_read = 0
-        while True:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            digest.update(chunk)
-            total_read += len(chunk)
-        fst2 = os.fstat(fd)
-        if (
-            not _same_inode_meta(fst1, fst2)
-            or fst2.st_size != fst1.st_size
-            or fst2.st_mtime_ns != fst1.st_mtime_ns
-            or total_read != fst2.st_size
-        ):
-            raise GoldenStateError(f"concurrent modification reading symlink target for {rel}")
-        return "regular", "sha256:" + digest.hexdigest()
+            if owns_parent_fd:
+                os.close(parent_fd)
     finally:
-        os.close(fd)
+        if owns_base_fd and base_fd is not None:
+            os.close(base_fd)
 
 
 def _normalize_symlink_target(
@@ -581,13 +713,39 @@ def capture_golden_tree(
     ignored = frozenset(ignore_relpaths)
     entries: dict[str, GoldenEntry] = {}
 
-    eff_allowed_roots: tuple[Path, ...] | None = None
+    eff_allowed_roots_paths: tuple[Path, ...] | None = None
     if allowed_symlink_target_roots is not None:
-        eff_allowed_roots = tuple(Path(os.path.realpath(os.fspath(p))) for p in allowed_symlink_target_roots)
+        try:
+            eff_allowed_roots_paths = tuple(
+                Path(os.path.realpath(os.fspath(p), strict=True)) for p in allowed_symlink_target_roots
+            )
+        except OSError as exc:
+            os.close(root_fd)
+            raise GoldenStateError(f"cannot resolve allowed symlink target root: {exc}") from exc
     elif verify_symlink_target_content and symlink_prefix_map:
-        eff_allowed_roots = tuple(
-            Path(os.path.realpath(prefix)) for prefix in symlink_prefix_map if prefix.rstrip("/")
-        )
+        resolved_prefixes: list[Path] = []
+        for prefix in symlink_prefix_map:
+            if not prefix.rstrip("/"):
+                continue
+            try:
+                resolved_prefixes.append(Path(os.path.realpath(prefix, strict=True)))
+            except OSError as exc:
+                os.close(root_fd)
+                raise GoldenStateError(f"cannot resolve symlink prefix root {prefix!r}: {exc}") from exc
+        eff_allowed_roots_paths = tuple(resolved_prefixes)
+
+    pinned_allowed_roots: list[tuple[Path, int]] | None = None
+    if eff_allowed_roots_paths is not None:
+        pinned_allowed_roots = []
+        try:
+            for ar in eff_allowed_roots_paths:
+                ar_fd = os.open(os.fspath(ar), _O_DIR_NOFOLLOW)
+                pinned_allowed_roots.append((ar, ar_fd))
+        except OSError as exc:
+            for _p, fd in pinned_allowed_roots:
+                os.close(fd)
+            os.close(root_fd)
+            raise GoldenStateError(f"cannot pin allowed symlink target root: {exc}") from exc
 
     def _walk(cur_fd: int, cur_path: Path, rel_prefix: str) -> None:
         names = sorted(os.listdir(cur_fd))
@@ -613,17 +771,24 @@ def capture_golden_tree(
                     fst = os.fstat(child_fd)
                     if not stat.S_ISDIR(fst.st_mode) or not _same_inode_meta(st, fst):
                         raise GoldenStateError(f"concurrent modification detected for directory {rel}")
+                    _walk(child_fd, full, rel)
+                    post_fst = os.fstat(child_fd)
+                    try:
+                        post_dir_st = os.lstat(name, dir_fd=cur_fd)
+                    except OSError as exc:
+                        raise GoldenStateError(f"directory {rel} disappeared during traversal: {exc}") from exc
+                    if not _same_inode_meta(fst, post_fst) or not _same_inode_meta(fst, post_dir_st):
+                        raise GoldenStateError(f"directory {rel} was replaced or modified during traversal")
                     if include_dirs:
                         entries[rel] = GoldenEntry(
                             relpath=rel,
                             file_type="dir",
-                            mode=stat.S_IMODE(fst.st_mode),
-                            owner=eff_owner(fst.st_uid),
-                            group=eff_group(fst.st_gid),
+                            mode=stat.S_IMODE(post_fst.st_mode),
+                            owner=eff_owner(post_fst.st_uid),
+                            group=eff_group(post_fst.st_gid),
                             size=None,
-                            mtime_ns=None if mtime_mode == "normalize" else fst.st_mtime_ns,
+                            mtime_ns=None if mtime_mode == "normalize" else post_fst.st_mtime_ns,
                         )
-                    _walk(child_fd, full, rel)
                 finally:
                     os.close(child_fd)
             elif ftype == "regular":
@@ -654,11 +819,22 @@ def capture_golden_tree(
                 target_sha: str | None = None
                 if verify_symlink_target_content:
                     target_kind, target_sha = _inspect_dereferenced_symlink_target(
-                        full,
+                        cur_path,
                         raw_target,
                         rel,
-                        allowed_roots=eff_allowed_roots,
+                        pinned_allowed_roots=pinned_allowed_roots,
                     )
+                    try:
+                        after_st = os.lstat(name, dir_fd=cur_fd)
+                        after_target = os.readlink(name, dir_fd=cur_fd)
+                    except OSError as exc:
+                        raise GoldenStateError(f"symlink {rel} disappeared during target verification: {exc}") from exc
+                    if (
+                        not stat.S_ISLNK(after_st.st_mode)
+                        or not _same_inode_meta(post_st, after_st)
+                        or after_target != raw_target
+                    ):
+                        raise GoldenStateError(f"symlink {rel} was replaced during target content verification")
                 entries[rel] = GoldenEntry(
                     relpath=rel,
                     file_type="symlink",
@@ -676,8 +852,15 @@ def capture_golden_tree(
         root_fst = os.fstat(root_fd)
         if not stat.S_ISDIR(root_fst.st_mode) or not _same_inode_meta(root_lstat, root_fst):
             raise GoldenStateError(f"concurrent modification detected on golden root {root}")
-        _walk(root_fd, Path(os.path.realpath(os.fspath(root))), "")
+        _walk(root_fd, Path(os.path.realpath(os.fspath(root), strict=True)), "")
+        root_post_lstat = os.lstat(os.fspath(root))
+        root_post_fst = os.fstat(root_fd)
+        if not _same_inode_meta(root_fst, root_post_fst) or not _same_inode_meta(root_fst, root_post_lstat):
+            raise GoldenStateError(f"golden root {root} was replaced or modified during capture")
     finally:
+        if pinned_allowed_roots is not None:
+            for _p, fd in pinned_allowed_roots:
+                os.close(fd)
         os.close(root_fd)
 
     return GoldenManifest(
