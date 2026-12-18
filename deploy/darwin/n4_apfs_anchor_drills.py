@@ -401,35 +401,74 @@ def _hash_volume_identity(*, vol_uuid: str, container: str) -> str:
     return hashlib.sha256(f"tendcf-n4-vol-v1\x00{container}\x00{vol_uuid}".encode("utf-8")).hexdigest()
 
 
+def _resolve_darwin_backing(path: Path) -> tuple[str, Path]:
+    """Resolve real backing device node and mountpoint on Darwin via `/bin/df -P` (handles APFS firmlinks)."""
+    df_bin = shutil.which("df") or "/bin/df"
+    if not os.path.isfile(df_bin):
+        raise RuntimeError("REFUSED: /bin/df unavailable on Darwin")
+    res = subprocess.run([df_bin, "-P", os.fspath(path.resolve())], capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        raise RuntimeError(f"REFUSED: df -P failed for {path}: {res.stderr.strip()}")
+    lines = [line for line in res.stdout.splitlines() if line.strip()]
+    if len(lines) != 2:
+        raise RuntimeError(f"REFUSED: unexpected df -P output for {path}: {lines!r}")
+    parts = lines[1].split(None, 5)
+    if len(parts) != 6 or not parts[0].startswith("/dev/"):
+        raise RuntimeError(f"REFUSED: unexpected df -P row for {path}: {lines[1]!r}")
+    return parts[0], Path(parts[5])
+
+
 def _inspect_darwin_apfs_volume(path: Path) -> dict[str, Any]:
-    """Inspect a path's backing mountpoint on Darwin via `diskutil info -plist <mountpoint>`."""
+    """Inspect a path's real backing APFS volume on Darwin via `df -P`, `diskutil info`, and `diskutil apfs list`."""
     if platform.system() != "Darwin":
         return {"is_darwin": False, "is_apfs": False, "is_internal": False, "identity_sha256": None, "is_data_role": False}
     diskutil_bin = shutil.which("diskutil") or "/usr/sbin/diskutil"
     if not os.path.isfile(diskutil_bin):
         raise RuntimeError("REFUSED: /usr/sbin/diskutil unavailable on Darwin")
-    mountpoint = _find_mountpoint(path)
-    res = subprocess.run([diskutil_bin, "info", "-plist", os.fspath(mountpoint)], capture_output=True, check=False)
+    dev_node, mountpoint = _resolve_darwin_backing(path)
+    res = subprocess.run([diskutil_bin, "info", "-plist", dev_node], capture_output=True, check=False)
     if res.returncode != 0 or not res.stdout:
         raise RuntimeError(
-            f"REFUSED: diskutil info -plist failed for mountpoint {mountpoint}: {res.stderr.decode('utf-8', 'replace').strip()}"
+            f"REFUSED: diskutil info -plist failed for {dev_node} ({mountpoint}): {res.stderr.decode('utf-8', 'replace').strip()}"
         )
     try:
         info = plistlib.loads(res.stdout)
     except Exception as exc:
-        raise RuntimeError(f"REFUSED: cannot parse diskutil plist for {mountpoint}: {exc}") from exc
+        raise RuntimeError(f"REFUSED: cannot parse diskutil info plist for {dev_node}: {exc}") from exc
     if not isinstance(info, dict):
-        raise RuntimeError(f"REFUSED: unexpected diskutil plist root for {mountpoint}")
+        raise RuntimeError(f"REFUSED: unexpected diskutil info plist root for {dev_node}")
     fs_type = str(info.get("FilesystemType") or info.get("FilesystemName") or "").lower()
     is_apfs = fs_type == "apfs" or "apfs" in fs_type
     is_internal = info.get("Internal") is True
     vol_uuid = str(info.get("VolumeUUID") or "")
     dev_id = str(info.get("DeviceIdentifier") or "")
     container = str(info.get("APFSContainerReference") or "")
-    roles_raw = info.get("APFSVolumeRoles") or info.get("APFSVolumeRole") or []
-    roles = [str(r) for r in roles_raw] if isinstance(roles_raw, (list, tuple)) else [str(roles_raw)]
     actual_mount = os.path.normpath(str(info.get("MountPoint") or ""))
-    is_data_role = ("Data" in roles) or actual_mount in ("/", "/System/Volumes/Data")
+    if actual_mount != os.path.normpath(os.fspath(mountpoint)):
+        raise RuntimeError(
+            f"REFUSED: df -P mountpoint {mountpoint} disagrees with diskutil info MountPoint {actual_mount!r}"
+        )
+
+    roles: list[str] = []
+    if is_apfs and container and vol_uuid:
+        apfs_res = subprocess.run([diskutil_bin, "apfs", "list", "-plist", container], capture_output=True, check=False)
+        if apfs_res.returncode != 0 or not apfs_res.stdout:
+            raise RuntimeError(
+                f"REFUSED: diskutil apfs list -plist {container} failed: {apfs_res.stderr.decode('utf-8', 'replace').strip()}"
+            )
+        try:
+            apfs_doc = plistlib.loads(apfs_res.stdout)
+        except Exception as exc:
+            raise RuntimeError(f"REFUSED: cannot parse diskutil apfs list plist for {container}: {exc}") from exc
+        if isinstance(apfs_doc, dict):
+            for cont in apfs_doc.get("Containers", []):
+                if cont.get("ContainerReference") == container:
+                    for vol in cont.get("Volumes", []):
+                        if vol.get("APFSVolumeUUID") == vol_uuid:
+                            roles = [str(r) for r in (vol.get("Roles") or [])]
+                            break
+
+    is_data_role = "Data" in roles
     id_hash = _hash_volume_identity(vol_uuid=vol_uuid, container=container) if (vol_uuid and container) else None
     return {
         "is_darwin": True,
@@ -446,7 +485,7 @@ def _inspect_darwin_apfs_volume(path: Path) -> dict[str, Any]:
 
 def _check_darwin_volume_hygiene(anchor_dir: Path, *, require_pass: bool) -> dict[str, Any]:
     """Fail-closed check for regular non-symlink `.metadata_never_index` and exact `tmutil isexcluded` on stdout."""
-    mountpoint = _find_mountpoint(anchor_dir)
+    mountpoint = _resolve_darwin_backing(anchor_dir)[1] if platform.system() == "Darwin" else _find_mountpoint(anchor_dir)
     marker_path = mountpoint / ".metadata_never_index"
     marker_is_regular = False
     try:
@@ -633,7 +672,7 @@ def build_volume_plan(
         shlex.join(add_cmd),
         f"AFTER_PLIST=$(/usr/sbin/diskutil apfs list -plist {q_container})",
         (
-            "ACTUAL_MOUNT=$(python3 -I -S -c 'import os, plistlib, subprocess, sys; "
+            'ACTUAL_MOUNT=$(BEFORE_PLIST="$BEFORE_PLIST" AFTER_PLIST="$AFTER_PLIST" python3 -I -S -c \'import os, plistlib, subprocess, sys; '
             "b=plistlib.loads(os.environ[\"BEFORE_PLIST\"].encode()); "
             "a=plistlib.loads(os.environ[\"AFTER_PLIST\"].encode()); "
             "u=lambda p: {v[\"APFSVolumeUUID\"] for c in p.get(\"Containers\",[]) if c.get(\"ContainerReference\")==sys.argv[1] for v in c.get(\"Volumes\",[]) if v.get(\"APFSVolumeUUID\")}; "

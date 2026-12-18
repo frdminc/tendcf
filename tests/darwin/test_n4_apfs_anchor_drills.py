@@ -53,6 +53,7 @@ class N4VolumePlanTests(unittest.TestCase):
         self.assertIn("test ! -e /Volumes/TendcfAnchor", joined)
         self.assertIn("BEFORE_PLIST=", joined)
         self.assertIn("AFTER_PLIST=", joined)
+        self.assertIn('BEFORE_PLIST="$BEFORE_PLIST" AFTER_PLIST="$AFTER_PLIST" python3 -I -S -c', joined)
         self.assertIn("diskutil apfs addVolume disk3 APFS TendcfAnchor -reserve 16m -quota 256m", joined)
         self.assertIn("tmutil addexclusion -v", joined)
         self.assertNotIn("tmutil addexclusion -p", joined)
@@ -230,7 +231,7 @@ class N4SecurityAndHygieneTests(unittest.TestCase):
             anchor = mnt / "anchor"
             anchor.mkdir(mode=0o700)
             with mock.patch.object(N4.platform, "system", return_value="Darwin"), mock.patch.object(
-                N4, "_find_mountpoint", return_value=mnt
+                N4, "_resolve_darwin_backing", return_value=("/dev/disk3s8", mnt)
             ):
                 with mock.patch.object(N4.shutil, "which", return_value=None):
                     with self.assertRaises(RuntimeError) as cm:
@@ -269,6 +270,53 @@ class N4SecurityAndHygieneTests(unittest.TestCase):
                     res = N4._check_darwin_volume_hygiene(anchor, require_pass=True)
                     self.assertTrue(res["tmutil_excluded"])
                     self.assertTrue(res["metadata_never_index_regular"])
+
+    def test_inspect_darwin_apfs_volume_resolves_firmlink_and_apfs_data_role(self) -> None:
+        import plistlib
+
+        df_out = "Filesystem 512-blocks Used Available Capacity Mounted on\n/dev/disk3s5 100 50 50 50% /System/Volumes/Data\n"
+        info_plist = plistlib.dumps(
+            {
+                "APFSContainerReference": "disk3",
+                "DeviceIdentifier": "disk3s5",
+                "FilesystemType": "apfs",
+                "Internal": True,
+                "MountPoint": "/System/Volumes/Data",
+                "VolumeUUID": "00000000-0000-0000-0000-000000000001",
+            }
+        )
+        apfs_list_plist = plistlib.dumps(
+            {
+                "Containers": [
+                    {
+                        "ContainerReference": "disk3",
+                        "Volumes": [
+                            {"APFSVolumeUUID": "00000000-0000-0000-0000-000000000001", "Roles": ["Data"]},
+                        ],
+                    }
+                ]
+            }
+        )
+
+        def _fake_run(argv, **kw):
+            if argv[0].endswith("df"):
+                return subprocess.CompletedProcess(argv, 0, stdout=df_out, stderr="")
+            if argv[1] == "info":
+                return subprocess.CompletedProcess(argv, 0, stdout=info_plist, stderr=b"")
+            if argv[1] == "apfs":
+                return subprocess.CompletedProcess(argv, 0, stdout=apfs_list_plist, stderr=b"")
+            raise AssertionError(f"unexpected argv: {argv}")
+
+        with mock.patch.object(N4.platform, "system", return_value="Darwin"), mock.patch.object(
+            N4.shutil, "which", side_effect=lambda name: f"/bin/{name}"
+        ), mock.patch.object(N4.os.path, "isfile", return_value=True), mock.patch.object(
+            N4.subprocess, "run", side_effect=_fake_run
+        ):
+            res = N4._inspect_darwin_apfs_volume(Path("/Users/alice/.local/state"))
+            self.assertTrue(res["is_apfs"])
+            self.assertTrue(res["is_internal"])
+            self.assertTrue(res["is_data_role"])
+            self.assertEqual(len(res["identity_sha256"]), 64)
 
 
 class N4DrillExecutionTests(unittest.TestCase):
