@@ -1,0 +1,1069 @@
+"""Hermetic contract and fault tests for tools/audit_spool_shipper.py (Phase 2 Stage 7).
+
+Runs under isolated pure-stdlib `python3 -I -S -m unittest discover -s tests/audit -p "test_audit_spool_shipper.py" -v`
+with zero third-party dependencies.
+
+Covers:
+  1. Full offline disconnect -> buffer multiple batches -> reconnect -> ship ->
+     receive -> `tools/audit_index.py` rebuild/join equivalence (single-device
+     and multi-device fleet, plus `audit_log.verify_local_against_sink`).
+  2. Deterministic batch packaging (`batch_id`, `device_id`, `seq_start`,
+     `seq_end`, `entries_sha256`, `entries`), size/entry bounds, and private
+     `0o600` atomic `shipper_state.json` checkpoints.
+  3. Idempotent duplicate and overlapping reconnect batch replays (zero
+     duplicate archive lines, zero duplicate SQLite rows).
+  4. Interrupted transport mid-ship, dropped-ack retry, and bogus-ack refusal
+     (checkpoint never advances on transport failure; retry resumes cleanly).
+  5. Fail-closed refusal with zero partial archive or SQLite writes on tampered
+     payload/hash, broken hash chain (shipper-side before shipping a single byte
+     and receiver-side), equivocating replay, sequence gap, and mismatched
+     device/source identity.
+  6. Fail-closed security boundary: symlinked spool/log/state/dropbox/archive,
+     dangling symlinks, path traversal (`..`), hardlinks, unsafe file modes,
+     and overlapping `index_db` paths.
+  7. End-to-end CLI (`ship`, `receive`, `status`) under `python3 -I -S`.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+AUDIT_LOG_TOOL = REPO_ROOT / "tools" / "audit_log.py"
+AUDIT_INDEX_TOOL = REPO_ROOT / "tools" / "audit_index.py"
+SHIPPER_TOOL = REPO_ROOT / "tools" / "audit_spool_shipper.py"
+
+
+def _load_module(name: str, path: Path) -> Any:
+    existing = sys.modules.get(name)
+    if existing is not None:
+        return existing
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+audit_log = _load_module("_tendcf_test_audit_log_for_shipper", AUDIT_LOG_TOOL)
+audit_index = _load_module("_tendcf_test_audit_index_for_shipper", AUDIT_INDEX_TOOL)
+shipper_mod = _load_module("_tendcf_test_audit_spool_shipper", SHIPPER_TOOL)
+
+H_REL_1 = "sha256:" + "1" * 64
+H_GOAL_1 = "sha256:" + "2" * 64
+H_PROJ_1 = "sha256:" + "3" * 64
+H_REL_2 = "sha256:" + "4" * 64
+H_GOAL_2 = "sha256:" + "5" * 64
+H_PROJ_2 = "sha256:" + "6" * 64
+H_DEC_1 = "sha256:" + "a" * 64
+H_DEC_2 = "sha256:" + "b" * 64
+OWNER_KEY = "ed25519:" + "c" * 64
+
+
+def _append_sample_release_cycle(
+    spool: Any,
+    *,
+    release: str,
+    rel_h: str,
+    goal_h: str,
+    proj_h: str,
+    dec_h: str,
+    ts_prefix: str,
+    start_mono: int = 1000,
+) -> list[dict[str, Any]]:
+    """Append 4 canonical audit events representing one release+consent+promise+heartbeat cycle."""
+    events: list[dict[str, Any]] = []
+    events.append(
+        spool.append(
+            "release_decision",
+            {
+                "release": release,
+                "release_sha256": rel_h,
+                "goal_sha256": goal_h,
+                "projection_sha256": proj_h,
+                "verdict": "pass",
+                "validator_version": "0.1.0",
+            },
+            ts=f"{ts_prefix}01.000000Z",
+            mono_ms=start_mono,
+        )
+    )
+    events.append(
+        spool.append(
+            "consent_decision",
+            {
+                "verdict": "accept",
+                "key_id": OWNER_KEY,
+                "decided_at": f"{ts_prefix}02.000000Z",
+                "decision_sha256": dec_h,
+                "ceremony_class": "ordinary",
+            },
+            ts=f"{ts_prefix}02.000000Z",
+            mono_ms=start_mono + 100,
+        )
+    )
+    events.append(
+        spool.append(
+            "promise_outcome",
+            {
+                "release": release,
+                "domain": "packages",
+                "bundle": "base-tools",
+                "entry": "pkg/curl",
+                "mode": "enforce",
+                "outcome": "repaired",
+            },
+            ts=f"{ts_prefix}03.000000Z",
+            mono_ms=start_mono + 200,
+        )
+    )
+    events.append(
+        spool.append(
+            "heartbeat",
+            {
+                "running_release": release,
+                "goal_sha256": goal_h,
+                "projection_sha256": proj_h,
+                "converged": True,
+                "unshipped_count": 0,
+            },
+            ts=f"{ts_prefix}04.000000Z",
+            mono_ms=start_mono + 300,
+        )
+    )
+    return events
+
+
+class AuditSpoolShipperTestBase(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="tendcf_shipper_test_")
+        self.root = Path(self._tmp.name)
+        os.chmod(self.root, 0o700)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _mk_private_dir(self, name: str) -> Path:
+        d = self.root / name
+        d.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(d, 0o700)
+        return d
+
+    def _make_spool(self, name: str, *, host: str = "mac-studio", src: str = "tendcf") -> Any:
+        return audit_log.AuditSpool(self.root / name, host=host, src=src, boot_id="boot-test-1")
+
+
+class TestOfflineDisconnectReconnectAndIndexEquivalence(AuditSpoolShipperTestBase):
+    def test_offline_buffer_multi_batch_reconnect_and_audit_index_rebuild_equivalence(self) -> None:
+        """Full offline disconnect -> multi-batch backlog -> reconnect -> ship -> receive -> rebuild equivalence."""
+        spool = self._make_spool("spool-mac", host="mac-studio")
+        dropbox = self._mk_private_dir("dropbox")
+        archive = self._mk_private_dir("archive")
+        idx_dir = self._mk_private_dir("idx")
+        live_db = idx_dir / "fleet-live.sqlite3"
+        rebuilt_db = idx_dir / "fleet-rebuilt.sqlite3"
+
+        # Phase 1: Online — emit 4 events, ship in batches of 2, receive into archive + SQLite.
+        _append_sample_release_cycle(
+            spool,
+            release="2026-12-18.1",
+            rel_h=H_REL_1,
+            goal_h=H_GOAL_1,
+            proj_h=H_PROJ_1,
+            dec_h=H_DEC_1,
+            ts_prefix="2026-12-18T10:00:",
+            start_mono=1000,
+        )
+
+        transport = shipper_mod.LocalArchiveTransport(dropbox)
+        shipper = shipper_mod.SpoolShipper(
+            spool.spool_dir, transport, device_id="mac-studio", max_batch_entries=2
+        )
+        run1 = shipper.ship()
+        self.assertTrue(run1.ok)
+        self.assertEqual(run1.batches_sent, 2)
+        self.assertEqual(run1.entries_shipped, 4)
+        self.assertEqual(run1.remaining_entries, 0)
+        self.assertEqual(run1.last_shipped_seq, 4)
+
+        # Verify shipper_state.json permissions are strictly 0o600.
+        st_state = os.lstat(shipper.state_path)
+        self.assertEqual(stat.S_IMODE(st_state.st_mode), 0o600)
+
+        receiver = shipper_mod.ArchiveReceiver(archive, index_db=live_db, index_scope="fleet")
+        drain1 = receiver.drain_dropbox(dropbox, delete_processed=True)
+        self.assertTrue(drain1.ok)
+        self.assertEqual(drain1.batches_processed, 2)
+        self.assertEqual(drain1.accepted, 4)
+        self.assertEqual(drain1.duplicates, 0)
+        self.assertEqual(list(dropbox.glob("*.batch.json")), [])
+
+        # Phase 2: Offline disconnect — buffer 8 more events locally across 2 cycles.
+        _append_sample_release_cycle(
+            spool,
+            release="2026-12-18.2",
+            rel_h=H_REL_2,
+            goal_h=H_GOAL_2,
+            proj_h=H_PROJ_2,
+            dec_h=H_DEC_2,
+            ts_prefix="2026-12-18T11:00:",
+            start_mono=5000,
+        )
+        for i in range(4):
+            spool.append(
+                "promise_outcome",
+                {
+                    "release": "2026-12-18.2",
+                    "domain": "services",
+                    "bundle": "edge",
+                    "entry": f"svc/worker-{i}",
+                    "mode": "enforce",
+                    "outcome": "success",
+                },
+                ts=f"2026-12-18T11:01:0{i}.000000Z",
+                mono_ms=6000 + i * 10,
+            )
+
+        status_offline = shipper.status()
+        self.assertEqual(status_offline["spool_tip_seq"], 12)
+        self.assertEqual(status_offline["last_shipped_seq"], 4)
+        self.assertEqual(status_offline["pending_entries"], 8)
+
+        # Phase 3: Reconnect — ship backlog with max_batch_entries=3 (3 batches: 3 + 3 + 2).
+        shipper_reconnect = shipper_mod.SpoolShipper(
+            spool.spool_dir, transport, device_id="mac-studio", max_batch_entries=3
+        )
+        run2 = shipper_reconnect.ship()
+        self.assertTrue(run2.ok)
+        self.assertEqual(run2.batches_sent, 3)
+        self.assertEqual(run2.entries_shipped, 8)
+        self.assertEqual(run2.remaining_entries, 0)
+        self.assertEqual(run2.last_shipped_seq, 12)
+
+        drain2 = receiver.drain_dropbox(dropbox, delete_processed=True)
+        self.assertTrue(drain2.ok)
+        self.assertEqual(drain2.batches_processed, 3)
+        self.assertEqual(drain2.accepted, 8)
+        self.assertEqual(drain2.duplicates, 0)
+
+        # Second ship with nothing pending is a clean no-op.
+        run3 = shipper_reconnect.ship()
+        self.assertTrue(run3.ok)
+        self.assertEqual(run3.batches_sent, 0)
+        self.assertEqual(run3.entries_shipped, 0)
+        self.assertEqual(run3.last_shipped_seq, 12)
+
+        # Phase 4: Verify audit_log forensic check passes against the committed archive!
+        verify_report = audit_log.verify_local_against_sink(
+            spool.log_path,
+            receiver.stream_dir_for("mac-studio", "tendcf"),
+            expected_host="mac-studio",
+            expected_src="tendcf",
+        )
+        self.assertTrue(verify_report.ok, f"verify findings: {verify_report.findings}")
+        self.assertEqual(verify_report.local_count, 12)
+        self.assertEqual(verify_report.sink_count, 12)
+
+        # Phase 5: Rebuild a fresh SQLite index from scratch via audit_index.rebuild()
+        # and prove 100% canonical snapshot and join equivalence!
+        rebuild_res = audit_index.rebuild(rebuilt_db, scope="fleet", sink_roots=[archive])
+        self.assertEqual(rebuild_res.streams_processed, 1)
+        self.assertEqual(rebuild_res.total_events, 12)
+
+        with audit_index.AuditIndex(live_db, scope="fleet", create=False, read_only=True) as live_idx:
+            live_snap = live_idx.export_canonical_snapshot()
+            live_joins = live_idx.query_release_joins(host="mac-studio")
+        with audit_index.AuditIndex(rebuilt_db, scope="fleet", create=False, read_only=True) as reb_idx:
+            reb_snap = reb_idx.export_canonical_snapshot()
+            reb_joins = reb_idx.query_release_joins(host="mac-studio")
+
+        self.assertEqual(live_snap, reb_snap)
+        self.assertEqual(live_joins, reb_joins)
+        self.assertEqual(len(live_joins), 2)
+        self.assertEqual(live_joins[0]["release"], "2026-12-18.1")
+        self.assertEqual(live_joins[0]["promise_summary"]["total"], 1)
+        self.assertEqual(live_joins[1]["release"], "2026-12-18.2")
+        self.assertEqual(live_joins[1]["promise_summary"]["total"], 5)
+
+    def test_multi_device_fleet_shipping_and_rebuild_equivalence(self) -> None:
+        """Two independent devices ship out-of-order to the same fleet archive & SQLite index."""
+        spool_a = self._make_spool("spool-a", host="host-alpha")
+        spool_b = self._make_spool("spool-b", host="host-beta")
+        dropbox = self._mk_private_dir("dropbox")
+        archive = self._mk_private_dir("archive")
+        idx_dir = self._mk_private_dir("idx")
+        live_db = idx_dir / "fleet.sqlite3"
+        rebuilt_db = idx_dir / "fleet-rebuilt.sqlite3"
+
+        _append_sample_release_cycle(
+            spool_a,
+            release="2026-12-18.1",
+            rel_h=H_REL_1,
+            goal_h=H_GOAL_1,
+            proj_h=H_PROJ_1,
+            dec_h=H_DEC_1,
+            ts_prefix="2026-12-18T12:00:",
+        )
+        _append_sample_release_cycle(
+            spool_b,
+            release="2026-12-18.1",
+            rel_h=H_REL_2,
+            goal_h=H_GOAL_2,
+            proj_h=H_PROJ_2,
+            dec_h=H_DEC_2,
+            ts_prefix="2026-12-18T12:05:",
+        )
+
+        transport = shipper_mod.LocalArchiveTransport(dropbox)
+        # Ship beta before alpha to verify multi-host out-of-order arrival.
+        res_b = shipper_mod.SpoolShipper(spool_b.spool_dir, transport, max_batch_entries=2).ship()
+        res_a = shipper_mod.SpoolShipper(spool_a.spool_dir, transport, max_batch_entries=2).ship()
+        self.assertTrue(res_a.ok and res_b.ok)
+
+        receiver = shipper_mod.ArchiveReceiver(archive, index_db=live_db, index_scope="fleet")
+        drain = receiver.drain_dropbox(dropbox, delete_processed=True)
+        self.assertEqual(drain.batches_processed, 4)
+        self.assertEqual(drain.accepted, 8)
+
+        audit_index.rebuild(rebuilt_db, scope="fleet", sink_roots=[archive])
+        with audit_index.AuditIndex(live_db, scope="fleet", create=False, read_only=True) as live_idx:
+            snap_live = live_idx.export_canonical_snapshot()
+        with audit_index.AuditIndex(rebuilt_db, scope="fleet", create=False, read_only=True) as reb_idx:
+            snap_reb = reb_idx.export_canonical_snapshot()
+        self.assertEqual(snap_live, snap_reb)
+        self.assertEqual(len(snap_live["fleet_status"]), 2)
+
+
+class TestDeterministicBatchingAndSizeBounds(AuditSpoolShipperTestBase):
+    def test_batch_envelope_determinism_and_byte_bounds(self) -> None:
+        spool = self._make_spool("spool-det", host="det-host")
+        for i in range(6):
+            spool.append(
+                "heartbeat",
+                {
+                    "running_release": "2026-12-18.1",
+                    "goal_sha256": H_GOAL_1,
+                    "projection_sha256": H_PROJ_1,
+                    "converged": True,
+                    "unshipped_count": 6 - i,
+                },
+                ts=f"2026-12-18T13:00:0{i}.000000Z",
+                mono_ms=100 + i,
+            )
+
+        records, dev, src = shipper_mod.load_verified_spool_entries(spool.spool_dir)
+        self.assertEqual((dev, src), ("det-host", "tendcf"))
+        entries = [r for r, _ in records[:3]]
+
+        env1 = shipper_mod.build_batch_envelope(entries, device_id="det-host")
+        # Rebuild with reversed dict key insertion order to verify JCS determinism.
+        entries_reordered = [{k: e[k] for k in reversed(list(e.keys()))} for e in entries]
+        env2 = shipper_mod.build_batch_envelope(entries_reordered, device_id="det-host")
+        self.assertEqual(env1.entries_sha256, env2.entries_sha256)
+        self.assertEqual(env1.batch_id, env2.batch_id)
+        self.assertEqual(env1.to_bytes(), env2.to_bytes())
+        self.assertEqual(env1.canonical_filename(), env2.canonical_filename())
+
+        # Size-bounded splitting: each heartbeat line is ~320 bytes; cap at 700 bytes => <= 2 entries/batch.
+        captured: list[Any] = []
+
+        def _capture_transport(env: Any) -> dict[str, Any]:
+            captured.append(env)
+            return {
+                "ok": True,
+                "device_id": env.device_id,
+                "src": env.src,
+                "batch_id": env.batch_id,
+                "acked_seq": env.seq_end,
+                "acked_entry_hash": env.entries[-1]["h"],
+                "accepted": len(env.entries),
+                "duplicates": 0,
+            }
+
+        shipper = shipper_mod.SpoolShipper(
+            spool.spool_dir,
+            _capture_transport,
+            max_batch_entries=100,
+            max_batch_bytes=700,
+        )
+        res = shipper.ship()
+        self.assertTrue(res.ok)
+        self.assertGreaterEqual(len(captured), 3)
+        self.assertEqual(sum(len(e.entries) for e in captured), 6)
+        for env in captured:
+            self.assertLessEqual(len(env.entries), 2)
+
+
+class TestIdempotentReplayAndInterruptedTransport(AuditSpoolShipperTestBase):
+    def test_idempotent_duplicate_and_overlapping_batch_replay(self) -> None:
+        spool = self._make_spool("spool-dup", host="replay-host")
+        for i in range(6):
+            spool.append(
+                "heartbeat",
+                {
+                    "running_release": "2026-12-18.1",
+                    "goal_sha256": H_GOAL_1,
+                    "projection_sha256": H_PROJ_1,
+                    "converged": True,
+                },
+                ts=f"2026-12-18T14:00:0{i}.000000Z",
+                mono_ms=200 + i,
+            )
+        records, _, _ = shipper_mod.load_verified_spool_entries(spool.spool_dir)
+        all_entries = [r for r, _ in records]
+
+        archive = self._mk_private_dir("archive")
+        idx_dir = self._mk_private_dir("idx")
+        db_path = idx_dir / "fleet.sqlite3"
+        receiver = shipper_mod.ArchiveReceiver(archive, index_db=db_path, index_scope="fleet")
+
+        batch_1_3 = shipper_mod.build_batch_envelope(all_entries[0:3], device_id="replay-host")
+        r1 = receiver.receive_batch(batch_1_3, receive_ts="2026-12-18T14:05:00.000000Z")
+        self.assertEqual((r1.accepted, r1.duplicates, r1.last_seq), (3, 0, 3))
+        self.assertEqual((r1.index_inserted, r1.index_duplicates), (3, 0))
+
+        day_file = Path(r1.archive_stream_dir) / "2026-12-18.jsonl"
+        bytes_after_r1 = day_file.read_bytes()
+
+        # Exact duplicate replay of seq 1..3 -> zero new writes, zero SQLite duplicates!
+        r_dup = receiver.receive_batch(batch_1_3, receive_ts="2026-12-18T14:06:00.000000Z")
+        self.assertEqual((r_dup.accepted, r_dup.duplicates, r_dup.last_seq), (0, 3, 3))
+        self.assertEqual((r_dup.index_inserted, r_dup.index_duplicates), (0, 3))
+        self.assertEqual(day_file.read_bytes(), bytes_after_r1)
+
+        # Overlapping replay seq 2..6 -> skips 2..3 (2 dups), commits ONLY 4..6 (3 accepted)!
+        batch_2_6 = shipper_mod.build_batch_envelope(all_entries[1:6], device_id="replay-host")
+        r_ov = receiver.receive_batch(batch_2_6, receive_ts="2026-12-18T14:07:00.000000Z")
+        self.assertEqual((r_ov.accepted, r_ov.duplicates, r_ov.last_seq), (3, 2, 6))
+        self.assertEqual((r_ov.index_inserted, r_ov.index_duplicates), (3, 3))
+
+        lines = day_file.read_bytes().splitlines()
+        self.assertEqual(len(lines), 6)
+        seqs = [json.loads(line)["seq"] for line in lines]
+        self.assertEqual(seqs, [1, 2, 3, 4, 5, 6])
+
+        with audit_index.AuditIndex(db_path, scope="fleet", create=False, read_only=True) as idx:
+            fleet_st = idx.query_fleet_status()
+        self.assertEqual(fleet_st[0]["event_count"], 6)
+
+    def test_interrupted_transport_mid_ship_and_dropped_ack_recovery(self) -> None:
+        spool = self._make_spool("spool-net", host="laptop-1")
+        for i in range(6):
+            spool.append(
+                "heartbeat",
+                {
+                    "running_release": "2026-12-18.1",
+                    "goal_sha256": H_GOAL_1,
+                    "projection_sha256": H_PROJ_1,
+                    "converged": True,
+                },
+                ts=f"2026-12-18T15:00:0{i}.000000Z",
+                mono_ms=300 + i,
+            )
+        archive = self._mk_private_dir("archive")
+        receiver = shipper_mod.ArchiveReceiver(archive)
+
+        # Scenario A: Transport fails BEFORE delivery on batch 2.
+        calls = {"n": 0}
+
+        def _flaky_transport(env: Any) -> Any:
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise shipper_mod.BatchTransportError("simulated link drop mid-ship")
+            if calls["n"] == 3:
+                # Scenario B: Batch 2 reaches receiver, THEN ack is dropped on the wire!
+                receiver.receive_batch(env)
+                raise shipper_mod.BatchTransportError("simulated dropped ack after commit")
+            return receiver.receive_batch(env).to_ack()
+
+        shipper = shipper_mod.SpoolShipper(
+            spool.spool_dir, _flaky_transport, max_batch_entries=2
+        )
+
+        # Attempt 1: batch 1 (seq 1..2) succeeds; batch 2 fails before delivery.
+        r1 = shipper.ship()
+        self.assertFalse(r1.ok)
+        self.assertIn("simulated link drop", r1.error or "")
+        self.assertEqual(r1.batches_sent, 1)
+        self.assertEqual(r1.last_shipped_seq, 2)
+        self.assertEqual(r1.remaining_entries, 4)
+        saved_1 = json.loads(shipper.state_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved_1["last_shipped_seq"], 2)
+
+        # Attempt 2: batch 2 (seq 3..4) commits on archive, then drops ack -> checkpoint stays at 2!
+        r2 = shipper.ship()
+        self.assertFalse(r2.ok)
+        self.assertIn("dropped ack", r2.error or "")
+        self.assertEqual(r2.last_shipped_seq, 2)
+        self.assertEqual(r2.remaining_entries, 4)
+        saved_2 = json.loads(shipper.state_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved_2["last_shipped_seq"], 2)
+
+        # Attempt 3: reconnect! Batch 2 replays idempotently (2 dups) and batch 3 (seq 5..6) commits.
+        r3 = shipper.ship()
+        self.assertTrue(r3.ok)
+        self.assertEqual(r3.batches_sent, 2)
+        self.assertEqual(r3.entries_shipped, 2)
+        self.assertEqual(r3.duplicates, 2)
+        self.assertEqual(r3.remaining_entries, 0)
+        self.assertEqual(r3.last_shipped_seq, 6)
+
+        st_arch = shipper_mod.inspect_archive_status(archive)
+        self.assertEqual(st_arch["streams"][0]["last_seq"], 6)
+        self.assertEqual(st_arch["streams"][0]["event_count"], 6)
+
+    def test_forged_or_regressed_ack_does_not_advance_checkpoint(self) -> None:
+        spool = self._make_spool("spool-badack", host="host-ack")
+        spool.append(
+            "heartbeat",
+            {
+                "running_release": "2026-12-18.1",
+                "goal_sha256": H_GOAL_1,
+                "projection_sha256": H_PROJ_1,
+                "converged": True,
+            },
+            ts="2026-12-18T15:10:00.000000Z",
+            mono_ms=1,
+        )
+
+        def _bad_hash_transport(env: Any) -> dict[str, Any]:
+            return {
+                "ok": True,
+                "device_id": env.device_id,
+                "src": env.src,
+                "batch_id": env.batch_id,
+                "acked_seq": env.seq_end,
+                "acked_entry_hash": "sha256:" + "f" * 64,
+                "accepted": 1,
+                "duplicates": 0,
+            }
+
+        shipper = shipper_mod.SpoolShipper(spool.spool_dir, _bad_hash_transport)
+        res = shipper.ship()
+        self.assertFalse(res.ok)
+        self.assertEqual(res.last_shipped_seq, 0)
+        self.assertFalse(shipper.state_path.exists())
+
+
+class TestFailClosedTamperGapChainAndDeviceChecks(AuditSpoolShipperTestBase):
+    def _build_three_entries(self, host: str = "mac-1") -> tuple[Any, list[dict[str, Any]]]:
+        spool = self._make_spool(f"spool-{host}", host=host)
+        for i in range(3):
+            spool.append(
+                "heartbeat",
+                {
+                    "running_release": "2026-12-18.1",
+                    "goal_sha256": H_GOAL_1,
+                    "projection_sha256": H_PROJ_1,
+                    "converged": True,
+                    "unshipped_count": i,
+                },
+                ts=f"2026-12-18T16:00:0{i}.000000Z",
+                mono_ms=10 + i,
+            )
+        records, _, _ = shipper_mod.load_verified_spool_entries(spool.spool_dir)
+        return spool, [r for r, _ in records]
+
+    def test_tampered_batch_payload_and_hash_refused_with_zero_writes(self) -> None:
+        _, entries = self._build_three_entries("mac-tamper")
+        archive = self._mk_private_dir("archive")
+        idx_dir = self._mk_private_dir("idx")
+        db_path = idx_dir / "fleet.sqlite3"
+        receiver = shipper_mod.ArchiveReceiver(archive, index_db=db_path)
+
+        env = shipper_mod.build_batch_envelope(entries, device_id="mac-tamper")
+
+        # Case 1: Tamper payload field without updating entries_sha256 / entry h.
+        tampered = env.to_dict()
+        tampered["entries"][1]["data"]["converged"] = False
+        with self.assertRaises(shipper_mod.SpoolVerificationError):
+            receiver.receive_batch(tampered)
+
+        # Case 2: Tamper entries_sha256 directly.
+        bad_sha = env.to_dict()
+        bad_sha["entries_sha256"] = "sha256:" + "0" * 64
+        with self.assertRaises(shipper_mod.SpoolVerificationError):
+            receiver.receive_batch(bad_sha)
+
+        # Case 3: Tamper batch_id directly.
+        bad_bid = env.to_dict()
+        bad_bid["batch_id"] = "sha256:" + "e" * 64
+        with self.assertRaises(shipper_mod.SpoolVerificationError):
+            receiver.receive_batch(bad_bid)
+
+        # Case 4: Extra field or duplicate JSON key.
+        extra_field = env.to_dict()
+        extra_field["injected"] = "nope"
+        with self.assertRaises(shipper_mod.SpoolVerificationError):
+            receiver.receive_batch(extra_field)
+
+        raw_dup = env.to_bytes().replace(b'"v":1,', b'"v":1,"v":1,', 1)
+        with self.assertRaises(shipper_mod.SpoolVerificationError):
+            receiver.receive_batch(raw_dup)
+
+        # Zero archive directories or SQLite files created!
+        self.assertEqual(list(archive.iterdir()), [])
+        self.assertFalse(db_path.exists())
+
+    def test_broken_chain_refused_before_shipping_single_byte_and_on_receiver(self) -> None:
+        spool, entries = self._build_three_entries("mac-chain")
+        archive = self._mk_private_dir("archive")
+        idx_dir = self._mk_private_dir("idx")
+        db_path = idx_dir / "fleet.sqlite3"
+
+        # Part A: Corrupt entry #2's prev hash on disk in local spool -> shipper MUST NOT call transport!
+        lines = spool.log_path.read_bytes().splitlines()
+        corrupt_rec = json.loads(lines[1])
+        corrupt_rec["prev"] = "sha256:" + "9" * 64
+        # Even if attacker recomputes self-hash h, chain prev != entry[0].h!
+        unsigned = {k: v for k, v in corrupt_rec.items() if k != "h"}
+        corrupt_rec["h"] = audit_log.compute_envelope_hash(unsigned)
+        lines[1] = audit_log.jcs_dumps(corrupt_rec)
+        spool.log_path.write_bytes(b"\n".join(lines) + b"\n")
+
+        transport_calls = {"count": 0}
+
+        def _never_called(env: Any) -> dict[str, Any]:
+            transport_calls["count"] += 1
+            return {}
+
+        shipper = shipper_mod.SpoolShipper(spool.spool_dir, _never_called, max_batch_entries=1)
+        with self.assertRaises(shipper_mod.SpoolVerificationError):
+            shipper.ship()
+        # Even though batch 1 (seq 1) was valid, full-spool verification runs BEFORE shipping a single byte!
+        self.assertEqual(transport_calls["count"], 0)
+        self.assertFalse(shipper.state_path.exists())
+
+        # Part B: Receiver refuses broken prev link at boundary with committed archive tip.
+        receiver = shipper_mod.ArchiveReceiver(archive, index_db=db_path)
+        good_b1 = shipper_mod.build_batch_envelope(entries[0:1], device_id="mac-chain")
+        receiver.receive_batch(good_b1)
+
+        # Forge a self-consistent seq=2 linking from a bogus prev hash (not entries[0]["h"]).
+        forged_seq2 = audit_log.build_envelope(
+            host="mac-chain",
+            src="tendcf",
+            boot_id="boot-fork",
+            seq=2,
+            prev="sha256:" + "d" * 64,
+            event_type="heartbeat",
+            data={
+                "running_release": "2026-12-18.1",
+                "goal_sha256": H_GOAL_1,
+                "projection_sha256": H_PROJ_1,
+                "converged": False,
+            },
+            ts="2026-12-18T16:05:00.000000Z",
+            mono_ms=99,
+        )
+        forged_batch = shipper_mod.build_batch_envelope([forged_seq2], device_id="mac-chain")
+        with self.assertRaises(shipper_mod.SpoolVerificationError):
+            receiver.receive_batch(forged_batch)
+
+        # Archive and SQLite still have ONLY seq=1!
+        st = shipper_mod.inspect_archive_status(archive)
+        self.assertEqual(st["streams"][0]["last_seq"], 1)
+        with audit_index.AuditIndex(db_path, scope="fleet", create=False, read_only=True) as idx:
+            self.assertEqual(idx.query_fleet_status()[0]["last_seq"], 1)
+
+    def test_equivocating_replay_refused_fail_closed(self) -> None:
+        _, entries = self._build_three_entries("mac-fork")
+        archive = self._mk_private_dir("archive")
+        receiver = shipper_mod.ArchiveReceiver(archive)
+        receiver.receive_batch(shipper_mod.build_batch_envelope(entries[0:2], device_id="mac-fork"))
+
+        # Craft an alternate valid seq=2 linking from entries[0]["h"] with different data!
+        alt_seq2 = audit_log.build_envelope(
+            host="mac-fork",
+            src="tendcf",
+            boot_id="boot-alt",
+            seq=2,
+            prev=entries[0]["h"],
+            event_type="heartbeat",
+            data={
+                "running_release": "2026-12-18.9",
+                "goal_sha256": H_GOAL_2,
+                "projection_sha256": H_PROJ_2,
+                "converged": False,
+            },
+            ts="2026-12-18T16:09:00.000000Z",
+            mono_ms=55,
+        )
+        fork_batch = shipper_mod.build_batch_envelope([entries[0], alt_seq2], device_id="mac-fork")
+        with self.assertRaises(shipper_mod.SpoolVerificationError):
+            receiver.receive_batch(fork_batch)
+
+        st = shipper_mod.inspect_archive_status(archive)
+        self.assertEqual(st["streams"][0]["last_h"], entries[1]["h"])
+
+    def test_sequence_gap_refused_with_zero_writes(self) -> None:
+        _, entries = self._build_three_entries("mac-gap")
+        archive = self._mk_private_dir("archive")
+        idx_dir = self._mk_private_dir("idx")
+        db_path = idx_dir / "fleet.sqlite3"
+        receiver = shipper_mod.ArchiveReceiver(archive, index_db=db_path)
+
+        # Gap on empty archive (starts at seq 2 instead of 1) -> zero dirs/files created!
+        batch_2_3 = shipper_mod.build_batch_envelope(entries[1:3], device_id="mac-gap")
+        with self.assertRaises(shipper_mod.SpoolVerificationError):
+            receiver.receive_batch(batch_2_3)
+        self.assertEqual(list(archive.iterdir()), [])
+        self.assertFalse(db_path.exists())
+
+        # Commit seq 1, then send seq 3 (skipping seq 2) -> refused!
+        receiver.receive_batch(shipper_mod.build_batch_envelope(entries[0:1], device_id="mac-gap"))
+        batch_3 = shipper_mod.build_batch_envelope(entries[2:3], device_id="mac-gap")
+        with self.assertRaises(shipper_mod.SpoolVerificationError):
+            receiver.receive_batch(batch_3)
+        st = shipper_mod.inspect_archive_status(archive)
+        self.assertEqual(st["streams"][0]["last_seq"], 1)
+
+    def test_mismatched_device_id_refused_with_zero_writes(self) -> None:
+        _, entries = self._build_three_entries("rogue-host")
+        archive = self._mk_private_dir("archive")
+        receiver = shipper_mod.ArchiveReceiver(archive, expected_device_id="expected-host")
+
+        batch = shipper_mod.build_batch_envelope(entries, device_id="rogue-host")
+        with self.assertRaises(shipper_mod.SpoolVerificationError):
+            receiver.receive_batch(batch)
+        self.assertEqual(list(archive.iterdir()), [])
+
+        # Also reject batch claiming expected-host while carrying entries from rogue-host.
+        spoofed = batch.to_dict()
+        spoofed["device_id"] = "expected-host"
+        spoofed["batch_id"] = shipper_mod.compute_batch_id(
+            v=1,
+            device_id="expected-host",
+            src="tendcf",
+            seq_start=1,
+            seq_end=3,
+            entries_sha256=spoofed["entries_sha256"],
+        )
+        with self.assertRaises(shipper_mod.SpoolVerificationError):
+            receiver.receive_batch(spoofed)
+        self.assertEqual(list(archive.iterdir()), [])
+
+
+class TestSymlinkTraversalAndFileSecurity(AuditSpoolShipperTestBase):
+    def test_symlinked_spool_audit_jsonl_refused_before_shipping(self) -> None:
+        real_spool = self._make_spool("real-spool", host="sym-host")
+        real_spool.append(
+            "heartbeat",
+            {
+                "running_release": "2026-12-18.1",
+                "goal_sha256": H_GOAL_1,
+                "projection_sha256": H_PROJ_1,
+                "converged": True,
+            },
+            ts="2026-12-18T17:00:00.000000Z",
+            mono_ms=1,
+        )
+
+        # Case 1: Symlinked audit.jsonl inside a real private directory.
+        fake_dir = self._mk_private_dir("fake-spool")
+        os.symlink(real_spool.log_path, fake_dir / "audit.jsonl")
+
+        called = {"n": 0}
+        shipper = shipper_mod.SpoolShipper(
+            fake_dir, lambda _env: (called.__setitem__("n", called["n"] + 1) or {})
+        )
+        with self.assertRaises(shipper_mod.SpoolSecurityError):
+            shipper.ship()
+        self.assertEqual(called["n"], 0)
+
+        # Case 2: Symlinked spool_dir itself.
+        sym_spool_dir = self.root / "sym-spool-dir"
+        os.symlink(real_spool.spool_dir, sym_spool_dir)
+        shipper2 = shipper_mod.SpoolShipper(sym_spool_dir, lambda _env: {})
+        with self.assertRaises(shipper_mod.SpoolSecurityError):
+            shipper2.ship()
+
+        # Case 3: Dangling symlink state_dir refused.
+        dangling_state = self.root / "dangling-state"
+        os.symlink(self.root / "nonexistent-target", dangling_state)
+        shipper3 = shipper_mod.SpoolShipper(
+            real_spool.spool_dir, lambda _env: {}, state_dir=dangling_state
+        )
+        with self.assertRaises(shipper_mod.SpoolSecurityError):
+            shipper3.status()
+
+        # Case 4: Symlinked shipper_state.json refused.
+        state_dir = self._mk_private_dir("sym-state-dir")
+        dummy_target = self.root / "dummy.json"
+        dummy_target.write_text("{}\n", encoding="utf-8")
+        os.chmod(dummy_target, 0o600)
+        os.symlink(dummy_target, state_dir / "shipper_state.json")
+        shipper4 = shipper_mod.SpoolShipper(
+            real_spool.spool_dir, lambda _env: {}, state_dir=state_dir
+        )
+        with self.assertRaises(shipper_mod.SpoolSecurityError):
+            shipper4.ship()
+
+        # Case 5: Hardlinked shipper_state.json refused.
+        hl_dir = self._mk_private_dir("hl-state-dir")
+        state_obj = shipper_mod.ShipperState(
+            v=1,
+            device_id="sym-host",
+            src="tendcf",
+            last_shipped_seq=0,
+            last_shipped_entry_hash=shipper_mod.GENESIS_HASH,
+        )
+        st_file = hl_dir / "shipper_state.json"
+        st_file.write_bytes(audit_log.jcs_dumps(state_obj.to_dict()) + b"\n")
+        os.chmod(st_file, 0o600)
+        os.link(st_file, hl_dir / "extra-hardlink.json")
+        shipper5 = shipper_mod.SpoolShipper(
+            real_spool.spool_dir, lambda _env: {}, state_dir=hl_dir
+        )
+        with self.assertRaises(shipper_mod.SpoolSecurityError):
+            shipper5.ship()
+
+    def test_symlinked_dropbox_archive_and_path_traversal_refused(self) -> None:
+        spool = self._make_spool("spool-sec", host="sec-host")
+        spool.append(
+            "heartbeat",
+            {
+                "running_release": "2026-12-18.1",
+                "goal_sha256": H_GOAL_1,
+                "projection_sha256": H_PROJ_1,
+                "converged": True,
+            },
+            ts="2026-12-18T17:10:00.000000Z",
+            mono_ms=1,
+        )
+        records, _, _ = shipper_mod.load_verified_spool_entries(spool.spool_dir)
+        env = shipper_mod.build_batch_envelope([records[0][0]], device_id="sec-host")
+
+        # Symlinked batch file inside dropbox -> drain_dropbox refuses!
+        dropbox = self._mk_private_dir("dropbox-sym")
+        outside = self.root / "outside.batch.json"
+        outside.write_bytes(env.to_bytes())
+        os.chmod(outside, 0o600)
+        os.symlink(outside, dropbox / env.canonical_filename())
+
+        archive = self._mk_private_dir("archive-sec")
+        receiver = shipper_mod.ArchiveReceiver(archive)
+        with self.assertRaises(shipper_mod.SpoolSecurityError):
+            receiver.drain_dropbox(dropbox)
+
+        # Symlinked device directory in archive -> receive_batch refuses!
+        decoy_dir = self._mk_private_dir("decoy")
+        os.symlink(decoy_dir, archive / "sec-host")
+        with self.assertRaises(shipper_mod.SpoolSecurityError):
+            receiver.receive_batch(env)
+
+        # Path traversal '..' refused!
+        with self.assertRaises(shipper_mod.SpoolSecurityError):
+            shipper_mod.SpoolShipper(
+                Path(f"{spool.spool_dir}/../spool-sec"), lambda _e: {}
+            )
+
+        # Overlapping index_db inside archive_root refused!
+        archive2 = self._mk_private_dir("archive-overlap")
+        with self.assertRaises(shipper_mod.SpoolSecurityError):
+            shipper_mod.ArchiveReceiver(archive2, index_db=archive2 / "fleet.sqlite3")
+
+
+class TestCLISubcommandsIsolated(AuditSpoolShipperTestBase):
+    def _run_cli(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-I", "-S", str(SHIPPER_TOOL), *args],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+
+    def test_cli_ship_receive_status_end_to_end(self) -> None:
+        spool = self._make_spool("cli-spool", host="cli-host")
+        _append_sample_release_cycle(
+            spool,
+            release="2026-12-18.1",
+            rel_h=H_REL_1,
+            goal_h=H_GOAL_1,
+            proj_h=H_PROJ_1,
+            dec_h=H_DEC_1,
+            ts_prefix="2026-12-18T18:00:",
+        )
+        dropbox = self._mk_private_dir("cli-dropbox")
+        archive = self._mk_private_dir("cli-archive")
+        idx_dir = self._mk_private_dir("cli-idx")
+        db_path = idx_dir / "fleet.sqlite3"
+
+        # 1. Read-only status BEFORE shipping (must NOT create shipper_state.json or lock file).
+        p_st0 = self._run_cli("status", "--spool-dir", str(spool.spool_dir))
+        self.assertEqual(p_st0.returncode, 0, p_st0.stderr)
+        st0 = json.loads(p_st0.stdout)
+        self.assertEqual(st0["spool"]["spool_tip_seq"], 4)
+        self.assertEqual(st0["spool"]["last_shipped_seq"], 0)
+        self.assertEqual(st0["spool"]["pending_entries"], 4)
+        self.assertFalse((spool.spool_dir / "shipper_state.json").exists())
+        self.assertFalse((spool.spool_dir / ".shipper.lock").exists())
+
+        # 2. CLI `ship --dropbox` in batches of 2.
+        p_ship = self._run_cli(
+            "ship",
+            "--spool-dir",
+            str(spool.spool_dir),
+            "--dropbox",
+            str(dropbox),
+            "--max-batch-entries",
+            "2",
+        )
+        self.assertEqual(p_ship.returncode, 0, p_ship.stderr)
+        ship_out = json.loads(p_ship.stdout)
+        self.assertTrue(ship_out["ok"])
+        self.assertEqual(ship_out["batches_sent"], 2)
+        self.assertEqual(ship_out["entries_shipped"], 4)
+        self.assertEqual(ship_out["last_shipped_seq"], 4)
+
+        # 3. CLI `receive --dropbox --index-db --delete-processed`.
+        p_recv = self._run_cli(
+            "receive",
+            "--archive-dir",
+            str(archive),
+            "--dropbox",
+            str(dropbox),
+            "--index-db",
+            str(db_path),
+            "--delete-processed",
+        )
+        self.assertEqual(p_recv.returncode, 0, p_recv.stderr)
+        recv_out = json.loads(p_recv.stdout)
+        self.assertTrue(recv_out["ok"])
+        self.assertEqual(recv_out["batches_processed"], 2)
+        self.assertEqual(recv_out["accepted"], 4)
+        self.assertTrue(all(r["indexed"] for r in recv_out["results"]))
+
+        # 4. CLI `status --spool-dir --archive-dir`.
+        p_st1 = self._run_cli(
+            "status",
+            "--spool-dir",
+            str(spool.spool_dir),
+            "--archive-dir",
+            str(archive),
+        )
+        self.assertEqual(p_st1.returncode, 0, p_st1.stderr)
+        st1 = json.loads(p_st1.stdout)
+        self.assertEqual(st1["spool"]["pending_entries"], 0)
+        self.assertEqual(st1["archive"]["stream_count"], 1)
+        self.assertEqual(st1["archive"]["streams"][0]["last_seq"], 4)
+
+        # 5. CLI `receive --batch-file` refuses tampered batch with exit code 2.
+        tampered_file = self.root / "tampered.batch.json"
+        tampered_file.write_text(
+            json.dumps({"v": 1, "device_id": "cli-host", "src": "tendcf", "seq_start": 5, "seq_end": 5, "entries_sha256": "sha256:" + "0" * 64, "batch_id": "sha256:" + "0" * 64, "entries": []}),
+            encoding="utf-8",
+        )
+        p_bad = self._run_cli(
+            "receive",
+            "--archive-dir",
+            str(archive),
+            "--batch-file",
+            str(tampered_file),
+        )
+        self.assertEqual(p_bad.returncode, 2)
+
+        # 6. Direct CLI `ship --archive-dir --index-db` after appending one more event.
+        spool.append(
+            "heartbeat",
+            {
+                "running_release": "2026-12-18.1",
+                "goal_sha256": H_GOAL_1,
+                "projection_sha256": H_PROJ_1,
+                "converged": True,
+            },
+            ts="2026-12-18T18:05:00.000000Z",
+            mono_ms=9999,
+        )
+        p_direct = self._run_cli(
+            "ship",
+            "--spool-dir",
+            str(spool.spool_dir),
+            "--archive-dir",
+            str(archive),
+            "--index-db",
+            str(db_path),
+        )
+        self.assertEqual(p_direct.returncode, 0, p_direct.stderr)
+        direct_out = json.loads(p_direct.stdout)
+        self.assertTrue(direct_out["ok"])
+        self.assertEqual(direct_out["last_shipped_seq"], 5)
+        self.assertEqual(direct_out["entries_shipped"], 1)
+
+        with audit_index.AuditIndex(db_path, scope="fleet", create=False, read_only=True) as idx:
+            self.assertEqual(idx.query_fleet_status()[0]["last_seq"], 5)
+
+    def test_extra_edge_cases_device_scope_direct_dropbox_truncation_and_permissions(self) -> None:
+        # 1. Empty spool ships cleanly as no-op.
+        empty_spool = self._mk_private_dir("empty-spool")
+        dropbox = self._mk_private_dir("edge-dropbox")
+        archive = self._mk_private_dir("edge-archive")
+        idx_dir = self._mk_private_dir("edge-idx")
+        dev_db = idx_dir / "device.sqlite3"
+
+        empty_res = shipper_mod.SpoolShipper(
+            empty_spool, shipper_mod.LocalArchiveTransport(dropbox), device_id="edge-host"
+        ).ship()
+        self.assertTrue(empty_res.ok)
+        self.assertEqual(empty_res.batches_sent, 0)
+
+        # 2. LocalArchiveTransport with attached device-scoped ArchiveReceiver commits immediately.
+        spool = self._make_spool("edge-spool", host="edge-host")
+        _append_sample_release_cycle(
+            spool,
+            release="2026-12-18.1",
+            rel_h=H_REL_1,
+            goal_h=H_GOAL_1,
+            proj_h=H_PROJ_1,
+            dec_h=H_DEC_1,
+            ts_prefix="2026-12-18T19:00:",
+        )
+        receiver = shipper_mod.ArchiveReceiver(
+            archive,
+            expected_device_id="edge-host",
+            expected_src="tendcf",
+            index_db=dev_db,
+            index_scope="device",
+        )
+        transport = shipper_mod.LocalArchiveTransport(dropbox, receiver=receiver)
+        shipper = shipper_mod.SpoolShipper(
+            spool.spool_dir, transport, device_id="edge-host", max_batch_entries=2
+        )
+        run = shipper.ship()
+        self.assertTrue(run.ok)
+        self.assertEqual(run.batches_sent, 2)
+        self.assertEqual(run.last_shipped_seq, 4)
+
+        with audit_index.AuditIndex(
+            dev_db, scope="device", host="edge-host", src="tendcf", create=False, read_only=True
+        ) as idx:
+            self.assertEqual(idx.query_fleet_status()[0]["last_seq"], 4)
+
+        # 3. Unsafe 0o644 permissions on shipper_state.json -> SpoolSecurityError!
+        os.chmod(shipper.state_path, 0o644)
+        with self.assertRaises(shipper_mod.SpoolSecurityError):
+            shipper.status()
+        os.chmod(shipper.state_path, 0o600)
+
+        # 4. Local spool truncated below shipper_state.json checkpoint -> SpoolVerificationError!
+        lines = spool.log_path.read_bytes().splitlines()
+        spool.log_path.write_bytes(b"\n".join(lines[:2]) + b"\n")
+        # Remove cursor.json so truncation is caught specifically against shipper_state.json too.
+        spool.cursor_path.unlink()
+        with self.assertRaises(shipper_mod.SpoolVerificationError):
+            shipper.ship()
+
+
+if __name__ == "__main__":
+    unittest.main()
