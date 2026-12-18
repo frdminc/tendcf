@@ -523,7 +523,7 @@ def _upload_bytes(s1: Any, ctx: Any, target: Any, remote_path: str, payload: byt
         "p.write_bytes(base64.b64decode(sys.stdin.read())); "
         "os.chmod(p, int(sys.argv[2], 8))"
     )
-    r = s1.rssh(ctx, target, ["/usr/bin/python3", "-c", code, remote_path, f"{mode:o}"], stdin=b64, timeout=60)
+    r = s1.rssh(ctx, target, ["/usr/bin/python3", "-c", code, remote_path, f"{mode:o}"], input_text=b64, timeout=60)
     if r.rc != 0:
         raise LaunchAgentCanaryError(f"upload failed for {remote_path} (rc {r.rc}): {r.stderr.strip()}")
 
@@ -538,7 +538,7 @@ def _upload_and_extract_tar(s1: Any, ctx: Any, target: Any, dest_dir: str, tar_b
         "tf = tarfile.open(fileobj=io.BytesIO(raw), mode='r:'); "
         "tf.extractall(d, filter='data'); tf.close()"
     )
-    r = s1.rssh(ctx, target, ["/usr/bin/python3", "-c", code, dest_dir], stdin=b64, timeout=60)
+    r = s1.rssh(ctx, target, ["/usr/bin/python3", "-c", code, dest_dir], input_text=b64, timeout=60)
     if r.rc != 0:
         raise LaunchAgentCanaryError(f"tar upload failed for {dest_dir} (rc {r.rc}): {r.stderr.strip()}")
 
@@ -564,7 +564,7 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
         raise LaunchAgentCanaryError(f"missing {USER_LAUNCHAGENT_SCRIPT}")
 
     ctx = s1.Ctx(state_dir=state_dir or s1.DEFAULT_STATE_DIR)
-    image = s1.load_image(image_path or s1.IMAGE_JSON)
+    image = s1.load_image(image_path or s1.DEFAULT_IMAGE_JSON)
     golden = image["golden_name"]
     clone = f"state1-la-{ctx.run_id}"
     pack = build_launchagent_canary_pack()
@@ -1062,8 +1062,7 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
             }
         finally:
             if cloned:
-                vm.stop()
-                ctx.run(["tart", "delete", clone], timeout=120)
+                s1.remove_vm(ctx, clone, vm.proc)
 
 
 def main(argv: list[str] | None = None) -> int:
