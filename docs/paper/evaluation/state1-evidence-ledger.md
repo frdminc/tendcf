@@ -89,8 +89,9 @@ python3 -I -S tests/benchmarks/test_issue2_change_latency.py --benchmark-report 
 
 ### 3.1 Verified Issue #2 Structural Invariants (`tests/benchmarks/test_issue2_change_latency.py`)
 
-All nine per-run invariants returned `true` across all 3 runs, and the unit test suite (`4/4` tests under both `python3 -I -S -W error` and `uv run --locked pytest`) additionally verifies:
+All nine per-run invariants returned `true` across all 3 runs, and the unit test suite (`5/5` tests under both `python3 -I -S -W error` and `uv run --locked pytest`) additionally verifies:
 
+- **No synthetic compiler fallback:** Compiler benchmarks require a real Job A backend (`in-process-compiler`, `subprocess-compiler-venv`, or `subprocess-compiler-uv`); when none is available under isolated `python3 -I -S`, compiler benchmark tests skip cleanly via `unittest.SkipTest` and CLI `--benchmark-report` exits non-zero (`2`) rather than emitting synthetic timings.
 - **Zero multi-repo tag lockstep:** Editing a single file (`blobs/app.conf`) in the site repo produces a signed, deployable Release 2 ChangePlan in one linear pass with `0` git tags in `site-private`, `0` git tags in the pinned `tendcf` mirror, unchanged `site.lock` bytes, and zero edits to the sibling `tendcf` repo.
 - **Zero-write preview before consent:** `preview_release` leaves `<state_dir>` 100% byte-identical and returns `display_completeness.complete == true` under the 4-pin profile (`disallow_simulated_anchor`, `disallow_standing_grants`, `require_briefing_sha256`, `require_complete_display`).
 - **Atomic all-or-nothing refusal:** Flipping 1 byte of the staged content-addressed blob in Release 2 causes `preview_release` and `propose_release` to fail closed with zero state mutation; submitting a mismatched `briefing_sha256` or tampering the blob between `propose_release` and `accept_release` causes `accept_release` to fail closed. In every refusal case, the live target tree, `current` generation symlink, `hwm.json`, and read-only `doctor` (`status == "ok"`, `halt_status is None`) stay 100% byte-identical to Release 1.
