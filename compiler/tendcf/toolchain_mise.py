@@ -1518,13 +1518,33 @@ def _open_pinned_dir_nofollow(parts: tuple[str, ...]) -> tuple[int | None, tuple
                 pass
 
 
-def _read_regular_leaf_in_dir(
+def _stat_fingerprint(st: os.stat_result) -> tuple[int, int, int, int, int]:
+    """Return `(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)` for post-read revalidation."""
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _read_all_from_fd(leaf_fd: int, leaf: str, *, max_bytes: int) -> tuple[bytes | None, str | None]:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = os.read(leaf_fd, 65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            return None, f"file {leaf!r} grew past maximum {max_bytes} bytes while reading"
+        chunks.append(chunk)
+    return b"".join(chunks), None
+
+
+def _open_and_read_regular_leaf_in_dir(
     dir_fd: int,
     leaf: str,
     *,
     max_bytes: int = MAX_FILE_BLOB_BYTES,
-) -> tuple[bytes | None, tuple[int, int] | None, str | None]:
-    """Read a regular non-symlink file `leaf` directly inside pinned `dir_fd`."""
+) -> tuple[int | None, bytes | None, tuple[int, int, int, int, int] | None, str | None]:
+    """Open and read a regular non-symlink file `leaf` inside pinned `dir_fd`, retaining
+    its open file descriptor for caller-side post-read revalidation (caller MUST close `fd`)."""
     file_flags = (
         os.O_RDONLY
         | getattr(os, "O_NOFOLLOW", 0)
@@ -1534,35 +1554,52 @@ def _read_regular_leaf_in_dir(
     try:
         leaf_fd = os.open(leaf, file_flags, dir_fd=dir_fd)
     except FileNotFoundError:
-        return None, None, None
+        return None, None, None, None
     except OSError as exc:
         if exc.errno == errno.ELOOP:
-            return None, None, f"refused symlink file {leaf!r}"
-        return None, None, f"cannot open file {leaf!r}: {exc}"
+            return None, None, None, f"refused symlink file {leaf!r}"
+        return None, None, None, f"cannot open file {leaf!r}: {exc}"
+    keep_open = False
     try:
         fst = os.fstat(leaf_fd)
         if not stat.S_ISREG(fst.st_mode):
-            return None, None, f"refused non-regular file {leaf!r}"
+            return None, None, None, f"refused non-regular file {leaf!r}"
         if fst.st_size > max_bytes:
-            return None, None, f"file {leaf!r} exceeds maximum {max_bytes} bytes"
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            chunk = os.read(leaf_fd, 65536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_bytes:
-                return None, None, f"file {leaf!r} grew past maximum {max_bytes} bytes while reading"
-            chunks.append(chunk)
-        return b"".join(chunks), (fst.st_dev, fst.st_ino), None
+            return None, None, None, f"file {leaf!r} exceeds maximum {max_bytes} bytes"
+        data, read_err = _read_all_from_fd(leaf_fd, leaf, max_bytes=max_bytes)
+        if read_err is not None or data is None:
+            return None, None, None, read_err
+        fst_end = os.fstat(leaf_fd)
+        fp_start = _stat_fingerprint(fst)
+        if _stat_fingerprint(fst_end) != fp_start or len(data) != fst.st_size:
+            return None, None, None, f"file {leaf!r} changed while reading"
+        keep_open = True
+        return leaf_fd, data, fp_start, None
     except OSError as exc:
-        return None, None, f"cannot read file {leaf!r}: {exc}"
+        return None, None, None, f"cannot read file {leaf!r}: {exc}"
     finally:
+        if not keep_open:
+            try:
+                os.close(leaf_fd)
+            except OSError:
+                pass
+
+
+def _read_regular_leaf_in_dir(
+    dir_fd: int,
+    leaf: str,
+    *,
+    max_bytes: int = MAX_FILE_BLOB_BYTES,
+) -> tuple[bytes | None, tuple[int, int] | None, str | None]:
+    """Read a regular non-symlink file `leaf` directly inside pinned `dir_fd`."""
+    leaf_fd, data, fp, err = _open_and_read_regular_leaf_in_dir(dir_fd, leaf, max_bytes=max_bytes)
+    if leaf_fd is not None:
         try:
             os.close(leaf_fd)
         except OSError:
             pass
+    file_id = (fp[0], fp[1]) if fp is not None else None
+    return data, file_id, err
 
 
 def _read_pair_pinned_nofollow(
@@ -1574,8 +1611,14 @@ def _read_pair_pinned_nofollow(
     max_bytes: int = MAX_FILE_BLOB_BYTES,
 ) -> tuple[bytes | None, bytes | None, list[str]]:
     """Pin `<home_dir>/<toolchain_root_rel>` once from `/` without following any symlink,
-    read both config and lock files from that single pinned directory, and revalidate
-    both directory path and file identities after reading."""
+    read both config and lock files while retaining both descriptors through post-read
+    revalidation, and fail closed if directory identity, file identity, file metadata
+    (`st_dev`, `st_ino`, `st_size`, `st_mtime_ns`, `st_ctime_ns`), or in-place file bytes
+    change during verification.
+
+    Note: POSIX userspace reads without kernel snapshots cannot guarantee a strictly
+    atomic multi-file snapshot; retaining both descriptors and re-checking metadata and
+    bytes closes the split-pair in-place rewrite and swap windows fail-closed."""
     home_parts = tuple(p for p in home_str.split("/") if p)
     full_dir_parts = home_parts + root_parts
     dir_fd, dir_id, dir_err = _open_pinned_dir_nofollow(full_dir_parts)
@@ -1583,25 +1626,55 @@ def _read_pair_pinned_nofollow(
         return None, None, [dir_err]
     if dir_fd is None:
         return None, None, []
+    cfg_fd: int | None = None
+    lock_fd: int | None = None
     try:
-        cfg_bytes, cfg_id, cfg_err = _read_regular_leaf_in_dir(dir_fd, cfg_name, max_bytes=max_bytes)
-        lock_bytes, lock_id, lock_err = _read_regular_leaf_in_dir(dir_fd, lock_name, max_bytes=max_bytes)
+        cfg_fd, cfg_bytes, cfg_fp, cfg_err = _open_and_read_regular_leaf_in_dir(
+            dir_fd, cfg_name, max_bytes=max_bytes
+        )
+        lock_fd, lock_bytes, lock_fp, lock_err = _open_and_read_regular_leaf_in_dir(
+            dir_fd, lock_name, max_bytes=max_bytes
+        )
         errs = [e for e in (cfg_err, lock_err) if e is not None]
         if errs:
             return cfg_bytes, lock_bytes, errs
 
-        # Revalidate both file identities inside the pinned dir and re-walk from `/`
-        # to prove neither directory nor files were swapped between reads.
-        for name, expected_id in ((cfg_name, cfg_id), (lock_name, lock_id)):
-            if expected_id is None:
+        # Revalidate both retained descriptors (metadata + in-place bytes) AND directory
+        # entries inside the pinned dir, then re-walk from `/` to prove neither directory
+        # nor files were swapped or rewritten in place between reads.
+        for name, fd, data, expected_fp in (
+            (cfg_name, cfg_fd, cfg_bytes, cfg_fp),
+            (lock_name, lock_fd, lock_bytes, lock_fp),
+        ):
+            if fd is None or expected_fp is None or data is None:
                 continue
             try:
-                st_after = os.lstat(name, dir_fd=dir_fd)
+                fst_after = os.fstat(fd)
+                lst_after = os.lstat(name, dir_fd=dir_fd)
             except OSError as exc:
                 errs.append(f"file {name!r} changed or disappeared during verification: {exc}")
                 continue
-            if not stat.S_ISREG(st_after.st_mode) or (st_after.st_dev, st_after.st_ino) != expected_id:
-                errs.append(f"file {name!r} identity changed during verification")
+            if (
+                not stat.S_ISREG(fst_after.st_mode)
+                or not stat.S_ISREG(lst_after.st_mode)
+                or _stat_fingerprint(fst_after) != expected_fp
+                or _stat_fingerprint(lst_after) != expected_fp
+            ):
+                errs.append(f"file {name!r} identity or metadata changed during verification")
+                continue
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                reread_bytes, reread_err = _read_all_from_fd(fd, name, max_bytes=max_bytes)
+                fst_reread = os.fstat(fd)
+            except OSError as exc:
+                errs.append(f"cannot revalidate file {name!r} during verification: {exc}")
+                continue
+            if (
+                reread_err is not None
+                or reread_bytes != data
+                or _stat_fingerprint(fst_reread) != expected_fp
+            ):
+                errs.append(f"file {name!r} content changed in place during verification")
 
         re_fd, re_dir_id, re_dir_err = _open_pinned_dir_nofollow(full_dir_parts)
         try:
@@ -1618,10 +1691,12 @@ def _read_pair_pinned_nofollow(
 
         return cfg_bytes, lock_bytes, errs
     finally:
-        try:
-            os.close(dir_fd)
-        except OSError:
-            pass
+        for open_fd in (lock_fd, cfg_fd, dir_fd):
+            if open_fd is not None:
+                try:
+                    os.close(open_fd)
+                except OSError:
+                    pass
 
 
 def verify_toolchain_files_on_disk(

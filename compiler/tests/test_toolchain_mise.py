@@ -869,11 +869,11 @@ def test_verify_toolchain_files_on_disk_readonly_and_symlink_refusal(
     assert res.ok is True
     assert res.status == "verified"
 
-    # Ancestor symlink above home_dir must fail closed (`O_NOFOLLOW` from `/`).
-    sym_parent = resolved_tmp / "sym_parent"
-    os.symlink(resolved_tmp / "alice", sym_parent)
+    # Symlink at home_dir itself must fail closed (`O_NOFOLLOW` from `/`).
+    sym_home = resolved_tmp / "sym_home"
+    os.symlink(resolved_tmp / "alice", sym_home)
     anc_res = verify_toolchain_files_on_disk(
-        sym_parent,
+        sym_home,
         expected_config_sha256=rendered.mise_toml_sha256,
         expected_lock_sha256=rendered.mise_lock_sha256,
     )
@@ -881,17 +881,62 @@ def test_verify_toolchain_files_on_disk_readonly_and_symlink_refusal(
     assert anc_res.status == "invalid"
     assert any("symlink" in f for f in anc_res.findings)
 
+    # Symlink strictly ABOVE home_dir (e.g. `sym_users/alice`) must also fail closed (`O_NOFOLLOW` from `/`).
+    sym_users = resolved_tmp / "sym_users"
+    os.symlink(resolved_tmp, sym_users)
+    above_res = verify_toolchain_files_on_disk(
+        sym_users / "alice",
+        expected_config_sha256=rendered.mise_toml_sha256,
+        expected_lock_sha256=rendered.mise_lock_sha256,
+    )
+    assert above_res.ok is False
+    assert above_res.status == "invalid"
+    assert any("symlink" in f for f in above_res.findings)
+
+    # In-place rewrite between reading config and lock preserves (st_dev, st_ino) yet
+    # never matches as a consistent pair; must fail closed (PR #225 Astra R2 P1 #1).
+    lock_file.write_bytes(b"# stale-lock\n")
+    orig_open_read = toolchain_mise._open_and_read_regular_leaf_in_dir
+    rewrote_in_place = False
+
+    def _rewrite_in_place_after_first_read(dir_fd: int, leaf: str, **kwargs: Any) -> Any:
+        nonlocal rewrote_in_place
+        out = orig_open_read(dir_fd, leaf, **kwargs)
+        if not rewrote_in_place and leaf == "config.toml":
+            rewrote_in_place = True
+            with cfg_file.open("ab") as fh:
+                fh.write(b"\n")
+            with lock_file.open("r+b") as fh:
+                fh.seek(0)
+                fh.write(rendered.mise_lock_bytes)
+                fh.truncate()
+        return out
+
+    monkeypatch.setattr(
+        toolchain_mise, "_open_and_read_regular_leaf_in_dir", _rewrite_in_place_after_first_read
+    )
+    rewrite_res = verify_toolchain_files_on_disk(
+        home_dir,
+        expected_config_sha256=rendered.mise_toml_sha256,
+        expected_lock_sha256=rendered.mise_lock_sha256,
+    )
+    monkeypatch.undo()
+    cfg_file.write_bytes(rendered.mise_toml_bytes)
+    lock_file.write_bytes(rendered.mise_lock_bytes)
+    assert rewrite_res.ok is False
+    assert rewrite_res.status == "invalid"
+    assert any("changed" in f for f in rewrite_res.findings)
+
     # Swapping the mise directory between reads must fail closed (never verify an inconsistent pair).
     alt_mise = home_dir / ".config" / "mise_alt"
     alt_mise.mkdir(parents=True)
     (alt_mise / "config.toml").write_bytes(rendered.mise_toml_bytes)
     (alt_mise / "mise.lock").write_bytes(rendered.mise_lock_bytes)
-    orig_read_leaf = toolchain_mise._read_regular_leaf_in_dir
     swapped = False
 
     def _swap_dir_after_first_read(dir_fd: int, leaf: str, **kwargs: Any) -> Any:
         nonlocal swapped
-        out = orig_read_leaf(dir_fd, leaf, **kwargs)
+        out = orig_open_read(dir_fd, leaf, **kwargs)
         if not swapped:
             swapped = True
             backup = home_dir / ".config" / "mise_orig"
@@ -899,7 +944,7 @@ def test_verify_toolchain_files_on_disk_readonly_and_symlink_refusal(
             alt_mise.rename(mise_dir)
         return out
 
-    monkeypatch.setattr(toolchain_mise, "_read_regular_leaf_in_dir", _swap_dir_after_first_read)
+    monkeypatch.setattr(toolchain_mise, "_open_and_read_regular_leaf_in_dir", _swap_dir_after_first_read)
     swap_res = verify_toolchain_files_on_disk(
         home_dir,
         expected_config_sha256=rendered.mise_toml_sha256,
