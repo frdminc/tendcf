@@ -745,7 +745,7 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
                     "install",
                     "--bootstrap",
                     "--session-type",
-                    "Background",
+                    "Aqua",
                     "--interval",
                     "60",
                     "--state-dir",
@@ -935,8 +935,14 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
 
             if not s1.wait_until(ctx, _wait_post_reboot_reconverge, 180, 5):
                 recs = _read_guest_invocations(s1, ctx, t)
+                err_log = s1.rssh(ctx, t, ["/bin/cat", f"{GUEST_RECORD_DIR}/launchd.err.log"], timeout=15).stdout[-1000:]
+                out_log = s1.rssh(ctx, t, ["/bin/cat", f"{GUEST_RECORD_DIR}/launchd.out.log"], timeout=15).stdout[-500:]
+                lc_gui = s1.rssh(ctx, t, ["/bin/launchctl", "print", f"gui/501/{CANARY_LABEL}"], timeout=15)
+                vol_ls = s1.rssh(ctx, t, ["/bin/ls", "-ld", GUEST_ANCHOR_MOUNT, GUEST_ANCHOR_DIR], timeout=15)
                 raise LaunchAgentCanaryError(
-                    f"did not observe scheduled post-reboot apply_user record within 180s; saw: {recs[-5:]}"
+                    f"did not observe scheduled post-reboot apply_user record within 180s; "
+                    f"saw={recs[-3:]} err_log={err_log!r} out_log={out_log!r} "
+                    f"lc_gui_rc={lc_gui.rc} lc_gui={lc_gui.stdout[:400]!r} vol={vol_ls.stdout.strip()!r}"
                 )
             r_restored = s1.rssh(ctx, t, ["/bin/cat", GUEST_DEST_FILE], timeout=30)
             if r_restored.rc != 0 or r_restored.stdout.encode("utf-8") != REL1_BYTES:
@@ -981,7 +987,7 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
                     "--bootstrap",
                     "--allow-committed",
                     "--session-type",
-                    "Background",
+                    "Aqua",
                     "--interval",
                     "60",
                     "--state-dir",
@@ -1020,8 +1026,10 @@ def run_live_canary(*, state_dir: Path | None = None, image_path: Path | None = 
 
             if not s1.wait_until(ctx, _wait_absent_owner_halt, 180, 5):
                 recs = _read_guest_invocations(s1, ctx, t)
+                err_log = s1.rssh(ctx, t, ["/bin/cat", f"{GUEST_RECORD_DIR}/launchd.err.log"], timeout=15).stdout[-1000:]
                 raise LaunchAgentCanaryError(
-                    f"did not observe scheduled preview_halt_needs_owner record within 180s; saw: {recs[-5:]}"
+                    f"did not observe scheduled preview_halt_needs_owner record within 180s; "
+                    f"saw={recs[-3:]} err_log={err_log!r}"
                 )
             # Confirm Release 2 was NOT applied and hwm.json did NOT advance!
             r_still1 = s1.rssh(ctx, t, ["/bin/cat", GUEST_DEST_FILE], timeout=30)
