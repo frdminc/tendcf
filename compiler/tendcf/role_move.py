@@ -75,6 +75,20 @@ from .compile import (
 )
 from .plugins import in_tree_tendcf_for_file
 from .sitemodel import GOAL_FILE_SCHEMA, Schemas, SiteModel, SiteModelError
+from .toolchain_mise import (
+    FORBIDDEN_HOME_USER_NAMES_FOLDED,
+    HOME_PRIVILEGED_RELPATHS_FOLDED,
+    HOME_ROOT_ANCESTORS_FOLDED,
+    SYSTEM_VALIDATOR_STATE_PATHS_FOLDED,
+)
+from .user_scope import (
+    NON_ROOT_ABS_PATH_RE,
+    UNIX_NAME_RE,
+    canonical_casefold,
+    darwin_norm_key,
+    find_unsafe_path_char,
+    is_darwin_unresolved_alias,
+)
 
 PLAN_SCHEMA_VERSION = 1
 GOAL_DIFF_SCHEMA = "goal-diff.schema.json"
@@ -117,6 +131,7 @@ HOST_LOCAL_TOKEN_KINDS = frozenset({"device", "class", "port", "package"})
 
 HOST_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*\Z")
 SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")
+HOME_USER_RE = re.compile(r"^/(?:users|home)/([^/]+)(?:/(.*))?\Z")
 MAX_HOST_NAME_LENGTH = 64
 MAX_INPUT_BYTES = 16 * 1024 * 1024  # 16 MiB fail-closed read bound
 
@@ -350,6 +365,7 @@ class RoleMovePlan:
     warnings: tuple[str, ...]
     plan_sha256: str
     canonical_json: bytes
+    portable_to_entries: Mapping[str, Mapping[str, Mapping[str, dict[str, Any]]]] | None = None
 
     def to_dict(self, *, include_digest: bool = True) -> dict[str, Any]:
         body: dict[str, Any] = {
@@ -367,6 +383,8 @@ class RoleMovePlan:
             "transition_mode": self.transition_mode,
             "warnings": list(self.warnings),
         }
+        if self.portable_to_entries is not None:
+            body["portable_to_entries"] = copy.deepcopy(dict(self.portable_to_entries))
         if include_digest:
             body["plan_sha256"] = self.plan_sha256
         return body
@@ -493,19 +511,40 @@ def canonical_sha256(doc: Mapping[str, Any]) -> str:
     return "sha256:" + hashlib.sha256(canonical_json_bytes(doc)).hexdigest()
 
 
-def _resolve_default_schemas(tendcf_root: Path | None = None) -> Schemas | None:
+def _load_required_schemas(schema_dir: Path, *, source: str) -> Schemas:
+    try:
+        loaded = Schemas(schema_dir)
+        loaded.validator(GOAL_FILE_SCHEMA)
+        loaded.validator(GOAL_DIFF_SCHEMA)
+    except SiteModelError as exc:
+        raise RoleMoveError(
+            [f"cannot load required tendcf schemas from {source} ({schema_dir}): {exc}"],
+            codes=("config_invalid", "missing_schemas"),
+        ) from exc
+    return loaded
+
+
+def _resolve_default_schemas(tendcf_root: Path | None = None) -> Schemas:
     if tendcf_root is not None:
-        schema_dir = tendcf_root / "schema"
-        return Schemas(schema_dir) if schema_dir.is_dir() else None
+        return _load_required_schemas(
+            tendcf_root / "schema", source="--tendcf / tendcf_root"
+        )
     env_dir = os.environ.get("TENDCF_DIR")
-    if env_dir:
+    if env_dir is not None and env_dir != "":
         schema_dir = Path(env_dir).expanduser().resolve(strict=False) / "schema"
-        if schema_dir.is_dir():
-            return Schemas(schema_dir)
+        return _load_required_schemas(schema_dir, source="TENDCF_DIR")
     in_tree = in_tree_tendcf_for_file(Path(__file__))
-    if in_tree is not None and (in_tree / "schema").is_dir():
-        return Schemas(in_tree / "schema")
-    return None
+    if in_tree is not None:
+        return _load_required_schemas(
+            in_tree / "schema", source="in-tree tendcf checkout"
+        )
+    raise RoleMoveError(
+        [
+            "cannot locate tendcf schema/ directory (pass schemas=Schemas(...), "
+            "--tendcf, or set TENDCF_DIR)"
+        ],
+        codes=("config_invalid", "missing_schemas"),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -613,10 +652,53 @@ def _extract_goal_supervisor(goal_file: dict[str, Any]) -> str | None:
     return name if isinstance(name, str) else None
 
 
-def _is_path_inside_owner_home(path: str, owner: str) -> bool:
-    if not owner or owner == "root":
-        return False
-    return path.startswith(f"/Users/{owner}/") or path.startswith(f"/home/{owner}/")
+def _rel_hits_home_floor(rel: str) -> bool:
+    if not rel:
+        return True
+    for hrel in HOME_PRIVILEGED_RELPATHS_FOLDED:
+        if rel == hrel or rel.startswith(hrel + "/") or hrel.startswith(rel + "/"):
+            return True
+    return False
+
+
+def _is_privileged_path(path: str, *, owner: str | None) -> bool:
+    """Schema v11 privileged-path check (exact H5/E9/D6/Darwin-fold parity with tools/v11_contract.py)."""
+    if (
+        not isinstance(path, str)
+        or not (1 <= len(path) <= 1024)
+        or NON_ROOT_ABS_PATH_RE.match(path) is None
+        or find_unsafe_path_char(path) is not None
+    ):
+        return True
+    if (
+        owner is None
+        or not isinstance(owner, str)
+        or not (1 <= len(owner) <= 32)
+        or UNIX_NAME_RE.match(owner) is None
+    ):
+        return True
+    owner_cf = canonical_casefold(owner)
+    if owner_cf in FORBIDDEN_HOME_USER_NAMES_FOLDED or owner.startswith("_"):
+        return True
+    if is_darwin_unresolved_alias(path):
+        return True
+    norm = darwin_norm_key(path)
+    if norm in HOME_ROOT_ANCESTORS_FOLDED:
+        return True
+    for sp in SYSTEM_VALIDATOR_STATE_PATHS_FOLDED:
+        if norm == sp or norm.startswith(sp + "/") or sp.startswith(norm + "/"):
+            return True
+    m = HOME_USER_RE.match(norm)
+    if not m:
+        return True
+    path_user, rel = m.group(1), m.group(2) or ""
+    if (
+        path_user in FORBIDDEN_HOME_USER_NAMES_FOLDED
+        or path_user.startswith("_")
+        or path_user != owner_cf
+    ):
+        return True
+    return _rel_hits_home_floor(rel)
 
 
 def _classify_entry_privilege(
@@ -628,6 +710,7 @@ def _classify_entry_privilege(
     old_entry: dict[str, Any] | None,
     new_entry: dict[str, Any] | None,
     goal_file_for_refs: dict[str, Any],
+    baseline_goal_file: dict[str, Any] | None = None,
 ) -> PrivilegeFlag | None:
     """Derive whether a touched entry requires privileged / per-change consent."""
     if domain == "device-trust":
@@ -640,29 +723,31 @@ def _classify_entry_privilege(
             requires_per_change_consent=True,
         )
 
-    active = new_entry if (new_entry and new_entry.get("state") == "present") else old_entry
-    if kind == "service" and isinstance(active, dict):
-        if active.get("run_as") == "root":
-            return PrivilegeFlag(
-                host=host_name,
-                domain=domain,
-                kind=kind,
-                entry_id=entry_id,
-                reason="service runs as root",
-                requires_per_change_consent=True,
-            )
-        unit = active.get("unit")
-        if isinstance(unit, dict):
-            launchd = unit.get("launchd")
-            if isinstance(launchd, dict) and launchd.get("domain") == "system":
+    if kind == "service":
+        for candidate_entry in (new_entry, old_entry):
+            if not isinstance(candidate_entry, dict):
+                continue
+            if candidate_entry.get("run_as") == "root":
                 return PrivilegeFlag(
                     host=host_name,
                     domain=domain,
                     kind=kind,
                     entry_id=entry_id,
-                    reason="system-domain launchd LaunchDaemon requires root privilege",
+                    reason="service runs as root",
                     requires_per_change_consent=True,
                 )
+            unit = candidate_entry.get("unit")
+            if isinstance(unit, dict):
+                launchd = unit.get("launchd")
+                if isinstance(launchd, dict) and launchd.get("domain") == "system":
+                    return PrivilegeFlag(
+                        host=host_name,
+                        domain=domain,
+                        kind=kind,
+                        entry_id=entry_id,
+                        reason="system-domain launchd LaunchDaemon requires root privilege",
+                        requires_per_change_consent=True,
+                    )
 
     if kind == "interlock":
         if old_entry is not None and new_entry is None:
@@ -672,6 +757,15 @@ def _classify_entry_privilege(
                 kind=kind,
                 entry_id=entry_id,
                 reason="interlock guard removed from retiring host after bundle emptied",
+                requires_per_change_consent=True,
+            )
+        if old_entry is not None and new_entry is not None and old_entry != new_entry:
+            return PrivilegeFlag(
+                host=host_name,
+                domain=domain,
+                kind=kind,
+                entry_id=entry_id,
+                reason="interlock guard modified",
                 requires_per_change_consent=True,
             )
 
@@ -686,66 +780,71 @@ def _classify_entry_privilege(
         )
 
     if kind in ("file", "symlink"):
-        if old_entry is None and isinstance(new_entry, dict) and new_entry.get("state") == "absent":
+        if (
+            (isinstance(old_entry, dict) and old_entry.get("conflict_policy") == "overwrite")
+            or (isinstance(new_entry, dict) and new_entry.get("conflict_policy") == "overwrite")
+        ):
             return PrivilegeFlag(
                 host=host_name,
                 domain=domain,
                 kind=kind,
                 entry_id=entry_id,
-                reason="ownerless first-adoption tombstone fails closed to privileged (H5)",
+                reason=f"{kind} sets conflict_policy='overwrite' (elevated to privileged, M7)",
                 requires_per_change_consent=True,
             )
-        ref = new_entry if (isinstance(new_entry, dict) and new_entry.get("state") == "present") else old_entry
-        if isinstance(ref, dict):
-            owner = ref.get("owner")
-            if owner == "root":
+        old_owner = old_entry.get("owner") if isinstance(old_entry, dict) else None
+        new_owner = new_entry.get("owner") if isinstance(new_entry, dict) else None
+        if old_owner is None and new_owner is None:
+            return PrivilegeFlag(
+                host=host_name,
+                domain=domain,
+                kind=kind,
+                entry_id=entry_id,
+                reason="ownerless file/symlink entry fails closed to privileged (H5)",
+                requires_per_change_consent=True,
+            )
+        for owner in (old_owner, new_owner):
+            if owner is None:
+                continue
+            if _is_privileged_path(entry_id, owner=owner):
                 return PrivilegeFlag(
                     host=host_name,
                     domain=domain,
                     kind=kind,
                     entry_id=entry_id,
-                    reason=f"{kind} owned by root is privileged (H5)",
-                    requires_per_change_consent=True,
-                )
-            if isinstance(owner, str) and not _is_path_inside_owner_home(entry_id, owner):
-                return PrivilegeFlag(
-                    host=host_name,
-                    domain=domain,
-                    kind=kind,
-                    entry_id=entry_id,
-                    reason=f"{kind} path {entry_id!r} is outside owner {owner!r} home (H5)",
-                    requires_per_change_consent=True,
-                )
-            if ref.get("conflict_policy") == "overwrite":
-                return PrivilegeFlag(
-                    host=host_name,
-                    domain=domain,
-                    kind=kind,
-                    entry_id=entry_id,
-                    reason=f"{kind} sets conflict_policy='overwrite' (elevated to privileged)",
+                    reason=(
+                        f"{kind} path {entry_id!r} (owner {owner!r}) hits "
+                        "validator-held privileged path floor (H5/E9/D6)"
+                    ),
                     requires_per_change_consent=True,
                 )
 
     if kind == "artifact-tree":
-        dom_obj = goal_file_for_refs.get("domains", {}).get(domain, {})
-        symlinks = dom_obj.get("entries", {}).get("symlink", {})
-        if isinstance(symlinks, dict):
+        ref_docs = (
+            (baseline_goal_file, goal_file_for_refs)
+            if baseline_goal_file is not None
+            else (goal_file_for_refs,)
+        )
+        for ref_doc in ref_docs:
+            dom_obj = (ref_doc.get("domains") or {}).get(domain) or {}
+            symlinks = (dom_obj.get("entries") or {}).get("symlink") or {}
+            if not isinstance(symlinks, dict):
+                continue
             for spath, sdoc in sorted(symlinks.items()):
                 if not isinstance(sdoc, dict) or sdoc.get("state") != "present":
                     continue
                 target = sdoc.get("target")
                 if isinstance(target, dict) and target.get("tree") == entry_id:
-                    sowner = sdoc.get("owner")
-                    if sowner == "root" or (
-                        isinstance(sowner, str)
-                        and not _is_path_inside_owner_home(spath, sowner)
-                    ):
+                    if _is_privileged_path(spath, owner=sdoc.get("owner")):
                         return PrivilegeFlag(
                             host=host_name,
                             domain=domain,
                             kind=kind,
                             entry_id=entry_id,
-                            reason=f"artifact-tree referenced by privileged symlink {spath!r} (M5)",
+                            reason=(
+                                f"artifact-tree referenced by privileged symlink "
+                                f"{spath!r} (G-1/M5/E9)"
+                            ),
                             requires_per_change_consent=True,
                         )
     return None
@@ -832,7 +931,15 @@ def _validate_goal_file_structure(
     label: str,
     schemas: Schemas | None,
 ) -> tuple[list[str], list[str]]:
-    """Validate one goal file fail-closed (built-in checks + JSON Schema when available)."""
+    """Validate one goal file fail-closed (built-in checks + mandatory JSON Schema)."""
+    if schemas is None:
+        raise RoleMoveError(
+            [
+                f"{label}: goal-file validation requires trusted tendcf Schemas "
+                "(pass schemas=Schemas(...), --tendcf, or set TENDCF_DIR)"
+            ],
+            codes=("config_invalid", "missing_schemas"),
+        )
     findings: list[str] = []
     codes: list[str] = []
     if not isinstance(goal_file, dict):
@@ -930,6 +1037,19 @@ def _validate_goal_file_structure(
                     )
                     codes.append("invalid_goal_file")
                     continue
+                if kind in ("file", "symlink"):
+                    for eid in sorted(kmap):
+                        if (
+                            not isinstance(eid, str)
+                            or not (1 <= len(eid) <= 1024)
+                            or NON_ROOT_ABS_PATH_RE.match(eid) is None
+                            or find_unsafe_path_char(eid) is not None
+                            or is_darwin_unresolved_alias(eid)
+                        ):
+                            findings.append(
+                                f"{label}: {kind} entry id {eid!r} is not a valid canonical non-root path"
+                            )
+                            codes.append("invalid_goal_file")
                 if kind == "service":
                     for sid, sdoc in sorted(kmap.items()):
                         if not isinstance(sdoc, dict):
@@ -955,8 +1075,14 @@ def _validate_goal_file_structure(
                             )
                             codes.append("invalid_goal_file")
 
-    if schemas is not None and not findings:
-        schema_errs = schemas.errors(GOAL_FILE_SCHEMA, goal_file)
+    if not findings:
+        try:
+            schema_errs = schemas.errors(GOAL_FILE_SCHEMA, goal_file)
+        except SiteModelError as exc:
+            raise RoleMoveError(
+                [f"{label}: cannot validate goal file against {GOAL_FILE_SCHEMA}: {exc}"],
+                codes=("config_invalid", "missing_schemas"),
+            ) from exc
         if schema_errs:
             for se in schema_errs:
                 findings.append(f"{label}: goal-file schema violation: {se}")
@@ -965,7 +1091,7 @@ def _validate_goal_file_structure(
     return findings, codes
 
 
-def _validate_fleet(fleet: FleetSnapshot, *, schemas: Schemas | None) -> None:
+def _validate_fleet(fleet: FleetSnapshot, *, schemas: Schemas) -> None:
     """Validate every host and role in a FleetSnapshot fail-closed."""
     findings: list[str] = []
     codes: list[str] = []
@@ -1156,9 +1282,15 @@ def _validate_entries_tree(raw: Any, *, label: str) -> dict[str, dict[str, dict[
 
 
 def parse_fleet_json(
-    raw: str | bytes, *, schemas: Schemas | None = None
+    raw: str | bytes,
+    *,
+    schemas: Schemas | None = None,
+    tendcf_root: Path | None = None,
 ) -> FleetSnapshot:
     """Parse and validate a strict JSON fleet snapshot (refusing duplicate keys)."""
+    effective_schemas = (
+        schemas if schemas is not None else _resolve_default_schemas(tendcf_root)
+    )
     data = _strict_json_loads(raw, label="fleet snapshot")
     if not isinstance(data, dict):
         raise RoleMoveError(["fleet snapshot root must be a JSON object"], codes=("invalid_fleet",))
@@ -1353,14 +1485,19 @@ def parse_fleet_json(
         )
 
     fleet = FleetSnapshot(hosts=hosts, roles=roles)
-    _validate_fleet(fleet, schemas=schemas)
+    _validate_fleet(fleet, schemas=effective_schemas)
     return fleet
 
 
-def load_fleet_file(path: Path, *, schemas: Schemas | None = None) -> FleetSnapshot:
+def load_fleet_file(
+    path: Path,
+    *,
+    schemas: Schemas | None = None,
+    tendcf_root: Path | None = None,
+) -> FleetSnapshot:
     """Read a regular non-symlink JSON fleet file and parse it fail-closed."""
     raw = _read_regular_file_bounded(path, label="fleet snapshot")
-    return parse_fleet_json(raw, schemas=schemas)
+    return parse_fleet_json(raw, schemas=schemas, tendcf_root=tendcf_root)
 
 
 def build_fleet_from_site_model(
@@ -1584,10 +1721,11 @@ def _resolve_target_entries_for_to_host(
     role_owned_refs: set[RoleEntryRef],
     role_interlocks: dict[str, dict[str, Any]],
     proposed_to_entries: Mapping[str, Any] | None,
-) -> tuple[dict[str, dict[str, dict[str, dict[str, Any]]]], dict[str, str]]:
+) -> tuple[dict[str, dict[str, dict[str, dict[str, Any]]]], dict[str, str], bool]:
     """Resolve ``domain -> kind -> id -> entry`` to activate on ``to_host`` plus source coverages.
 
-    Enforces platform and supervisor compatibility fail-closed.
+    Returns ``(target_tree, source_coverages, used_explicit_portable)`` and enforces
+    platform, supervisor, non-empty activation, and interlock invariants fail-closed.
     """
     findings: list[str] = []
     codes: list[str] = []
@@ -1598,10 +1736,33 @@ def _resolve_target_entries_for_to_host(
         if ref.domain in from_domains and isinstance(from_domains[ref.domain], dict):
             source_coverages[ref.domain] = from_domains[ref.domain]["coverage"]
 
+    used_explicit_portable = False
     if proposed_to_entries is not None:
-        target_tree = _validate_entries_tree(
+        validated_proposed = _validate_entries_tree(
             proposed_to_entries, label="proposed_to_entries"
         )
+        if from_host.supervisor == to_host.supervisor:
+            raise RoleMoveError(
+                [
+                    f"proposed_to_entries is only permitted for cross-supervisor moves; "
+                    f"{from_host.name!r} and {to_host.name!r} both use {from_host.supervisor!r}"
+                ],
+                codes=("proposed_to_entries_forbidden",),
+            )
+        if to_host.supervisor in role.supervisor_entries:
+            fleet_sup_tree = copy.deepcopy(dict(role.supervisor_entries[to_host.supervisor]))
+            if validated_proposed != fleet_sup_tree:
+                raise RoleMoveError(
+                    [
+                        f"proposed_to_entries conflicts with fleet "
+                        f"role.supervisor_entries[{to_host.supervisor!r}] for role {role.name!r}"
+                    ],
+                    codes=("proposed_to_entries_conflict",),
+                )
+            target_tree = fleet_sup_tree
+        else:
+            target_tree = validated_proposed
+            used_explicit_portable = True
     elif to_host.supervisor in role.supervisor_entries:
         target_tree = copy.deepcopy(dict(role.supervisor_entries[to_host.supervisor]))
     elif from_host.supervisor == to_host.supervisor:
@@ -1734,6 +1895,51 @@ def _resolve_target_entries_for_to_host(
     if findings:
         raise RoleMoveError(findings, codes=codes)
 
+    has_any_present_entry = any(
+        isinstance(edoc, dict) and edoc.get("state") == "present"
+        for kinds in target_tree.values()
+        for kind, emap in kinds.items()
+        if kind != "unit-writer"
+        for edoc in emap.values()
+    )
+    if not has_any_present_entry:
+        raise RoleMoveError(
+            [
+                f"role {role.name!r} target entries for {to_host.name!r} activate no present entries"
+            ],
+            codes=("missing_activation_entry",),
+        )
+
+    source_has_service = any(
+        ref.kind == "service"
+        and isinstance(
+            (from_domains.get(ref.domain) or {})
+            .get("entries", {})
+            .get("service", {})
+            .get(ref.entry_id),
+            dict,
+        )
+        and (from_domains.get(ref.domain) or {})["entries"]["service"][ref.entry_id].get(
+            "state"
+        )
+        == "present"
+        for ref in role_owned_refs
+    )
+    if source_has_service:
+        target_has_service = any(
+            isinstance(sdoc, dict) and sdoc.get("state") == "present"
+            for kinds in target_tree.values()
+            for sdoc in (kinds.get("service") or {}).values()
+        )
+        if not target_has_service:
+            raise RoleMoveError(
+                [
+                    f"role {role.name!r} has active service(s) on {from_host.name!r} "
+                    f"but activates no present service on {to_host.name!r}"
+                ],
+                codes=("missing_activation_entry",),
+            )
+
     # Ensure source_coverages also includes role.expected_coverage (strictest wins).
     for dom, cov in sorted(role.expected_coverage.items()):
         cur = source_coverages.get(dom, "undeclared")
@@ -1751,7 +1957,48 @@ def _resolve_target_entries_for_to_host(
         to_host_name=to_host.name,
     )
 
-    return target_tree, source_coverages
+    return target_tree, source_coverages, used_explicit_portable
+
+
+def _verify_activation_entries_present(
+    *,
+    target_tree: Mapping[str, Mapping[str, Mapping[str, dict[str, Any]]]],
+    proposed_to_goal: dict[str, Any],
+    role_name: str,
+    to_host_name: str,
+) -> None:
+    """Refuse fail-closed if ``proposed_to_goal`` omits or alters any required role activation entry."""
+    findings: list[str] = []
+    codes: list[str] = []
+    prop_domains = proposed_to_goal.get("domains") or {}
+
+    for dom, kinds in sorted(target_tree.items()):
+        dom_entries = (
+            (prop_domains.get(dom) or {}).get("entries")
+            if isinstance(prop_domains.get(dom), dict)
+            else None
+        )
+        for kind, emap in sorted(kinds.items()):
+            if kind == "unit-writer":
+                continue
+            kmap = dom_entries.get(kind) if isinstance(dom_entries, dict) else None
+            for eid, expected_entry in sorted(emap.items()):
+                actual = kmap.get(eid) if isinstance(kmap, dict) else None
+                if not isinstance(actual, dict) or actual.get("state") != "present":
+                    findings.append(
+                        f"destination goal for {to_host_name!r} failed to activate required "
+                        f"entry {dom}/{kind}/{eid!r} for role {role_name!r}"
+                    )
+                    codes.append("missing_activation_entry")
+                elif actual != expected_entry:
+                    findings.append(
+                        f"destination goal for {to_host_name!r} altered activation entry "
+                        f"{dom}/{kind}/{eid!r} for role {role_name!r}"
+                    )
+                    codes.append("proposed_goal_mismatch")
+
+    if findings:
+        raise RoleMoveError(findings, codes=codes)
 
 
 def _verify_interlocks_intact(
@@ -2342,7 +2589,7 @@ def _summarize_host_candidate(
     role_action: str,
     proposed_goal_file: dict[str, Any],
     preserved_shared: list[dict[str, str]],
-    schemas: Schemas | None,
+    schemas: Schemas,
 ) -> HostReleaseCandidate:
     """Build ``HostReleaseCandidate`` including diff, privilege flags, and schema validation."""
     # Never allow device-trust mutations.
@@ -2371,8 +2618,17 @@ def _summarize_host_candidate(
     prop_sha = canonical_sha256(proposed_goal_file)
     diff_doc = compute_goal_diff(host.goal_file, proposed_goal_file)
 
-    if diff_doc is not None and schemas is not None:
-        diff_errs = schemas.errors(GOAL_DIFF_SCHEMA, diff_doc)
+    if diff_doc is not None:
+        try:
+            diff_errs = schemas.errors(GOAL_DIFF_SCHEMA, diff_doc)
+        except SiteModelError as exc:
+            raise RoleMoveError(
+                [
+                    f"host {host.name!r} cannot validate goal-diff against "
+                    f"{GOAL_DIFF_SCHEMA}: {exc}"
+                ],
+                codes=("config_invalid", "missing_schemas"),
+            ) from exc
         if diff_errs:
             raise RoleMoveError(
                 [f"host {host.name!r} goal-diff schema violation: {e}" for e in diff_errs],
@@ -2409,6 +2665,7 @@ def _summarize_host_candidate(
                         old_entry=old_e,
                         new_entry=new_e,
                         goal_file_for_refs=proposed_goal_file,
+                        baseline_goal_file=host.goal_file,
                     )
                     if pflag is not None:
                         priv_flags.append(pflag)
@@ -2768,13 +3025,15 @@ def plan_role_move(
     exclusive_refs = role_owned_refs - shared_refs
 
     # Resolve & validate target entries for to_host (supervisor/platform/nixos/interlock checks).
-    target_tree, source_coverages = _resolve_target_entries_for_to_host(
-        from_host=src,
-        to_host=dst,
-        role=role,
-        role_owned_refs=role_owned_refs,
-        role_interlocks=role_interlocks,
-        proposed_to_entries=proposed_to_entries,
+    target_tree, source_coverages, used_explicit_portable = (
+        _resolve_target_entries_for_to_host(
+            from_host=src,
+            to_host=dst,
+            role=role,
+            role_owned_refs=role_owned_refs,
+            role_interlocks=role_interlocks,
+            proposed_to_entries=proposed_to_entries,
+        )
     )
 
     # Check fleet-wide provides/requires continuity.
@@ -2796,6 +3055,15 @@ def plan_role_move(
         shared_refs=shared_refs,
         coverage_overrides=from_cov_override,
     )
+    if proposed_from_goal is not None and not isinstance(proposed_from_goal, dict):
+        raise RoleMoveError(
+            ["proposed_from_goal must be a JSON object"], codes=("invalid_goal_file",)
+        )
+    if proposed_to_goal is not None and not isinstance(proposed_to_goal, dict):
+        raise RoleMoveError(
+            ["proposed_to_goal must be a JSON object"], codes=("invalid_goal_file",)
+        )
+
     final_from_goal = (
         copy.deepcopy(proposed_from_goal)
         if proposed_from_goal is not None
@@ -2842,6 +3110,49 @@ def plan_role_move(
         proposed=final_to_goal,
         minimum_domain_coverages=source_coverages,
     )
+
+    # Never allow device-trust mutations on either host before checking exact candidate identity.
+    for host_obj, candidate_goal in ((src, final_from_goal), (dst, final_to_goal)):
+        if host_obj.goal_file.get("domains", {}).get("device-trust") != (
+            candidate_goal.get("domains", {}).get("device-trust")
+            if isinstance(candidate_goal, dict)
+            else None
+        ):
+            raise RoleMoveError(
+                [
+                    f"role move attempted to mutate 'device-trust' on {host_obj.name!r}; "
+                    "peer-trust and trust-root updates must be applied separately by the operator"
+                ],
+                codes=("device_trust_mutation_forbidden",),
+            )
+
+    # Enforce that final_to_goal actually activates every required role entry (never accepts an
+    # unchanged destination baseline or omitted service, even for roles without interlocks).
+    _verify_activation_entries_present(
+        target_tree=target_tree,
+        proposed_to_goal=final_to_goal,
+        role_name=role.name,
+        to_host_name=dst.name,
+    )
+
+    # Refuse any caller-supplied proposed_from_goal / proposed_to_goal that diverges from the
+    # deterministic planner candidates (no extra tombstones, mutated argv, or injected units).
+    if proposed_from_goal is not None and final_from_goal != computed_from_goal:
+        raise RoleMoveError(
+            [
+                f"supplied proposed_from_goal for {src.name!r} diverges from deterministic "
+                f"retire candidate for role {role.name!r}"
+            ],
+            codes=("proposed_goal_mismatch",),
+        )
+    if proposed_to_goal is not None and final_to_goal != computed_to_goal:
+        raise RoleMoveError(
+            [
+                f"supplied proposed_to_goal for {dst.name!r} diverges from deterministic "
+                f"activate candidate for role {role.name!r}"
+            ],
+            codes=("proposed_goal_mismatch",),
+        )
 
     # Build schema-validated release candidates for both hosts.
     retire_candidate = _summarize_host_candidate(
@@ -2950,6 +3261,9 @@ def plan_role_move(
         peer_trust_advisories=peer_advisories,
         privilege_flags=all_priv_flags,
         warnings=tuple(warnings),
+        portable_to_entries=(
+            copy.deepcopy(target_tree) if used_explicit_portable else None
+        ),
     )
 
 
@@ -2967,6 +3281,7 @@ def _finalize_plan(
     peer_trust_advisories: tuple[PeerTrustAdvisory, ...],
     privilege_flags: tuple[PrivilegeFlag, ...],
     warnings: tuple[str, ...],
+    portable_to_entries: Mapping[str, Mapping[str, Mapping[str, dict[str, Any]]]] | None = None,
 ) -> RoleMovePlan:
     body: dict[str, Any] = {
         "already_converged": already_converged,
@@ -2983,6 +3298,8 @@ def _finalize_plan(
         "transition_mode": transition_mode,
         "warnings": list(warnings),
     }
+    if portable_to_entries is not None:
+        body["portable_to_entries"] = copy.deepcopy(dict(portable_to_entries))
     digest = canonical_sha256(body)
     full_doc = dict(body)
     full_doc["plan_sha256"] = digest
@@ -3003,6 +3320,11 @@ def _finalize_plan(
         warnings=warnings,
         plan_sha256=digest,
         canonical_json=raw_bytes,
+        portable_to_entries=(
+            copy.deepcopy(dict(portable_to_entries))
+            if portable_to_entries is not None
+            else None
+        ),
     )
 
 
@@ -3010,10 +3332,17 @@ def verify_role_move_plan(
     fleet: FleetSnapshot,
     plan_doc: dict[str, Any],
     *,
+    proposed_to_entries: Mapping[str, Any] | None = None,
+    allow_inline_portable_mapping: bool = True,
     schemas: Schemas | None = None,
     tendcf_root: Path | None = None,
 ) -> str:
-    """Verify a serialized ``RoleMovePlan`` fail-closed against ``fleet`` and return ``plan_sha256``."""
+    """Verify a serialized ``RoleMovePlan`` fail-closed against ``fleet`` and return ``plan_sha256``.
+
+    Recomputes the plan independently from ``fleet`` (never adopting untrusted
+    ``proposed_goal_file`` documents from ``plan_doc``) and checks byte-identity
+    against the deterministic planner output.
+    """
     effective_schemas = (
         schemas if schemas is not None else _resolve_default_schemas(tendcf_root)
     )
@@ -3136,6 +3465,65 @@ def verify_role_move_plan(
                 codes=("invalid_plan",),
             )
 
+    # Validate explicit cross-supervisor portable mapping when present in plan_doc.
+    effective_portable: Mapping[str, Any] | None = proposed_to_entries
+    if "portable_to_entries" in plan_doc:
+        if already_converged:
+            raise RoleMoveError(
+                ["already_converged plan must not carry portable_to_entries"],
+                codes=("invalid_plan",),
+            )
+        raw_portable = plan_doc["portable_to_entries"]
+        if not isinstance(raw_portable, dict) or not raw_portable:
+            raise RoleMoveError(
+                ["plan portable_to_entries must be a non-empty mapping"],
+                codes=("invalid_plan",),
+            )
+        plan_portable = _validate_entries_tree(
+            raw_portable, label="plan.portable_to_entries"
+        )
+        _validate_fleet(fleet, schemas=effective_schemas)
+        if from_host in fleet.hosts and to_host in fleet.hosts and role_name in fleet.roles:
+            src_host = fleet.hosts[from_host]
+            dst_host = fleet.hosts[to_host]
+            role_obj = fleet.roles[role_name]
+            if (
+                src_host.supervisor == dst_host.supervisor
+                or dst_host.supervisor in role_obj.supervisor_entries
+            ):
+                raise RoleMoveError(
+                    [
+                        f"plan carries unexpected portable_to_entries for role {role_name!r} "
+                        f"({from_host} -> {to_host}); fleet already defines target entries"
+                    ],
+                    codes=("unexpected_portable_mapping", "plan_content_mismatch"),
+                )
+        if proposed_to_entries is not None:
+            caller_portable = _validate_entries_tree(
+                proposed_to_entries, label="proposed_to_entries"
+            )
+            if plan_portable != caller_portable:
+                raise RoleMoveError(
+                    [
+                        "plan portable_to_entries does not match caller-supplied "
+                        "proposed_to_entries"
+                    ],
+                    codes=("plan_content_mismatch",),
+                )
+            effective_portable = caller_portable
+        elif not allow_inline_portable_mapping:
+            raise RoleMoveError(
+                [
+                    "plan carries out-of-band portable_to_entries not declared in fleet; "
+                    "pass --portable-entries / proposed_to_entries to verify against a trusted mapping"
+                ],
+                codes=("portable_mapping_untrusted",),
+            )
+        else:
+            effective_portable = plan_portable
+
+    # Independently recompute the unique deterministic plan from fleet (NEVER feeding
+    # untrusted proposed_from / proposed_to goal files back as planner inputs).
     recomputed = plan_role_move(
         fleet,
         role_name,
@@ -3144,12 +3532,39 @@ def verify_role_move_plan(
         singleton=singleton,
         transition_mode=transition_mode,
         allow_idempotent=already_converged,
-        proposed_from_goal=proposed_from,
-        proposed_to_goal=proposed_to,
+        proposed_to_entries=effective_portable,
         schemas=effective_schemas,
         tendcf_root=tendcf_root,
     )
-    if recomputed.plan_sha256 != claimed_sha:
+
+    if not already_converged:
+        if transition_mode == TRANSITION_DRAIN_THEN_ACTIVATE:
+            expected_from = recomputed.phases[0].candidate.proposed_goal_file
+            expected_to = recomputed.phases[1].candidate.proposed_goal_file
+        else:
+            expected_to = recomputed.phases[0].candidate.proposed_goal_file
+            expected_from = recomputed.phases[1].candidate.proposed_goal_file
+        if proposed_from != expected_from:
+            raise RoleMoveError(
+                [
+                    f"plan proposed_goal_file for {from_host!r} diverges from deterministic "
+                    "planner retire candidate"
+                ],
+                codes=("plan_content_mismatch",),
+            )
+        if proposed_to != expected_to:
+            raise RoleMoveError(
+                [
+                    f"plan proposed_goal_file for {to_host!r} diverges from deterministic "
+                    "planner activate candidate"
+                ],
+                codes=("plan_content_mismatch",),
+            )
+
+    if (
+        recomputed.plan_sha256 != claimed_sha
+        or canonical_json_bytes(plan_doc) != recomputed.canonical_json
+    ):
         raise RoleMoveError(
             [
                 f"plan content does not match deterministic planner output "
@@ -3198,6 +3613,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Permit a no-op plan when role is already converged on --to-host.",
     )
     plan_cmd.add_argument(
+        "--portable-entries",
+        default=None,
+        help="Optional JSON file carrying explicit cross-supervisor portable target entries.",
+    )
+    plan_cmd.add_argument(
         "--tendcf",
         default=None,
         help="Optional path to tendcf checkout for JSON Schema validation.",
@@ -3221,6 +3641,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     verify_cmd.add_argument("--fleet", required=True, help="Path to fleet snapshot JSON file.")
     verify_cmd.add_argument("--plan", required=True, help="Path to serialized plan JSON file.")
     verify_cmd.add_argument(
+        "--portable-entries",
+        default=None,
+        help="Optional JSON file carrying trusted cross-supervisor portable target entries.",
+    )
+    verify_cmd.add_argument(
         "--tendcf",
         default=None,
         help="Optional path to tendcf checkout for JSON Schema validation.",
@@ -3238,12 +3663,27 @@ def main(argv: list[str] | None = None) -> int:
     )
     try:
         schemas = _resolve_default_schemas(tendcf_root)
-    except SiteModelError as exc:
+    except (SiteModelError, RoleMoveError) as exc:
         print(f"tendcf role-move: ERROR: {exc}", file=sys.stderr)
         return 2
 
     try:
         fleet = load_fleet_file(Path(args.fleet), schemas=schemas)
+        portable_entries: dict[str, Any] | None = None
+        if args.portable_entries:
+            raw_portable = _read_regular_file_bounded(
+                Path(args.portable_entries), label="portable target entries"
+            )
+            parsed_portable = _strict_json_loads(
+                raw_portable, label="portable target entries"
+            )
+            if not isinstance(parsed_portable, dict):
+                raise RoleMoveError(
+                    ["portable target entries must be a JSON object"],
+                    codes=("invalid_fleet",),
+                )
+            portable_entries = parsed_portable
+
         if args.command == "plan":
             plan = plan_role_move(
                 fleet,
@@ -3253,6 +3693,7 @@ def main(argv: list[str] | None = None) -> int:
                 singleton=args.singleton,
                 transition_mode=args.transition_mode,
                 allow_idempotent=args.allow_idempotent,
+                proposed_to_entries=portable_entries,
                 schemas=schemas,
                 tendcf_root=tendcf_root,
             )
@@ -3287,7 +3728,12 @@ def main(argv: list[str] | None = None) -> int:
             raw_plan = _read_regular_file_bounded(Path(args.plan), label="role-move plan")
             plan_doc = _strict_json_loads(raw_plan, label="role-move plan")
             digest = verify_role_move_plan(
-                fleet, plan_doc, schemas=schemas, tendcf_root=tendcf_root
+                fleet,
+                plan_doc,
+                proposed_to_entries=portable_entries,
+                allow_inline_portable_mapping=False,
+                schemas=schemas,
+                tendcf_root=tendcf_root,
             )
             print(f"VERIFIED role-move plan {digest}")
             return 0

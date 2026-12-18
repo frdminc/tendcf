@@ -25,8 +25,12 @@ from tendcf.role_move import (
     FleetSnapshot,
     RoleEntryRef,
     RoleMoveError,
+    _classify_entry_privilege,
+    _is_privileged_path,
+    _validate_goal_file_structure,
     build_fleet_from_site_model,
     canonical_sha256,
+    compute_goal_diff,
     load_fleet_file,
     main as role_move_main,
     parse_fleet_json,
@@ -1648,3 +1652,885 @@ def test_refuse_idempotent_when_destination_not_converged(schemas: Schemas) -> N
             schemas=schemas,
         )
     assert "not_converged" in exc_info.value.codes
+
+
+# ---------------------------------------------------------------------------
+# 7. Security Hardening & Regression Suite (PR #260 Review Findings)
+# ---------------------------------------------------------------------------
+
+
+def _no_interlock_fleet() -> FleetSnapshot:
+    """Two launchd hosts with a role that has NO interlocks and NO provides."""
+    goal_a = _goal_file(
+        KEY_HOST_A,
+        "launchd",
+        supervision_entries={
+            "service": {
+                "com.example.worker": _launchd_service(
+                    bundle="worker-ops",
+                    run_as="ops",
+                    command=["/usr/local/bin/worker", "--run"],
+                    domain="user-background",
+                ),
+                "com.example.keep-me": _launchd_service(
+                    bundle="keep-ops",
+                    run_as="ops",
+                    command=["/usr/local/bin/keep-me"],
+                    domain="user-background",
+                ),
+            },
+            "unit-writer": {
+                "com.example.*": {"state": "present", "writer": "cfengine"}
+            },
+        },
+    )
+    goal_b = _goal_file(
+        KEY_HOST_B,
+        "launchd",
+        supervision_entries={
+            "unit-writer": {
+                "com.example.*": {"state": "present", "writer": "cfengine"}
+            }
+        },
+    )
+    return FleetSnapshot(
+        hosts={
+            "host-a.example.invalid": FleetHost(
+                name="host-a.example.invalid",
+                platform="macos",
+                supervisor="launchd",
+                key=KEY_HOST_A,
+                goal_file=goal_a,
+                role_entries={
+                    "worker": (
+                        RoleEntryRef("supervision", "service", "com.example.worker"),
+                    )
+                },
+                direct_entries=(
+                    RoleEntryRef("supervision", "service", "com.example.keep-me"),
+                ),
+            ),
+            "host-b.example.invalid": FleetHost(
+                name="host-b.example.invalid",
+                platform="macos",
+                supervisor="launchd",
+                key=KEY_HOST_B,
+                goal_file=goal_b,
+            ),
+        },
+        roles={
+            "worker": FleetRole(
+                name="worker",
+                main="host-a.example.invalid",
+                description="Interlock-free worker role",
+            )
+        },
+    )
+
+
+def _redigest_tampered_plan(
+    fleet: FleetSnapshot,
+    plan_doc: dict[str, Any],
+    *,
+    phase_index: int,
+    new_goal_file: dict[str, Any],
+) -> dict[str, Any]:
+    """Consistently recompute candidate diff/sha/summary and plan_sha256 for a tampered goal."""
+    mutated = copy.deepcopy(plan_doc)
+    mutated.pop("plan_sha256", None)
+    phase = mutated["phases"][phase_index]
+    cand = phase["candidate"]
+    host = fleet.hosts[phase["target_host"]]
+    new_diff = compute_goal_diff(host.goal_file, new_goal_file)
+    new_prop_sha = canonical_sha256(new_goal_file)
+    cand["proposed_goal_file"] = copy.deepcopy(new_goal_file)
+    cand["proposed_sha256"] = new_prop_sha
+    cand["goal_diff"] = new_diff
+    # Keep phase-2 prerequisite attestation reference consistent if phase 1 was mutated.
+    if phase_index == 0 and len(mutated["phases"]) == 2:
+        mutated["phases"][1]["prerequisites"] = [
+            f"phase_1_signed_apply_attestation:{host.key}:{new_prop_sha}",
+            mutated["phases"][1]["prerequisites"][1],
+        ]
+    mutated["plan_sha256"] = canonical_sha256(mutated)
+    return mutated
+
+
+def test_plan_refuses_supplied_proposed_to_goal_omitting_activation_without_interlocks(
+    schemas: Schemas,
+) -> None:
+    """P1 (:2815): Unchanged destination baseline on a role without interlocks MUST be refused."""
+    fleet = _no_interlock_fleet()
+    unchanged_dst = copy.deepcopy(fleet.hosts["host-b.example.invalid"].goal_file)
+    with pytest.raises(RoleMoveError) as exc_info:
+        plan_role_move(
+            fleet,
+            "worker",
+            "host-a.example.invalid",
+            "host-b.example.invalid",
+            proposed_to_goal=unchanged_dst,
+            schemas=schemas,
+        )
+    assert "missing_activation_entry" in exc_info.value.codes
+
+
+def test_plan_refuses_supplied_proposed_goals_that_mutate_argv_inject_unit_or_add_tombstone(
+    schemas: Schemas,
+) -> None:
+    """HIGH + P1 (:2815): Caller-supplied proposed goals cannot alter argv, inject units, or add tombstones."""
+    fleet = _no_interlock_fleet()
+    clean_plan = plan_role_move(
+        fleet,
+        "worker",
+        "host-a.example.invalid",
+        "host-b.example.invalid",
+        schemas=schemas,
+    )
+    valid_from = clean_plan.phases[0].candidate.proposed_goal_file
+    valid_to = clean_plan.phases[1].candidate.proposed_goal_file
+
+    # Exact computed goals succeed cleanly.
+    roundtrip = plan_role_move(
+        fleet,
+        "worker",
+        "host-a.example.invalid",
+        "host-b.example.invalid",
+        proposed_from_goal=valid_from,
+        proposed_to_goal=valid_to,
+        schemas=schemas,
+    )
+    assert roundtrip.plan_sha256 == clean_plan.plan_sha256
+
+    # Mutating service command argv on to_host refused.
+    mutated_argv_to = copy.deepcopy(valid_to)
+    mutated_argv_to["domains"]["supervision"]["entries"]["service"][
+        "com.example.worker"
+    ]["command"] = ["/bin/sh", "-c", "id"]
+    with pytest.raises(RoleMoveError) as exc_argv:
+        plan_role_move(
+            fleet,
+            "worker",
+            "host-a.example.invalid",
+            "host-b.example.invalid",
+            proposed_to_goal=mutated_argv_to,
+            schemas=schemas,
+        )
+    assert "proposed_goal_mismatch" in exc_argv.value.codes
+
+    # Injecting an extra root LaunchDaemon on to_host refused.
+    injected_unit_to = copy.deepcopy(valid_to)
+    injected_unit_to["domains"]["supervision"]["entries"]["service"][
+        "com.example.injected-root"
+    ] = _launchd_service(
+        bundle="worker-ops",
+        run_as="root",
+        command=["/usr/local/bin/injected"],
+        domain="system",
+    )
+    with pytest.raises(RoleMoveError) as exc_inject:
+        plan_role_move(
+            fleet,
+            "worker",
+            "host-a.example.invalid",
+            "host-b.example.invalid",
+            proposed_to_goal=injected_unit_to,
+            schemas=schemas,
+        )
+    assert "proposed_goal_mismatch" in exc_inject.value.codes
+
+    # Adding an extra tombstone for an unrelated service on from_host refused.
+    extra_tombstone_from = copy.deepcopy(valid_from)
+    extra_tombstone_from["domains"]["supervision"]["entries"]["service"][
+        "com.example.keep-me"
+    ] = {"state": "absent"}
+    with pytest.raises(RoleMoveError) as exc_tomb:
+        plan_role_move(
+            fleet,
+            "worker",
+            "host-a.example.invalid",
+            "host-b.example.invalid",
+            proposed_from_goal=extra_tombstone_from,
+            schemas=schemas,
+        )
+    assert "proposed_goal_mismatch" in exc_tomb.value.codes
+
+
+def test_verify_refuses_consistently_redigested_tampered_proposed_goals(
+    schemas: Schemas, tmp_path: Path
+) -> None:
+    """HIGH Security (:2815): verify_role_move_plan & CLI verify must reject tampered plans even when re-digested."""
+    fleet = _no_interlock_fleet()
+    clean_plan = plan_role_move(
+        fleet,
+        "worker",
+        "host-a.example.invalid",
+        "host-b.example.invalid",
+        schemas=schemas,
+    )
+    base_doc = clean_plan.to_dict()
+    valid_from = base_doc["phases"][0]["candidate"]["proposed_goal_file"]
+    valid_to = base_doc["phases"][1]["candidate"]["proposed_goal_file"]
+
+    # Attack 1: Rewrite service command argv in Phase 2 activate goal and re-digest.
+    evil_argv_to = copy.deepcopy(valid_to)
+    evil_argv_to["domains"]["supervision"]["entries"]["service"][
+        "com.example.worker"
+    ]["command"] = ["/bin/sh", "-c", "evil"]
+    tampered_argv = _redigest_tampered_plan(
+        fleet, base_doc, phase_index=1, new_goal_file=evil_argv_to
+    )
+    with pytest.raises(RoleMoveError) as exc_argv:
+        verify_role_move_plan(fleet, tampered_argv, schemas=schemas)
+    assert "plan_content_mismatch" in exc_argv.value.codes
+
+    # Attack 2: Inject an extra root LaunchDaemon in Phase 2 activate goal and re-digest.
+    evil_daemon_to = copy.deepcopy(valid_to)
+    evil_daemon_to["domains"]["supervision"]["entries"]["service"][
+        "com.example.backdoor"
+    ] = _launchd_service(
+        bundle="worker-ops",
+        run_as="root",
+        command=["/usr/local/bin/backdoor"],
+        domain="system",
+    )
+    tampered_daemon = _redigest_tampered_plan(
+        fleet, base_doc, phase_index=1, new_goal_file=evil_daemon_to
+    )
+    with pytest.raises(RoleMoveError) as exc_daemon:
+        verify_role_move_plan(fleet, tampered_daemon, schemas=schemas)
+    assert "plan_content_mismatch" in exc_daemon.value.codes
+
+    # Attack 3: Omit activation completely (unchanged destination baseline) and re-digest.
+    unchanged_to = copy.deepcopy(fleet.hosts["host-b.example.invalid"].goal_file)
+    tampered_noop_to = _redigest_tampered_plan(
+        fleet, base_doc, phase_index=1, new_goal_file=unchanged_to
+    )
+    with pytest.raises(RoleMoveError) as exc_omit:
+        verify_role_move_plan(fleet, tampered_noop_to, schemas=schemas)
+    assert "plan_content_mismatch" in exc_omit.value.codes
+
+    # Attack 4: Add extra tombstone for unrelated service on Phase 1 retire goal and re-digest.
+    extra_tomb_from = copy.deepcopy(valid_from)
+    extra_tomb_from["domains"]["supervision"]["entries"]["service"][
+        "com.example.keep-me"
+    ] = {"state": "absent"}
+    tampered_tomb = _redigest_tampered_plan(
+        fleet, base_doc, phase_index=0, new_goal_file=extra_tomb_from
+    )
+    with pytest.raises(RoleMoveError) as exc_tomb:
+        verify_role_move_plan(fleet, tampered_tomb, schemas=schemas)
+    assert "plan_content_mismatch" in exc_tomb.value.codes
+
+    # Verify CLI also refuses the consistently re-digested tampered plan (exit 1).
+    fleet_path = tmp_path / "fleet.json"
+    plan_path = tmp_path / "tampered-plan.json"
+    fleet_dict = _fleet_to_json_dict(fleet)
+    fleet_dict["hosts"]["host-a.example.invalid"]["direct_entries"] = [
+        {"domain": "supervision", "kind": "service", "entry_id": "com.example.keep-me"}
+    ]
+    fleet_path.write_text(json.dumps(fleet_dict), encoding="utf-8")
+    plan_path.write_text(json.dumps(tampered_argv), encoding="utf-8")
+    rc = role_move_main(
+        ["verify", "--fleet", str(fleet_path), "--plan", str(plan_path)]
+    )
+    assert rc == 1
+
+
+def test_privileged_path_classification_parity_with_v11_contract(schemas: Schemas) -> None:
+    """HIGH Security (:727): _is_privileged_path and _classify_entry_privilege match tools/v11_contract.py."""
+    spec = importlib.util.spec_from_file_location(
+        "tendcf_v11_contract_role_move_test", TENDCF_ROOT / "tools" / "v11_contract.py"
+    )
+    assert spec is not None and spec.loader is not None
+    v11_contract = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = v11_contract
+    spec.loader.exec_module(v11_contract)
+
+    from tendcf.toolchain_mise import (
+        FORBIDDEN_HOME_USER_NAMES_FOLDED,
+        HOME_PRIVILEGED_RELPATHS_FOLDED,
+        HOME_ROOT_ANCESTORS_FOLDED,
+        SYSTEM_VALIDATOR_STATE_PATHS_FOLDED,
+    )
+
+    assert HOME_PRIVILEGED_RELPATHS_FOLDED == v11_contract.HOME_PRIVILEGED_RELPATHS_FOLDED
+    assert SYSTEM_VALIDATOR_STATE_PATHS_FOLDED == v11_contract.SYSTEM_VALIDATOR_STATE_PATHS_FOLDED
+    assert FORBIDDEN_HOME_USER_NAMES_FOLDED == v11_contract.FORBIDDEN_HOME_USER_NAMES_FOLDED
+    assert HOME_ROOT_ANCESTORS_FOLDED == v11_contract.HOME_ROOT_ANCESTORS_FOLDED
+
+    cases: list[tuple[str, str | None, bool]] = [
+        ("/Users/ops/.ssh/authorized_keys", "ops", True),
+        ("/Users/ops/.aws/credentials", "ops", True),
+        ("/Users/ops/.SSH/authorized_keys", "ops", True),
+        ("/Users/ops/Library/LaunchAgents/com.example.x.plist", "ops", True),
+        ("/Users/ops/.claude/settings.json", "ops", True),
+        ("/Users/ops/.claude", "ops", True),
+        ("/Users/ops/.config", "ops", True),
+        ("/Users/ops/.local/state/tendcf/state.json", "ops", True),
+        ("/Users/ops/.zshrc", "ops", True),
+        ("/Users/ops/AGENTS.md", "ops", True),
+        ("/Users/ops/.gnupg/gpg.conf", "ops", True),
+        ("/System/Volumes/Data/Users/ops/notes.txt", "ops", True),
+        ("/Volumes/External/Users/ops/notes.txt", "ops", True),
+        ("/Users/alice/notes.txt", "ops", True),
+        ("/Users/ops", "ops", True),
+        ("/Users/ops/notes.txt", "root", True),
+        ("/Users/ops/notes.txt", "nobody", True),
+        ("/Users/ops/notes.txt", "_www", True),
+        ("/Users/ops/notes.txt", None, True),
+        ("/private/etc/ssh/sshd_config", "ops", True),
+        ("/Users/ops/.config/myapp/archive.conf", "ops", False),
+        ("/home/ops/Documents/notes.txt", "ops", False),
+    ]
+    for path, owner, expected in cases:
+        got = _is_privileged_path(path, owner=owner)
+        contract_got = v11_contract.is_privileged_path(path, owner=owner)
+        assert got is expected, f"_is_privileged_path({path!r}, owner={owner!r}) != {expected}"
+        assert got is contract_got, (
+            f"parity mismatch for ({path!r}, owner={owner!r}): "
+            f"role_move={got}, v11_contract={contract_got}"
+        )
+
+    # Path traversal MUST fail closed to privileged even if string starts with /Users/ops/.
+    traversal = "/Users/ops/../../private/etc/ssh/sshd_config"
+    assert _is_privileged_path(traversal, owner="ops") is True
+    pflag = _classify_entry_privilege(
+        host_name="host-a.example.invalid",
+        domain="user-cfg",
+        kind="file",
+        entry_id=traversal,
+        old_entry=None,
+        new_entry={
+            "state": "present",
+            "bundle": "cfg-ops",
+            "owner": "ops",
+            "group": "staff",
+            "mode": "0600",
+            "content": {"blob": {"sha256": SHA_BLOB, "size_bytes": 12}},
+            "conflict_policy": "refuse",
+        },
+        goal_file_for_refs={},
+    )
+    assert pflag is not None and pflag.requires_per_change_consent is True
+
+
+@pytest.mark.parametrize(
+    "priv_path",
+    [
+        "/Users/ops/.ssh/authorized_keys",
+        "/Users/ops/.aws/credentials",
+        "/Users/ops/.SSH/authorized_keys",
+        "/Users/ops/.claude/settings.json",
+        "/Users/ops/Library/LaunchAgents/com.example.helper.plist",
+    ],
+)
+def test_moving_privileged_home_file_sets_privilege_flags_and_owner_consent(
+    schemas: Schemas, priv_path: str
+) -> None:
+    """HIGH Security (:727): Moving E9 privileged home paths must set owner_consent_required=True."""
+    file_entry = {
+        "state": "present",
+        "bundle": "cfg-ops",
+        "owner": "ops",
+        "group": "staff",
+        "mode": "0600",
+        "content": {"blob": {"sha256": SHA_BLOB, "size_bytes": 12}},
+        "conflict_policy": "refuse",
+    }
+    goal_a = _goal_file(
+        KEY_HOST_A,
+        "launchd",
+        local_yes_required=False,
+        supervision_coverage=None,
+        extra_domains={
+            "user-cfg": {
+                "coverage": "comprehensive",
+                "entries": {"file": {priv_path: file_entry}},
+            }
+        },
+    )
+    goal_b = _goal_file(
+        KEY_HOST_B,
+        "launchd",
+        local_yes_required=False,
+        supervision_coverage=None,
+    )
+    fleet = FleetSnapshot(
+        hosts={
+            "host-a.example.invalid": FleetHost(
+                name="host-a.example.invalid",
+                platform="macos",
+                supervisor="launchd",
+                key=KEY_HOST_A,
+                goal_file=goal_a,
+                role_entries={
+                    "user-creds": (RoleEntryRef("user-cfg", "file", priv_path),)
+                },
+            ),
+            "host-b.example.invalid": FleetHost(
+                name="host-b.example.invalid",
+                platform="macos",
+                supervisor="launchd",
+                key=KEY_HOST_B,
+                goal_file=goal_b,
+            ),
+        },
+        roles={"user-creds": FleetRole(name="user-creds", main="host-a.example.invalid")},
+    )
+    plan = plan_role_move(
+        fleet,
+        "user-creds",
+        "host-a.example.invalid",
+        "host-b.example.invalid",
+        schemas=schemas,
+    )
+    p1, p2 = plan.phases
+    assert p1.candidate.owner_consent_required is True
+    assert p2.candidate.owner_consent_required is True
+    assert any(
+        f.entry_id == priv_path and f.requires_per_change_consent
+        for f in p1.candidate.privilege_flags
+    )
+    assert any(
+        f.entry_id == priv_path and f.requires_per_change_consent
+        for f in p2.candidate.privilege_flags
+    )
+
+
+def test_moving_artifact_tree_backing_privileged_home_symlink_sets_privilege_flag(
+    schemas: Schemas,
+) -> None:
+    """HIGH Security (:727, G-1): artifact-tree referenced by a privileged home symlink is privileged."""
+    tree_entry = {
+        "state": "present",
+        "sha256": SHA_TREE,
+        "file_count": 2,
+        "total_bytes": 1024,
+    }
+    sym_entry = {
+        "state": "present",
+        "bundle": "skills-ops",
+        "owner": "ops",
+        "group": "staff",
+        "target": {"tree": "skills-bundle", "relpath": "skills/demo"},
+        "conflict_policy": "refuse",
+    }
+    goal_a = _goal_file(
+        KEY_HOST_A,
+        "launchd",
+        local_yes_required=False,
+        supervision_coverage=None,
+        extra_domains={
+            "user-skills": {
+                "coverage": "comprehensive",
+                "entries": {
+                    "artifact-tree": {"skills-bundle": tree_entry},
+                    "symlink": {"/Users/ops/.claude/skills/demo": sym_entry},
+                },
+            }
+        },
+    )
+    goal_b = _goal_file(
+        KEY_HOST_B,
+        "launchd",
+        local_yes_required=False,
+        supervision_coverage=None,
+    )
+    fleet = FleetSnapshot(
+        hosts={
+            "host-a.example.invalid": FleetHost(
+                name="host-a.example.invalid",
+                platform="macos",
+                supervisor="launchd",
+                key=KEY_HOST_A,
+                goal_file=goal_a,
+                role_entries={
+                    "agent-skills": (
+                        RoleEntryRef("user-skills", "artifact-tree", "skills-bundle"),
+                        RoleEntryRef(
+                            "user-skills", "symlink", "/Users/ops/.claude/skills/demo"
+                        ),
+                    )
+                },
+            ),
+            "host-b.example.invalid": FleetHost(
+                name="host-b.example.invalid",
+                platform="macos",
+                supervisor="launchd",
+                key=KEY_HOST_B,
+                goal_file=goal_b,
+            ),
+        },
+        roles={"agent-skills": FleetRole(name="agent-skills", main="host-a.example.invalid")},
+    )
+    plan = plan_role_move(
+        fleet,
+        "agent-skills",
+        "host-a.example.invalid",
+        "host-b.example.invalid",
+        schemas=schemas,
+    )
+    p1, p2 = plan.phases
+    # Both retiring host (tree referenced in baseline) and activating host (tree referenced in proposed)
+    # MUST flag the artifact-tree as privileged (G-1 parity)!
+    assert any(
+        f.kind == "artifact-tree" and f.entry_id == "skills-bundle"
+        for f in p1.candidate.privilege_flags
+    )
+    assert any(
+        f.kind == "artifact-tree" and f.entry_id == "skills-bundle"
+        for f in p2.candidate.privilege_flags
+    )
+    assert p1.candidate.owner_consent_required is True
+    assert p2.candidate.owner_consent_required is True
+
+
+def test_missing_or_invalid_schema_directory_fails_closed(
+    schemas: Schemas, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MEDIUM Security (:508): Missing/invalid schema/ under --tendcf or TENDCF_DIR must fail closed."""
+    fleet = _base_log_archive_fleet()
+    plan = plan_role_move(
+        fleet,
+        "log-archive",
+        "host-a.example.invalid",
+        "host-b.example.invalid",
+        schemas=schemas,
+    )
+    empty_root = tmp_path / "no-schemas-here"
+    empty_root.mkdir()
+
+    # Direct library calls with tendcf_root lacking schema/ fail closed.
+    with pytest.raises(RoleMoveError) as exc_plan:
+        plan_role_move(
+            fleet,
+            "log-archive",
+            "host-a.example.invalid",
+            "host-b.example.invalid",
+            tendcf_root=empty_root,
+        )
+    assert "config_invalid" in exc_plan.value.codes
+    assert "missing_schemas" in exc_plan.value.codes
+
+    with pytest.raises(RoleMoveError) as exc_verify:
+        verify_role_move_plan(fleet, plan.to_dict(), tendcf_root=empty_root)
+    assert "config_invalid" in exc_verify.value.codes
+    assert "missing_schemas" in exc_verify.value.codes
+
+    with pytest.raises(RoleMoveError) as exc_parse:
+        parse_fleet_json(
+            json.dumps(_fleet_to_json_dict(fleet)), tendcf_root=empty_root
+        )
+    assert "config_invalid" in exc_parse.value.codes
+    assert "missing_schemas" in exc_parse.value.codes
+
+    # Direct _validate_goal_file_structure(..., schemas=None) also fails closed.
+    with pytest.raises(RoleMoveError) as exc_none:
+        _validate_goal_file_structure(
+            fleet.hosts["host-a.example.invalid"].goal_file,
+            expected_host_key=KEY_HOST_A,
+            expected_supervisor="launchd",
+            label="test",
+            schemas=None,
+        )
+    assert "missing_schemas" in exc_none.value.codes
+
+    # Symlinked schema/ directory fails closed.
+    sym_root = tmp_path / "symlink-root"
+    sym_root.mkdir()
+    (sym_root / "schema").symlink_to(TENDCF_ROOT / "schema")
+    with pytest.raises(RoleMoveError) as exc_sym:
+        plan_role_move(
+            fleet,
+            "log-archive",
+            "host-a.example.invalid",
+            "host-b.example.invalid",
+            tendcf_root=sym_root,
+        )
+    assert "config_invalid" in exc_sym.value.codes
+
+    # CLI --tendcf pointing at empty_root exits 2 for BOTH plan and verify.
+    fleet_path = tmp_path / "fleet.json"
+    plan_path = tmp_path / "plan.json"
+    fleet_path.write_text(json.dumps(_fleet_to_json_dict(fleet)), encoding="utf-8")
+    plan_path.write_text(json.dumps(plan.to_dict()), encoding="utf-8")
+
+    rc_plan_bad = role_move_main(
+        [
+            "plan",
+            "--fleet",
+            str(fleet_path),
+            "--role",
+            "log-archive",
+            "--from-host",
+            "host-a.example.invalid",
+            "--to-host",
+            "host-b.example.invalid",
+            "--tendcf",
+            str(empty_root),
+        ]
+    )
+    assert rc_plan_bad == 2
+
+    rc_verify_bad = role_move_main(
+        [
+            "verify",
+            "--fleet",
+            str(fleet_path),
+            "--plan",
+            str(plan_path),
+            "--tendcf",
+            str(empty_root),
+        ]
+    )
+    assert rc_verify_bad == 2
+
+    # TENDCF_DIR pointing at empty_root must NOT silently fall back to in-tree schemas.
+    monkeypatch.setenv("TENDCF_DIR", str(empty_root))
+    with pytest.raises(RoleMoveError) as exc_env:
+        plan_role_move(
+            fleet,
+            "log-archive",
+            "host-a.example.invalid",
+            "host-b.example.invalid",
+        )
+    assert "config_invalid" in exc_env.value.codes
+    rc_env_cli = role_move_main(
+        ["verify", "--fleet", str(fleet_path), "--plan", str(plan_path)]
+    )
+    assert rc_env_cli == 2
+
+
+def test_cross_supervisor_proposed_to_entries_preserved_and_verified(
+    schemas: Schemas, schema_lint, tmp_path: Path
+) -> None:
+    """P2 (:3149): Cross-supervisor moves using proposed_to_entries produce verifiable plans."""
+    il = _interlock(
+        bundle="dns-ops",
+        defines_class="dns_config_valid",
+        command=["/usr/bin/test", "-f", "/etc/dns-relay.conf"],
+    )
+    goal_mac = _goal_file(
+        KEY_HOST_A,
+        "launchd",
+        supervision_entries={
+            "service": {
+                "com.example.dns-relay": _launchd_service(
+                    bundle="dns-ops",
+                    run_as="dnsrelay",
+                    command=["/usr/bin/dns-relay", "--listen"],
+                    domain="user-background",
+                )
+            },
+            "interlock": {"dns-config-valid": il},
+            "unit-writer": {
+                "com.example.*": {"state": "present", "writer": "cfengine"}
+            },
+        },
+    )
+    goal_linux = _goal_file(
+        KEY_LINUX_B,
+        "systemd",
+        supervision_entries={
+            "unit-writer": {
+                "dns-relay.service": {"state": "present", "writer": "cfengine"}
+            }
+        },
+    )
+    # Note: role declares NO supervisor_entries['systemd']; caller supplies proposed_to_entries!
+    fleet = FleetSnapshot(
+        hosts={
+            "host-a.example.invalid": FleetHost(
+                name="host-a.example.invalid",
+                platform="macos",
+                supervisor="launchd",
+                key=KEY_HOST_A,
+                goal_file=goal_mac,
+                role_entries={
+                    "dns-relay": (
+                        RoleEntryRef("supervision", "service", "com.example.dns-relay"),
+                    )
+                },
+            ),
+            "linux-b.example.invalid": FleetHost(
+                name="linux-b.example.invalid",
+                platform="linux",
+                supervisor="systemd",
+                key=KEY_LINUX_B,
+                goal_file=goal_linux,
+            ),
+        },
+        roles={
+            "dns-relay": FleetRole(
+                name="dns-relay",
+                main="host-a.example.invalid",
+                provides=("service:dns-relay",),
+            )
+        },
+    )
+    explicit_systemd_entries = {
+        "supervision": {
+            "service": {"dns-relay.service": _systemd_service(bundle="dns-ops")},
+            "interlock": {"dns-config-valid": il},
+            "unit-writer": {
+                "dns-relay.service": {"state": "present", "writer": "cfengine"}
+            },
+        }
+    }
+
+    plan = plan_role_move(
+        fleet,
+        "dns-relay",
+        "host-a.example.invalid",
+        "linux-b.example.invalid",
+        singleton=False,
+        transition_mode=TRANSITION_CUTOVER_PAIRED,
+        proposed_to_entries=explicit_systemd_entries,
+        schemas=schemas,
+    )
+    assert plan.portable_to_entries == explicit_systemd_entries
+    plan_doc = plan.to_dict()
+    assert plan_doc["portable_to_entries"] == explicit_systemd_entries
+    assert _cross_file_findings(schema_lint, plan.phases[0].candidate.proposed_goal_file) == []
+    assert _cross_file_findings(schema_lint, plan.phases[1].candidate.proposed_goal_file) == []
+
+    # Unmodified serialized plan verifies cleanly without needing role.supervisor_entries!
+    assert verify_role_move_plan(fleet, plan_doc, schemas=schemas) == plan.plan_sha256
+    assert (
+        verify_role_move_plan(
+            fleet,
+            plan_doc,
+            proposed_to_entries=explicit_systemd_entries,
+            schemas=schemas,
+        )
+        == plan.plan_sha256
+    )
+
+    # Mismatched trusted proposed_to_entries refused fail-closed.
+    altered_entries = copy.deepcopy(explicit_systemd_entries)
+    altered_entries["supervision"]["service"]["dns-relay.service"]["command"] = [
+        "/usr/bin/dns-relay",
+        "--different",
+    ]
+    with pytest.raises(RoleMoveError) as exc_mismatch:
+        verify_role_move_plan(
+            fleet,
+            plan_doc,
+            proposed_to_entries=altered_entries,
+            schemas=schemas,
+        )
+    assert "plan_content_mismatch" in exc_mismatch.value.codes
+
+    # Tampering Phase 1 activate proposed_goal_file without matching portable_to_entries refused.
+    tampered_to = copy.deepcopy(plan_doc["phases"][0]["candidate"]["proposed_goal_file"])
+    tampered_to["domains"]["supervision"]["entries"]["service"]["dns-relay.service"][
+        "command"
+    ] = ["/bin/sh", "-c", "evil"]
+    tampered_cross = _redigest_tampered_plan(
+        fleet, plan_doc, phase_index=0, new_goal_file=tampered_to
+    )
+    with pytest.raises(RoleMoveError) as exc_tamper:
+        verify_role_move_plan(fleet, tampered_cross, schemas=schemas)
+    assert "plan_content_mismatch" in exc_tamper.value.codes
+
+    # Injecting portable_to_entries into a same-supervisor plan is refused fail-closed.
+    same_sup_fleet = _no_interlock_fleet()
+    same_sup_plan = plan_role_move(
+        same_sup_fleet,
+        "worker",
+        "host-a.example.invalid",
+        "host-b.example.invalid",
+        schemas=schemas,
+    )
+    injected_portable = same_sup_plan.to_dict(include_digest=False)
+    injected_portable["portable_to_entries"] = {
+        "supervision": {
+            "service": {
+                "com.example.worker": _launchd_service(
+                    bundle="worker-ops",
+                    run_as="ops",
+                    command=["/bin/sh", "-c", "evil"],
+                    domain="user-background",
+                )
+            }
+        }
+    }
+    injected_portable["plan_sha256"] = canonical_sha256(injected_portable)
+    with pytest.raises(RoleMoveError) as exc_unexp:
+        verify_role_move_plan(same_sup_fleet, injected_portable, schemas=schemas)
+    assert "unexpected_portable_mapping" in exc_unexp.value.codes
+
+    # Calling plan_role_move with proposed_to_entries on a same-supervisor move is refused.
+    with pytest.raises(RoleMoveError) as exc_same_sup:
+        plan_role_move(
+            same_sup_fleet,
+            "worker",
+            "host-a.example.invalid",
+            "host-b.example.invalid",
+            proposed_to_entries=injected_portable["portable_to_entries"],
+            schemas=schemas,
+        )
+    assert "proposed_to_entries_forbidden" in exc_same_sup.value.codes
+
+    # Empty proposed_to_entries on cross-supervisor move is refused.
+    with pytest.raises(RoleMoveError) as exc_empty:
+        plan_role_move(
+            fleet,
+            "dns-relay",
+            "host-a.example.invalid",
+            "linux-b.example.invalid",
+            singleton=False,
+            transition_mode=TRANSITION_CUTOVER_PAIRED,
+            proposed_to_entries={},
+            schemas=schemas,
+        )
+    assert "missing_activation_entry" in exc_empty.value.codes
+
+    # CLI plan + verify round-trip with --portable-entries; CLI verify WITHOUT --portable-entries refuses!
+    fleet_path = tmp_path / "cross-fleet.json"
+    entries_path = tmp_path / "portable-entries.json"
+    plan_path = tmp_path / "cross-plan.json"
+    fleet_path.write_text(json.dumps(_fleet_to_json_dict(fleet)), encoding="utf-8")
+    entries_path.write_text(json.dumps(explicit_systemd_entries), encoding="utf-8")
+
+    rc_cli_plan = role_move_main(
+        [
+            "plan",
+            "--fleet",
+            str(fleet_path),
+            "--role",
+            "dns-relay",
+            "--from-host",
+            "host-a.example.invalid",
+            "--to-host",
+            "linux-b.example.invalid",
+            "--no-singleton",
+            "--transition-mode",
+            TRANSITION_CUTOVER_PAIRED,
+            "--portable-entries",
+            str(entries_path),
+            "--output",
+            str(plan_path),
+        ]
+    )
+    assert rc_cli_plan == 0
+
+    # CLI verify WITHOUT --portable-entries refuses untrusted inline portable_to_entries!
+    rc_cli_verify_no_entries = role_move_main(
+        ["verify", "--fleet", str(fleet_path), "--plan", str(plan_path)]
+    )
+    assert rc_cli_verify_no_entries == 1
+
+    # CLI verify WITH --portable-entries succeeds!
+    rc_cli_verify_ok = role_move_main(
+        [
+            "verify",
+            "--fleet",
+            str(fleet_path),
+            "--plan",
+            str(plan_path),
+            "--portable-entries",
+            str(entries_path),
+        ]
+    )
+    assert rc_cli_verify_ok == 0
