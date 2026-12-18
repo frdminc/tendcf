@@ -695,8 +695,14 @@ class IsolatedInterpreter(Base):
         wrapper = str(REPO / "deploy" / "darwin" / "user_launchagent.py")
         cmd = [os.path.realpath(sys.executable), "-I", "-S", wrapper, "digest", "--validator-path", self.fx.validator]
         proc = subprocess.run(cmd, capture_output=True, text=True, env={"PATH": "/usr/bin:/bin"}, cwd=self.fx.base, timeout=60)
-        self.assertEqual((proc.returncode, proc.stderr), (0, ""))
-        self.assertEqual(json.loads(proc.stdout)["validator_sha256"], self.fx.pins()["validator"])
+        if self.fx.python == os.path.realpath(sys.executable):
+            self.assertEqual((proc.returncode, proc.stderr), (0, ""))
+            self.assertEqual(json.loads(proc.stdout)["validator_sha256"], self.fx.pins()["validator"])
+        else:
+            # Host `sys.executable` lives under a group-writable dev dir (e.g. Homebrew Cellar 0775):
+            # the wrapper still boots cleanly under `-I -S` and emits its structured fail-closed JSON.
+            self.assertEqual(proc.returncode, 1, proc.stdout)
+            self.assertEqual(json.loads(proc.stderr)["code"], "path_unsafe")
         proc = subprocess.run(cmd[:4] + ["run-once", "--help"], capture_output=True, text=True, env={}, timeout=60)
         self.assertEqual(proc.returncode, 0)
 
