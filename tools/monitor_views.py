@@ -11,9 +11,15 @@ Core invariants:
      Opens Stage 7's SQLite index strictly via read-only URI (`?mode=ro`,
      plus `&immutable=1` only when a cleanly-closed WAL-header database has
      zero on-disk `-wal`/`-shm`/`-journal` sidecars) with
-     `PRAGMA query_only = ON`. Never creates, mutates, checkpoints, or deletes
-     any database, sidecar, or host file; works against a `0o444` database
-     inside a `0o555` directory with identical sha256 and mtime before and after.
+     `PRAGMA query_only = ON`. When a WAL-header database has mismatched or
+     uninitialized sidecars (such as a `-wal` file without `-shm`, an empty
+     `-shm`, or an orphan `-shm`), stages a pinned private `0o700` read-only
+     snapshot copy of the main DB plus any `-wal`/`-journal` sidecar
+     (omitting `-shm`) so SQLite never creates or mutates sidecars in the
+     source directory. Never creates, mutates, checkpoints, or deletes any
+     database, sidecar, or host file in the source directory; works against a
+     `0o444` database (with or without `-wal`) inside a `0o555` directory
+     with identical sha256 and mtime before and after.
   2. **Fail closed:**
      Refuses missing, unreadable, symlinked (leaf, ancestor, or sidecar),
      non-regular, empty, truncated, corrupt, or schema-mismatched databases
@@ -45,6 +51,7 @@ import re
 import sqlite3
 import stat
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
@@ -259,7 +266,24 @@ RFC3339_TS_RE = re.compile(
 # Plain-SQL diagnostic view definitions (strictly read-only SELECT queries)
 # ---------------------------------------------------------------------------
 
-SQL_FLEET_CONVERGENCE_STATUS = """
+
+def _sql_norm_utc_ts(col: str) -> str:
+    """Return a pure-SQL expression normalizing a Stage 7 UTC `Z` RFC 3339
+    timestamp (optional 1..9 fractional digits) to fixed 9-digit nanosecond
+    precision (`YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ`) so SQLite ordering and
+    MIN/MAX comparisons are strictly chronological without Python UDFs.
+    """
+    return (
+        f"(substr({col}, 1, 19) || '.' || "
+        f"substr(CASE WHEN substr({col}, 20, 1) = '.' "
+        f"THEN substr({col}, 21, length({col}) - 21) ELSE '' END || '000000000', 1, 9) || 'Z')"
+    )
+
+
+_SQL_NORM_TS = _sql_norm_utc_ts("ts")
+_SQL_NORM_LAST_TS = _sql_norm_utc_ts("last_ts")
+
+SQL_FLEET_CONVERGENCE_STATUS = f"""
 WITH all_devices AS (
     SELECT host FROM streams
     UNION
@@ -299,7 +323,7 @@ latest_hb AS (
         unshipped_count,
         ROW_NUMBER() OVER (
             PARTITION BY host
-            ORDER BY ts DESC, seq DESC, src ASC
+            ORDER BY {_SQL_NORM_TS} DESC, seq DESC, src ASC
         ) AS rn
     FROM heartbeats
 ),
@@ -310,7 +334,7 @@ latest_pass_rd AS (
         ts AS latest_pass_ts,
         ROW_NUMBER() OVER (
             PARTITION BY host
-            ORDER BY ts DESC, seq DESC, src ASC
+            ORDER BY {_SQL_NORM_TS} DESC, seq DESC, src ASC
         ) AS rn
     FROM release_decisions
     WHERE verdict = 'pass'
@@ -321,7 +345,7 @@ stream_agg AS (
         COUNT(*) AS stream_count,
         SUM(event_count) AS total_events,
         SUM(quarantine_count) AS quarantine_count,
-        MAX(last_ts) AS last_event_ts
+        substr(MAX({_SQL_NORM_LAST_TS} || '|' || last_ts), 32) AS last_event_ts
     FROM streams
     GROUP BY host
 )
@@ -352,7 +376,7 @@ LEFT JOIN latest_pass_rd lr ON lr.host = d.host AND lr.rn = 1
 LEFT JOIN stream_agg sa ON sa.host = d.host
 """.strip()
 
-SQL_FAILING_AND_BLOCKED_PROMISES = """
+SQL_FAILING_AND_BLOCKED_PROMISES = f"""
 SELECT
     host AS device,
     domain,
@@ -364,8 +388,8 @@ SELECT
     SUM(CASE WHEN blocked_by_interlock IS NOT NULL THEN 1 ELSE 0 END) AS blocked_by_interlock_count,
     COUNT(DISTINCT entry) AS distinct_entries,
     GROUP_CONCAT(DISTINCT blocked_by_interlock) AS interlocks_csv,
-    MIN(ts) AS first_seen_at,
-    MAX(ts) AS last_seen_at
+    substr(MIN({_SQL_NORM_TS} || '|' || ts), 32) AS first_seen_at,
+    substr(MAX({_SQL_NORM_TS} || '|' || ts), 32) AS last_seen_at
 FROM promise_outcomes
 WHERE (
     blocked_by_interlock IS NOT NULL
@@ -625,15 +649,20 @@ def _normalize_db_path(db_path: str | os.PathLike[str]) -> Path:
     return p if p.is_absolute() else (Path.cwd() / p)
 
 
-def _inspect_sidecars_in_dir(dir_fd: int, leaf_name: str, db_path: Path) -> tuple[bool, bool, bool]:
+_SNAPSHOT_COPY_CHUNK = 1024 * 1024  # 1 MiB
+
+
+def _inspect_sidecars_in_dir(
+    dir_fd: int, leaf_name: str, db_path: Path
+) -> tuple[os.stat_result | None, os.stat_result | None, os.stat_result | None]:
     """Inspect `-wal`, `-shm`, `-journal` sidecars via `dir_fd`, refusing symlinks or non-regular files."""
-    present: list[bool] = []
+    stats_out: list[os.stat_result | None] = []
     for suffix in ("-wal", "-shm", "-journal"):
         sc_name = leaf_name + suffix
         try:
             st = os.lstat(sc_name, dir_fd=dir_fd)
         except FileNotFoundError:
-            present.append(False)
+            stats_out.append(None)
             continue
         except OSError as exc:
             raise MonitorPathError(f"cannot stat SQLite sidecar {db_path.parent / sc_name}: {exc}") from exc
@@ -641,8 +670,42 @@ def _inspect_sidecars_in_dir(dir_fd: int, leaf_name: str, db_path: Path) -> tupl
             raise MonitorPathError(f"refusing symlinked SQLite sidecar: {db_path.parent / sc_name}")
         if not stat.S_ISREG(st.st_mode):
             raise MonitorPathError(f"refusing non-regular SQLite sidecar: {db_path.parent / sc_name}")
-        present.append(True)
-    return present[0], present[1], present[2]
+        stats_out.append(st)
+    return stats_out[0], stats_out[1], stats_out[2]
+
+
+def _copy_fd_to_private_file(src_fd: int, dst_path: Path) -> os.stat_result:
+    """Copy bytes from pinned `src_fd` (via pread from offset 0) to a new 0600 file."""
+    dst_flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | os.O_NOFOLLOW
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        out_fd = os.open(str(dst_path), dst_flags, 0o600)
+    except OSError as exc:
+        raise MonitorPathError(f"cannot create private snapshot file {dst_path}: {exc}") from exc
+    try:
+        offset = 0
+        while True:
+            chunk = os.pread(src_fd, _SNAPSHOT_COPY_CHUNK, offset)
+            if not chunk:
+                break
+            view = memoryview(chunk)
+            written = 0
+            while written < len(view):
+                n = os.write(out_fd, view[written:])
+                if n <= 0:
+                    raise MonitorPathError(f"short write while staging private snapshot file {dst_path}")
+                written += n
+            offset += len(chunk)
+        return os.fstat(out_fd)
+    except OSError as exc:
+        raise MonitorPathError(f"error copying into private snapshot file {dst_path}: {exc}") from exc
+    finally:
+        os.close(out_fd)
 
 
 def _classify_trail_status(
@@ -745,6 +808,7 @@ class MonitorViews:
     def __init__(self, db_path: str | os.PathLike[str]) -> None:
         self.db_path = _normalize_db_path(db_path)
         self._conn: sqlite3.Connection | None = None
+        self._snapshot_dir: tempfile.TemporaryDirectory[str] | None = None
         self._in_read_tx = False
         self._immutable = False
         self._db_fingerprint: tuple[int, int, int, int] | None = None
@@ -758,6 +822,133 @@ class MonitorViews:
     @property
     def is_immutable_mode(self) -> bool:
         return self._immutable
+
+    @property
+    def is_snapshot_mode(self) -> bool:
+        return self._snapshot_dir is not None
+
+    def _stage_private_wal_snapshot(
+        self,
+        *,
+        dfd: int,
+        leaf: str,
+        abs_db: Path,
+        main_fd: int,
+        st_main: os.stat_result,
+        file_flags: int,
+        st_wal: os.stat_result | None,
+        st_journal: os.stat_result | None,
+    ) -> tuple[Path, tuple[int, int]]:
+        """Copy pinned main DB plus any `-wal`/`-journal` (omitting `-shm`) into a private 0700 temp dir.
+
+        Prevents SQLite from creating or mutating `-shm`/`-wal` sidecars in the live source
+        directory (and allows reading WAL DBs missing `-shm` inside `0o555` read-only dirs)
+        while preserving all committed WAL frames and rejecting concurrent mid-copy mutation.
+        """
+        tmp_dir = tempfile.TemporaryDirectory(prefix=".tendcf-monitor-")
+        self._snapshot_dir = tmp_dir
+        snap_root = Path(tmp_dir.name)
+        os.chmod(snap_root, 0o700)
+        snap_db = snap_root / "snapshot.sqlite"
+
+        st_snap_main = _copy_fd_to_private_file(main_fd, snap_db)
+
+        for suffix, expected_st in (("-wal", st_wal), ("-journal", st_journal)):
+            if expected_st is None:
+                continue
+            sc_name = leaf + suffix
+            sc_path = abs_db.parent / sc_name
+            try:
+                sfd = os.open(sc_name, file_flags, dir_fd=dfd)
+            except FileNotFoundError:
+                raise MonitorCorruptionError(
+                    f"SQLite sidecar {sc_name} disappeared concurrently during snapshot; retry"
+                ) from None
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise MonitorPathError(f"refusing symlinked SQLite sidecar: {sc_path}") from exc
+                raise MonitorPathError(
+                    f"cannot open SQLite sidecar for reading: {sc_path}: {exc}"
+                ) from exc
+            try:
+                st_sfd = os.fstat(sfd)
+                if not stat.S_ISREG(st_sfd.st_mode):
+                    raise MonitorPathError(f"refusing non-regular SQLite sidecar: {sc_path}")
+                if (st_sfd.st_dev, st_sfd.st_ino) != (expected_st.st_dev, expected_st.st_ino):
+                    raise MonitorCorruptionError(
+                        f"SQLite sidecar {sc_name} replaced concurrently during snapshot; retry"
+                    )
+                _copy_fd_to_private_file(sfd, snap_root / f"snapshot.sqlite{suffix}")
+                st_sfd_after = os.fstat(sfd)
+                try:
+                    st_sc_after = os.lstat(sc_name, dir_fd=dfd)
+                except OSError as exc:
+                    raise MonitorCorruptionError(
+                        f"SQLite sidecar {sc_name} vanished during snapshot; retry"
+                    ) from exc
+                sc_fp = (st_sfd.st_dev, st_sfd.st_ino, st_sfd.st_size, st_sfd.st_mtime_ns)
+                if (
+                    stat.S_ISLNK(st_sc_after.st_mode)
+                    or (
+                        st_sfd_after.st_dev,
+                        st_sfd_after.st_ino,
+                        st_sfd_after.st_size,
+                        st_sfd_after.st_mtime_ns,
+                    )
+                    != sc_fp
+                    or (
+                        st_sc_after.st_dev,
+                        st_sc_after.st_ino,
+                        st_sc_after.st_size,
+                        st_sc_after.st_mtime_ns,
+                    )
+                    != sc_fp
+                ):
+                    raise MonitorCorruptionError(
+                        f"SQLite sidecar {sc_name} mutated concurrently during snapshot; retry"
+                    )
+            finally:
+                os.close(sfd)
+
+        # Re-verify main DB did not mutate during snapshot staging and no absent sidecar appeared.
+        st_main_fd_after = os.fstat(main_fd)
+        try:
+            st_main_after = os.lstat(leaf, dir_fd=dfd)
+        except OSError as exc:
+            raise MonitorCorruptionError(
+                f"SQLite database {abs_db} vanished during snapshot; retry"
+            ) from exc
+        orig_fp = (st_main.st_dev, st_main.st_ino, st_main.st_size, st_main.st_mtime_ns)
+        if (
+            stat.S_ISLNK(st_main_after.st_mode)
+            or (
+                st_main_fd_after.st_dev,
+                st_main_fd_after.st_ino,
+                st_main_fd_after.st_size,
+                st_main_fd_after.st_mtime_ns,
+            )
+            != orig_fp
+            or (
+                st_main_after.st_dev,
+                st_main_after.st_ino,
+                st_main_after.st_size,
+                st_main_after.st_mtime_ns,
+            )
+            != orig_fp
+        ):
+            raise MonitorCorruptionError(
+                f"SQLite database {abs_db} mutated concurrently during snapshot; retry"
+            )
+        if st_wal is None or st_journal is None:
+            st_wal_after, _, st_journal_after = _inspect_sidecars_in_dir(dfd, leaf, abs_db)
+            if (st_wal is None and st_wal_after is not None) or (
+                st_journal is None and st_journal_after is not None
+            ):
+                raise MonitorCorruptionError(
+                    f"SQLite sidecar appeared concurrently during snapshot of {abs_db}; retry"
+                )
+
+        return snap_db, (st_snap_main.st_dev, st_snap_main.st_ino)
 
     def _open_and_validate(self) -> None:
         abs_db = self.db_path
@@ -818,57 +1009,119 @@ class MonitorViews:
                     raise MonitorPathError(f"refusing symlinked SQLite database: {abs_db}") from exc
                 raise MonitorPathError(f"cannot open SQLite database for reading: {abs_db}: {exc}") from exc
 
+            snapshot_db: Path | None = None
+            snapshot_id: tuple[int, int] | None = None
             try:
-                st_fd = os.fstat(ffd)
-                if not stat.S_ISREG(st_fd.st_mode):
-                    raise MonitorPathError(f"opened database descriptor is not a regular file: {abs_db}")
-                if (st_fd.st_dev, st_fd.st_ino) != (st_leaf.st_dev, st_leaf.st_ino):
-                    raise MonitorPathError(f"database identity changed during open: {abs_db}")
-                if st_fd.st_size == 0:
-                    raise MonitorCorruptionError(f"SQLite index database is empty (0 bytes): {abs_db}")
-                hdr = os.pread(ffd, SQLITE_HEADER_MIN_BYTES, 0)
-            finally:
-                os.close(ffd)
+                try:
+                    st_fd = os.fstat(ffd)
+                    if not stat.S_ISREG(st_fd.st_mode):
+                        raise MonitorPathError(f"opened database descriptor is not a regular file: {abs_db}")
+                    if (st_fd.st_dev, st_fd.st_ino) != (st_leaf.st_dev, st_leaf.st_ino):
+                        raise MonitorPathError(f"database identity changed during open: {abs_db}")
+                    if st_fd.st_size == 0:
+                        raise MonitorCorruptionError(f"SQLite index database is empty (0 bytes): {abs_db}")
+                    hdr = os.pread(ffd, SQLITE_HEADER_MIN_BYTES, 0)
 
-            if len(hdr) < SQLITE_HEADER_MIN_BYTES or hdr[:16] != SQLITE_HEADER_MAGIC:
-                raise MonitorCorruptionError(f"file is not a valid SQLite database: {abs_db}")
+                    if len(hdr) < SQLITE_HEADER_MIN_BYTES or hdr[:16] != SQLITE_HEADER_MAGIC:
+                        raise MonitorCorruptionError(f"file is not a valid SQLite database: {abs_db}")
 
-            has_wal, has_shm, has_journal = _inspect_sidecars_in_dir(dfd, leaf, abs_db)
-            is_wal_header = hdr[18:20] == b"\x02\x02"
-            self._db_fingerprint = (st_fd.st_dev, st_fd.st_ino, st_fd.st_size, st_fd.st_mtime_ns)
+                    st_wal, st_shm, st_journal = _inspect_sidecars_in_dir(dfd, leaf, abs_db)
+                    has_wal = st_wal is not None
+                    has_shm = st_shm is not None
+                    has_journal = st_journal is not None
+                    is_wal_header = hdr[18:20] == b"\x02\x02"
+                    self._db_fingerprint = (st_fd.st_dev, st_fd.st_ino, st_fd.st_size, st_fd.st_mtime_ns)
 
-            # Strictly read-only URI open:
-            # - If WAL-header DB has ZERO sidecars on disk, use `?mode=ro&immutable=1`
-            #   so SQLite never creates `-shm`/`-wal` files and works inside `0o555`
-            #   read-only directories with `0o444` database files.
-            # - If any sidecar exists (active WAL writer or journal) or DB is DELETE-mode,
-            #   use `?mode=ro` (never ignoring an active `-wal` or `-journal`!).
-            if is_wal_header and not (has_wal or has_shm or has_journal):
-                uri = abs_db.as_uri() + "?mode=ro&immutable=1"
-                self._immutable = True
-            else:
-                uri = abs_db.as_uri() + "?mode=ro"
-                self._immutable = False
+                    # Strictly read-only URI open with ZERO sidecar creation in the source dir:
+                    # - Cleanly closed WAL DB (zero sidecars): direct `?mode=ro&immutable=1`.
+                    # - Active WAL DB with BOTH `-wal` and non-empty `-shm` (no `-journal`):
+                    #   direct `?mode=ro` (sees live WAL commits; both sidecars already exist).
+                    # - WAL DB with mismatched/uninitialized sidecars (`-wal` without `-shm`,
+                    #   empty 0-byte `-shm`, orphan `-shm` without `-wal`, or `-journal` on WAL):
+                    #   stage a pinned private `0o700` temp snapshot (omitting `-shm`) so SQLite
+                    #   never creates `-shm`/`-wal` in the source directory, works inside `0o555`
+                    #   read-only dirs, and preserves all committed WAL frames.
+                    # - Non-WAL (DELETE-mode) DB: direct `?mode=ro`.
+                    if is_wal_header and not (has_wal or has_shm or has_journal):
+                        uri = abs_db.as_uri() + "?mode=ro&immutable=1"
+                        self._immutable = True
+                    elif (
+                        is_wal_header
+                        and has_wal
+                        and st_shm is not None
+                        and st_shm.st_size > 0
+                        and not has_journal
+                    ):
+                        uri = abs_db.as_uri() + "?mode=ro"
+                        self._immutable = False
+                    elif is_wal_header:
+                        snapshot_db, snapshot_id = self._stage_private_wal_snapshot(
+                            dfd=dfd,
+                            leaf=leaf,
+                            abs_db=abs_db,
+                            main_fd=ffd,
+                            st_main=st_fd,
+                            file_flags=file_flags,
+                            st_wal=st_wal,
+                            st_journal=st_journal,
+                        )
+                        if has_wal or has_journal:
+                            uri = snapshot_db.as_uri() + "?mode=ro"
+                        else:
+                            uri = snapshot_db.as_uri() + "?mode=ro&immutable=1"
+                        self._immutable = False
+                    else:
+                        uri = abs_db.as_uri() + "?mode=ro"
+                        self._immutable = False
+                finally:
+                    os.close(ffd)
 
-            try:
-                conn = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=5.0)
-            except sqlite3.DatabaseError as exc:
-                raise MonitorCorruptionError(
-                    f"unable to open SQLite database read-only ({abs_db}): {exc}"
-                ) from exc
+                try:
+                    conn = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=5.0)
+                except sqlite3.DatabaseError as exc:
+                    raise MonitorCorruptionError(
+                        f"unable to open SQLite database read-only ({abs_db}): {exc}"
+                    ) from exc
 
-            conn.row_factory = sqlite3.Row
-            self._conn = conn
-            try:
+                conn.row_factory = sqlite3.Row
+                self._conn = conn
                 conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
                 conn.execute("PRAGMA query_only = ON")
-                self._verify_connected_identity(dfd, leaf, (st_fd.st_dev, st_fd.st_ino))
+                if snapshot_db is not None and snapshot_id is not None:
+                    self._verify_snapshot_identity(snapshot_db, snapshot_id)
+                else:
+                    self._verify_connected_identity(dfd, leaf, (st_fd.st_dev, st_fd.st_ino))
                 self._validate_schema_and_integrity()
             except BaseException:
                 self.close()
                 raise
         finally:
             os.close(dfd)
+
+    def _verify_snapshot_identity(
+        self, snapshot_db: Path, expected_id: tuple[int, int]
+    ) -> None:
+        assert self._conn is not None
+        rows = self._conn.execute("PRAGMA database_list").fetchall()
+        main_file = ""
+        for r in rows:
+            if r["name"] == "main":
+                main_file = str(r["file"] or "")
+                break
+        if not main_file:
+            raise MonitorPathError(f"SQLite did not attach staged snapshot database for {self.db_path}")
+        try:
+            st_snap = os.lstat(snapshot_db)
+            st_attached = os.lstat(main_file)
+        except OSError as exc:
+            raise MonitorPathError(f"unable to verify attached snapshot database identity: {exc}") from exc
+        if stat.S_ISLNK(st_snap.st_mode) or stat.S_ISLNK(st_attached.st_mode):
+            raise MonitorPathError(f"refusing symlinked snapshot database: {self.db_path}")
+        if (st_snap.st_dev, st_snap.st_ino) != expected_id or (
+            st_attached.st_dev,
+            st_attached.st_ino,
+        ) != expected_id:
+            raise MonitorPathError(f"staged snapshot database inode mismatch: {self.db_path}")
 
     def _verify_connected_identity(
         self, dir_fd: int, leaf_name: str, expected_id: tuple[int, int]
@@ -1020,11 +1273,18 @@ class MonitorViews:
             ) from exc
 
     def close(self) -> None:
-        if self._conn is not None:
-            try:
-                self._conn.close()
-            finally:
-                self._conn = None
+        try:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                finally:
+                    self._conn = None
+        finally:
+            if self._snapshot_dir is not None:
+                try:
+                    self._snapshot_dir.cleanup()
+                finally:
+                    self._snapshot_dir = None
 
     def __enter__(self) -> MonitorViews:
         return self
@@ -1281,8 +1541,8 @@ class MonitorViews:
                     SUM(CASE WHEN blocked_by_interlock IS NOT NULL THEN 1 ELSE 0 END) AS blocked_by_interlock_count,
                     COUNT(DISTINCT entry) AS distinct_entries,
                     GROUP_CONCAT(DISTINCT blocked_by_interlock) AS interlocks_csv,
-                    MIN(ts) AS first_seen_at,
-                    MAX(ts) AS last_seen_at
+                    substr(MIN({_SQL_NORM_TS} || '|' || ts), 32) AS first_seen_at,
+                    substr(MAX({_SQL_NORM_TS} || '|' || ts), 32) AS last_seen_at
                 FROM promise_outcomes
                 WHERE {where_sql}
                 GROUP BY host, domain, bundle, outcome

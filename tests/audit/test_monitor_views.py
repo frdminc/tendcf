@@ -1497,6 +1497,392 @@ class TestStage9MonitorViews(unittest.TestCase):
                 "needs-owner",
             )
 
+    def test_wal_without_shm_creates_zero_sidecars_in_writable_and_readonly_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base_db = _build_fleet_fixture(root, journal_mode="WAL")
+
+            # 1. Writable 0o700 dir with empty 0-byte `-wal` and NO `-shm`:
+            #    must create ZERO `-shm` files and leave DB + `-wal` byte/mtime-identical.
+            empty_wal_dir = root / "empty_wal"
+            empty_wal_dir.mkdir(mode=0o700)
+            empty_wal_db = empty_wal_dir / "fleet.sqlite"
+            empty_wal_db.write_bytes(base_db.read_bytes())
+            empty_wal_file = empty_wal_dir / "fleet.sqlite-wal"
+            empty_wal_file.write_bytes(b"")
+
+            before_files = sorted(p.name for p in empty_wal_dir.iterdir())
+            before_db_sha = _file_sha256(empty_wal_db)
+            before_db_mtime = os.lstat(empty_wal_db).st_mtime_ns
+            before_wal_mtime = os.lstat(empty_wal_file).st_mtime_ns
+
+            snap_path_ref: Path | None = None
+            with monitor_views.MonitorViews(empty_wal_db) as mon:
+                self.assertTrue(mon.is_snapshot_mode)
+                self.assertFalse(mon.is_immutable_mode)
+                assert mon._snapshot_dir is not None
+                snap_path_ref = Path(mon._snapshot_dir.name)
+                self.assertTrue(snap_path_ref.is_dir())
+                conv = mon.fleet_convergence_status(now_utc=NOW_UTC)
+                self.assertEqual(conv["total_devices"], 4)
+                assert mon._conn is not None
+                with self.assertRaises(sqlite3.OperationalError):
+                    mon._conn.execute("DELETE FROM streams")
+
+            assert snap_path_ref is not None
+            self.assertFalse(snap_path_ref.exists())
+            self.assertEqual(sorted(p.name for p in empty_wal_dir.iterdir()), before_files)
+            self.assertEqual(_file_sha256(empty_wal_db), before_db_sha)
+            self.assertEqual(os.lstat(empty_wal_db).st_mtime_ns, before_db_mtime)
+            self.assertEqual(os.lstat(empty_wal_file).st_mtime_ns, before_wal_mtime)
+
+            # 2. Non-empty `-wal` with committed uncheckpointed data and NO `-shm`:
+            #    capture committed WAL bytes while live writer holds them uncheckpointed.
+            extra_jsonl = root / "wal_only_host.jsonl"
+            _write_chain(
+                extra_jsonl,
+                host="wal-only-host",
+                events=[
+                    (
+                        "heartbeat",
+                        {
+                            "running_release": "2026-12-18-002",
+                            "goal_sha256": H_GOAL_1,
+                            "projection_sha256": H_PROJ_1,
+                            "converged": True,
+                            "unshipped_count": 0,
+                        },
+                        "2026-12-18T14:59:00Z",
+                        100,
+                    )
+                ],
+            )
+            with audit_index.AuditIndex(base_db, scope="fleet", journal_mode="WAL") as idx:
+                assert idx._conn is not None
+                idx._conn.execute("PRAGMA wal_autocheckpoint = 0")
+                idx.ingest_jsonl_file(extra_jsonl)
+                src_db_bytes = base_db.read_bytes()
+                src_wal_bytes = (base_db.parent / (base_db.name + "-wal")).read_bytes()
+                src_shm_bytes = (base_db.parent / (base_db.name + "-shm")).read_bytes()
+            self.assertGreater(len(src_wal_bytes), 0)
+
+            ro_wal_dir = root / "ro_wal"
+            ro_wal_dir.mkdir(mode=0o700)
+            ro_wal_db = ro_wal_dir / "fleet.sqlite"
+            ro_wal_file = ro_wal_dir / "fleet.sqlite-wal"
+            ro_wal_db.write_bytes(src_db_bytes)
+            ro_wal_file.write_bytes(src_wal_bytes)
+
+            before_ro_files = sorted(p.name for p in ro_wal_dir.iterdir())
+            before_ro_db_sha = _file_sha256(ro_wal_db)
+            before_ro_wal_sha = _file_sha256(ro_wal_file)
+            before_ro_db_mtime = os.lstat(ro_wal_db).st_mtime_ns
+            before_ro_wal_mtime = os.lstat(ro_wal_file).st_mtime_ns
+
+            # 2a. Writable dir with committed `-wal` and no `-shm`: sees committed WAL device, creates ZERO `-shm`.
+            with monitor_views.MonitorViews(ro_wal_db) as mon:
+                self.assertTrue(mon.is_snapshot_mode)
+                conv = mon.fleet_convergence_status(now_utc=NOW_UTC)
+                self.assertEqual(conv["total_devices"], 5)
+                self.assertIn("wal-only-host", [d["device"] for d in conv["devices"]])
+            self.assertEqual(sorted(p.name for p in ro_wal_dir.iterdir()), before_ro_files)
+            self.assertEqual(_file_sha256(ro_wal_db), before_ro_db_sha)
+            self.assertEqual(_file_sha256(ro_wal_file), before_ro_wal_sha)
+            self.assertEqual(os.lstat(ro_wal_db).st_mtime_ns, before_ro_db_mtime)
+            self.assertEqual(os.lstat(ro_wal_file).st_mtime_ns, before_ro_wal_mtime)
+
+            # 2b. Read-only 0o555 dir with 0o444 DB + 0o444 `-wal` and NO `-shm`:
+            #     succeeds cleanly, sees committed WAL device, creates ZERO files, works via CLI.
+            os.chmod(ro_wal_db, 0o444)
+            os.chmod(ro_wal_file, 0o444)
+            os.chmod(ro_wal_dir, 0o555)
+            try:
+                with monitor_views.MonitorViews(ro_wal_db) as mon:
+                    self.assertTrue(mon.is_snapshot_mode)
+                    conv = mon.fleet_convergence_status(now_utc=NOW_UTC)
+                    self.assertEqual(conv["total_devices"], 5)
+                    self.assertIn("wal-only-host", [d["device"] for d in conv["devices"]])
+
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-I",
+                        "-S",
+                        str(MONITOR_TOOL),
+                        "--db",
+                        str(ro_wal_db),
+                        "convergence",
+                        "--now-utc",
+                        NOW_UTC,
+                        "--format",
+                        "json",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                parsed = json.loads(proc.stdout)
+                self.assertEqual(parsed["total_devices"], 5)
+                self.assertIn("wal-only-host", [d["device"] for d in parsed["devices"]])
+
+                self.assertEqual(sorted(p.name for p in ro_wal_dir.iterdir()), before_ro_files)
+                self.assertEqual(_file_sha256(ro_wal_db), before_ro_db_sha)
+                self.assertEqual(_file_sha256(ro_wal_file), before_ro_wal_sha)
+                self.assertEqual(os.lstat(ro_wal_db).st_mtime_ns, before_ro_db_mtime)
+                self.assertEqual(os.lstat(ro_wal_file).st_mtime_ns, before_ro_wal_mtime)
+            finally:
+                os.chmod(ro_wal_dir, 0o700)
+                os.chmod(ro_wal_db, 0o600)
+                os.chmod(ro_wal_file, 0o600)
+
+            # 3. Orphan `-shm` without `-wal` in writable dir: must create ZERO `-wal` and never mutate `-shm`.
+            orphan_shm_dir = root / "orphan_shm"
+            orphan_shm_dir.mkdir(mode=0o700)
+            orphan_shm_db = orphan_shm_dir / "fleet.sqlite"
+            orphan_shm_file = orphan_shm_dir / "fleet.sqlite-shm"
+            orphan_shm_db.write_bytes(src_db_bytes)
+            orphan_shm_file.write_bytes(src_shm_bytes)
+            before_orphan_files = sorted(p.name for p in orphan_shm_dir.iterdir())
+            before_orphan_shm_sha = _file_sha256(orphan_shm_file)
+            before_orphan_shm_mtime = os.lstat(orphan_shm_file).st_mtime_ns
+
+            with monitor_views.MonitorViews(orphan_shm_db) as mon:
+                self.assertTrue(mon.is_snapshot_mode)
+                self.assertEqual(mon.fleet_convergence_status(now_utc=NOW_UTC)["total_devices"], 4)
+            self.assertEqual(sorted(p.name for p in orphan_shm_dir.iterdir()), before_orphan_files)
+            self.assertEqual(_file_sha256(orphan_shm_file), before_orphan_shm_sha)
+            self.assertEqual(os.lstat(orphan_shm_file).st_mtime_ns, before_orphan_shm_mtime)
+
+            # 4. Empty 0-byte `-shm` alongside `-wal` in writable dir: must NOT extend/mutate `-shm`.
+            zero_shm_dir = root / "zero_shm"
+            zero_shm_dir.mkdir(mode=0o700)
+            zero_shm_db = zero_shm_dir / "fleet.sqlite"
+            zero_shm_wal = zero_shm_dir / "fleet.sqlite-wal"
+            zero_shm_file = zero_shm_dir / "fleet.sqlite-shm"
+            zero_shm_db.write_bytes(src_db_bytes)
+            zero_shm_wal.write_bytes(src_wal_bytes)
+            zero_shm_file.write_bytes(b"")
+            before_zero_mtime = os.lstat(zero_shm_file).st_mtime_ns
+
+            with monitor_views.MonitorViews(zero_shm_db) as mon:
+                self.assertTrue(mon.is_snapshot_mode)
+                self.assertEqual(mon.fleet_convergence_status(now_utc=NOW_UTC)["total_devices"], 5)
+            self.assertEqual(os.lstat(zero_shm_file).st_size, 0)
+            self.assertEqual(os.lstat(zero_shm_file).st_mtime_ns, before_zero_mtime)
+
+    def test_mixed_fractional_and_whole_second_utc_timestamps_sort_chronologically(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db_dir = root / "ts_idx"
+            db_dir.mkdir(mode=0o700)
+            db_path = db_dir / "ts.sqlite"
+
+            # Device 1 (primary stream): whole-second `...Z` followed by later fractional `...123456Z` / `...5Z`
+            dev1_main = root / "dev1_main.jsonl"
+            _write_chain(
+                dev1_main,
+                host="ts-host",
+                src="tendcf",
+                events=[
+                    (
+                        "release_decision",
+                        {
+                            "release": "2026-12-18-001",
+                            "release_sha256": H_REL_1,
+                            "goal_sha256": H_GOAL_1,
+                            "projection_sha256": H_PROJ_1,
+                            "verdict": "pass",
+                        },
+                        "2026-12-18T14:00:00Z",
+                        100,
+                    ),
+                    (
+                        "release_decision",
+                        {
+                            "release": "2026-12-18-002",
+                            "release_sha256": H_REL_2,
+                            "goal_sha256": H_GOAL_2,
+                            "projection_sha256": H_PROJ_2,
+                            "verdict": "pass",
+                        },
+                        "2026-12-18T14:00:00.123456Z",
+                        200,
+                    ),
+                    (
+                        "promise_outcome",
+                        {
+                            "release": "2026-12-18-002",
+                            "domain": "services",
+                            "bundle": "sync-svc",
+                            "entry": "sync.unit",
+                            "mode": "enforce",
+                            "outcome": "error",
+                        },
+                        "2026-12-18T14:00:00Z",
+                        300,
+                    ),
+                    (
+                        "promise_outcome",
+                        {
+                            "release": "2026-12-18-002",
+                            "domain": "services",
+                            "bundle": "sync-svc",
+                            "entry": "sync.unit",
+                            "mode": "enforce",
+                            "outcome": "error",
+                        },
+                        "2026-12-18T14:00:00.5Z",
+                        400,
+                    ),
+                    (
+                        "heartbeat",
+                        {
+                            "running_release": "2026-12-18-001",
+                            "goal_sha256": H_GOAL_1,
+                            "projection_sha256": H_PROJ_1,
+                            "converged": False,
+                            "unshipped_count": 10,
+                        },
+                        "2026-12-18T14:00:00Z",
+                        500,
+                    ),
+                    (
+                        "heartbeat",
+                        {
+                            "running_release": "2026-12-18-002",
+                            "goal_sha256": H_GOAL_2,
+                            "projection_sha256": H_PROJ_2,
+                            "converged": True,
+                            "unshipped_count": 0,
+                        },
+                        "2026-12-18T14:00:00.5Z",
+                        600,
+                    ),
+                ],
+            )
+
+            # Device 1 (second stream) ending at whole-second `...Z` while main stream ended at `...5Z`
+            dev1_aux = root / "dev1_aux.jsonl"
+            _write_chain(
+                dev1_aux,
+                host="ts-host",
+                src="tendcf-shipper",
+                events=[
+                    (
+                        "lifecycle",
+                        {
+                            "action": "install",
+                            "release": "2026-12-18-001",
+                        },
+                        "2026-12-18T14:00:00Z",
+                        100,
+                    ),
+                ],
+            )
+
+            # Device 2: varying fractional precisions (`...5Z` vs `...500001Z` vs `...500001009Z`)
+            dev2_jsonl = root / "dev2.jsonl"
+            _write_chain(
+                dev2_jsonl,
+                host="ts-prec-host",
+                src="tendcf",
+                events=[
+                    (
+                        "release_decision",
+                        {
+                            "release": "2026-12-18-001",
+                            "release_sha256": H_REL_1,
+                            "goal_sha256": H_GOAL_1,
+                            "projection_sha256": H_PROJ_1,
+                            "verdict": "pass",
+                        },
+                        "2026-12-18T14:00:00.5Z",
+                        100,
+                    ),
+                    (
+                        "release_decision",
+                        {
+                            "release": "2026-12-18-002",
+                            "release_sha256": H_REL_2,
+                            "goal_sha256": H_GOAL_2,
+                            "projection_sha256": H_PROJ_2,
+                            "verdict": "pass",
+                        },
+                        "2026-12-18T14:00:00.500001Z",
+                        200,
+                    ),
+                    (
+                        "heartbeat",
+                        {
+                            "running_release": "2026-12-18-001",
+                            "goal_sha256": H_GOAL_1,
+                            "projection_sha256": H_PROJ_1,
+                            "converged": False,
+                            "unshipped_count": 7,
+                        },
+                        "2026-12-18T14:00:00.5Z",
+                        300,
+                    ),
+                    (
+                        "heartbeat",
+                        {
+                            "running_release": "2026-12-18-002",
+                            "goal_sha256": H_GOAL_2,
+                            "projection_sha256": H_PROJ_2,
+                            "converged": True,
+                            "unshipped_count": 0,
+                        },
+                        "2026-12-18T14:00:00.500001009Z",
+                        400,
+                    ),
+                ],
+            )
+
+            with audit_index.AuditIndex(db_path, scope="fleet") as idx:
+                idx.ingest_jsonl_file(dev1_main)
+                idx.ingest_jsonl_file(dev1_aux)
+                idx.ingest_jsonl_file(dev2_jsonl)
+
+            with monitor_views.MonitorViews(db_path) as mon:
+                conv = mon.fleet_convergence_status(now_utc=NOW_UTC)
+                by_dev = {d["device"]: d for d in conv["devices"]}
+
+                d1 = by_dev["ts-host"]
+                self.assertEqual(d1["heartbeat_release"], "2026-12-18-002")
+                self.assertEqual(d1["heartbeat_ts"], "2026-12-18T14:00:00.5Z")
+                self.assertTrue(d1["heartbeat_converged"])
+                self.assertEqual(d1["unshipped_count"], 0)
+                self.assertEqual(d1["latest_pass_release"], "2026-12-18-002")
+                self.assertEqual(d1["latest_pass_ts"], "2026-12-18T14:00:00.123456Z")
+                self.assertEqual(d1["last_event_ts"], "2026-12-18T14:00:00.5Z")
+
+                d2 = by_dev["ts-prec-host"]
+                self.assertEqual(d2["heartbeat_release"], "2026-12-18-002")
+                self.assertEqual(d2["heartbeat_ts"], "2026-12-18T14:00:00.500001009Z")
+                self.assertTrue(d2["heartbeat_converged"])
+                self.assertEqual(d2["unshipped_count"], 0)
+                self.assertEqual(d2["latest_pass_release"], "2026-12-18-002")
+                self.assertEqual(d2["latest_pass_ts"], "2026-12-18T14:00:00.500001Z")
+
+                prom = mon.failing_and_blocked_promises(device="ts-host")
+                self.assertEqual(prom["total_groups"], 1)
+                grp = prom["groups"][0]
+                self.assertEqual(grp["first_seen_at"], "2026-12-18T14:00:00Z")
+                self.assertEqual(grp["last_seen_at"], "2026-12-18T14:00:00.5Z")
+
+                summ = mon.fleet_health_summary(now_utc=NOW_UTC)
+                self.assertEqual(summ["streams"]["unshipped_events_total"], 0)
+
+                # Standalone plain-SQL views produce identical chronological results
+                assert mon._conn is not None
+                raw_prom = mon._conn.execute(
+                    monitor_views.DIAGNOSTIC_VIEW_SQL["failing_and_blocked_promises"]
+                ).fetchall()
+                self.assertEqual(len(raw_prom), 1)
+                self.assertEqual(raw_prom[0]["first_seen_at"], "2026-12-18T14:00:00Z")
+                self.assertEqual(raw_prom[0]["last_seen_at"], "2026-12-18T14:00:00.5Z")
+
 
 if __name__ == "__main__":
     unittest.main()
