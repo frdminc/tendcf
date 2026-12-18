@@ -1,0 +1,47 @@
+========================================================================
+TENDCF R14 SAFETY REVIEW (PRE-CHANGE / ADVISORY ONLY)
+========================================================================
+Device:           workstation-01.example
+Release:          2026-12-18.1
+Schema version:   11
+Ceremony class:   ordinary
+Baseline SHA256:  sha256:1111111111111111111111111111111111111111111111111111111111111111
+Candidate SHA256: sha256:2222222222222222222222222222222222222222222222222222222222222222
+Nonce:            nonce-ordinary-0123456789abcdef
+Rule-set SHA256:  sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+Scanner version:  0.1.0
+Display status:   COMPLETE (zero truncation)
+
+--- SAFETY SCORE (ADVISORY ONLY - NEVER AUTHORIZES) ---
+Score:              92/100 [PLAIN 90-95] (base 95; never 100)
+Mechanical ceiling: 95/100
+AI deduction:       0 (cap note: aggregate-30 (PR 62 review Q7: per-reviewer vs aggregate cap deferred to schema design review))
+Meaning:            92/100: how much of this change passed tendcf's named checks, weighted by what goes wrong if it is wrong. It is not the chance this change is safe.
+If this is wrong:   easily undone
+Auto-refuse floor:  off (default)
+Caps applied (0):
+  (none)
+Deductions (1):
+  - [-3] [mechanical] [NOTICE] R-svc-3 @ supervision/service/metrics-exporter: Ordinary reversible service supervisor option update
+
+--- DOMAIN COVERAGE (1) ---
+  - supervision: comprehensive -> comprehensive (unchanged)
+
+--- AUTHORITATIVE STRUCTURAL DIFF HUNKS (1) ---
+[1] [  ] TIER: PLAIN | [NOTICE] | supervision/service/metrics-exporter
+    Operation: modify
+    Ceremony:  ordinary
+    Rules:     R-svc-3
+    Summary:   Update restart policy for reversible metrics exporter service
+    Old:       {"restart":"on-failure","state":"present"}
+    New:       {"restart":"always","state":"present"}
+    Diff:
+      - restart: on-failure
+      + restart: always
+
+--- AI ADVISORY FINDINGS (UNTRUSTED / SUBTRACT-ONLY SECOND OPINION) ---
+  (none)
+
+========================================================================
+Briefing SHA256: sha256:9a231dddb0d3a51349e1c2121ba3a371b8fd3abcdf9ef5a94bb9ff88a2918493
+========================================================================

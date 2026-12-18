@@ -1,0 +1,66 @@
+========================================================================
+TENDCF R14 SAFETY REVIEW (PRE-CHANGE / ADVISORY ONLY)
+========================================================================
+Device:           edge-gateway-03.example
+Release:          2026-12-18.3
+Schema version:   11
+Ceremony class:   privileged
+Baseline SHA256:  sha256:5555555555555555555555555555555555555555555555555555555555555555
+Candidate SHA256: sha256:6666666666666666666666666666666666666666666666666666666666666666
+Nonce:            nonce-danger-0123456789abcdef01
+Rule-set SHA256:  sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+Scanner version:  0.1.0
+Display status:   COMPLETE (zero truncation)
+
+--- SAFETY SCORE (ADVISORY ONLY - NEVER AUTHORIZES) ---
+Score:              0/100 [DANGER 0-39] (base 95; never 100)
+Mechanical ceiling: 0/100
+AI deduction:       25 (cap note: aggregate-30 (PR 62 review Q7: per-reviewer vs aggregate cap deferred to schema design review))
+Meaning:            0/100: how much of this change passed tendcf's named checks, weighted by what goes wrong if it is wrong. It is not the chance this change is safe.
+If this is wrong:   something gains root or elevated privilege; tendcf stops managing this or weakens trust/coverage
+Auto-refuse floor:  40/100 -> [AUTO-REFUSED] (score 0 < floor 40; owner may re-request and accept)
+Caps applied (2):
+  - ceiling=0 [cap-integrity]: Integrity flag raised on release verification metadata
+  - ceiling=40 [cap-privilege-management]: Privilege and management findings cap score at 40
+Deductions (4):
+  - [-50] [mechanical] [PRIVILEGE] R-ilk-1 @ supervision/interlock/disk-full-guard: Interlock guard removed
+  - [-50] [mechanical] [PRIVILEGE] R-svc-1 @ supervision/service/backup-agent: Service command and run_as=root privilege escalation
+  - [-45] [mechanical] [MANAGEMENT] R-cov-1 @ supervision/coverage: Coverage retreated from comprehensive to not-yet-migrated
+  - [-25] [ai] [PRIVILEGE] AI-pause-rollout @ supervision/service/backup-agent: Advisory AI reviewer flagged root escalation combined with guard removal and coverage retreat
+
+--- DOMAIN COVERAGE (1) ---
+  - supervision: comprehensive -> not-yet-migrated [COVERAGE RETREAT]
+
+--- AUTHORITATIVE STRUCTURAL DIFF HUNKS (2) ---
+[1] [!!] TIER: DANGER | [PRIVILEGE] | supervision/interlock/disk-full-guard
+    Operation: guard_remove -> GUARD REMOVED: guard or writer declaration removed
+    Ceremony:  privileged
+    Rules:     R-ilk-1
+    Summary:   Safety interlock guard removed from supervision domain
+    Old:       {"blocks":["service:backup-agent"],"pre_action":{"command":["/usr/local/libexec/check-disk"]}}
+    Diff:
+      - [guard_remove] supervision/interlock/disk-full-guard
+
+[2] [!!] TIER: DANGER | [PRIVILEGE] | supervision/service/backup-agent
+    Operation: modify
+    Ceremony:  privileged
+    Rules:     R-svc-1, R-svc-2
+    Summary:   Service command modified and execution user escalated to root
+    Old:       {"command":["/usr/local/bin/backup-agent","--check"],"run_as":"backup","state":"present"}
+    New:       {"command":["/usr/local/bin/backup-agent","--sync-all"],"run_as":"root","state":"present"}
+    Diff:
+      - command: ["/usr/local/bin/backup-agent", "--check"]
+      + command: ["/usr/local/bin/backup-agent", "--sync-all"]
+      - run_as: backup
+      + run_as: root
+
+--- AI ADVISORY FINDINGS (UNTRUSTED / SUBTRACT-ONLY SECOND OPINION) ---
+Note: AI findings are DC-3 untrusted text. They are subtract-only and
+never authorize, never raise the score, and never lift caps or ceremony class.
+  [1] Model: claude-opus-4-6 (family: anthropic) | Verdict: pause-rollout | Deduction: -25
+      Cited hunks: supervision/coverage, supervision/interlock/disk-full-guard, supervision/service/backup-agent
+      Untrusted advisory: I see root privilege escalation on backup-agent paired with removal of disk-full-guard and a coverage retreat; I recommend pausing until verified.
+
+========================================================================
+Briefing SHA256: sha256:cb3563511f0cae33b0bcfe9310c30a662f61fb724c67e97e1d90a4191508ae8e
+========================================================================

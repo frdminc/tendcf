@@ -1,0 +1,62 @@
+========================================================================
+TENDCF R14 SAFETY REVIEW (PRE-CHANGE / ADVISORY ONLY)
+========================================================================
+Device:           lab-node-02.example
+Release:          2026-12-18.2
+Schema version:   11
+Ceremony class:   ordinary
+Baseline SHA256:  sha256:3333333333333333333333333333333333333333333333333333333333333333
+Candidate SHA256: sha256:4444444444444444444444444444444444444444444444444444444444444444
+Nonce:            nonce-caution-0123456789abcdef0
+Rule-set SHA256:  sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+Scanner version:  0.1.0
+Display status:   COMPLETE (zero truncation)
+
+--- SAFETY SCORE (ADVISORY ONLY - NEVER AUTHORIZES) ---
+Score:              55/100 [CAUTION 40-69] (base 95; never 100)
+Mechanical ceiling: 75/100
+AI deduction:       20 (cap note: aggregate-30 (PR 62 review Q7: per-reviewer vs aggregate cap deferred to schema design review))
+Meaning:            55/100: how much of this change passed tendcf's named checks, weighted by what goes wrong if it is wrong. It is not the chance this change is safe.
+If this is wrong:   easily undone, but bare deletion leaves an unmanaged service behind
+Auto-refuse floor:  40/100 -> not triggered (score 55 >= floor 40)
+Caps applied (1):
+  - ceiling=80 [cap-non-comprehensive]: Touched domain supervision is not-yet-migrated (not comprehensive)
+Deductions (3):
+  - [-10] [mechanical] [REVERSIBLE] R-del-1 @ supervision/service/legacy-worker: Bare deletion stops managing entry while leaving service on host
+  - [-10] [mechanical] [REVERSIBLE] R-del-2 @ supervision/service/old-cache: Tombstone transition stops and removes service
+  - [-20] [ai] [REVERSIBLE] AI-flag-hunks @ supervision/service/legacy-worker: Advisory AI reviewer flagged potential unintended bare deletion instead of tombstone
+
+--- DOMAIN COVERAGE (1) ---
+  - supervision: not-yet-migrated -> not-yet-migrated (unchanged)
+
+--- AUTHORITATIVE STRUCTURAL DIFF HUNKS (2) ---
+[1] [! ] TIER: CAUTION | [REVERSIBLE] | supervision/service/legacy-worker
+    Operation: bare_delete -> STOPS BEING MANAGED (REMAINS): stops being managed; the thing REMAINS
+    Ceremony:  ordinary
+    Rules:     R-del-1
+    Summary:   Entry removed from goal file without tombstone; service stops being managed and remains running on host
+    Old:       {"command":["/usr/local/bin/legacy-worker"],"run_as":"worker","state":"present"}
+    Diff:
+      - [bare_delete] supervision/service/legacy-worker (stops being managed; the thing REMAINS)
+
+[2] [! ] TIER: CAUTION | [REVERSIBLE] | supervision/service/old-cache
+    Operation: tombstone_remove -> TOMBSTONE REMOVAL: will be stopped and removed
+    Ceremony:  ordinary
+    Rules:     R-del-2
+    Summary:   Service transitioned present -> absent tombstone; service will be stopped and removed
+    Old:       {"command":["/usr/local/bin/old-cache"],"run_as":"cache","state":"present"}
+    New:       {"state":"absent"}
+    Diff:
+      - state: present
+      + state: absent (tombstone)
+
+--- AI ADVISORY FINDINGS (UNTRUSTED / SUBTRACT-ONLY SECOND OPINION) ---
+Note: AI findings are DC-3 untrusted text. They are subtract-only and
+never authorize, never raise the score, and never lift caps or ceremony class.
+  [1] Model: gpt-6-astra (family: openai) | Verdict: flag-hunks | Deduction: -20
+      Cited hunks: supervision/service/legacy-worker
+      Untrusted advisory: I am uncertain whether legacy-worker was meant to remain running unmanaged; consider an explicit state=absent tombstone if removal was intended.
+
+========================================================================
+Briefing SHA256: sha256:3c8634b23c742b728c43bf28a44ed5a74393f79713fa07e5ada62d2bc0467535
+========================================================================
