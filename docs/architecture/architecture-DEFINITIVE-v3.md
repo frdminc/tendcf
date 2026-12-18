@@ -1356,14 +1356,16 @@ CFEngine + `tendcf-validate` (D45, below).
      variable refuses before the lock, with a byte-identical state, home and
      volume snapshot, and `doctor` reports `integrity`. **That is a
      hermetic-fixture result only.** It leaves `N1`/`N4` open: no installed
-     pilot profile yet enables all three device pins (`N1`, `E4`, `N2`) across
-     bootstrap, restart and scheduled invocation, and nothing has run against
-     the physical second APFS volume (`N4` drills). A missing,
-     unmounted or stale volume halts the affected actuation as `integrity`
-     and never falls back to a local anchor. The spike's
-     snapshot, offline and reboot properties are still a hypothesis; the
-     `N4` drills must pass before `U2`. An external peer witness is
-     deferred to Stage 9 (additive only).
+     pilot profile yet enables the three boolean pins (`N1`, `N2`, `N6`),
+     its consent-mode pin (`E4` `disallow_standing_grants: true` or Design A
+     `safeguard_policy`), and `pilot_allowlist` across bootstrap, restart
+     and scheduled invocation; partial pre-reboot `N4` drills have run on a
+     dedicated second APFS volume (`valid_n4_evidence: false`, drills 3–4
+     modeled), while real post-reboot verification, real unmount
+     disappearance, and real APFS snapshot exclusion remain pending before
+     `U2`. A missing, unmounted or stale volume halts the affected actuation
+     as `integrity` and never falls back to a local anchor. An external peer
+     witness is deferred to Stage 9 (additive only).
   2. **Ruling A = Branch A1, conditional, Schema `v11` kept (locked
      2026-12-11).** Owner approval on `bigmac` is a hardened one-shot Swift
      helper, `tendcf-owner-sign` (about 250–300 LOC, two frontier
@@ -1379,9 +1381,16 @@ CFEngine + `tendcf-validate` (D45, below).
        passcode, Apple Watch or `userPresence` fallback;
      - strict JCS parse, canonical byte-equality and `briefing_sha256`
        verified over the actual briefing bytes (`N2`) before the prompt;
-       `standing-*` records refused (`E4`) by the helper **and** on the
+       in strict per-change pilot mode (`disallow_standing_grants: true`),
+       `standing-*` records are refused (`E4`) by the helper **and** on the
        device, in the device-pinned production entry point and validator
-       (a helper that merely declines to sign is not the control);
+       (a helper that merely declines to sign is not the control). In
+       Design A delegated pilot mode (item 9 below), the owner uses local
+       Touch ID `tendcf-owner-sign` to explicitly enroll or revoke a
+       distinct, revocable AI `covered-signer` key via `v11`
+       `standing-enrollment` / revocation, and to sign safeguard opt-out
+       updates, `R1`/`R7` changes, and safeguard-halted escalations; the
+       owner helper never signs as the AI `covered-signer` key;
      - **binding to the frozen transaction:** a digest over
        caller-supplied bytes is not enough. The helper checks the pinned
        host and the pinned signer, shows the trusted, complete,
@@ -1561,9 +1570,11 @@ CFEngine + `tendcf-validate` (D45, below).
      the `preview` command (`preview_release`,
      `tools/tendcf_validate.py:11609`; CLI `:23491`) is on `master`, while
      `propose_release` (`:11543`) still persists a nonce. The preview
-     issues no nonce. Still required (not shown by `#183` or `#199`): no
-     background Touch ID prompt, no consent by SSH, timeout or reboot, and
-     no standing grants (`E4`).
+     issues no nonce and applies in both strict and delegated consent modes.
+     Still required (not shown by `#183` or `#199`): no background Touch ID
+     prompt, no consent by SSH, timeout or reboot, and (in strict
+     per-change mode) no standing grants (`E4`; delegated mode is governed
+     by item 9 below).
   7. **Headless or non-Touch-ID Macs (`mac`).** Out of scope for `U2`
      (dry-run and `doctor` only). Enforcement there needs a separate
      per-host `§12` ruling: a detached per-change accept signed on an
@@ -1593,20 +1604,25 @@ CFEngine + `tendcf-validate` (D45, below).
      this change; neither is waived (the allowlist is still `E1`/`E9`
      work, tracked in `master-implementation-plan-2026-12-10.md` `§3.1`).
   9. **Delegated AI decisions & default-on safeguards (`Design A`,
-     operator rulings, 2026-12-18, `/steps`, `fiefd` `docs/06` §6 row 19
-     / PR `#31`).** The operator ruled that the user decides everything,
-     including delegating decisions to an AI, with default-on plain-English
-     safeguards for clearly destructive or privileged changes that the
-     user can turn off per category. Four rulings govern:
-     - **Timing ("Add it to the pilot now"):** Delegated AI decisions and
-       default-on safeguards are folded into the `U2` pilot now, relaxing
-       the strict `E4` `disallow_standing_grants` ban for delegated pilot
-       devices (strict per-change mode with `disallow_standing_grants: true`
-       remains supported).
+     operator rulings, 2026-12-18, `/steps`, `fiefd@18407db`
+     `docs/06-frontier-consults-and-open-questions.md` §6 row 19 / PR `#31`,
+     plus PR `#248` Seat-2 F3 Option (a) ruling).** The operator ruled that
+     the user decides everything, including delegating decisions to an AI,
+     with default-on plain-English safeguards for clearly destructive or
+     privileged changes that the user can turn off per category. Four
+     rulings govern:
+     - **Timing (build into the `U2` pilot now):** Delegated AI decisions
+       and default-on safeguards are folded into the `U2` pilot now,
+       relaxing the strict `E4` `disallow_standing_grants` ban for delegated
+       pilot devices (strict per-change mode with
+       `disallow_standing_grants: true` remains supported).
      - **Design (`Design A`, no schema bump — `schema_version` stays `11`;
        core validator merged in PR `#248`, `10f5bf9`):**
-       An owner explicitly enrolls a distinct AI `covered-signer` key via
-       existing Schema `v11` `standing-enrollment` / `standing-application`;
+       An owner explicitly enrolls (and can revoke) a distinct, revocable AI
+       `covered-signer` key via local Touch ID `tendcf-owner-sign` using
+       existing Schema `v11` `standing-enrollment` / `standing-application`
+       with per-change signer attribution (preserving proposer/release-key
+       separation; `tendcf-owner-sign` never signs as the AI key);
        the device validator enforces a default-on plain-English
        `SafeguardPolicy` over four categories
        (`destructive_delete_or_overwrite`,
@@ -1621,22 +1637,33 @@ CFEngine + `tendcf-validate` (D45, below).
        owner-signed against a single-use `safeguard-nonce` with a
        persistent `doctor` indicator (`schema/doctor-report.schema.json`).
      - **True default-on runtime enforcement (operator ruling, 2026-12-18,
-       Option (a)):** On any Schema `v11` device where standing grants are
-       allowed (`not disallow_standing_grants`), the validator enforces
-       `SafeguardPolicy()` defaults automatically at runtime even when
-       `safeguard_policy` is omitted from `device-config.json` (leaving
-       `device-config.json` untouched and always emitting the `doctor`
-       `safeguard_policy` indicator). On the `U2` pilot `LaunchAgent`
-       (`deploy/darwin/user_launchagent.py`), `device-config.json` must
-       explicitly pin either `disallow_standing_grants: true` (strict
-       per-change) or `safeguard_policy` (delegated mode) so accidental
-       removal of `disallow_standing_grants` still fails closed.
-     - **Permanent owner-authenticated floor ("Keep that floor"):**
-       Governance (enrolling or widening standing grants, changing or
-       disabling safeguards) and `R1`/`R7` (`trust_or_policy_boundary`:
-       `device-trust`, `policy-tree`, schema bumps, validator state paths)
-       stay permanently owner-authenticated and can never be disabled or AI
-       self-approved. Disabling `destructive_delete_or_overwrite` or
+       PR `#248` Seat-2 F3 Option (a)):** On any Schema `v11` device where
+       standing grants are allowed (`not disallow_standing_grants`), the
+       validator enforces `SafeguardPolicy()` defaults automatically at
+       runtime even when `safeguard_policy` is omitted from
+       `device-config.json` (leaving `device-config.json` untouched; normal
+       non-busy `doctor` always emits the `safeguard_policy` indicator,
+       while a `busy` `doctor` report emits explicit pinned config only,
+       `tools/tendcf_validate.py:20054–20070`). On the `U2` pilot
+       `LaunchAgent` (`deploy/darwin/user_launchagent.py`),
+       `device-config.json` must explicitly pin either
+       `disallow_standing_grants: true` (strict per-change) or
+       `safeguard_policy` (delegated mode); removing
+       `disallow_standing_grants` blocks readiness when `safeguard_policy`
+       is not also pinned (if a strict profile also pins a default
+       `safeguard_policy`, removing `disallow_standing_grants` selects
+       `delegated_safeguards` — the wrapper inspects current config
+       statelessly and does not remember a previously inspected mode or
+       prove standing-grant enrollment, though every `installed` and
+       verified `run-once` invocation record logs the observed
+       `consent_mode` and `safeguard_policy` summary).
+     - **Permanent owner-authenticated floor (kept):**
+       Governance (enrolling, widening, or revoking standing grants;
+       changing or disabling safeguards) and `R1`/`R7`
+       (`trust_or_policy_boundary`: `device-trust`, `policy-tree`, schema
+       bumps, validator state paths) stay permanently owner-authenticated
+       and can never be disabled or AI self-approved. Disabling
+       `destructive_delete_or_overwrite` or
        `privilege_or_persistence_surface` requires explicit
        `r9_disclosure_acknowledged: true` and matching `r9_disclosure_sha256`
        acknowledging the R9 same-UID/root disclosure.

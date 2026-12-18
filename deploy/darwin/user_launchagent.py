@@ -1831,6 +1831,8 @@ def check_state(state_dir: str) -> Tuple[Dict[str, Any], List[Dict[str, str]]]:
             facts["consent_mode"] = None
         for n in PIN_NAMES:
             if n == "disallow_standing_grants":
+                # Code name kept as `pin_disallow_standing_grants_missing` for continuity; it now means
+                # neither consent-mode pin (`disallow_standing_grants=true` nor `safeguard_policy`) is present.
                 if not pins[n] and not facts["safeguard_policy_present"]:
                     findings.append(
                         {
@@ -3488,8 +3490,7 @@ def _install_locked(args: argparse.Namespace, p: JobParams, home: str, la_dir: s
                 "state_dir_dev": audit_state.get("dev"),
                 "state_dir_ino": audit_state.get("ino"),
                 "pins": report["pins"],
-                "consent_mode": report["consent_mode"],
-                "safeguard_policy_opt_out_active": report["safeguard_policy_opt_out_active"],
+                **_safeguard_audit_fields(report, observed_at="post_install_audit"),
                 "launchagents_dir_override": args.launchagents_dir is not None,
             }
             writer.write(record)
@@ -3571,6 +3572,35 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     return 0 if report["u2a_ready"] else 1
 
 
+def _safeguard_audit_fields(src: Optional[Dict[str, Any]], *, observed_at: Optional[str]) -> Dict[str, Any]:
+    """Bounded consent-mode and SafeguardPolicy summary for invocation audit records.
+
+    When `src` is None (before state preflight succeeds), every field stays `None` so unverified state is recorded
+    as unknown rather than claimed. When `src` comes from verified post-install inspection or run-once preflight,
+    `consent_policy_observation` labels the stage at which these fields were observed.
+    """
+    if src is None:
+        return {
+            "consent_mode": None,
+            "safeguard_policy_present": None,
+            "safeguard_policy_sha256": None,
+            "safeguard_policy_opt_out_active": None,
+            "safeguard_policy_disabled_categories": None,
+            "safeguard_policy_r9_disclosure_active": None,
+            "consent_policy_observation": None,
+        }
+    disabled = src.get("safeguard_policy_disabled_categories")
+    return {
+        "consent_mode": src.get("consent_mode"),
+        "safeguard_policy_present": bool(src.get("safeguard_policy_present", False)),
+        "safeguard_policy_sha256": src.get("safeguard_policy_sha256"),
+        "safeguard_policy_opt_out_active": bool(src.get("safeguard_policy_opt_out_active", False)),
+        "safeguard_policy_disabled_categories": list(disabled) if isinstance(disabled, list) else [],
+        "safeguard_policy_r9_disclosure_active": bool(src.get("safeguard_policy_r9_disclosure_active", False)),
+        "consent_policy_observation": observed_at,
+    }
+
+
 def _base_record(p: JobParams, trigger: str, trig_facts: Dict[str, bool]) -> Dict[str, Any]:
     return {
         "schema": RECORD_SCHEMA,
@@ -3582,6 +3612,7 @@ def _base_record(p: JobParams, trigger: str, trig_facts: Dict[str, bool]) -> Dic
         "nonce_issued": False,
         "touch_id_prompted": False,
         "consent_method": "none",
+        **_safeguard_audit_fields(None, observed_at=None),
         **trig_facts,
     }
 
@@ -3622,6 +3653,7 @@ def _run_locked(args: argparse.Namespace, p: JobParams, home: str, writer: Recor
         return 1
     env = child_env(home)
     base["pins_verified"] = True
+    base.update(_safeguard_audit_fields(state_facts, observed_at="preflight"))
     base["state_dir_dev"] = state_facts.get("dev")
     base["state_dir_ino"] = state_facts.get("ino")
     try:

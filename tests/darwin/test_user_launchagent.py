@@ -4925,11 +4925,30 @@ class SafeguardPolicyIntegrationTests(Base):
         self.assertFalse(rep["safeguard_policy_r9_disclosure_active"])
         with open(self.fx.record_dir + "/" + ula.RECORD_FILE, encoding="utf-8") as fh:
             records = [json.loads(line) for line in fh]
-        self.assertEqual(records[-1]["consent_mode"], "delegated_safeguards")
-        self.assertFalse(records[-1]["safeguard_policy_opt_out_active"])
+        inst = records[-1]
+        self.assertEqual(inst["event"], "installed")
+        self.assertEqual(inst["consent_mode"], "delegated_safeguards")
+        self.assertTrue(inst["safeguard_policy_present"])
+        self.assertEqual(inst["safeguard_policy_sha256"], rep["safeguard_policy_sha256"])
+        self.assertFalse(inst["safeguard_policy_opt_out_active"])
+        self.assertEqual(inst["safeguard_policy_disabled_categories"], [])
+        self.assertFalse(inst["safeguard_policy_r9_disclosure_active"])
+        self.assertEqual(inst["consent_policy_observation"], "post_install_audit")
         self.fx.commit_generation()
         rc_run, _out_run, _err_run = run(self.fx.job_argv("run-once"))
         self.assertEqual(rc_run, 0)
+        with open(self.fx.record_dir + "/" + ula.RECORD_FILE, encoding="utf-8") as fh:
+            run_records = [json.loads(line) for line in fh]
+        applied = run_records[-1]
+        self.assertEqual(applied["event"], "apply_user")
+        self.assertTrue(applied["pins_verified"])
+        self.assertEqual(applied["consent_mode"], "delegated_safeguards")
+        self.assertTrue(applied["safeguard_policy_present"])
+        self.assertEqual(applied["safeguard_policy_sha256"], rep["safeguard_policy_sha256"])
+        self.assertFalse(applied["safeguard_policy_opt_out_active"])
+        self.assertEqual(applied["safeguard_policy_disabled_categories"], [])
+        self.assertFalse(applied["safeguard_policy_r9_disclosure_active"])
+        self.assertEqual(applied["consent_policy_observation"], "preflight")
 
     def test_delegated_opt_out_and_r9_disclosure_surfaced_in_inspect_and_record(self) -> None:
         sp_mass = {
@@ -4970,7 +4989,99 @@ class SafeguardPolicyIntegrationTests(Base):
         self.assertTrue(rep2["safeguard_policy_r9_disclosure_active"])
         with open(self.fx.record_dir + "/" + ula.RECORD_FILE, encoding="utf-8") as fh:
             records = [json.loads(line) for line in fh]
-        self.assertTrue(records[-1]["safeguard_policy_opt_out_active"])
+        inst2 = records[-1]
+        self.assertEqual(inst2["event"], "installed")
+        self.assertEqual(inst2["consent_mode"], "delegated_safeguards")
+        self.assertTrue(inst2["safeguard_policy_present"])
+        self.assertEqual(inst2["safeguard_policy_sha256"], rep2["safeguard_policy_sha256"])
+        self.assertTrue(inst2["safeguard_policy_opt_out_active"])
+        self.assertEqual(
+            inst2["safeguard_policy_disabled_categories"],
+            ["destructive_delete_or_overwrite", "privilege_or_persistence_surface"],
+        )
+        self.assertTrue(inst2["safeguard_policy_r9_disclosure_active"])
+        self.assertEqual(inst2["consent_policy_observation"], "post_install_audit")
+
+    def test_run_once_records_preflight_policy_switch_preview_safeguard_eval_and_unknown_on_failure(self) -> None:
+        # Install in strict mode first; verify install record has strict_per_change and no safeguard_policy_sha256.
+        self.assertEqual(run(self.fx.job_argv("install", "--pending-release-dir", self.fx.pending))[0], 0)
+        with open(self.fx.record_dir + "/" + ula.RECORD_FILE, encoding="utf-8") as fh:
+            inst = [json.loads(line) for line in fh][-1]
+        self.assertEqual(inst["consent_mode"], "strict_per_change")
+        self.assertFalse(inst["safeguard_policy_present"])
+        self.assertIsNone(inst["safeguard_policy_sha256"])
+        self.assertFalse(inst["safeguard_policy_opt_out_active"])
+        self.assertEqual(inst["safeguard_policy_disabled_categories"], [])
+        self.assertFalse(inst["safeguard_policy_r9_disclosure_active"])
+        self.assertEqual(inst["consent_policy_observation"], "post_install_audit")
+
+        # Commit generation, then switch device-config.json to delegated mode with all 3 opt-outs + R9 ack.
+        self.fx.commit_generation()
+        sp_all = {
+            "disabled_categories": [
+                "destructive_delete_or_overwrite",
+                "mass_blast_radius",
+                "privilege_or_persistence_surface",
+            ],
+            "max_changed_domains": 64,
+            "max_changed_entries": 1000,
+            "r9_disclosure_acknowledged": True,
+        }
+        self._write_delegated_config(sp_all)
+        expected_sha = ula._sha256(ula._safeguard_policy_canonical_bytes(sp_all))
+        preview_with_eval = {
+            "status": "previewed",
+            "persisted": False,
+            "preview_only": True,
+            "nonce": None,
+            "briefing_sha256": "a" * 64,
+            "safeguard_evaluation": {
+                "triggered": True,
+                "categories": ["destructive_delete_or_overwrite"],
+                "findings": [{"category": "destructive_delete_or_overwrite", "summary": "removes managed file"}],
+            },
+        }
+        self.fx.config(
+            apply_user_stdout={"status": "applied", "generation": "g1"},
+            preview_stdout=preview_with_eval,
+        )
+        rc, _out, _err = run(self.fx.job_argv("run-once", "--pending-release-dir", self.fx.pending))
+        self.assertEqual(rc, 0)
+        with open(self.fx.record_dir + "/" + ula.RECORD_FILE, encoding="utf-8") as fh:
+            records = [json.loads(line) for line in fh]
+        apply_rec, prev_rec = records[-2], records[-1]
+        for rec in (apply_rec, prev_rec):
+            self.assertTrue(rec["pins_verified"])
+            self.assertEqual(rec["consent_mode"], "delegated_safeguards")
+            self.assertTrue(rec["safeguard_policy_present"])
+            self.assertEqual(rec["safeguard_policy_sha256"], expected_sha)
+            self.assertTrue(rec["safeguard_policy_opt_out_active"])
+            self.assertEqual(rec["safeguard_policy_disabled_categories"], sp_all["disabled_categories"])
+            self.assertTrue(rec["safeguard_policy_r9_disclosure_active"])
+            self.assertEqual(rec["consent_policy_observation"], "preflight")
+        self.assertEqual(apply_rec["event"], "apply_user")
+        self.assertEqual(prev_rec["event"], "preview_halt_needs_owner")
+        self.assertEqual(prev_rec["halt_status"], "needs-owner")
+        self.assertFalse(prev_rec["nonce_issued"])
+        self.assertTrue(prev_rec["state_unchanged_verified"])
+
+        # Corrupt device-config.json -> preflight fails -> unverified state stays unknown (`None`), never claimed.
+        self.fx.write_bytes(self.fx.state + "/device-config.json", b"{corrupt", 0o600)
+        rc_fail, _out_f, _err_f = run(self.fx.job_argv("run-once"))
+        self.assertEqual(rc_fail, 1)
+        with open(self.fx.record_dir + "/" + ula.RECORD_FILE, encoding="utf-8") as fh:
+            fail_rec = [json.loads(line) for line in fh][-1]
+        self.assertEqual(fail_rec["event"], "integrity_failure")
+        for key in (
+            "consent_mode",
+            "safeguard_policy_present",
+            "safeguard_policy_sha256",
+            "safeguard_policy_opt_out_active",
+            "safeguard_policy_disabled_categories",
+            "safeguard_policy_r9_disclosure_active",
+            "consent_policy_observation",
+        ):
+            self.assertIsNone(fail_rec[key], f"unverified state must leave {key}=None")
 
     def test_strict_per_change_with_or_without_default_safeguard_policy_and_unpinned_refusal(self) -> None:
         self.fx.write_device_config(safeguard_policy=dict(DEFAULT_SAFEGUARD_POLICY))
@@ -5017,104 +5128,132 @@ class SafeguardPolicyIntegrationTests(Base):
 
     def test_invalid_safeguard_policy_variants_rejected(self) -> None:
         base_delegated = {k: v for k, v in DEVICE_CONFIG.items() if k != "disallow_standing_grants"}
-        bad_docs = [
-            {**base_delegated, "safeguard_policy": None},
-            {**base_delegated, "safeguard_policy": "default"},
-            {**base_delegated, "safeguard_policy": {"disabled_categories": []}},
-            {**base_delegated, "safeguard_policy": {**DEFAULT_SAFEGUARD_POLICY, "extra": 1}},
-            {**base_delegated, "safeguard_policy": {**DEFAULT_SAFEGUARD_POLICY, "disabled_categories": "mass_blast_radius"}},
-            {**base_delegated, "safeguard_policy": {**DEFAULT_SAFEGUARD_POLICY, "disabled_categories": [123]}},
-            {
-                **base_delegated,
-                "safeguard_policy": {
-                    **DEFAULT_SAFEGUARD_POLICY,
-                    "disabled_categories": ["mass_blast_radius", "destructive_delete_or_overwrite"],
-                    "r9_disclosure_acknowledged": True,
+        bad_cases = [
+            ({**base_delegated, "safeguard_policy": None}, "invalid safeguard_policy key set"),
+            ({**base_delegated, "safeguard_policy": "default"}, "invalid safeguard_policy key set"),
+            ({**base_delegated, "safeguard_policy": {"disabled_categories": []}}, "invalid safeguard_policy key set"),
+            ({**base_delegated, "safeguard_policy": {**DEFAULT_SAFEGUARD_POLICY, "extra": 1}}, "invalid safeguard_policy key set"),
+            ({**base_delegated, "safeguard_policy": {**DEFAULT_SAFEGUARD_POLICY, "disabled_categories": "mass_blast_radius"}}, "malformed safeguard_policy.disabled_categories"),
+            ({**base_delegated, "safeguard_policy": {**DEFAULT_SAFEGUARD_POLICY, "disabled_categories": [123]}}, "malformed safeguard_policy.disabled_categories"),
+            (
+                {
+                    **base_delegated,
+                    "safeguard_policy": {
+                        **DEFAULT_SAFEGUARD_POLICY,
+                        "disabled_categories": ["mass_blast_radius", "destructive_delete_or_overwrite"],
+                        "r9_disclosure_acknowledged": True,
+                    },
                 },
-            },
-            {
-                **base_delegated,
-                "safeguard_policy": {
-                    **DEFAULT_SAFEGUARD_POLICY,
-                    "disabled_categories": ["mass_blast_radius", "mass_blast_radius"],
+                "unsorted or duplicate entries",
+            ),
+            (
+                {
+                    **base_delegated,
+                    "safeguard_policy": {
+                        **DEFAULT_SAFEGUARD_POLICY,
+                        "disabled_categories": ["mass_blast_radius", "mass_blast_radius"],
+                    },
                 },
-            },
-            {
-                **base_delegated,
-                "safeguard_policy": {
-                    **DEFAULT_SAFEGUARD_POLICY,
-                    "disabled_categories": ["trust_or_policy_boundary"],
-                    "r9_disclosure_acknowledged": True,
+                "unsorted or duplicate entries",
+            ),
+            (
+                {
+                    **base_delegated,
+                    "safeguard_policy": {
+                        **DEFAULT_SAFEGUARD_POLICY,
+                        "disabled_categories": ["trust_or_policy_boundary"],
+                        "r9_disclosure_acknowledged": True,
+                    },
                 },
-            },
-            {
-                **base_delegated,
-                "safeguard_policy": {
-                    **DEFAULT_SAFEGUARD_POLICY,
-                    "disabled_categories": ["unknown_category"],
+                "non-opt-outable R1/R7",
+            ),
+            (
+                {
+                    **base_delegated,
+                    "safeguard_policy": {
+                        **DEFAULT_SAFEGUARD_POLICY,
+                        "disabled_categories": ["unknown_category"],
+                    },
                 },
-            },
-            {**base_delegated, "safeguard_policy": {**DEFAULT_SAFEGUARD_POLICY, "max_changed_entries": True}},
-            {**base_delegated, "safeguard_policy": {**DEFAULT_SAFEGUARD_POLICY, "max_changed_entries": 0}},
-            {**base_delegated, "safeguard_policy": {**DEFAULT_SAFEGUARD_POLICY, "max_changed_entries": 1001}},
-            {**base_delegated, "safeguard_policy": {**DEFAULT_SAFEGUARD_POLICY, "max_changed_entries": 10.0}},
-            {**base_delegated, "safeguard_policy": {**DEFAULT_SAFEGUARD_POLICY, "max_changed_domains": False}},
-            {**base_delegated, "safeguard_policy": {**DEFAULT_SAFEGUARD_POLICY, "max_changed_domains": 0}},
-            {**base_delegated, "safeguard_policy": {**DEFAULT_SAFEGUARD_POLICY, "max_changed_domains": 65}},
-            {**base_delegated, "safeguard_policy": {**DEFAULT_SAFEGUARD_POLICY, "r9_disclosure_acknowledged": 0}},
-            {**base_delegated, "safeguard_policy": {**DEFAULT_SAFEGUARD_POLICY, "r9_disclosure_acknowledged": True}},
-            {
-                **base_delegated,
-                "safeguard_policy": {
-                    **DEFAULT_SAFEGUARD_POLICY,
-                    "disabled_categories": ["mass_blast_radius"],
-                    "r9_disclosure_acknowledged": True,
+                "unknown safeguard_policy category",
+            ),
+            ({**base_delegated, "safeguard_policy": {**DEFAULT_SAFEGUARD_POLICY, "max_changed_entries": True}}, "out-of-range safeguard_policy.max_changed_entries"),
+            ({**base_delegated, "safeguard_policy": {**DEFAULT_SAFEGUARD_POLICY, "max_changed_entries": 0}}, "out-of-range safeguard_policy.max_changed_entries"),
+            ({**base_delegated, "safeguard_policy": {**DEFAULT_SAFEGUARD_POLICY, "max_changed_entries": 1001}}, "out-of-range safeguard_policy.max_changed_entries"),
+            ({**base_delegated, "safeguard_policy": {**DEFAULT_SAFEGUARD_POLICY, "max_changed_entries": 10.0}}, "out-of-range safeguard_policy.max_changed_entries"),
+            ({**base_delegated, "safeguard_policy": {**DEFAULT_SAFEGUARD_POLICY, "max_changed_domains": False}}, "out-of-range safeguard_policy.max_changed_domains"),
+            ({**base_delegated, "safeguard_policy": {**DEFAULT_SAFEGUARD_POLICY, "max_changed_domains": 0}}, "out-of-range safeguard_policy.max_changed_domains"),
+            ({**base_delegated, "safeguard_policy": {**DEFAULT_SAFEGUARD_POLICY, "max_changed_domains": 65}}, "out-of-range safeguard_policy.max_changed_domains"),
+            ({**base_delegated, "safeguard_policy": {**DEFAULT_SAFEGUARD_POLICY, "r9_disclosure_acknowledged": 0}}, "non-boolean safeguard_policy.r9_disclosure_acknowledged"),
+            ({**base_delegated, "safeguard_policy": {**DEFAULT_SAFEGUARD_POLICY, "r9_disclosure_acknowledged": True}}, "while no R9 safeguard category is disabled"),
+            (
+                {
+                    **base_delegated,
+                    "safeguard_policy": {
+                        **DEFAULT_SAFEGUARD_POLICY,
+                        "disabled_categories": ["mass_blast_radius"],
+                        "r9_disclosure_acknowledged": True,
+                    },
                 },
-            },
-            {
-                **base_delegated,
-                "safeguard_policy": {
-                    **DEFAULT_SAFEGUARD_POLICY,
-                    "disabled_categories": ["destructive_delete_or_overwrite"],
-                    "r9_disclosure_acknowledged": False,
+                "while no R9 safeguard category is disabled",
+            ),
+            (
+                {
+                    **base_delegated,
+                    "safeguard_policy": {
+                        **DEFAULT_SAFEGUARD_POLICY,
+                        "disabled_categories": ["destructive_delete_or_overwrite"],
+                        "r9_disclosure_acknowledged": False,
+                    },
                 },
-            },
-            {
-                **base_delegated,
-                "safeguard_policy": {
-                    **DEFAULT_SAFEGUARD_POLICY,
-                    "disabled_categories": ["privilege_or_persistence_surface"],
-                    "r9_disclosure_acknowledged": False,
+                "without r9_disclosure_acknowledged=true",
+            ),
+            (
+                {
+                    **base_delegated,
+                    "safeguard_policy": {
+                        **DEFAULT_SAFEGUARD_POLICY,
+                        "disabled_categories": ["privilege_or_persistence_surface"],
+                        "r9_disclosure_acknowledged": False,
+                    },
                 },
-            },
-            {
-                **base_delegated,
-                "max_schema_version": 9,
-                "require_complete_display": False,
-                "pilot_allowlist": None,
-                "safeguard_policy": dict(DEFAULT_SAFEGUARD_POLICY),
-            },
-            {
-                **DEVICE_CONFIG,
-                "disallow_standing_grants": True,
-                "safeguard_policy": {
-                    **DEFAULT_SAFEGUARD_POLICY,
-                    "disabled_categories": ["mass_blast_radius"],
+                "without r9_disclosure_acknowledged=true",
+            ),
+            (
+                {
+                    **base_delegated,
+                    "max_schema_version": 9,
+                    "require_complete_display": False,
+                    "pilot_allowlist": None,
+                    "safeguard_policy": dict(DEFAULT_SAFEGUARD_POLICY),
                 },
-            },
+                "pins safeguard_policy below schema 11",
+            ),
+            (
+                {
+                    **DEVICE_CONFIG,
+                    "disallow_standing_grants": True,
+                    "safeguard_policy": {
+                        **DEFAULT_SAFEGUARD_POLICY,
+                        "disabled_categories": ["mass_blast_radius"],
+                    },
+                },
+                "while disallow_standing_grants is true",
+            ),
         ]
         dv = import_real_validator()
         self.assertIsNotNone(dv)
         # Strip pilot_allowlist from the schema-9 test so we specifically exercise the schema-version safeguard check.
-        bad_docs[-2].pop("pilot_allowlist")
-        for bad_doc in bad_docs:
-            with self.subTest(bad_doc=bad_doc):
+        bad_cases[-2][0].pop("pilot_allowlist")
+        for bad_doc, expected_msg in bad_cases:
+            with self.subTest(bad_doc=bad_doc, expected_msg=expected_msg):
                 raw = canonical(bad_doc)
                 with self.assertRaises(dv.DeviceValidateError):
                     dv.DeviceConfig.from_bytes(raw)
                 with self.assertRaises(ula.LaunchAgentError) as cm:
                     ula.parse_device_config(raw)
                 self.assertEqual(cm.exception.code, "device_config_invalid")
+                self.assertIn(expected_msg, str(cm.exception))
 
         # Duplicate JSON keys inside safeguard_policy are refused by both parsers.
         base_raw = canonical({**base_delegated, "safeguard_policy": dict(DEFAULT_SAFEGUARD_POLICY)}).decode("utf-8")
