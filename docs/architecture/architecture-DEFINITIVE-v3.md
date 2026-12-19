@@ -1402,19 +1402,21 @@ CFEngine + `tendcf-validate` (D45, below).
          canonical revocation payload, grant ID, and grant `generation` —
          `:260` forbids `briefing_sha256` and `:279–287` forbids `nonce`
          and scope members), and `safeguard-policy-update` (binds host,
-         signer, algorithm, `safeguard-nonce`, canonical `SafeguardPolicy`,
-         and `r9_disclosure_sha256` when disabling R9 categories —
-         `tools/v11_contract.py:2331–2344` excludes `briefing_sha256`).
-         The owner helper never signs as the AI `covered-signer` key;
+         signer, algorithm, `nonce`, canonical `SafeguardPolicy`, and
+         R9-only `r9_disclosure_sha256` — excludes grant fields and
+         `briefing_sha256` per `tools/v11_contract.py:2331–2344` and
+         `tools/tendcf_validate.py:14549–14554`, and may run in fresh uncommitted
+         state without a grant or baseline). The owner helper never signs as the AI
+         `covered-signer` key;
      - **binding to the frozen transaction:** a digest over
        caller-supplied bytes is not enough. The helper checks the pinned
-       host and the pinned signer, shows the trusted, complete,
-       non-truncated display on its own surface (`N6`/`E10` change display
-       for `accept`; full canonical governance payload for active/revoked
-       `standing-enrollment` or `safeguard-policy-update`), puts
-       record-appropriate context in the prompt (host, release, and `nonce`
-       for `accept`; host, grant ID, grant `generation`, and applicable
-       `nonce` / `safeguard-nonce` / R9 disclosure for governance records),
+       host and signer, shows the trusted, complete, non-truncated display
+       on its own surface (`N6`/`E10` change display for `accept`; full
+       canonical payload for `standing-enrollment` or `safeguard-policy-update`),
+       puts record-appropriate context in the prompt (host, release, and
+       `nonce` for `accept`; host, `grant_id`, grant `generation`, and
+       active-only `nonce` for `standing-enrollment`; host, `SafeguardPolicy`,
+       `nonce`, and R9-only `r9_disclosure_sha256` for `safeguard-policy-update`),
        and signs exactly the frozen canonical bytes it displayed. The device
        independently recomputes the binding for every pilot accept and
        governance update. The helper and its launch path must stay outside
