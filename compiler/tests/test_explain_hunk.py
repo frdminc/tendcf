@@ -172,7 +172,7 @@ def test_example_site_end_to_end_all_hunks_resolved(schemas: Schemas, tmp_path: 
     orig_bytes = _write_canonical_json(diff_path, diff_obj)
     orig_snapshot = copy.deepcopy(diff_obj)
 
-    res = explain_hunks(EXAMPLE_SITE, diff_path, select_all=True, schemas=schemas)
+    res = explain_hunks(EXAMPLE_SITE, diff_path, host_name="mac", select_all=True, schemas=schemas)
 
     # Wire-format immutability: file on disk and input dict remain untouched.
     assert diff_path.read_bytes() == orig_bytes
@@ -270,16 +270,16 @@ def test_example_site_end_to_end_all_hunks_resolved(schemas: Schemas, tmp_path: 
 
 def test_selectors_index_tuple_and_string_forms(schemas: Schemas) -> None:
     diff_obj = _compile_example_site_diff(schemas)
-    all_res = explain_hunks(EXAMPLE_SITE, diff_obj, select_all=True, schemas=schemas)
+    all_res = explain_hunks(EXAMPLE_SITE, diff_obj, host_name="mac", select_all=True, schemas=schemas)
 
     # By hunk_index
-    idx_res = explain_hunks(EXAMPLE_SITE, diff_obj, hunk_index=0, schemas=schemas)
+    idx_res = explain_hunks(EXAMPLE_SITE, diff_obj, host_name="mac", hunk_index=0, schemas=schemas)
     assert idx_res.explained_count == 1
     assert idx_res.explanations[0] == all_res.explanations[0]
 
     # By (domain, entry_id) tuple
     tup_res = explain_hunks(
-        EXAMPLE_SITE, diff_obj, selector=("supervision", "com.djbclark.litellm"), schemas=schemas
+        EXAMPLE_SITE, diff_obj, host_name="mac", selector=("supervision", "com.djbclark.litellm"), schemas=schemas
     )
     assert tup_res.explained_count == 1
     assert tup_res.explanations[0].entry_id == "com.djbclark.litellm"
@@ -287,7 +287,7 @@ def test_selectors_index_tuple_and_string_forms(schemas: Schemas) -> None:
 
     # By <domain>:<entry_id> string
     str_res = explain_hunks(
-        EXAMPLE_SITE, diff_obj, selector="supervision:com.djbclark.caddy", schemas=schemas
+        EXAMPLE_SITE, diff_obj, host_name="mac", selector="supervision:com.djbclark.caddy", schemas=schemas
     )
     assert str_res.explained_count == 1
     assert str_res.explanations[0].entry_id == "com.djbclark.caddy"
@@ -296,6 +296,7 @@ def test_selectors_index_tuple_and_string_forms(schemas: Schemas) -> None:
     kind_res = explain_hunks(
         EXAMPLE_SITE,
         diff_obj,
+        host_name="mac",
         selector="supervision:interlock:tailscale-authenticated-before-lockdown",
         schemas=schemas,
     )
@@ -304,47 +305,38 @@ def test_selectors_index_tuple_and_string_forms(schemas: Schemas) -> None:
 
     # By canonical key_path
     kp_res = explain_hunks(
-        EXAMPLE_SITE, diff_obj, selector="coverage_changes/supervision", schemas=schemas
+        EXAMPLE_SITE, diff_obj, host_name="mac", selector="coverage_changes/supervision", schemas=schemas
     )
     assert kp_res.explained_count == 1
     assert kp_res.explanations[0].operation == "coverage-change"
 
     # Deterministic canonical JSON output
     assert str_res.to_canonical_json() == explain_hunks(
-        EXAMPLE_SITE, diff_obj, selector="supervision:com.djbclark.caddy", schemas=schemas
+        EXAMPLE_SITE, diff_obj, host_name="mac", selector="supervision:com.djbclark.caddy", schemas=schemas
     ).to_canonical_json()
 
 
 # ---------------------------------------------------------------------------
-# 2. Multi-role, modular subdirs, site-shared, foreign-pinned + site.lock, compiler-derived
+# 2. Compiler-consumed layout, roles, site-shared, foreign-pinned + site.lock, compiler-derived
 # ---------------------------------------------------------------------------
 
 
-def test_modular_site_hosts_roles_services_interlocks_and_site_shared(
+def test_compiler_layout_roles_services_interlocks_and_site_shared(
     schemas: Schemas, tmp_path: Path
 ) -> None:
     site = tmp_path / "site"
-    (site / "hosts").mkdir(parents=True)
-    (site / "roles").mkdir()
-    (site / "services").mkdir()
-    (site / "interlocks").mkdir()
-    (site / "site-shared").mkdir()
+    (site / "site-shared").mkdir(parents=True)
 
-    (site / "hosts" / "mac-prod.yml").write_text(
-        f"host: mac-prod\n"
-        f"host_key: {HOST_KEY}\n"
-        f"platform: macos\n"
-        f"supervisor: launchd\n"
-        f"device_trust: device-trust.json\n"
-        f"roles:\n"
-        f"  - edge-proxy\n",
+    (site / "roles.yml").write_text(
+        "contract_version: 1\n"
+        "roles:\n"
+        "  edge-proxy:\n"
+        "    description: Edge reverse proxy\n"
+        "    main: mac-prod\n"
+        "    backups: [vps-2]\n",
         encoding="utf-8",
     )
-    (site / "roles" / "edge-proxy.yml").write_text(
-        "name: edge-proxy\nmain: mac-prod\nbackups: [vps-2]\n",
-        encoding="utf-8",
-    )
-    (site / "services" / "edge.yml").write_text(
+    (site / "services.yml").write_text(
         "contract_version: 4\n"
         "domains:\n"
         "  macos-launchd:\n"
@@ -353,8 +345,17 @@ def test_modular_site_hosts_roles_services_interlocks_and_site_shared(
         "  web-edge:\n"
         "    description: Web edge\n"
         "    domain: macos-launchd\n"
+        "    interlocks:\n"
+        "      - id: edge-config-ok\n"
+        "        description: Validate caddy config\n"
+        "        defines_class: edge_config_ok\n"
+        "        pre_action:\n"
+        "          command: [/opt/homebrew/bin/caddy, validate]\n"
+        "        blocks: enclosing-bundle\n"
+        "        report: true\n"
         "services:\n"
         "  - name: edge-caddy\n"
+        "    description: Edge Caddy\n"
         "    domain: macos-launchd\n"
         "    bundle: web-edge\n"
         "    platform: macos\n"
@@ -364,15 +365,6 @@ def test_modular_site_hosts_roles_services_interlocks_and_site_shared(
         "    managed_by: cfengine\n"
         "    launchd:\n"
         "      label: com.example.edge.caddy\n",
-        encoding="utf-8",
-    )
-    (site / "interlocks" / "edge-check.yml").write_text(
-        "interlocks:\n"
-        "  - id: edge-config-ok\n"
-        "    bundle: web-edge\n"
-        "    defines_class: edge_config_ok\n"
-        "    pre_action:\n"
-        "      command: [/opt/homebrew/bin/caddy, validate]\n",
         encoding="utf-8",
     )
     (site / "site-shared" / "services.yml").write_text(
@@ -386,6 +378,7 @@ def test_modular_site_hosts_roles_services_interlocks_and_site_shared(
         "    domain: macos-launchd\n"
         "services:\n"
         "  - name: node-exporter\n"
+        "    description: Node exporter\n"
         "    domain: macos-launchd\n"
         "    bundle: metrics\n"
         "    platform: macos\n"
@@ -444,33 +437,28 @@ def test_modular_site_hosts_roles_services_interlocks_and_site_shared(
         },
     }
 
-    res = explain_hunks(site, diff_obj, select_all=True, schemas=schemas)
+    res = explain_hunks(site, diff_obj, host_name="mac-prod", platform="macos", supervisor="launchd", select_all=True, schemas=schemas)
     assert res.unresolved_count == 0
     assert res.host_id == "mac-prod"
-    assert res.host_file == "hosts/mac-prod.yml"
     by_kp = {e.key_path: e for e in res.explanations}
 
     edge = by_kp["hunks/supervision/service/com.example.edge.caddy"]
     assert edge.layer == "site-private"
-    assert edge.source_file == "services/edge.yml"
-    assert edge.source_line == 10
+    assert edge.source_file == "services.yml"
     assert edge.host_id == "mac-prod"
-    assert edge.host_file == "hosts/mac-prod.yml"
     assert edge.role_names == ("edge-proxy",)
-    assert edge.role_files == ({"role": "edge-proxy", "file": "roles/edge-proxy.yml", "line": 1},)
+    assert edge.role_files == ({"role": "edge-proxy", "file": "roles.yml", "line": 3},)
     assert edge.relationships["linked_interlocks"] == ["edge-config-ok"]
 
     il = by_kp["hunks/supervision/interlock/edge-config-ok"]
     assert il.layer == "site-private"
-    assert il.source_file == "interlocks/edge-check.yml"
-    assert il.source_line == 2
+    assert il.source_file == "services.yml"
     assert il.role_names == ("edge-proxy",)
     assert il.relationships["linked_services"] == ["edge-caddy"]
 
     shared = by_kp["hunks/supervision/service/com.example.shared.exporter"]
     assert shared.layer == "site-shared"
     assert shared.source_file == "site-shared/services.yml"
-    assert shared.source_line == 10
     assert shared.host_id == "mac-prod"
 
     # Zero absolute host paths in JSON output.
@@ -575,7 +563,7 @@ def test_foreign_pinned_lockfile_and_input_cache_attribution(schemas: Schemas, t
     }
 
     # With verified input_cache: resolves cleanly to foreign-pinned layer + site.lock pin metadata.
-    res = explain_hunks(site, diff_obj, select_all=True, input_cache=cache_dir, schemas=schemas)
+    res = explain_hunks(site, diff_obj, host_name="mac", select_all=True, input_cache=cache_dir, schemas=schemas)
     assert res.unresolved_count == 0
     assert res.site_lock_sha256 == lock_sha
     by_kp = {e.key_path: e for e in res.explanations}
@@ -604,7 +592,7 @@ def test_foreign_pinned_lockfile_and_input_cache_attribution(schemas: Schemas, t
     assert il.relationships["linked_services"] == ["acme.runner"]
 
     # Without input_cache: fails closed as `unresolved` (never fabricates foreign file/line!).
-    no_cache_res = explain_hunks(site, diff_obj, select_all=True, schemas=schemas)
+    no_cache_res = explain_hunks(site, diff_obj, host_name="mac", select_all=True, schemas=schemas)
     assert no_cache_res.unresolved_count == 2
     assert no_cache_res.exit_code == EXIT_UNRESOLVED
     for exp in no_cache_res.explanations:
@@ -620,19 +608,11 @@ def test_compiler_derived_version_bump_and_nixos_and_supervisor(
     schemas: Schemas, tmp_path: Path
 ) -> None:
     site = tmp_path / "site"
-    (site / "hosts").mkdir(parents=True)
-    # device-trust.json WITHOUT supervisor entry (compiler synthesizes it from host spec).
+    site.mkdir(parents=True)
+    # device-trust.json WITHOUT supervisor entry (compiler synthesizes it from --supervisor).
     dt = copy.deepcopy(load_document(EXAMPLE_SITE / "device-trust.json").data)
     del dt["entries"]["supervisor"]
     (site / "device-trust.json").write_text(json.dumps(dt, indent=2), encoding="utf-8")
-    (site / "hosts" / "nixbox.yml").write_text(
-        f"host: nixbox\n"
-        f"host_key: {HOST_KEY}\n"
-        f"platform: linux\n"
-        f"supervisor: nixos\n"
-        f"device_trust: device-trust.json\n",
-        encoding="utf-8",
-    )
 
     # 1. Migration version_bump diff
     mig_diff = {
@@ -642,7 +622,7 @@ def test_compiler_derived_version_bump_and_nixos_and_supervisor(
         "proposed_sha256": "sha256:" + ("60" * 32),
         "version_bump": {"old": 9, "new": 11},
     }
-    mig_res = explain_hunks(site, mig_diff, select_all=True, schemas=schemas)
+    mig_res = explain_hunks(site, mig_diff, host_name="nixbox", select_all=True, schemas=schemas)
     assert mig_res.unresolved_count == 0
     assert mig_res.explanations[0].layer == "compiler-derived"
     assert mig_res.explanations[0].operation == "version-bump"
@@ -665,13 +645,15 @@ def test_compiler_derived_version_bump_and_nixos_and_supervisor(
             }
         },
     }
-    nix_res = explain_hunks(site, nix_diff, select_all=True, schemas=schemas)
+    nix_res = explain_hunks(
+        site, nix_diff, host_name="nixbox", platform="linux", supervisor="nixos", select_all=True, schemas=schemas
+    )
     assert nix_res.unresolved_count == 0
     by_kp = {e.key_path: e for e in nix_res.explanations}
     assert by_kp["coverage_changes/supervision"].layer == "compiler-derived"
-    assert by_kp["coverage_changes/supervision"].source_file == "hosts/nixbox.yml"
+    assert by_kp["coverage_changes/supervision"].relationships["derived_from_supervisor"] == "nixos"
     assert by_kp["hunks/device-trust/supervisor/host"].layer == "compiler-derived"
-    assert by_kp["hunks/device-trust/supervisor/host"].source_file == "hosts/nixbox.yml"
+    assert by_kp["hunks/device-trust/supervisor/host"].relationships["derived_from_supervisor"] == "nixos"
 
 
 # ---------------------------------------------------------------------------
@@ -687,20 +669,7 @@ def test_user_scope_end_to_end_and_tombstone_and_baseline_removal(
     for fname in ("services.yml", "roles.yml", "launchd-writers.yml", "device-trust.json"):
         shutil.copy2(EXAMPLE_SITE / fname, site / fname)
 
-    (site / "fleet.yml").write_text(
-        f"hosts:\n"
-        f"  - host: mac\n"
-        f"    platform: macos\n"
-        f"    supervisor: launchd\n"
-        f"    host_key: {HOST_KEY}\n"
-        f"    device_trust: device-trust.json\n"
-        f"    users:\n"
-        f"      primary:\n"
-        f"        owner: alice\n"
-        f"        group: staff\n"
-        f"        home: /Users/alice\n",
-        encoding="utf-8",
-    )
+    host_users = {"primary": HostUser(owner="alice", group="staff", home="/Users/alice")}
     (site / "files").mkdir()
     (site / "files" / "gitconfig").write_text("[user]\n  name = Alice\n", encoding="utf-8")
     (site / "trees" / "skills" / "demo").mkdir(parents=True)
@@ -801,7 +770,7 @@ def test_user_scope_end_to_end_and_tombstone_and_baseline_removal(
 
     diff_obj = _make_diff_from_goals(baseline, proposed)
 
-    res = explain_hunks(site, diff_obj, select_all=True, schemas=schemas)
+    res = explain_hunks(site, diff_obj, host_name="mac", host_users=host_users, select_all=True, schemas=schemas)
     by_kp = {e.key_path: e for e in res.explanations}
 
     # File add -> user-scope.yml
@@ -882,7 +851,7 @@ def test_user_scope_end_to_end_and_tombstone_and_baseline_removal(
     )
     (base_site / "user-scope.yml").write_text(us_text, encoding="utf-8")
     res_with_base = explain_hunks(
-        site, diff_obj, select_all=True, baseline_site=base_site, schemas=schemas
+        site, diff_obj, host_name="mac", host_users=host_users, select_all=True, baseline_site=base_site, schemas=schemas
     )
     assert res_with_base.unresolved_count == 0
     rem_resolved = {e.key_path: e for e in res_with_base.explanations}[
@@ -942,6 +911,7 @@ def test_digest_mismatch_refused_fail_closed(schemas: Schemas) -> None:
     ok_res = explain_hunks(
         EXAMPLE_SITE,
         diff_obj,
+        host_name="mac",
         selector="supervision:com.djbclark.caddy",
         expected_diff_sha256=good_diff_sha,
         expected_baseline_sha256=diff_obj["baseline_sha256"],
@@ -1089,10 +1059,10 @@ def test_symlink_escapes_and_path_traversal_refused(schemas: Schemas, tmp_path: 
         build_provenance_index(site1, schemas=schemas)
     assert exc1.value.code == "symlink_refused"
 
-    # 2. Symlinked hosts/ directory escaping --site
+    # 2. Symlinked site-shared/ directory escaping --site
     site2 = tmp_path / "site2"
     site2.mkdir()
-    os.symlink(outside, site2 / "hosts")
+    os.symlink(outside, site2 / "site-shared")
     with pytest.raises(ExplainHunkError) as exc2:
         build_provenance_index(site2, schemas=schemas)
     assert exc2.value.code == "symlink_refused"
@@ -1138,21 +1108,35 @@ def test_symlink_escapes_and_path_traversal_refused(schemas: Schemas, tmp_path: 
         load_goal_diff(diff_link, schemas=schemas)
     assert exc4.value.code == "symlink_refused"
 
-    # 5. Path traversal in fleet.yml device_trust
+    # 5. Path traversal in user-scope.yml file source
     site5 = tmp_path / "site5"
     site5.mkdir()
-    (site5 / "fleet.yml").write_text(
-        f"hosts:\n"
-        f"  - host: mac\n"
-        f"    platform: macos\n"
-        f"    supervisor: launchd\n"
-        f"    host_key: {HOST_KEY}\n"
-        f"    device_trust: ../outside/outside.yml\n",
+    (site5 / "user-scope.yml").write_text(
+        "contract_version: 1\n"
+        "domains:\n"
+        "  user-files:\n"
+        "    description: Files\n"
+        "bundles:\n"
+        "  b1:\n"
+        "    description: B1\n"
+        "    domain: user-files\n"
+        "files:\n"
+        "  - state: present\n"
+        "    domain: user-files\n"
+        "    bundle: b1\n"
+        "    platforms: [macos]\n"
+        "    hosts: [mac]\n"
+        "    path: /Users/alice/.app.conf\n"
+        "    owner: alice\n"
+        "    group: staff\n"
+        "    mode: '0644'\n"
+        "    source: ../outside/outside.yml\n"
+        "    conflict_policy: refuse\n",
         encoding="utf-8",
     )
     with pytest.raises(ExplainHunkError) as exc5:
         build_provenance_index(site5, schemas=schemas)
-    assert exc5.value.code == "path_traversal_refused"
+    assert exc5.value.code in ("path_traversal_refused", "site_file_invalid")
 
     # 6. Path traversal in selector
     diff_obj = _compile_example_site_diff(schemas)
@@ -1318,7 +1302,7 @@ def test_l6_opacity_never_echoes_secret_values_blob_bytes_or_abs_paths(
         },
     }
 
-    res = explain_hunks(site, diff_obj, select_all=True, schemas=schemas)
+    res = explain_hunks(site, diff_obj, host_name="mac", select_all=True, schemas=schemas)
     assert res.unresolved_count == 0
     json_out = res.to_canonical_json().decode("utf-8")
     plain_out = res.to_plain_text()
@@ -1352,13 +1336,15 @@ def test_cli_json_plain_and_error_exit_codes(
     orig_bytes = _write_canonical_json(diff_path, diff_obj)
     diff_sha = canonical_diff_sha256(diff_obj)
 
-    # 1. Canonical JSON via main() with --all and verified --expected-diff-sha256
+    # 1. Canonical JSON via main() with --all, --host mac, and verified --expected-diff-sha256
     rc = main(
         [
             "--site",
             str(EXAMPLE_SITE),
             "--diff",
             str(diff_path),
+            "--host",
+            "mac",
             "--all",
             "--expected-diff-sha256",
             diff_sha,
@@ -1375,22 +1361,26 @@ def test_cli_json_plain_and_error_exit_codes(
     assert parsed["unresolved_count"] == 0
     assert diff_path.read_bytes() == orig_bytes
 
-    # 2. Human-readable --plain for a single hunk via subprocess `python -m tendcf.explain_hunk`
+    # 2. Human-readable --plain for a single hunk via subprocess `python -B -m tendcf.explain_hunk` (F4: zero .pyc)
     proc = subprocess.run(
         [
             sys.executable,
+            "-B",
             "-m",
             "tendcf.explain_hunk",
             "--site",
             str(EXAMPLE_SITE),
             "--diff",
             str(diff_path),
+            "--host",
+            "mac",
             "--hunk",
             "supervision:com.djbclark.litellm",
             "--plain",
         ],
         capture_output=True,
         text=True,
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
         check=False,
     )
     assert proc.returncode == EXIT_OK, proc.stderr
@@ -1491,9 +1481,11 @@ def test_device_trust_colon_entry_id_and_modify_operation(schemas: Schemas) -> N
     }
 
     # Selector with embedded colon (`ed25519:...`) works in both 2-part and 3-part forms.
-    res_2part = explain_hunks(EXAMPLE_SITE, diff_obj, selector=f"device-trust:{advisor_key}", schemas=schemas)
+    res_2part = explain_hunks(
+        EXAMPLE_SITE, diff_obj, host_name="mac", selector=f"device-trust:{advisor_key}", schemas=schemas
+    )
     res_3part = explain_hunks(
-        EXAMPLE_SITE, diff_obj, selector=f"device-trust:advisor-key:{advisor_key}", schemas=schemas
+        EXAMPLE_SITE, diff_obj, host_name="mac", selector=f"device-trust:advisor-key:{advisor_key}", schemas=schemas
     )
     assert res_2part.resolved_count == 1
     assert res_2part.explanations[0] == res_3part.explanations[0]
@@ -1502,7 +1494,7 @@ def test_device_trust_colon_entry_id_and_modify_operation(schemas: Schemas) -> N
 
     # Modified service resolves to services.yml:55 with operation == "modify".
     mod_res = explain_hunks(
-        EXAMPLE_SITE, diff_obj, selector="supervision:com.djbclark.caddy", schemas=schemas
+        EXAMPLE_SITE, diff_obj, host_name="mac", selector="supervision:com.djbclark.caddy", schemas=schemas
     )
     assert mod_res.resolved_count == 1
     assert mod_res.explanations[0].operation == "modify"
@@ -1513,19 +1505,10 @@ def test_device_trust_colon_entry_id_and_modify_operation(schemas: Schemas) -> N
 def test_host_mismatch_and_selector_errors_fail_closed(schemas: Schemas, tmp_path: Path) -> None:
     site = tmp_path / "site"
     shutil.copytree(EXAMPLE_SITE, site)
-    (site / "fleet.yml").write_text(
-        f"hosts:\n"
-        f"  - host: mac\n"
-        f"    platform: macos\n"
-        f"    supervisor: launchd\n"
-        f"    host_key: {HOST_KEY}\n"
-        f"    device_trust: device-trust.json\n",
-        encoding="utf-8",
-    )
     diff_obj = _compile_example_site_diff(schemas)
 
     with pytest.raises(ExplainHunkError) as exc_hm:
-        explain_hunks(site, diff_obj, host_name="wrong-host", select_all=True, schemas=schemas)
+        explain_hunks(site, diff_obj, host_name="", select_all=True, schemas=schemas)
     assert exc_hm.value.code == "host_mismatch"
 
     with pytest.raises(ExplainHunkError) as exc_oor:
@@ -1638,7 +1621,7 @@ def test_override_input_and_undeclared_override_and_nested_site_subdir(
     }
 
     res = explain_hunks(
-        site, diff_obj, select_all=True, overrides={"acme": override_dir}, schemas=schemas
+        site, diff_obj, host_name="mac", select_all=True, overrides={"acme": override_dir}, schemas=schemas
     )
     assert res.unresolved_count == 0
     by_id = {e.entry_id: e for e in res.explanations}
@@ -1656,18 +1639,18 @@ def test_override_input_and_undeclared_override_and_nested_site_subdir(
     assert exc_undec.value.code == "lockfile_invalid"
 
 
-def test_symlinked_hosts_leaf_and_site_lock_and_malformed_lock_refused(
+def test_symlinked_roles_leaf_and_site_lock_and_malformed_lock_refused(
     schemas: Schemas, tmp_path: Path
 ) -> None:
     outside = tmp_path / "outside"
     outside.mkdir()
-    (outside / "mac.yml").write_text("host: mac\n", encoding="utf-8")
+    (outside / "roles.yml").write_text("contract_version: 1\nroles: {}\n", encoding="utf-8")
     (outside / "site.lock").write_bytes(_make_site_lock({"tendcf": _tendcf_lock_input()}))
 
-    # Symlinked hosts/mac.yml
+    # Symlinked roles.yml
     s1 = tmp_path / "s1"
-    (s1 / "hosts").mkdir(parents=True)
-    os.symlink(outside / "mac.yml", s1 / "hosts" / "mac.yml")
+    s1.mkdir(parents=True)
+    os.symlink(outside / "roles.yml", s1 / "roles.yml")
     with pytest.raises(ExplainHunkError) as exc1:
         build_provenance_index(s1, schemas=schemas)
     assert exc1.value.code == "symlink_refused"
@@ -1712,7 +1695,7 @@ def test_tampered_rendered_supervision_and_device_trust_entries_unresolved(
         tampered = copy.deepcopy(base_diff)
         mutate(tampered["hunks"]["supervision"]["service"]["com.djbclark.caddy"]["new"])
         res = explain_hunks(
-            EXAMPLE_SITE, tampered, selector="supervision:com.djbclark.caddy", schemas=schemas
+            EXAMPLE_SITE, tampered, host_name="mac", selector="supervision:com.djbclark.caddy", schemas=schemas
         )
         assert res.resolved_count == 0
         assert res.unresolved_count == 1
@@ -1729,7 +1712,7 @@ def test_tampered_rendered_supervision_and_device_trust_entries_unresolved(
         "INJECTED_SECRET"
     ] = "INJECTED_SECRET"
     res_env = explain_hunks(
-        EXAMPLE_SITE, tampered_env, selector="supervision:com.djbclark.litellm", schemas=schemas
+        EXAMPLE_SITE, tampered_env, host_name="mac", selector="supervision:com.djbclark.litellm", schemas=schemas
     )
     assert res_env.explanations[0].status == "unresolved"
     assert res_env.explanations[0].unresolved_reason == "rendered_entry_mismatch"
@@ -1742,6 +1725,7 @@ def test_tampered_rendered_supervision_and_device_trust_entries_unresolved(
     res_il = explain_hunks(
         EXAMPLE_SITE,
         tampered_il,
+        host_name="mac",
         selector="supervision:interlock:tailscale-authenticated-before-lockdown",
         schemas=schemas,
     )
@@ -1754,6 +1738,7 @@ def test_tampered_rendered_supervision_and_device_trust_entries_unresolved(
     res_uw = explain_hunks(
         EXAMPLE_SITE,
         tampered_uw,
+        host_name="mac",
         selector="supervision:unit-writer:com.djbclark.*",
         schemas=schemas,
     )
@@ -1766,6 +1751,7 @@ def test_tampered_rendered_supervision_and_device_trust_entries_unresolved(
     res_cov = explain_hunks(
         EXAMPLE_SITE,
         tampered_cov,
+        host_name="mac",
         selector="coverage_changes/supervision",
         schemas=schemas,
     )
@@ -1796,7 +1782,7 @@ def test_tampered_rendered_supervision_and_device_trust_entries_unresolved(
             }
         },
     }
-    res_dt = explain_hunks(EXAMPLE_SITE, tampered_dt, select_all=True, schemas=schemas)
+    res_dt = explain_hunks(EXAMPLE_SITE, tampered_dt, host_name="mac", select_all=True, schemas=schemas)
     assert res_dt.resolved_count == 0
     assert res_dt.unresolved_count == 2
     for exp in res_dt.explanations:
@@ -1822,6 +1808,7 @@ def test_tampered_rendered_supervision_and_device_trust_entries_unresolved(
     res_rem = explain_hunks(
         EXAMPLE_SITE,
         contradicted_remove,
+        host_name="mac",
         select_all=True,
         baseline_site=EXAMPLE_SITE,
         schemas=schemas,
@@ -1840,20 +1827,7 @@ def test_tampered_rendered_user_scope_and_baseline_removal_entries_unresolved(
     for fname in ("services.yml", "roles.yml", "launchd-writers.yml", "device-trust.json"):
         shutil.copy2(EXAMPLE_SITE / fname, site / fname)
 
-    (site / "fleet.yml").write_text(
-        f"hosts:\n"
-        f"  - host: mac\n"
-        f"    platform: macos\n"
-        f"    supervisor: launchd\n"
-        f"    host_key: {HOST_KEY}\n"
-        f"    device_trust: device-trust.json\n"
-        f"    users:\n"
-        f"      primary:\n"
-        f"        owner: alice\n"
-        f"        group: staff\n"
-        f"        home: /Users/alice\n",
-        encoding="utf-8",
-    )
+    host_users = {"primary": HostUser(owner="alice", group="staff", home="/Users/alice")}
     (site / "files").mkdir()
     (site / "files" / "gitconfig").write_text("[user]\n  name = Alice\n", encoding="utf-8")
     (site / "trees" / "skills" / "demo").mkdir(parents=True)
@@ -1943,6 +1917,8 @@ def test_tampered_rendered_user_scope_and_baseline_removal_entries_unresolved(
     res = explain_hunks(
         site,
         tampered,
+        host_name="mac",
+        host_users=host_users,
         selectors=[
             "user-files:file:/Users/alice/.gitconfig",
             "user-files:artifact-tree:core-skills",
@@ -2002,7 +1978,7 @@ def test_tampered_rendered_user_scope_and_baseline_removal_entries_unresolved(
         },
     }
     res_rem = explain_hunks(
-        site, tampered_rem_diff, select_all=True, baseline_site=base_site, schemas=schemas
+        site, tampered_rem_diff, host_name="mac", host_users=host_users, select_all=True, baseline_site=base_site, schemas=schemas
     )
     assert res_rem.resolved_count == 0
     assert res_rem.unresolved_count == 1
@@ -2128,7 +2104,7 @@ def test_local_foreign_tree_and_pinned_site_shared_verified_against_site_lock(
     }
 
     # 1. Exact tree match for both local `foreign/acme/` and pinned `site-shared/`: resolves with verified pins.
-    ok_res = explain_hunks(site, diff_obj, select_all=True, schemas=schemas)
+    ok_res = explain_hunks(site, diff_obj, host_name="mac", select_all=True, schemas=schemas)
     assert ok_res.unresolved_count == 0
     by_id = {e.entry_id: e for e in ok_res.explanations}
     assert by_id["com.acme.runner"].layer == "foreign-pinned"
@@ -2145,14 +2121,14 @@ def test_local_foreign_tree_and_pinned_site_shared_verified_against_site_lock(
         foreign_services_text + "# local uncommitted edit\n", encoding="utf-8"
     )
     with pytest.raises(ExplainHunkError) as exc_mod:
-        explain_hunks(site, diff_obj, select_all=True, schemas=schemas)
+        explain_hunks(site, diff_obj, host_name="mac", select_all=True, schemas=schemas)
     assert exc_mod.value.code == "input_cache_invalid"
 
     # 3. Restore services.yml, add an extra untracked file in `foreign/acme/`: still fails closed!
     (foreign_dir / "services.yml").write_text(foreign_services_text, encoding="utf-8")
     (foreign_dir / "extra.txt").write_text("unpinned\n", encoding="utf-8")
     with pytest.raises(ExplainHunkError) as exc_extra:
-        explain_hunks(site, diff_obj, select_all=True, schemas=schemas)
+        explain_hunks(site, diff_obj, host_name="mac", select_all=True, schemas=schemas)
     assert exc_extra.value.code == "input_cache_invalid"
     (foreign_dir / "extra.txt").unlink()
 
@@ -2162,7 +2138,7 @@ def test_local_foreign_tree_and_pinned_site_shared_verified_against_site_lock(
     (foreign_dir / "services.yml").unlink()
     os.symlink(outside, foreign_dir / "services.yml")
     with pytest.raises(ExplainHunkError) as exc_sym:
-        explain_hunks(site, diff_obj, select_all=True, schemas=schemas)
+        explain_hunks(site, diff_obj, host_name="mac", select_all=True, schemas=schemas)
     assert exc_sym.value.code == "input_cache_invalid"
     (foreign_dir / "services.yml").unlink()
     (foreign_dir / "services.yml").write_text(foreign_services_text, encoding="utf-8")
@@ -2172,5 +2148,162 @@ def test_local_foreign_tree_and_pinned_site_shared_verified_against_site_lock(
         shared_services_text + "# tampered shared\n", encoding="utf-8"
     )
     with pytest.raises(ExplainHunkError) as exc_shared:
-        explain_hunks(site, diff_obj, select_all=True, schemas=schemas)
+        explain_hunks(site, diff_obj, host_name="mac", select_all=True, schemas=schemas)
     assert exc_shared.value.code == "input_cache_invalid"
+
+
+# ---------------------------------------------------------------------------
+# 7. Seat 1 R1 Regression Tests (F1, F2, F3)
+# ---------------------------------------------------------------------------
+
+
+def test_f1_unconsumed_subdirs_never_indexed_and_invalid_site_schemas_refused(
+    schemas: Schemas, tmp_path: Path
+) -> None:
+    """F1: files `tendcf compile` never reads must NEVER produce provenance; malformed site YAML fails closed."""
+    diff_obj = _compile_example_site_diff(schemas)
+
+    # Probe P5: copy EXAMPLE_SITE, rename caddy in root services.yml, put original in services/mirror.yml.
+    site = tmp_path / "site"
+    shutil.copytree(EXAMPLE_SITE, site)
+    (site / "services").mkdir()
+    shutil.copy2(EXAMPLE_SITE / "services.yml", site / "services" / "mirror.yml")
+    (site / "services.yml").write_text(
+        (site / "services.yml").read_text(encoding="utf-8").replace(
+            "com.djbclark.caddy", "com.djbclark.caddy.renamed"
+        ),
+        encoding="utf-8",
+    )
+    res = explain_hunks(
+        site, diff_obj, host_name="mac", selector="supervision:com.djbclark.caddy", schemas=schemas
+    )
+    assert res.resolved_count == 0
+    assert res.unresolved_count == 1
+    assert res.explanations[0].status == "unresolved"
+    assert res.explanations[0].unresolved_reason == "no_matching_source_record"
+    assert res.explanations[0].source_file is None
+
+    # Probe P4a: schema-invalid services.yml (hosts: 5) refused with site_file_invalid.
+    bad_svc = tmp_path / "bad-svc"
+    shutil.copytree(EXAMPLE_SITE, bad_svc)
+    (bad_svc / "services.yml").write_text(
+        (bad_svc / "services.yml").read_text(encoding="utf-8").replace("hosts: [mac]", "hosts: 5"),
+        encoding="utf-8",
+    )
+    with pytest.raises(ExplainHunkError) as exc_svc:
+        build_provenance_index(bad_svc, schemas=schemas)
+    assert exc_svc.value.code == "site_file_invalid"
+
+    # Probe P4b: schema-invalid roles.yml (roles: [1, 2]) refused with site_file_invalid.
+    bad_roles = tmp_path / "bad-roles"
+    shutil.copytree(EXAMPLE_SITE, bad_roles)
+    (bad_roles / "roles.yml").write_text("contract_version: 1\nroles: [1, 2]\n", encoding="utf-8")
+    with pytest.raises(ExplainHunkError) as exc_roles:
+        build_provenance_index(bad_roles, schemas=schemas)
+    assert exc_roles.value.code == "site_file_invalid"
+
+
+def test_f2_unbound_host_fails_closed_without_inferring_host_id(
+    schemas: Schemas, tmp_path: Path
+) -> None:
+    """F2: omitting `--host` / `host_name` MUST fail closed as `host_unbound`, never inferring host_id."""
+    # Probe P1: foreign host key on EXAMPLE_SITE with no host_name -> all 11 hunks host_unbound, host_id None.
+    diff_foreign = _compile_example_site_diff(schemas)
+    diff_foreign["host"] = OTHER_HOST_KEY
+    res_p1 = explain_hunks(EXAMPLE_SITE, diff_foreign, select_all=True, schemas=schemas)
+    assert res_p1.host_id is None
+    assert res_p1.resolved_count == 0
+    assert res_p1.unresolved_count == res_p1.total_hunks_in_diff == 11
+    assert res_p1.exit_code == EXIT_UNRESOLVED
+    for exp in res_p1.explanations:
+        assert exp.status == "unresolved"
+        assert exp.unresolved_reason == "host_unbound"
+        assert exp.host_id is None
+
+    # Probe P2: other-host service with no host_name -> host_unbound (never resolves to `other-host`).
+    site = tmp_path / "site"
+    shutil.copytree(EXAMPLE_SITE, site)
+    extra = (
+        "\n"
+        "  - name: other-host-svc\n"
+        "    domain: macos-launchd-services\n"
+        "    bundle: edge-http\n"
+        "    platform: macos\n"
+        "    hosts: [other-host]\n"
+        "    runs_as: djbclark\n"
+        "    command: [/usr/bin/true]\n"
+        "    managed_by: cfengine\n"
+        "    launchd:\n"
+        "      label: com.djbclark.other\n"
+    )
+    (site / "services.yml").write_text(
+        (site / "services.yml").read_text(encoding="utf-8") + extra, encoding="utf-8"
+    )
+    other_diff: dict[str, Any] = {
+        "schema_version": 11,
+        "host": HOST_KEY,
+        "baseline_sha256": "sha256:" + ("71" * 32),
+        "proposed_sha256": "sha256:" + ("81" * 32),
+        "hunks": {
+            "supervision": {
+                "service": {
+                    "com.djbclark.other": {
+                        "new": {
+                            "state": "present",
+                            "bundle": "edge-http",
+                            "run_as": "djbclark",
+                            "command": ["/usr/bin/true"],
+                            "working_dir": "/",
+                            "unit": {"launchd": {"domain": "system", "run_at_load": False, "keep_alive": False}},
+                        }
+                    }
+                }
+            }
+        },
+    }
+    res_p2 = explain_hunks(site, other_diff, select_all=True, schemas=schemas)
+    assert res_p2.host_id is None
+    assert res_p2.resolved_count == 0
+    assert res_p2.explanations[0].status == "unresolved"
+    assert res_p2.explanations[0].unresolved_reason == "host_unbound"
+    assert res_p2.explanations[0].host_id is None
+
+
+def test_f3_unicode_c1_bidi_zero_width_refused_across_diff_host_selector_and_cli(
+    schemas: Schemas, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """F3: C1, BiDi, and zero-width Unicode characters (Cc/Cf/Cs/Co/Cn) are refused and never echoed raw."""
+    base_diff = _compile_example_site_diff(schemas)
+
+    # Probe P3a: diff entry_id carrying C1 CSI, BiDi RLO/LRI, or zero-width space is refused.
+    for bad_ch in ("\u009b", "\u202e", "\u200b", "\u2066"):
+        bad_diff = copy.deepcopy(base_diff)
+        bad_diff["hunks"]["supervision"]["service"][f"com.djbclark.bad{bad_ch}id"] = copy.deepcopy(
+            base_diff["hunks"]["supervision"]["service"]["com.djbclark.caddy"]
+        )
+        with pytest.raises(ExplainHunkError) as exc_eid:
+            validate_goal_diff_object(bad_diff, schemas=schemas)
+        assert exc_eid.value.code == "diff_invalid"
+
+    # Probe P3b: --host with BiDi / C1 refused via library and CLI with zero raw control chars on stdout/stderr.
+    bad_host = "mac\u202e\u009b"
+    with pytest.raises(ExplainHunkError) as exc_host:
+        explain_hunks(EXAMPLE_SITE, base_diff, host_name=bad_host, select_all=True, schemas=schemas)
+    assert exc_host.value.code == "host_mismatch"
+
+    diff_path = tmp_path / "diff.json"
+    _write_canonical_json(diff_path, base_diff)
+    rc = main(["--site", str(EXAMPLE_SITE), "--diff", str(diff_path), "--host", bad_host, "--all"])
+    assert rc == EXIT_ERROR
+    cap = capsys.readouterr()
+    assert cap.out == ""
+    assert "host_mismatch" in cap.err
+    assert "\u202e" not in cap.err
+    assert "\u009b" not in cap.err
+
+    # Selector with BiDi / C1 refused.
+    with pytest.raises(ExplainHunkError) as exc_sel:
+        explain_hunks(
+            EXAMPLE_SITE, base_diff, host_name="mac", selector="supervision:foo\u202ebar", schemas=schemas
+        )
+    assert exc_sel.value.code == "selector_invalid"

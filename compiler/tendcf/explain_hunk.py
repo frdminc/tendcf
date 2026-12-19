@@ -15,27 +15,40 @@ Non-negotiable architectural invariants:
        - `inherits_plugin_trust: True`
      No consumer may mistake compiler provenance for device-verified consent
      authority.
-  3. Cryptographic digest binding (fail-closed):
-     Every query binds to the verified RFC 8785 canonical `goal_diff_sha256`
-     plus `baseline_goal_sha256` and `proposed_goal_sha256`. Caller-supplied
-     expected digests are checked in constant time (`hmac.compare_digest`);
-     any mismatch fails closed with `ExplainHunkError("diff_digest_mismatch")`.
-  4. Fail-closed provenance resolution:
-     Any hunk in `goal-diff.json` that cannot be traced to the supplied Site
-     Model tree (e.g., manual edit, wrong host, missing foreign input cache,
-     or removed entry without a baseline tree) is explicitly marked
-     `status: "unresolved"` — NEVER guessed or fabricated.
+  3. Digest reporting & fail-closed verification:
+     Every query reports the canonical RFC 8785 `goal_diff_sha256` plus
+     `baseline_goal_sha256` and `proposed_goal_sha256`. When caller-supplied
+     `expected_*_sha256` digests are given, they are verified in constant time
+     (`hmac.compare_digest`), failing closed with
+     `ExplainHunkError("diff_digest_mismatch")` on any mismatch.
+  4. Fail-closed provenance resolution & scope limits:
+     - Indexes ONLY the files `tendcf compile` actually consumes (`services.yml`,
+       `roles.yml`, `launchd-writers.yml`, `user-scope.yml`, `device-trust.json`,
+       and `site.lock` / verified `site-shared` / foreign cache inputs), validated
+       against the same JSON Schemas. Unconsumed layouts (e.g. `services/`,
+       `roles/`, `hosts/`, `interlocks/`, `fleet.yml`) are never indexed.
+     - Never infers `host_id` from records: when no `--host` is supplied, every
+       host-dependent hunk is marked `status: "unresolved"` (`host_unbound`).
+     - Attribution matches isolated per-record renders (answering "which Site
+       Model record defines this entry", distinct from §9.5 revert-and-diff
+       causal attribution). Service rendering currently supports `launchd` only;
+       `systemd`/`runit` service hunks fail closed as `rendered_entry_mismatch`.
+     - Any hunk in `goal-diff.json` that cannot be traced to the supplied Site
+       Model tree (e.g., manual edit, wrong host, unbound host, missing foreign
+       input cache, or removed entry without a baseline tree) is explicitly
+       marked `status: "unresolved"` — NEVER guessed or fabricated.
   5. Strict parsing & `L6` diagnostic opacity:
      - Refuses duplicate JSON/YAML keys, `NaN`/`Infinity`, symlinks escaping
-       or inside the site directory (`O_NOFOLLOW`), and path traversal in
-       selectors or site files.
+       or inside the site directory (`O_NOFOLLOW`), Unicode control/format/BiDi
+       characters (`Cc`/`Cf`/`Cs`/`Co`/`Cn`), and path traversal in selectors
+       or site files.
      - Emits strictly repo-relative POSIX paths (NEVER absolute host
        filesystem paths), NEVER stores or echoes `file.source` blob bytes
        (hashes strictly in-stream via `O_NOFOLLOW` to verify rendered entry
        digests), NEVER echoes env var values, command arguments, or author prose.
 
 Standalone CLI entrypoint:
-    python -m tendcf.explain_hunk --site <dir> --diff <goal-diff.json> [--hunk <domain>:<entry> | --all] [--plain]
+    python -m tendcf.explain_hunk --site <dir> --diff <goal-diff.json> --host <name> [--hunk <domain>:<entry> | --all] [--plain]
 """
 
 from __future__ import annotations
@@ -228,7 +241,21 @@ def _has_control_chars(text: str) -> bool:
         code = ord(ch)
         if code < 0x20 or code == 0x7F or code in (0xFFFE, 0xFFFF):
             return True
+        if unicodedata.category(ch).startswith("C"):
+            return True
     return False
+
+
+def _sanitize_diagnostic_text(text: str) -> str:
+    """Escape any Unicode control/format/BiDi characters before emitting stderr diagnostics."""
+    out: list[str] = []
+    for ch in text:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F or code in (0xFFFE, 0xFFFF) or unicodedata.category(ch).startswith("C"):
+            out.append(f"\\u{code:04x}" if code <= 0xFFFF else f"\\U{code:08x}")
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 def _validate_confined_relpath(raw: Any, *, label: str) -> tuple[str, ...]:
@@ -2096,6 +2123,19 @@ def _make_lock_pin(
     )
 
 
+def _validate_site_doc_schema(
+    doc: _ParsedSiteDoc,
+    schema_name: str,
+    schemas: Schemas,
+) -> None:
+    try:
+        errs = schemas.opaque_errors(schema_name, doc.data)
+    except SiteModelError:
+        raise ExplainHunkError("schema_unavailable", f"unable to validate {doc.relpath} against {schema_name}") from None
+    if errs:
+        raise ExplainHunkError("site_file_invalid", f"{doc.relpath} failed {schema_name} validation")
+
+
 def _load_site_layer_dir_fd(
     layer_fd: int,
     *,
@@ -2104,6 +2144,7 @@ def _load_site_layer_dir_fd(
     allow_private_files: bool,
     namespace: str | None,
     lock_pin: LockPinInfo | None,
+    schemas: Schemas,
     hosts_by_name: dict[str, HostRecord],
     hosts_by_key: dict[str, HostRecord],
     roles: dict[str, RoleRecord],
@@ -2119,7 +2160,16 @@ def _load_site_layer_dir_fd(
     user_link_writers: list[UserScopeLinkWriterRecord],
     device_trusts: dict[str, DeviceTrustRecord],
 ) -> str | None:
-    """Index one confined site/layer directory descriptor. Returns default device-trust relpath if found."""
+    """Index ONLY the compiler-consumed files in one confined site/layer directory descriptor.
+
+    Matches `tendcf compile` (`sitemodel.load_site_model`, `user_scope`, `cli.py`):
+    - Private layers: `roles.yml`, `launchd-writers.yml`, `device-trust.json`,
+      `services.yml`, and `user-scope.yml`.
+    - Shared / foreign layers: `services.yml` and `user-scope.yml`.
+    Unconsumed layouts (`services/`, `roles/`, `hosts/`, `interlocks/`, `fleet.yml`)
+    are intentionally NOT indexed so provenance can never be fabricated from files
+    that `tendcf compile` never reads.
+    """
     names = _list_dir_entries_fd(layer_fd, rel_label=rel_prefix or ".")
     name_set = set(names)
 
@@ -2134,97 +2184,51 @@ def _load_site_layer_dir_fd(
     default_dt_rel: str | None = None
 
     if allow_private_files:
-        for fleet_name in ("fleet.yml", "fleet.yaml", "fleet.json"):
-            if fleet_name in name_set:
-                _extract_host_records(
-                    _read_and_parse(fleet_name),
-                    hosts_by_name=hosts_by_name,
-                    hosts_by_key=hosts_by_key,
-                )
-        if "hosts" in name_set:
-            for doc in _load_subdir_docs(layer_fd, "hosts", rel_prefix=rel_prefix):
-                _extract_host_records(doc, hosts_by_name=hosts_by_name, hosts_by_key=hosts_by_key)
+        if "roles.yml" in name_set:
+            roles_doc = _read_and_parse("roles.yml")
+            _validate_site_doc_schema(roles_doc, "roles.schema.json", schemas)
+            _extract_role_records(roles_doc, roles=roles)
 
-        for roles_name in ("roles.yml", "roles.yaml", "roles.json"):
-            if roles_name in name_set:
-                _extract_role_records(_read_and_parse(roles_name), roles=roles)
-        if "roles" in name_set:
-            for doc in _load_subdir_docs(layer_fd, "roles", rel_prefix=rel_prefix):
-                _extract_role_records(doc, roles=roles)
-
-        for lw_name in ("launchd-writers.yml", "launchd-writers.yaml", "launchd-writers.json"):
-            if lw_name in name_set:
-                _extract_unit_writers_doc(
-                    _read_and_parse(lw_name), layer=layer, unit_writers=unit_writers
-                )
+        if "launchd-writers.yml" in name_set:
+            lw_doc = _read_and_parse("launchd-writers.yml")
+            _validate_site_doc_schema(lw_doc, "launchd-writers.schema.json", schemas)
+            _extract_unit_writers_doc(lw_doc, layer=layer, unit_writers=unit_writers)
 
         if "device-trust.json" in name_set:
             dt_doc = _read_and_parse("device-trust.json")
             device_trusts[dt_doc.relpath] = _extract_device_trust_doc(dt_doc)
             default_dt_rel = dt_doc.relpath
 
-        # Load any host-referenced device-trust files confined under this layer root.
-        for hrec in list(hosts_by_name.values()):
-            if hrec.device_trust_relpath and hrec.device_trust_relpath not in device_trusts:
-                dt_posix, dt_raw = _read_relpath_under_fd(
-                    layer_fd,
-                    hrec.device_trust_relpath,
-                    label="device_trust",
-                    max_bytes=MAX_SITE_FILE_BYTES,
-                )
-                dt_doc = _strict_parse_site_doc(dt_raw, relpath=dt_posix)
-                device_trusts[dt_posix] = _extract_device_trust_doc(dt_doc)
+    if "services.yml" in name_set:
+        svc_doc = _read_and_parse("services.yml")
+        _validate_site_doc_schema(svc_doc, "services.schema.json", schemas)
+        _extract_services_doc(
+            svc_doc,
+            layer=layer,
+            namespace=namespace,
+            lock_pin=lock_pin,
+            supervision_domains=supervision_domains,
+            bundles=bundles,
+            services=services,
+            interlocks=interlocks,
+        )
 
-    for svc_name in ("services.yml", "services.yaml", "services.json"):
-        if svc_name in name_set:
-            _extract_services_doc(
-                _read_and_parse(svc_name),
-                layer=layer,
-                namespace=namespace,
-                lock_pin=lock_pin,
-                supervision_domains=supervision_domains,
-                bundles=bundles,
-                services=services,
-                interlocks=interlocks,
-            )
-    if "services" in name_set:
-        for doc in _load_subdir_docs(layer_fd, "services", rel_prefix=rel_prefix):
-            _extract_services_doc(
-                doc,
-                layer=layer,
-                namespace=namespace,
-                lock_pin=lock_pin,
-                supervision_domains=supervision_domains,
-                bundles=bundles,
-                services=services,
-                interlocks=interlocks,
-            )
-
-    if "interlocks" in name_set:
-        for doc in _load_subdir_docs(layer_fd, "interlocks", rel_prefix=rel_prefix):
-            _extract_interlocks_doc(
-                doc,
-                layer=layer,
-                namespace=namespace,
-                lock_pin=lock_pin,
-                interlocks=interlocks,
-            )
-
-    for us_name in ("user-scope.yml", "user-scope.yaml", "user-scope.json"):
-        if us_name in name_set:
-            _extract_user_scope_doc(
-                _read_and_parse(us_name),
-                layer=layer,
-                namespace=namespace,
-                lock_pin=lock_pin,
-                user_scope_domains=user_scope_domains,
-                bundles=bundles,
-                user_trees=user_trees,
-                user_files=user_files,
-                user_symlinks=user_symlinks,
-                user_link_writers=user_link_writers,
-                layer_fd=layer_fd,
-            )
+    if "user-scope.yml" in name_set:
+        us_doc = _read_and_parse("user-scope.yml")
+        _validate_site_doc_schema(us_doc, "user-scope.schema.json", schemas)
+        _extract_user_scope_doc(
+            us_doc,
+            layer=layer,
+            namespace=namespace,
+            lock_pin=lock_pin,
+            user_scope_domains=user_scope_domains,
+            bundles=bundles,
+            user_trees=user_trees,
+            user_files=user_files,
+            user_symlinks=user_symlinks,
+            user_link_writers=user_link_writers,
+            layer_fd=layer_fd,
+        )
 
     return default_dt_rel
 
@@ -2332,41 +2336,47 @@ def build_provenance_index(
             schemas=active_schemas,
         )
 
-        # 1. Primary `site-private` layer (root, plus optional `site/` layout if present).
-        default_dt_rel = _load_site_layer_dir_fd(
-            site_fd,
-            layer="site-private",
-            rel_prefix="",
-            allow_private_files=True,
-            namespace=None,
-            lock_pin=None,
-            hosts_by_name=hosts_by_name,
-            hosts_by_key=hosts_by_key,
-            roles=roles,
-            supervision_domains=supervision_domains,
-            user_scope_domains=user_scope_domains,
-            bundles=bundles,
-            services=services,
-            interlocks=interlocks,
-            unit_writers=unit_writers,
-            user_trees=user_trees,
-            user_files=user_files,
-            user_symlinks=user_symlinks,
-            user_link_writers=user_link_writers,
-            device_trusts=device_trusts,
-        )
-
+        # 1. Primary `site-private` layer (root, or `site/` subdir matching `workspace.py`).
         root_names = set(_list_dir_entries_fd(site_fd, rel_label="."))
-        if "site" in root_names:
+        has_root_model = any(
+            f in root_names
+            for f in ("services.yml", "roles.yml", "launchd-writers.yml", "user-scope.yml", "device-trust.json")
+        )
+        if has_root_model or "site" not in root_names:
+            default_dt_rel = _load_site_layer_dir_fd(
+                site_fd,
+                layer="site-private",
+                rel_prefix="",
+                allow_private_files=True,
+                namespace=None,
+                lock_pin=None,
+                schemas=active_schemas,
+                hosts_by_name=hosts_by_name,
+                hosts_by_key=hosts_by_key,
+                roles=roles,
+                supervision_domains=supervision_domains,
+                user_scope_domains=user_scope_domains,
+                bundles=bundles,
+                services=services,
+                interlocks=interlocks,
+                unit_writers=unit_writers,
+                user_trees=user_trees,
+                user_files=user_files,
+                user_symlinks=user_symlinks,
+                user_link_writers=user_link_writers,
+                device_trusts=device_trusts,
+            )
+        else:
             sub_fd = _open_dir_confined(site_fd, "site", rel_label="site")
             try:
-                sub_dt = _load_site_layer_dir_fd(
+                default_dt_rel = _load_site_layer_dir_fd(
                     sub_fd,
                     layer="site-private",
                     rel_prefix="site",
                     allow_private_files=True,
                     namespace=None,
                     lock_pin=None,
+                    schemas=active_schemas,
                     hosts_by_name=hosts_by_name,
                     hosts_by_key=hosts_by_key,
                     roles=roles,
@@ -2382,8 +2392,6 @@ def build_provenance_index(
                     user_link_writers=user_link_writers,
                     device_trusts=device_trusts,
                 )
-                if default_dt_rel is None:
-                    default_dt_rel = sub_dt
             finally:
                 os.close(sub_fd)
 
@@ -2414,6 +2422,7 @@ def build_provenance_index(
                     allow_private_files=False,
                     namespace=None,
                     lock_pin=shared_pin,
+                    schemas=active_schemas,
                     hosts_by_name=hosts_by_name,
                     hosts_by_key=hosts_by_key,
                     roles=roles,
@@ -2449,6 +2458,7 @@ def build_provenance_index(
                     allow_private_files=False,
                     namespace=None,
                     lock_pin=shared_pin,
+                    schemas=active_schemas,
                     hosts_by_name=hosts_by_name,
                     hosts_by_key=hosts_by_key,
                     roles=roles,
@@ -2493,6 +2503,7 @@ def build_provenance_index(
         ) -> None:
             if svc_raw is not None and svc_path is not None:
                 svc_doc = _strict_parse_site_doc(svc_raw, relpath=svc_path)
+                _validate_site_doc_schema(svc_doc, "services.schema.json", active_schemas)
                 _extract_services_doc(
                     svc_doc,
                     layer="foreign-pinned",
@@ -2505,6 +2516,7 @@ def build_provenance_index(
                 )
             if us_raw is not None and us_path is not None:
                 us_doc = _strict_parse_site_doc(us_raw, relpath=us_path)
+                _validate_site_doc_schema(us_doc, "user-scope.schema.json", active_schemas)
                 _extract_user_scope_doc(
                     us_doc,
                     layer="foreign-pinned",
@@ -2895,43 +2907,27 @@ def _record_applies_to_host(
     roles: Mapping[str, RoleRecord],
     host_roles: tuple[str, ...] = (),
 ) -> tuple[bool, str | None, str | None, tuple[str, ...]]:
-    """Return `(matches, resolved_host_id, assignment_via, role_names)` for a record."""
-    role_rec = roles.get(role) if role is not None else None
-    if host_name is not None:
-        via_hosts = host_name in hosts
-        via_role = (role_rec is not None and role_rec.main == host_name) or (
-            role is not None and role in host_roles
-        )
-        if via_hosts and via_role:
-            assert role is not None
-            return True, host_name, "direct-hosts-and-role", (role,)
-        if via_hosts:
-            return True, host_name, "direct-hosts", ()
-        if via_role:
-            assert role is not None
-            return True, host_name, "role", (role,)
-        return False, None, None, ()
+    """Return `(matches, resolved_host_id, assignment_via, role_names)` for a record.
 
-    # No explicit host_name or host inventory: infer uniquely where unambiguous.
-    inferred_hosts: set[str] = set(hosts)
-    via_role_only = False
-    if role_rec is not None and role_rec.main is not None:
-        inferred_hosts.add(role_rec.main)
-        via_role_only = not hosts
-    if not inferred_hosts:
+    Fail-closed (F2): when `host_name` is None (unbound), NEVER infer host identity
+    from records — always return `(False, None, None, ())`.
+    """
+    if host_name is None:
         return False, None, None, ()
-    inferred_id = next(iter(inferred_hosts)) if len(inferred_hosts) == 1 else None
-    if hosts and role_rec is not None and role_rec.main is not None:
+    role_rec = roles.get(role) if role is not None else None
+    via_hosts = host_name in hosts
+    via_role = (role_rec is not None and role_rec.main == host_name) or (
+        role is not None and role in host_roles
+    )
+    if via_hosts and via_role:
         assert role is not None
-        via = "direct-hosts-and-role"
-        rnames: tuple[str, ...] = (role,)
-    elif via_role_only and role is not None:
-        via = "role"
-        rnames = (role,)
-    else:
-        via = "direct-hosts"
-        rnames = ()
-    return True, inferred_id, via, rnames
+        return True, host_name, "direct-hosts-and-role", (role,)
+    if via_hosts:
+        return True, host_name, "direct-hosts", ()
+    if via_role:
+        assert role is not None
+        return True, host_name, "role", (role,)
+    return False, None, None, ()
 
 
 def _resolve_user_dest(
@@ -3020,10 +3016,16 @@ def _resolve_user_owner_group(
     return None, None
 
 
-def _platform_allowed(platforms: tuple[str, ...], host_rec: HostRecord | None) -> bool:
-    if not platforms or host_rec is None or not host_rec.platform:
+def _platform_allowed(
+    platforms: tuple[str, ...],
+    host_rec: HostRecord | None,
+    *,
+    effective_platform: str | None = None,
+) -> bool:
+    plat = effective_platform or (host_rec.platform if host_rec is not None else None)
+    if not platforms or not plat:
         return True
-    return host_rec.platform in platforms
+    return plat in platforms
 
 
 def _resolve_single_hunk(
@@ -3033,6 +3035,8 @@ def _resolve_single_hunk(
     host_rec: HostRecord | None,
     effective_host_name: str | None,
     effective_host_users: Mapping[str, HostUser],
+    effective_platform: str | None = None,
+    effective_supervisor: str | None = None,
     from_baseline: bool = False,
 ) -> HunkExplanation:
     host_file = host_rec.source_file if host_rec is not None else None
@@ -3086,8 +3090,10 @@ def _resolve_single_hunk(
             relationships=rels,
         )
 
-    # 2. Coverage changes.
+    # 2. Coverage changes (require bound host identity; fail closed as `host_unbound`).
     if hunk.operation == "coverage-change":
+        if effective_host_name is None:
+            return _unresolved("host_unbound")
         expected_cov = hunk.old_coverage if from_baseline else hunk.new_coverage
         rels: dict[str, Any] = {
             **resolved_rels,
@@ -3126,7 +3132,8 @@ def _resolve_single_hunk(
             )
 
         if hunk.domain == "supervision":
-            if host_rec is not None and host_rec.supervisor == "nixos":
+            sup = effective_supervisor or (host_rec.supervisor if host_rec is not None else None)
+            if sup == "nixos":
                 if not from_baseline and hunk.new_coverage == "undeclared":
                     return _unresolved("removed_domain_still_present_in_site_model")
                 if expected_cov != "deliberately-unmanaged":
@@ -3149,12 +3156,13 @@ def _resolve_single_hunk(
                     relationships={**rels, "derived_from_supervisor": "nixos"},
                 )
             # Find the Site Model domain used by selected cfengine services on this host.
+            plat = effective_platform or (host_rec.platform if host_rec is not None else None)
             active_doms: set[str] = set()
             active_roles: set[str] = set()
             for svc in index.services:
                 if svc.managed_by != "cfengine":
                     continue
-                if host_rec is not None and host_rec.platform and svc.platform and svc.platform != host_rec.platform:
+                if plat and svc.platform and svc.platform != plat:
                     continue
                 ok, _, _, rnames = _record_applies_to_host(
                     svc.hosts, svc.role, host_name=effective_host_name, roles=index.roles, host_roles=host_roles
@@ -3193,30 +3201,6 @@ def _resolve_single_hunk(
                         lock_pin=drec.lock_pin,
                         relationships={**rels, "site_domain": drec.domain_name},
                     )
-            if len(index.supervision_domains) == 1:
-                drec = next(iter(index.supervision_domains.values()))
-                if not from_baseline and hunk.new_coverage == "undeclared":
-                    return _unresolved("removed_domain_still_present_in_site_model")
-                if drec.coverage != expected_cov:
-                    return _unresolved("rendered_entry_mismatch")
-                return HunkExplanation(
-                    hunk_index=hunk.hunk_index,
-                    key_path=hunk.key_path,
-                    domain=hunk.domain,
-                    kind=hunk.kind,
-                    entry_id=hunk.entry_id,
-                    operation=hunk.operation,
-                    status="resolved",
-                    layer=drec.layer,
-                    source_file=drec.source_file,
-                    source_line=drec.source_line,
-                    host_id=effective_host_name,
-                    host_file=host_file,
-                    host_line=host_line,
-                    site_domain=drec.domain_name,
-                    lock_pin=drec.lock_pin,
-                    relationships={**rels, "site_domain": drec.domain_name},
-                )
             reason = (
                 "removed_domain_not_in_supplied_site_model"
                 if hunk.new_coverage == "undeclared"
@@ -3255,6 +3239,10 @@ def _resolve_single_hunk(
             relationships={**rels, "site_domain": drec.domain_name},
         )
 
+    # All remaining hunk kinds are host-dependent: fail closed when host is unbound (F2).
+    if effective_host_name is None:
+        return _unresolved("host_unbound")
+
     # 3. `device-trust` domain hunks.
     if hunk.domain == "device-trust":
         dt_rel = (
@@ -3286,10 +3274,11 @@ def _resolve_single_hunk(
                 host_assignment_via="device-trust",
                 relationships=resolved_rels,
             )
-        if hunk.kind == "supervisor" and hunk.entry_id == "host" and host_rec is not None and host_rec.supervisor:
+        sup_eff = effective_supervisor or (host_rec.supervisor if host_rec is not None else None)
+        if hunk.kind == "supervisor" and hunk.entry_id == "host" and sup_eff:
             if hunk.operation == "remove" and not from_baseline:
                 return _unresolved("removed_entry_still_present_in_site_model")
-            synth_sup = {"name": host_rec.supervisor, "state": "present"}
+            synth_sup = {"name": sup_eff, "state": "present"}
             if not _canonical_entry_matches(synth_sup, target_entry):
                 return _unresolved("rendered_entry_mismatch")
             return HunkExplanation(
@@ -3301,13 +3290,13 @@ def _resolve_single_hunk(
                 operation=hunk.operation,
                 status="resolved",
                 layer="compiler-derived",
-                source_file=host_rec.source_file,
-                source_line=host_rec.source_line,
-                host_id=host_rec.host_name,
-                host_file=host_rec.source_file,
-                host_line=host_rec.source_line,
+                source_file=host_file,
+                source_line=host_line,
+                host_id=effective_host_name,
+                host_file=host_file,
+                host_line=host_line,
                 host_assignment_via="compiler-derived",
-                relationships={**resolved_rels, "derived_from_supervisor": host_rec.supervisor},
+                relationships={**resolved_rels, "derived_from_supervisor": sup_eff},
             )
         reason = (
             "removed_entry_not_in_supplied_site_model"
@@ -3318,6 +3307,8 @@ def _resolve_single_hunk(
 
     # 4. `supervision` domain hunks (`service`, `interlock`, `unit-writer`).
     if hunk.domain == "supervision":
+        plat = effective_platform or (host_rec.platform if host_rec is not None else None)
+        sup_eff = effective_supervisor or (host_rec.supervisor if host_rec is not None else None)
         if hunk.kind == "service":
             by_id = [s for s in index.services if hunk.entry_id in s.entry_ids]
             if not by_id:
@@ -3337,7 +3328,7 @@ def _resolve_single_hunk(
                 if svc.managed_by != "cfengine":
                     saw_non_cfengine = True
                     continue
-                if host_rec is not None and host_rec.platform and svc.platform and svc.platform != host_rec.platform:
+                if plat and svc.platform and svc.platform != plat:
                     continue
                 ok, inferred_host, via, rnames = _record_applies_to_host(
                     svc.hosts, svc.role, host_name=effective_host_name, roles=index.roles, host_roles=host_roles
@@ -3355,7 +3346,7 @@ def _resolve_single_hunk(
             svc, inferred_host, via, rnames = matched_svcs[0]
             if hunk.operation == "remove" and not from_baseline:
                 return _unresolved("removed_entry_still_present_in_site_model")
-            sup_name = host_rec.supervisor if (host_rec is not None and host_rec.supervisor) else "launchd"
+            sup_name = sup_eff if sup_eff else "launchd"
             rendered_digest = svc.rendered_by_supervisor.get(sup_name, {}).get(hunk.entry_id)
             bundle_rec = index.bundles.get(("supervision", svc.bundle)) if svc.bundle else None
             if (
@@ -3379,8 +3370,6 @@ def _resolve_single_hunk(
                 "covering_unit_writers": covering_writers,
                 "env_keys": list(svc.env_keys),
             }
-            if inferred_host is None and svc.hosts:
-                rels["candidate_hosts"] = list(svc.hosts)
             return HunkExplanation(
                 hunk_index=hunk.hunk_index,
                 key_path=hunk.key_path,
@@ -3392,7 +3381,7 @@ def _resolve_single_hunk(
                 layer=svc.layer,
                 source_file=svc.source_file,
                 source_line=svc.source_line,
-                host_id=effective_host_name or inferred_host,
+                host_id=effective_host_name,
                 host_file=host_file,
                 host_line=host_line,
                 host_assignment_via=via,
@@ -3420,27 +3409,24 @@ def _resolve_single_hunk(
                 return _unresolved("ambiguous_source_match")
 
             il = matched_ils[0]
-            # Find services on this host that pull in the interlock's bundle.
+            # Find services on this bound host that pull in the interlock's bundle.
             linked_services: list[str] = []
             pulled_roles: set[str] = set()
-            inferred_hosts: set[str] = set()
             via_direct = False
             for svc in index.services:
                 if svc.managed_by != "cfengine" or svc.bundle != il.bundle:
                     continue
-                if host_rec is not None and host_rec.platform and svc.platform and svc.platform != host_rec.platform:
+                if plat and svc.platform and svc.platform != plat:
                     continue
-                ok, inf_h, via, rnames = _record_applies_to_host(
+                ok, _, via, rnames = _record_applies_to_host(
                     svc.hosts, svc.role, host_name=effective_host_name, roles=index.roles, host_roles=host_roles
                 )
                 if ok:
                     linked_services.append(svc.service_name)
                     pulled_roles.update(rnames)
-                    if inf_h is not None:
-                        inferred_hosts.add(inf_h)
                     if via in ("direct-hosts", "direct-hosts-and-role"):
                         via_direct = True
-            if effective_host_name is not None and il.bundle is not None and not linked_services:
+            if not linked_services:
                 return _unresolved("interlock_bundle_not_selected_for_host")
             if hunk.operation == "remove" and not from_baseline:
                 return _unresolved("removed_entry_still_present_in_site_model")
@@ -3458,7 +3444,6 @@ def _resolve_single_hunk(
             else:
                 via_str = None
             bundle_rec = index.bundles.get(("supervision", il.bundle)) if il.bundle else None
-            inferred_host_id = next(iter(inferred_hosts)) if len(inferred_hosts) == 1 else None
             rels = {
                 **resolved_rels,
                 "enclosing_bundle": il.bundle,
@@ -3476,7 +3461,7 @@ def _resolve_single_hunk(
                 layer=il.layer,
                 source_file=il.source_file,
                 source_line=il.source_line,
-                host_id=effective_host_name or inferred_host_id,
+                host_id=effective_host_name,
                 host_file=host_file,
                 host_line=host_line,
                 host_assignment_via=via_str,
@@ -3489,6 +3474,8 @@ def _resolve_single_hunk(
             )
 
         if hunk.kind == "unit-writer":
+            if sup_eff and sup_eff != "launchd":
+                return _unresolved("rendered_entry_mismatch")
             matched_ws = [w for w in index.unit_writers if w.writer_key == hunk.entry_id]
             if not matched_ws:
                 reason = (
@@ -3534,7 +3521,7 @@ def _resolve_single_hunk(
                 host_id=effective_host_name,
                 host_file=host_file,
                 host_line=host_line,
-                host_assignment_via="direct-hosts" if effective_host_name else None,
+                host_assignment_via="direct-hosts",
                 relationships=rels,
             )
 
@@ -3556,7 +3543,7 @@ def _resolve_single_hunk(
             )
         matched_t: list[tuple[UserScopeTreeRecord, str | None, str | None, tuple[str, ...]]] = []
         for t in by_name:
-            if not _platform_allowed(t.platforms, host_rec):
+            if not _platform_allowed(t.platforms, host_rec, effective_platform=effective_platform):
                 continue
             ok, inf_h, via, rnames = _record_applies_to_host(
                 t.hosts, t.role, host_name=effective_host_name, roles=index.roles, host_roles=host_roles
@@ -3641,7 +3628,7 @@ def _resolve_single_hunk(
             )
         matched_f: list[tuple[UserScopeFileRecord, bool, str | None, str | None, tuple[str, ...]]] = []
         for frec, by_suffix in candidates_f:
-            if not _platform_allowed(frec.platforms, host_rec):
+            if not _platform_allowed(frec.platforms, host_rec, effective_platform=effective_platform):
                 continue
             ok, inf_h, via, rnames = _record_applies_to_host(
                 frec.hosts, frec.role, host_name=effective_host_name, roles=index.roles, host_roles=host_roles
@@ -3760,7 +3747,7 @@ def _resolve_single_hunk(
             )
         matched_s: list[tuple[UserScopeSymlinkRecord, bool, str | None, str | None, tuple[str, ...]]] = []
         for srec, by_suffix in candidates_s:
-            if not _platform_allowed(srec.platforms, host_rec):
+            if not _platform_allowed(srec.platforms, host_rec, effective_platform=effective_platform):
                 continue
             ok, inf_h, via, rnames = _record_applies_to_host(
                 srec.hosts, srec.role, host_name=effective_host_name, roles=index.roles, host_roles=host_roles
@@ -3873,7 +3860,7 @@ def _resolve_single_hunk(
             )
         matched_lw: list[tuple[UserScopeLinkWriterRecord, bool, str | None, str | None, tuple[str, ...]]] = []
         for lwrec, by_suffix in candidates_lw:
-            if not _platform_allowed(lwrec.platforms, host_rec):
+            if not _platform_allowed(lwrec.platforms, host_rec, effective_platform=effective_platform):
                 continue
             ok, inf_h, via, rnames = _record_applies_to_host(
                 lwrec.hosts, lwrec.role, host_name=effective_host_name, roles=index.roles, host_roles=host_roles
@@ -4083,6 +4070,8 @@ def explain_hunks(
     selectors: Sequence[str | tuple[str, str] | tuple[str, str, str]] | None = None,
     select_all: bool = False,
     host_name: str | None = None,
+    platform: str | None = None,
+    supervisor: str | None = None,
     host_users: Mapping[str, HostUser] | None = None,
     expected_diff_sha256: str | None = None,
     expected_baseline_sha256: str | None = None,
@@ -4151,7 +4140,7 @@ def explain_hunks(
                 schemas=active_schemas,
             )
 
-    # 3. Resolve host identity from diff host key + optional explicit host_name.
+    # 3. Resolve explicit host binding (F2: never infer host_id from records).
     host_rec = index.hosts_by_key.get(loaded_diff.host)
     if host_name is not None:
         if not isinstance(host_name, str) or not host_name or _has_control_chars(host_name):
@@ -4169,6 +4158,11 @@ def explain_hunks(
             )
         if host_rec is None:
             host_rec = named_rec
+
+    if platform is not None and (not isinstance(platform, str) or not platform or _has_control_chars(platform)):
+        raise ExplainHunkError("host_mismatch", "invalid platform argument")
+    if supervisor is not None and (not isinstance(supervisor, str) or not supervisor or _has_control_chars(supervisor)):
+        raise ExplainHunkError("host_mismatch", "invalid supervisor argument")
 
     effective_host_name = host_name or (host_rec.host_name if host_rec is not None else None)
     merged_users: dict[str, HostUser] = {}
@@ -4195,6 +4189,8 @@ def explain_hunks(
             host_rec=host_rec,
             effective_host_name=effective_host_name,
             effective_host_users=merged_users,
+            effective_platform=platform,
+            effective_supervisor=supervisor,
             from_baseline=False,
         )
         # For removals or domain retreats absent from current tree, consult baseline tree if supplied.
@@ -4202,7 +4198,11 @@ def explain_hunks(
             exp.status == "unresolved"
             and baseline_index is not None
             and exp.unresolved_reason
-            not in ("removed_entry_still_present_in_site_model", "removed_domain_still_present_in_site_model")
+            not in (
+                "host_unbound",
+                "removed_entry_still_present_in_site_model",
+                "removed_domain_still_present_in_site_model",
+            )
             and (href.operation == "remove" or (href.operation == "coverage-change" and href.new_coverage == "undeclared"))
         ):
             base_host_rec = baseline_index.hosts_by_key.get(loaded_diff.host) or (
@@ -4218,22 +4218,17 @@ def explain_hunks(
                 host_rec=base_host_rec,
                 effective_host_name=effective_host_name or (base_host_rec.host_name if base_host_rec else None),
                 effective_host_users=base_users,
+                effective_platform=platform,
+                effective_supervisor=supervisor,
                 from_baseline=True,
             )
             if base_exp.status == "resolved" or base_exp.unresolved_reason == "rendered_entry_mismatch":
                 exp = base_exp
         explanations.append(exp)
 
-    # Infer top-level host_id if every resolved explanation uniquely agrees on one host_id.
-    top_host_id = effective_host_name
-    if top_host_id is None:
-        unique_hosts = {e.host_id for e in explanations if e.host_id is not None}
-        if len(unique_hosts) == 1:
-            top_host_id = next(iter(unique_hosts))
-
     return ExplainHunkResult(
         host=loaded_diff.host,
-        host_id=top_host_id,
+        host_id=effective_host_name,
         host_file=host_rec.source_file if host_rec is not None else None,
         host_line=host_rec.source_line if host_rec is not None else None,
         goal_diff_sha256=loaded_diff.goal_diff_sha256,
@@ -4289,7 +4284,9 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Emit pretty-printed JSON instead of compact RFC 8785 canonical JSON",
     )
-    parser.add_argument("--host", default=None, help="Optional logical host name")
+    parser.add_argument("--host", default=None, help="Logical host name (required to bind host-dependent hunks)")
+    parser.add_argument("--platform", default=None, help="Optional host platform filter (darwin | linux)")
+    parser.add_argument("--supervisor", default=None, help="Optional host supervisor (launchd | systemd | runit | nixos)")
     parser.add_argument(
         "--user-home",
         action="append",
@@ -4365,6 +4362,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             selectors=args.hunk or None,
             select_all=args.select_all,
             host_name=args.host,
+            platform=args.platform,
+            supervisor=args.supervisor,
             host_users=host_users,
             expected_diff_sha256=args.expected_diff_sha256,
             expected_baseline_sha256=args.expected_baseline_sha256,
@@ -4377,7 +4376,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             schemas=schemas,
         )
     except ExplainHunkError as exc:
-        sys.stderr.write(f"explain-hunk: ERROR: {exc.code}: {exc.detail}\n")
+        sys.stderr.write(f"explain-hunk: ERROR: {exc.code}: {_sanitize_diagnostic_text(exc.detail)}\n")
         return EXIT_ERROR
 
     if args.plain:
