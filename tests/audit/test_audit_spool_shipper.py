@@ -2072,6 +2072,198 @@ class TestRound2HardeningRegressions(AuditSpoolShipperTestBase):
         self.assertEqual(list(archive.iterdir()), [])
         self.assertFalse(bad_idx.exists())
 
+    def test_recovery_retry_durability_for_witness_pin_dir_and_duplicate_state_dir(self) -> None:
+        _, entries, canons = self._make_events("spool-r3dur", host="r3dur-host", count=2)
+        b1 = shipper_mod.build_batch_envelope(entries[:1], device_id="r3dur-host")
+        b_both = shipper_mod.build_batch_envelope(entries[:2], device_id="r3dur-host")
+
+        orig_fsync = shipper_mod.os.fsync
+        orig_fsync_dir = shipper_mod.audit_log._fsync_dir_fd
+
+        # (a) Persistent fsync failure on quarantine.jsonl prevents ACK & queue deletion until cleared.
+        arch_q = self._mk_private_dir("arch-r3q")
+        drop_q = self._mk_private_dir("drop-r3q")
+        recv_q = shipper_mod.ArchiveReceiver(arch_q)
+        recv_q.receive_batch(b1, receive_ts="2026-12-18T22:00:00.000000Z")
+        sd_q = recv_q.stream_dir_for("r3dur-host", "tendcf")
+        with open(sd_q / "2026-12-18.jsonl", "ab") as fh:
+            fh.write(canons[1][:80])
+        shipper_mod.LocalArchiveTransport(drop_q).send_batch(b_both)
+        q_batch_file = drop_q / b_both.canonical_filename()
+
+        q_ino_box: dict[str, int | None] = {"ino": None}
+
+        def _fail_q_fsync(fd: int) -> None:
+            st = os.fstat(fd)
+            if stat.S_ISREG(st.st_mode):
+                try:
+                    q_st = os.lstat(sd_q / "quarantine.jsonl")
+                    q_ino_box["ino"] = q_st.st_ino
+                except FileNotFoundError:
+                    pass
+                if q_ino_box["ino"] is not None and st.st_ino == q_ino_box["ino"]:
+                    raise OSError("persistent quarantine.jsonl fsync EIO")
+            orig_fsync(fd)
+
+        shipper_mod.os.fsync = _fail_q_fsync
+        try:
+            with self.assertRaises(OSError):
+                recv_q.drain_dropbox(drop_q, delete_processed=True, receive_ts="2026-12-18T22:01:00.000000Z")
+            self.assertTrue(q_batch_file.is_file())
+            # Retry with fault STILL active MUST still fail and keep queue intact!
+            with self.assertRaises(OSError):
+                recv_q.drain_dropbox(drop_q, delete_processed=True, receive_ts="2026-12-18T22:02:00.000000Z")
+            self.assertTrue(q_batch_file.is_file())
+        finally:
+            shipper_mod.os.fsync = orig_fsync
+
+        res_q = recv_q.drain_dropbox(drop_q, delete_processed=True, receive_ts="2026-12-18T22:03:00.000000Z")
+        self.assertTrue(res_q.ok)
+        self.assertFalse(q_batch_file.exists())
+        self.assertEqual(len((sd_q / "quarantine.jsonl").read_bytes().splitlines()), 1)
+
+        # (b) Persistent fsync failure on recovered_partials/ dir after pin rename prevents sealing/ACK.
+        arch_p = self._mk_private_dir("arch-r3p")
+        drop_p = self._mk_private_dir("drop-r3p")
+        recv_p = shipper_mod.ArchiveReceiver(arch_p)
+        recv_p.receive_batch(b1, receive_ts="2026-12-18T22:10:00.000000Z")
+        sd_p = recv_p.stream_dir_for("r3dur-host", "tendcf")
+        with open(sd_p / "2026-12-18.jsonl", "ab") as fh:
+            fh.write(canons[1][:85])
+        shipper_mod.LocalArchiveTransport(drop_p).send_batch(b_both)
+        p_batch_file = drop_p / b_both.canonical_filename()
+
+        def _fail_rp_dir_fsync(dfd: int) -> None:
+            st = os.fstat(dfd)
+            rp_dir = sd_p / audit_log.RECOVERED_PARTIALS_DIR
+            if rp_dir.is_dir():
+                rp_st = os.lstat(rp_dir)
+                if (st.st_dev, st.st_ino) == (rp_st.st_dev, rp_st.st_ino):
+                    raise OSError("persistent recovered_partials dir fsync EIO")
+            orig_fsync_dir(dfd)
+
+        shipper_mod.audit_log._fsync_dir_fd = _fail_rp_dir_fsync
+        try:
+            with self.assertRaises(OSError):
+                recv_p.drain_dropbox(drop_p, delete_processed=True, receive_ts="2026-12-18T22:11:00.000000Z")
+            self.assertTrue(p_batch_file.is_file())
+            self.assertFalse((sd_p / "2026-12-18.jsonl").read_bytes().endswith(b"\n"))
+            # Retry with fault STILL active MUST still refuse to seal or delete dropbox batch!
+            with self.assertRaises(OSError):
+                recv_p.drain_dropbox(drop_p, delete_processed=True, receive_ts="2026-12-18T22:12:00.000000Z")
+            self.assertTrue(p_batch_file.is_file())
+            self.assertFalse((sd_p / "2026-12-18.jsonl").read_bytes().endswith(b"\n"))
+        finally:
+            shipper_mod.audit_log._fsync_dir_fd = orig_fsync_dir
+
+        res_p = recv_p.drain_dropbox(drop_p, delete_processed=True, receive_ts="2026-12-18T22:13:00.000000Z")
+        self.assertTrue(res_p.ok)
+        self.assertFalse(p_batch_file.exists())
+
+        # (c) Persistent stream dir fsync failure after state.json rename prevents duplicate ACK/deletion.
+        arch_s = self._mk_private_dir("arch-r3s")
+        drop_s = self._mk_private_dir("drop-r3s")
+        recv_s = shipper_mod.ArchiveReceiver(arch_s)
+        shipper_mod.LocalArchiveTransport(drop_s).send_batch(b1)
+        s_batch_file = drop_s / b1.canonical_filename()
+
+        stream_dir_s = recv_s.stream_dir_for("r3dur-host", "tendcf")
+
+        def _fail_stream_dir_after_state(dfd: int) -> None:
+            st = os.fstat(dfd)
+            if (stream_dir_s / "state.json").is_file():
+                sd_st = os.lstat(stream_dir_s)
+                if (st.st_dev, st.st_ino) == (sd_st.st_dev, sd_st.st_ino):
+                    raise OSError("persistent stream dir fsync EIO after state rename")
+            orig_fsync_dir(dfd)
+
+        shipper_mod.audit_log._fsync_dir_fd = _fail_stream_dir_after_state
+        try:
+            with self.assertRaises(OSError):
+                recv_s.drain_dropbox(drop_s, delete_processed=True, receive_ts="2026-12-18T22:20:00.000000Z")
+            self.assertTrue((stream_dir_s / "state.json").is_file())
+            self.assertTrue(s_batch_file.is_file())
+            # All-duplicate retry while stream dir fsync STILL fails must NOT ACK or delete queue!
+            with self.assertRaises(OSError):
+                recv_s.drain_dropbox(drop_s, delete_processed=True, receive_ts="2026-12-18T22:21:00.000000Z")
+            self.assertTrue(s_batch_file.is_file())
+        finally:
+            shipper_mod.audit_log._fsync_dir_fd = orig_fsync_dir
+
+        res_s = recv_s.drain_dropbox(drop_s, delete_processed=True, receive_ts="2026-12-18T22:22:00.000000Z")
+        self.assertTrue(res_s.ok)
+        self.assertEqual((res_s.accepted, res_s.duplicates), (0, 1))
+        self.assertFalse(s_batch_file.exists())
+
+    def test_complete_witness_missing_only_lf_counted_once(self) -> None:
+        _, entries, canons = self._make_events("spool-lf", host="lf-host", count=2)
+        archive = self._mk_private_dir("archive-lf")
+        idx_db = self._mk_private_dir("idx-lf") / "fleet.sqlite3"
+        receiver = shipper_mod.ArchiveReceiver(archive, index_db=idx_db)
+        receiver.receive_batch(
+            shipper_mod.build_batch_envelope(entries[:1], device_id="lf-host"),
+            receive_ts="2026-12-18T22:30:00.000000Z",
+        )
+        sd = receiver.stream_dir_for("lf-host", "tendcf")
+        partial_tail = canons[1][:92]
+        with open(sd / "2026-12-18.jsonl", "ab") as fh:
+            fh.write(partial_tail)
+
+        # Write a COMPLETE valid quarantine witness missing ONLY its trailing '\n'.
+        complete_witness_no_lf = shipper_mod._build_archive_quarantine_line(
+            received_at="2026-12-18T22:30:30.000000Z",
+            device_id="lf-host",
+            src="tendcf",
+            reason="sink_partial_write_recovered",
+            expected_seq=2,
+            expected_prev=entries[0]["h"],
+            raw_line=partial_tail,
+        ).rstrip(b"\n")
+        q_file = sd / "quarantine.jsonl"
+        q_file.write_bytes(complete_witness_no_lf)
+        os.chmod(q_file, 0o600)
+
+        res = receiver.receive_batch(
+            shipper_mod.build_batch_envelope(entries[:2], device_id="lf-host"),
+            receive_ts="2026-12-18T22:31:00.000000Z",
+        )
+        self.assertEqual((res.accepted, res.duplicates, res.last_seq), (1, 1, 2))
+        q_raw = q_file.read_bytes()
+        self.assertTrue(q_raw.endswith(b"\n"))
+        self.assertEqual(len(q_raw.splitlines()), 1)
+        with audit_index.AuditIndex(idx_db, scope="fleet", create=False) as idx:
+            status_rows = idx.query_fleet_status()
+            self.assertEqual(status_rows[0]["quarantine_count"], 1)
+
+    def test_drain_dropbox_direct_api_rejects_index_db_and_sidecar_overlap(self) -> None:
+        _, entries, _ = self._make_events("spool-dropidx", host="dropidx-host", count=2)
+        archive = self._mk_private_dir("archive-dropidx")
+        drop = self._mk_private_dir("drop-dropidx")
+        b1 = shipper_mod.build_batch_envelope(entries[:2], device_id="dropidx-host")
+        shipper_mod.LocalArchiveTransport(drop).send_batch(b1)
+        batch_file = drop / b1.canonical_filename()
+
+        # Direct API: index_db inside dropbox_dir -> refused BEFORE discovery or deletion.
+        recv_in_drop = shipper_mod.ArchiveReceiver(archive, index_db=drop / "index.sqlite3")
+        with self.assertRaises(shipper_mod.SpoolSecurityError):
+            recv_in_drop.drain_dropbox(drop, delete_processed=True)
+        self.assertTrue(batch_file.is_file())
+        self.assertEqual(list(archive.iterdir()), [])
+        self.assertFalse((drop / "index.sqlite3").exists())
+
+        # Sidecar overlap: dropbox directory path matches index_db's -wal sidecar path.
+        sidecar_parent = self._mk_private_dir("sidecar-parent")
+        idx_base = sidecar_parent / "fleet.sqlite3"
+        drop_wal = sidecar_parent / "fleet.sqlite3-wal"
+        drop_wal.mkdir(mode=0o700)
+        shipper_mod.LocalArchiveTransport(drop_wal).send_batch(b1)
+        recv_wal = shipper_mod.ArchiveReceiver(archive, index_db=idx_base)
+        with self.assertRaises(shipper_mod.SpoolSecurityError):
+            recv_wal.drain_dropbox(drop_wal, delete_processed=True)
+        self.assertTrue((drop_wal / b1.canonical_filename()).is_file())
+        self.assertEqual(list(archive.iterdir()), [])
+        self.assertFalse(idx_base.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

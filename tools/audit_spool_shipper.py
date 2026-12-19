@@ -1844,17 +1844,25 @@ def _inspect_quarantine_in_dir(
             raw = fh.readline(audit_log.MAX_LINE_BYTES + 2)
             if not raw:
                 break
-            if not raw.endswith(b"\n"):
-                # Prior crash left a torn witness line; seal it before appending a fresh witness.
+            is_unterm = not raw.endswith(b"\n")
+            if is_unterm:
+                # Prior crash left a line without trailing '\n'; seal it before any new witness.
                 needs_newline = True
-                break
-            line = raw[:-1]
+                if len(raw) > audit_log.MAX_LINE_BYTES:
+                    break
+                line = raw
+            else:
+                line = raw[:-1]
             if not line:
+                if is_unterm:
+                    break
                 continue
             try:
                 obj = audit_log.strict_json_loads(line)
             except audit_log.AuditValidationError:
-                # Sealed torn fragment from an earlier interrupted witness append.
+                # Torn fragment from an earlier interrupted witness append.
+                if is_unterm:
+                    break
                 continue
             if (
                 obj.get("reason") == "sink_partial_write_recovered"
@@ -1876,6 +1884,8 @@ def _inspect_quarantine_in_dir(
                         obj["raw_len"],
                     )
                 )
+            if is_unterm:
+                break
     return needs_newline, witness_keys
 
 
@@ -2090,7 +2100,9 @@ def _load_archive_stream_state_in_dir(
         eff_now = now_ts if now_ts is not None else audit_log.utc_now_str()
         partials_map = dict(recovered_partials)
         new_pins: list[tuple[str, dict[str, Any]]] = []
+        reused_pins: list[str] = []
         new_witnesses: list[bytes] = []
+        reused_witness = False
         exp_witness_seq = state_obj["last_seq"] + 1
         exp_witness_prev = state_obj["last_h"] if state_obj["last_seq"] > 0 else GENESIS_HASH
         for day_name, lineno, tail_bytes in unterminated:
@@ -2103,7 +2115,10 @@ def _load_archive_stream_state_in_dir(
                     raise SpoolVerificationError(
                         f"unterminated partial line at {day_name}:{lineno} disagrees with persisted pin"
                     )
-                # Pin was already persisted before an earlier crash prior to '\n' seal.
+                # Pin was already persisted before an earlier crash prior to '\n' seal;
+                # re-establish its durability and directory fsync before sealing.
+                reused_pins.append(f"{day_name}.{lineno}.json")
+                reused_witness = True
                 continue
             pin_entry = {
                 "file": day_name,
@@ -2135,6 +2150,8 @@ def _load_archive_stream_state_in_dir(
                         raw_line=tail_bytes,
                     )
                 )
+            else:
+                reused_witness = True
         try:
             if quarantine_needs_newline:
                 _append_bytes_private_durable_in_dir(
@@ -2144,16 +2161,40 @@ def _load_archive_stream_state_in_dir(
                 _append_bytes_private_durable_in_dir(
                     dir_fd, ARCHIVE_QUARANTINE_FILENAME, b"".join(new_witnesses), mode=0o600
                 )
-            if new_pins:
-                rp_dfd = audit_log._open_child_dir_fd(
-                    dir_fd, audit_log.RECOVERED_PARTIALS_DIR, create=True, require_private=True
-                )
-                assert rp_dfd is not None
+            if reused_witness:
+                # Re-establish quarantine.jsonl and stream dir durability if a prior attempt
+                # crashed on fsync after writing the witness.
                 try:
-                    for pin_name, pin_entry in new_pins:
-                        audit_log._write_json_atomic_in_dir(rp_dfd, pin_name, pin_entry, mode=0o600)
-                finally:
-                    os.close(rp_dfd)
+                    os.lstat(ARCHIVE_QUARANTINE_FILENAME, dir_fd=dir_fd)
+                    has_q = True
+                except FileNotFoundError:
+                    has_q = False
+                if has_q:
+                    _fsync_regular_file_in_dir(
+                        dir_fd, ARCHIVE_QUARANTINE_FILENAME, require_private=True
+                    )
+                audit_log._fsync_dir_fd(dir_fd)
+            if new_pins or reused_pins:
+                rp_dfd = audit_log._open_child_dir_fd(
+                    dir_fd,
+                    audit_log.RECOVERED_PARTIALS_DIR,
+                    create=bool(new_pins),
+                    require_private=True,
+                )
+                if rp_dfd is not None:
+                    try:
+                        for pin_name, pin_entry in new_pins:
+                            audit_log._write_json_atomic_in_dir(rp_dfd, pin_name, pin_entry, mode=0o600)
+                        for rpin_name in reused_pins:
+                            try:
+                                os.lstat(rpin_name, dir_fd=rp_dfd)
+                            except FileNotFoundError:
+                                continue
+                            _fsync_regular_file_in_dir(rp_dfd, rpin_name, require_private=True)
+                        audit_log._fsync_dir_fd(rp_dfd)
+                    finally:
+                        os.close(rp_dfd)
+                audit_log._fsync_dir_fd(dir_fd)
             if state_dirty:
                 for rec_day in unsynced_day_names:
                     _fsync_regular_file_in_dir(dir_fd, rec_day, require_private=True)
@@ -2421,6 +2462,19 @@ class ArchiveReceiver:
                             )
                         except audit_log.AuditFileSecurityError as exc:
                             raise SpoolSecurityError(str(exc)) from exc
+                    else:
+                        # Re-establish stream directory durability in case a prior state.json
+                        # rename succeeded before dir_fd fsync completed.
+                        try:
+                            os.lstat(ARCHIVE_STATE_FILENAME, dir_fd=dfd)
+                            has_st = True
+                        except FileNotFoundError:
+                            has_st = False
+                        if has_st:
+                            _fsync_regular_file_in_dir(
+                                dfd, ARCHIVE_STATE_FILENAME, require_private=True
+                            )
+                        audit_log._fsync_dir_fd(dfd)
                     final_seq = cur_seq
                     final_h = cur_h
 
@@ -2458,6 +2512,8 @@ class ArchiveReceiver:
     ) -> ReceiveResult:
         """Read one batch JSON file strictly via `O_NOFOLLOW` and pass to `receive_batch()`."""
         abs_file = _normalize_abs_path(batch_file)
+        if self.index_db is not None:
+            _validate_index_disjoint(self.index_db, [("batch_file", abs_file)])
         with _open_dir_fd_checked(abs_file.parent, require_private=require_private) as dfd:
             raw, _ = _read_regular_file_in_dir(
                 dfd,
@@ -2483,6 +2539,8 @@ class ArchiveReceiver:
         unlinks each file ONLY after durable commit and verifying `(st_dev, st_ino)`.
         """
         abs_drop = _normalize_abs_path(dropbox_dir)
+        if self.index_db is not None:
+            _validate_index_disjoint(self.index_db, [("dropbox_dir", abs_drop)])
         discovered: list[tuple[tuple[str, str, int, int, str], str]] = []
 
         with _open_dir_fd_checked(abs_drop, require_private=require_private) as dfd:
