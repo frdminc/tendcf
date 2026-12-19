@@ -1,6 +1,6 @@
 # nix-darwin target implementation plan
 
-2026-12-05 · State 2 macOS client work · rulings updated 2026-12-06
+2026-12-05 · State 2 macOS client work · rulings updated 2026-12-06, 2026-12-19
 
 ## Goal and scope
 
@@ -137,6 +137,84 @@ wording that only tightens. Loosening a rule requires a new operator ruling.
    An approved spare is a non-production Mac explicitly approved by the
    operator for rehearsal. B6's State 1 root work remains VM-only.
 
+### Operator rulings (2026-12-19)
+
+Recorded from the 2026-12-18/19 operator `/steps` walk following [`frdminc/tendcf#4`](https://github.com/frdminc/tendcf/issues/4) and cross-family architecture consults. These lock planning invariants now while deferring Stage 10 wire schema, `D3` amendment, and preset migration details to the Stage 10 design review.
+
+*Disambiguation of "D1" across this corpus:* (a) **Schema monotonicity `D1`** (`2026-12-01`, [`frdminc/tendcf#156`](https://github.com/frdminc/tendcf/issues/156)) governs strictly increasing family schema versions (`v11` -> Android `v12` -> Darwin Slice 4 `v13+`); (b) **Darwin exact-closure `D1`** (`2026-12-06`, item 1 above) is the conditional Darwin-only exception to standing `D3` for exact-closure activation; (c) **Schema-v4 Nix-diff consent `D1`** (`2026-10-31`, [`schema-v4-reconciliation-2026-10-31.md`](schema-v4-reconciliation-2026-10-31.md#1-rulings-djbclark-2026-10-31-r-s3-3-and-r-s3-4-2026-11-01)) governs flake-lock and Nix diff consent authority.
+
+1. **Optional first-class `nix-darwin` (never required).** `nix-darwin` is an
+   optional host-level choice on macOS (useful for typed `system.defaults.*` /
+   System Settings and declarative Brewfile intent). Plain Macs retain zero Nix
+   runtime and continue using native `tendcf` launchd management (`B6`,
+   [`map §12`](architecture-DEFINITIVE-v3.md#12-platforms)).
+2. **Ownership split invariant & Stage 10 deferral (`Mode 1` first; `Mode 2`
+   rejected as co-writer; `Mode 3` boundary preserved).**
+   - Enforce a strict **single writer per resource family** across
+     `system.defaults.*` / `system.keyboard.*`, Homebrew casks, launchd labels,
+     and user-scope files, links, and capsules; validate non-overlap at compile
+     time and again on device.
+   - **Mode 1 is the initial planning target** for opt-in `nix-darwin` hosts:
+     `nix-darwin` owns typed `system.defaults.*` / `system.keyboard.*` and
+     Homebrew Brewfile intent (plus individually opted-in system daemons), while
+     `tendcf` owns user LaunchAgents, capsules, dotfiles, and owner-supplied
+     Karabiner JSON (reserving `tendcf`'s scheduler and validator labels). Name
+     one Brew executor per host; reject any second Brew reconciler.
+   - **Mode 2 (`nix-darwin` + Home Manager co-writing user scope) is rejected
+     for enforcement:** running root `darwin-rebuild` / Home Manager activation
+     as a user-scope co-writer cannot preserve per-user consent diffs, `E9`
+     privilege/persistence boundaries, `SafeguardPolicy`, or `N2` display
+     completeness. Hosts that already manage home via Nix stay on standing
+     `D3` / `D12` passthrough-only (reporting and refusal, `cf-execd` off).
+   - **Mode 3 (narrow `nix-darwin` defaults-only with `tendcf`-owned Homebrew)
+     is deferred** while preserving its boundary (no conflicting Brew writer
+     assumptions in Stage 10).
+   - **Deferred to the Stage 10 design review:** exact `v13+` wire schema
+     representation, any dual-frontier-reviewed amendment to standing
+     [`D3`](schema-v4-reconciliation-2026-10-31.md#1-rulings-djbclark-2026-10-31-r-s3-3-and-r-s3-4-2026-11-01)
+     (required before `tendcf` writes non-Nix domains alongside `nix-darwin`, as
+     the 2026-12-06 Darwin exact-closure `D1` exception covers exact-closure
+     activation only), and owner-approved preset migration protocols. Until
+     Stage 10 signs off on those designs, live operator Macs remain
+     inventory-only (`D4`) and mixed-writer domains stay observational.
+3. **Homebrew casks — unattested external disclosure + authoring-time float +
+   post-Stage-7 receipt ledger (default pinned, per-cask override).**
+   - Keep Homebrew casks explicitly separated and surfaced under **Unattested
+     external installs** in consent briefings (attesting the `Brewfile` leaves
+     network-fetched cask payloads outside the attested Nix closure).
+   - Enforce `HOMEBREW_NO_AUTO_UPDATE=1` outside approved runs (via `brew.env`
+     as well as probes, with immutable taps and blanket upgrades, cleanup, and
+     zap disabled) so background or GUI `brew` invocations do not silently
+     mutate state.
+   - Support a global policy with per-cask override between **`pinned`**
+     (default for new entries: retrievable reviewed definition and artifact,
+     digest, and observable exact version; refuse unavailable pins or silent
+     substitution) and **`floating`** (newest compatible version from an
+     approved tap/channel).
+   - **Authoring-time float only (never device-side Git, lock, or signed-release
+     mutation):** a scheduled authoring-side CI job resolves floating casks into
+     a signed lock-refresh PR flowing through normal baseline comparison,
+     non-weakening checks, Job A -> Job B signing, and device consent
+     (preserving proposer / release-signer / approval-signer separation;
+     delegated AI decisions remain bounded by Design A `SafeguardPolicy`, and
+     introducing a new privileged path requires direct owner approval).
+   - **Post-Stage-7 device-observed receipt ledger:** once Stage 7 event-joined
+     logging is live, the sole Brew executor durably records install intent and
+     append-only outcomes (joining host pseudonym, release and approval IDs,
+     sequence, tap revision, token, mode, old/resolved/observed versions,
+     artifact digest, and outcome), and a private authoring-side reconciler
+     validates authenticated receipts to open versioned lock-refresh PRs for
+     observed or self-updated versions without turning observations into
+     automatic desired-state authorization. `doctor` remains strictly read-only.
+4. **Sequencing (`Option A + opportunistic zero-bump prep lane`).**
+   - Keep Phase 1 `U2` on plain `v11` user scope and keep `nix-darwin`
+     activation in **Stage 10 (`v13+` after Android Stage 6 `v12`)** under
+     monotonic Schema `D1` (`frdminc/tendcf#156`).
+   - Permit an **opportunistic zero-bump prep lane** (finishing Slice 3,
+     offline previews, read-only probes, collision fixtures, and trust/cask
+     design docs) strictly when review pools are idle, never preempting `U2` or
+     Android Stage 6 and never advancing a Darwin schema bump ahead of Android.
+
 The [pinned `darwin-rebuild switch`](https://github.com/nix-darwin/nix-darwin/blob/3e25052b70811deed83a9ac706827c04d653c9d0/pkgs/nix-tools/darwin-rebuild.sh#L149)
 requires root, evaluates and builds the flake again, updates the system
 profile, and activates the resulting closure. A preflight followed by that
@@ -171,7 +249,7 @@ Current generation equality does not prove live state equality.
 | `system.defaults.*` | Read managed keys without cross-domain fallback. Preserve types, including nested plist values, where the probe supports lossless comparison. | Unset, read error and unsupported comparison are separate outcomes. A persisted value alone cannot establish what a running app has cached. |
 | `system.keyboard.*` | Check the pinned version's concrete outputs and, for configured native remaps, the effective mapping for the intended device or user context. | A VM can exercise evaluation and supported outputs. Report physical hardware verification separately. |
 | launchd agents | Check the installed plist and query launchd for the resolved label in the intended domain. Distinguish system-wide LaunchAgents in `/Library/LaunchAgents` from per-user files in `~/Library/LaunchAgents`. | Registration, plist integrity and one-shot job execution are separate. System daemons are outside this slice. |
-| `homebrew.casks` | Query installed cask tokens from the configured Brew prefix as the intended user, with auto-update disabled. | Only compare versions when the desired state pins an observable version. Keep absence distinct from an unreadable inventory. |
+| `homebrew.casks` | Query installed cask tokens from the configured Brew prefix as the intended user, with `HOMEBREW_NO_AUTO_UPDATE=1` (read-only; never mutates Git or locks). | Compare exact versions for `pinned` entries and record observed versions against the latest authoring lock/receipt for `floating` entries. Keep absence distinct from an unreadable inventory. |
 | Karabiner config | Compare managed profiles and rules from the owner-supplied file. Treat switching between supported profiles as runtime state. | Keep comparison local and report unreadable data separately. TCC, driver approval and device behavior need separate checks. |
 
 Report each managed item as matching, drifted, or unverified with a reason.

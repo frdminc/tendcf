@@ -1267,6 +1267,13 @@ agent evaluates.
 via the launchd adapter. Dry-run default. A Mac that already runs
 nix-darwin keeps that configuration verbatim (passthrough, D12); whether
 the primary workstation adopts nix-darwin is Step 7, gated on §14.1.
+*(Ruled 2026-12-19: `nix-darwin` is an optional first-class choice on macOS —
+plain Macs retain zero Nix runtime; Stage 10 targets Mode 1 single-writer
+ownership with Mode 2 kept passthrough-only, authoring-time floating Homebrew
+casks + post-Stage-7 receipt ledger defaulting to pinned, and Option A +
+opportunistic zero-bump prep sequencing without preempting `U2` or Android
+`v12`; full text in
+[`nix-darwin-target-plan.md`](nix-darwin-target-plan.md#operator-rulings-2026-12-19).)*
 Unit-writers lint is the safety rail on a live daily driver. Runtime:
 CFEngine + `tendcf-validate` (D45, below).
 
@@ -1747,7 +1754,11 @@ rider, Linux). The pastebin canary stays the standing end-to-end proof:
 **NixOS / nix-darwin (passthrough).** The host's existing Nix
 configuration, unchanged; tendcf supplies distribution, consent and
 reporting around it ([`linux-targets.md`](linux-targets.md) §5, Step 8
-there). First host: vps-primary.
+there). First host: vps-primary. Per the 2026-12-19 macOS rulings
+([`nix-darwin-target-plan.md`](nix-darwin-target-plan.md#operator-rulings-2026-12-19)),
+hosts that manage user home state via `nix-darwin` + Home Manager (Mode 2)
+remain passthrough-only under standing `D3`/`D12` rather than co-written by
+`tendcf`.
 
 **`tendcf-validate`: the device-side component off Android (D45,
 operator ruling 2026-11-02; the name was chosen by the amending
