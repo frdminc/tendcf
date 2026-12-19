@@ -1,8 +1,16 @@
 #!/usr/bin/env python3
-"""Pure-stdlib typed read-only defer-only interlock probe evaluator (Stage 11-12, §7, Paper 3).
+"""Pure-stdlib typed defer-only interlock probe evaluator (Stage 11-12, §7, Paper 3).
 
 Runs under `python3 -I -S` with zero third-party dependencies and zero imports from
 `compiler/`, `plugins/`, `contrib/`, or `tendcf` (enforced by `tools/device_boundary_lint.py`).
+
+Note on spec format (distinct from `schema/goal-file.schema.json#/$defs/interlock_entry`):
+This module defines a standalone Stage 11-12 bundle probe-spec format
+(`{schema_version: 1, bundle, probes[], blocks, report}`) for the five typed defer-only
+probes below. It is not yet wired into `schema/goal-file.schema.json` (which uses
+`interlock_entry` with `state`, `pre_action.{command, expect_exit, timeout_seconds}`, and
+`defines_class`) and requires a dedicated schema & two-frontier design review before any
+goal-file integration (in particular for `signed-peer-attestation` and its peer keyring).
 
 Implements `docs/architecture/architecture-DEFINITIVE-v3.md` §7 and
 `docs/architecture/master-implementation-plan-2026-12-10.md` §3 Phase 3.2 / §4 Paper 3
@@ -11,7 +19,8 @@ Implements `docs/architecture/architecture-DEFINITIVE-v3.md` §7 and
 1. **Defer-ONLY verdicts:**
    - Every probe evaluates strictly to `ProbeVerdict = Literal["satisfied", "defer", "inconclusive"]`.
    - Aggregate bundle evaluation reduces strictly to `InterlockAction = Literal["proceed", "defer"]`.
-   - Any `inconclusive` probe verdict ALWAYS maps fail-closed to bundle `defer`.
+   - Any `inconclusive` probe verdict (including any unexpected internal error) ALWAYS maps
+     fail-closed to bundle `defer`.
 2. **Zero `when_context` variant selection:**
    - Structurally refuses any spec or probe containing `when_context`, `select_variant`,
      `branch`, `alt_goal`, `override_goal`, `remediate`, `on_fail_exec`, or any other
@@ -23,21 +32,28 @@ Implements `docs/architecture/architecture-DEFINITIVE-v3.md` §7 and
    - Every probe in the bundle is evaluated (no short-circuit silencing); if ANY probe
      returns `defer` or `inconclusive`, the entire bundle defers and EVERY failing or
      inconclusive probe ID + opaque reason code (`L6`) is emitted in the report.
-4. **Closed set of five typed read-only probes:**
-   - `file-exists`
-   - `unix-socket-listening`
+4. **Closed set of five typed defer-only probes:**
+   - `file-exists` (read-only)
+   - `unix-socket-listening` (zero-byte non-blocking connect probe; on Linux connects via
+     `/proc/self/fd/<dir_fd>/<leaf>` when `no_follow=True` and path fits `AF_UNIX` bounds;
+     on non-Linux platforms or overlong `/proc` paths falls back to path-string `connect()`
+     after the `O_NOFOLLOW` walk, which has a residual ancestor-directory swap window)
    - `tcp-loopback-listening` (`127.0.0.1` or `::1` ONLY — zero DNS / external hosts)
-   - `command-exit` (`shell=False`, explicit argv list, static caller `CommandAllowlist`
-     defaulting to EMPTY / fail-closed, clean minimal env, bounded timeout, zero stdout/stderr
-     leakage)
+   - `command-exit` (`shell=False`, explicit argv list restricted to the `interlock_argv`
+     ASCII alphabet `^[A-Za-z0-9._+@:=,/-]+$`, static caller `CommandAllowlist` pinning
+     EXACT full argv tuples and defaulting to EMPTY / fail-closed, clean minimal env,
+     `cwd="/"`, process-group `start_new_session=True` + `SIGKILL` on timeout, zero
+     stdout/stderr leakage). Like `common.schema.json#/$defs/interlock_argv`, this probe
+     is NOT a sandbox: read-only behavior is enforced by the caller's exact-argv allowlist.
    - `signed-peer-attestation` (local Ed25519-signed apply-attestation verified against an
-     explicit caller `PeerTrustKeyring` defaulting to EMPTY / fail-closed, checking `peer_id`,
-     `role`, `release_digest`, and freshness `expires_utc > now_utc`)
+     explicit caller `PeerTrustKeyring` defaulting to EMPTY / fail-closed with required
+     non-empty `allowed_roles`, bounded attestation TTL, and checks on `peer_id`, `role`,
+     `release_digest`, and freshness `expires_utc > now_utc`)
 
 CLI exit codes:
   - 0  : bundle action `proceed` (or `validate` succeeded)
   - 10 : bundle action `defer` (one or more probes `defer` or `inconclusive`)
-  - 2  : invalid spec, invalid keyring, invalid CLI arguments, or unreadable spec/keyring
+  - 2  : invalid spec, invalid keyring, invalid CLI arguments, unreadable input, or internal error
 """
 
 from __future__ import annotations
@@ -54,6 +70,7 @@ import math
 import os
 import re
 import selectors
+import signal
 import socket
 import stat
 import subprocess
@@ -121,6 +138,8 @@ DEFAULT_COMMAND_TIMEOUT_SECONDS = 5.0
 MAX_ARGV_ITEMS = 64
 MAX_ARG_LENGTH = 1024
 MAX_CLOCK_SKEW_SECONDS = 300
+DEFAULT_MAX_ATTESTATION_TTL_SECONDS = 86400
+MAX_ATTESTATION_TTL_SECONDS = 7 * 86400
 
 PROBE_KINDS: frozenset[str] = frozenset(
     {
@@ -193,6 +212,8 @@ SAFE_MINIMAL_ENV: Mapping[str, str] = {
 IDENTIFIER_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}\Z")
 PEER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}\Z")
 EXEC_PATH_RE = re.compile(r"^/[A-Za-z0-9._+@:=,/-]+\Z")
+# Matches `schema/common.schema.json#/$defs/interlock_argv` strict ASCII alphabet.
+INTERLOCK_ARGV_RE = re.compile(r"^[A-Za-z0-9._+@:=,/-]+\Z")
 RAW_SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
 PREFIXED_SHA256_RE = re.compile(r"^sha256:([0-9a-f]{64})\Z")
 ED25519_KEY_ID_RE = re.compile(r"^ed25519:([0-9a-f]{64})\Z")
@@ -247,6 +268,9 @@ REASON_CODES: frozenset[str] = frozenset(
         "attestation_release_mismatch",
         "attestation_expired",
         "attestation_future_issued",
+        "attestation_lifetime_exceeded",
+        # unexpected probe failure (fail-closed)
+        "probe_internal_error",
     }
 )
 
@@ -458,6 +482,13 @@ def _validate_canonical_abs_path(
             f"REFUSED: {label} contains forbidden control characters",
             reason_code="invalid_path",
         )
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise InterlockSpecError(
+            f"REFUSED: {label} is not valid UTF-8 (lone surrogates forbidden)",
+            reason_code="invalid_path",
+        ) from exc
     parts = value.split("/")[1:]
     if any(p in ("", ".", "..") for p in parts):
         raise InterlockSpecError(
@@ -472,15 +503,54 @@ def _validate_canonical_abs_path(
     return value
 
 
+def _validate_argv_sequence(raw_argv: Any, *, label: str) -> tuple[str, ...]:
+    if not isinstance(raw_argv, (list, tuple)) or not raw_argv:
+        raise InterlockSpecError(
+            f"REFUSED: {label} must be a non-empty sequence of strings (shell strings forbidden)",
+            reason_code="invalid_argv",
+        )
+    if len(raw_argv) > MAX_ARGV_ITEMS:
+        raise InterlockSpecError(
+            f"REFUSED: {label} exceeds maximum length {MAX_ARGV_ITEMS}",
+            reason_code="invalid_argv",
+        )
+    exe = _validate_canonical_abs_path(
+        raw_argv[0],
+        label=f"{label}[0]",
+        allow_exec_charset_only=True,
+    )
+    if os.path.basename(exe).lower() in FORBIDDEN_SHELL_BASENAMES:
+        raise InterlockSpecError(
+            f"REFUSED: {label}[0] invokes forbidden shell interpreter",
+            reason_code="shell_interpreter_refused",
+        )
+    checked: list[str] = [exe]
+    for arg_idx, arg in enumerate(raw_argv[1:], start=1):
+        if not isinstance(arg, str) or not arg or len(arg) > MAX_ARG_LENGTH:
+            raise InterlockSpecError(
+                f"REFUSED: {label}[{arg_idx}] must be a non-empty string <= {MAX_ARG_LENGTH} chars",
+                reason_code="invalid_argv",
+            )
+        if not INTERLOCK_ARGV_RE.match(arg):
+            raise InterlockSpecError(
+                f"REFUSED: {label}[{arg_idx}] contains characters outside interlock_argv ASCII alphabet",
+                reason_code="invalid_argv",
+            )
+        checked.append(arg)
+    return tuple(checked)
+
+
 @dataclasses.dataclass(frozen=True)
 class CommandAllowlist:
-    """Static caller-supplied allowlist of read-only executables `(basename, canonical_abs_path)`.
+    """Static caller-supplied allowlist pinning EXACT full `argv` tuples `(abs_path, *args)`.
 
     Defaults to EMPTY (fail-closed: `command-exit` probes never execute any command unless
-    explicitly allowlisted by the caller). Shell interpreters are structurally refused.
+    the exact `argv` tuple is explicitly allowlisted by the caller). Shell interpreters are
+    structurally refused. Like `common.schema.json#/$defs/interlock_argv`, this allowlist is
+    not a sandbox: read-only behavior is enforced by the caller pinning exact safe argv tuples.
     """
 
-    entries: frozenset[tuple[str, str]] = frozenset()
+    entries: frozenset[tuple[str, ...]] = frozenset()
 
     def __post_init__(self) -> None:
         if not isinstance(self.entries, frozenset):
@@ -489,54 +559,43 @@ class CommandAllowlist:
                 reason_code="invalid_allowlist",
             )
         for item in self.entries:
-            if not isinstance(item, tuple) or len(item) != 2:
+            if not isinstance(item, tuple) or not item:
                 raise InterlockSpecError(
-                    "REFUSED: CommandAllowlist entries must be (basename, abs_path) pairs",
+                    "REFUSED: CommandAllowlist entries must be non-empty argv string tuples",
                     reason_code="invalid_allowlist",
                 )
-            basename, abs_path = item
-            _validate_canonical_abs_path(
-                abs_path,
-                label="allowlisted executable path",
-                allow_exec_charset_only=True,
-            )
-            actual_base = os.path.basename(abs_path)
-            if not isinstance(basename, str) or basename != actual_base:
-                raise InterlockSpecError(
-                    f"REFUSED: allowlist basename {basename!r} does not match path {abs_path!r}",
-                    reason_code="invalid_allowlist",
-                )
-            if basename.lower() in FORBIDDEN_SHELL_BASENAMES:
-                raise InterlockSpecError(
-                    f"REFUSED: shell interpreter {basename!r} cannot be added to CommandAllowlist",
-                    reason_code="shell_interpreter_refused",
-                )
+            _validate_argv_sequence(item, label="allowlisted argv")
 
     @classmethod
     def from_paths(cls, paths: Sequence[str]) -> CommandAllowlist:
-        pairs: set[tuple[str, str]] = set()
+        """Pin exact zero-argument executable invocations `(abs_path,)`."""
+        argvs: set[tuple[str, ...]] = set()
         for raw in paths:
-            p = _validate_canonical_abs_path(
-                raw,
-                label="allowlisted executable path",
-                allow_exec_charset_only=True,
-            )
-            base = os.path.basename(p)
-            if base.lower() in FORBIDDEN_SHELL_BASENAMES:
-                raise InterlockSpecError(
-                    f"REFUSED: shell interpreter {base!r} cannot be added to CommandAllowlist",
-                    reason_code="shell_interpreter_refused",
-                )
-            pairs.add((base, p))
-        return cls(frozenset(pairs))
+            checked = _validate_argv_sequence([raw], label="allowlisted executable path")
+            argvs.add(checked)
+        return cls(frozenset(argvs))
 
-    def is_allowed(self, executable: str) -> bool:
-        if not isinstance(executable, str) or not executable.startswith("/"):
+    @classmethod
+    def from_argvs(cls, argvs: Sequence[Sequence[str]]) -> CommandAllowlist:
+        """Pin exact full-argv invocations `(abs_path, arg1, ...)`."""
+        pinned: set[tuple[str, ...]] = set()
+        for raw_argv in argvs:
+            pinned.add(_validate_argv_sequence(raw_argv, label="allowlisted argv"))
+        return cls(frozenset(pinned))
+
+    def is_allowed(self, argv: Sequence[str] | str) -> bool:
+        if isinstance(argv, str):
+            norm = (argv,)
+        elif isinstance(argv, (list, tuple)) and argv and all(isinstance(x, str) for x in argv):
+            norm = tuple(argv)
+        else:
             return False
-        base = os.path.basename(executable)
-        if base.lower() in FORBIDDEN_SHELL_BASENAMES:
+        exe = norm[0]
+        if not exe.startswith("/"):
             return False
-        return (base, executable) in self.entries
+        if os.path.basename(exe).lower() in FORBIDDEN_SHELL_BASENAMES:
+            return False
+        return norm in self.entries
 
 
 EMPTY_COMMAND_ALLOWLIST = CommandAllowlist()
@@ -544,11 +603,15 @@ EMPTY_COMMAND_ALLOWLIST = CommandAllowlist()
 
 @dataclasses.dataclass(frozen=True)
 class TrustedPeer:
-    """Explicitly trusted peer entry in a caller-supplied `PeerTrustKeyring`."""
+    """Explicitly trusted peer entry in a caller-supplied `PeerTrustKeyring`.
+
+    Both `keyids` and `allowed_roles` MUST be non-empty (fail-closed: an entry with no
+    authorized roles is rejected).
+    """
 
     peer_id: str
     keyids: frozenset[str]
-    allowed_roles: frozenset[str] = frozenset()
+    allowed_roles: frozenset[str]
 
     def __post_init__(self) -> None:
         if not isinstance(self.peer_id, str) or not PEER_ID_RE.match(self.peer_id):
@@ -563,9 +626,9 @@ class TrustedPeer:
             )
         for kid in self.keyids:
             parse_ed25519_keyid(kid, label=f"peer {self.peer_id!r} keyid")
-        if not isinstance(self.allowed_roles, frozenset):
+        if not isinstance(self.allowed_roles, frozenset) or not self.allowed_roles:
             raise InterlockSpecError(
-                "REFUSED: trusted peer allowed_roles must be a frozenset",
+                "REFUSED: trusted peer must specify a non-empty allowed_roles set",
                 reason_code="invalid_keyring",
             )
         for role in self.allowed_roles:
@@ -615,7 +678,7 @@ class PeerTrustKeyring:
                 reason_code="invalid_keyring",
             )
         sv = doc.get("schema_version", 1)
-        if isinstance(sv, bool) or sv != 1:
+        if type(sv) is not int or sv != 1:
             raise InterlockSpecError(
                 "REFUSED: peer keyring schema_version must be integer 1",
                 reason_code="invalid_keyring",
@@ -656,10 +719,10 @@ class PeerTrustKeyring:
                     f"REFUSED: peer {peer_id!r} contains duplicate keyids",
                     reason_code="invalid_keyring",
                 )
-            raw_roles = pdoc.get("allowed_roles", [])
-            if not isinstance(raw_roles, list):
+            raw_roles = pdoc.get("allowed_roles")
+            if not isinstance(raw_roles, list) or not raw_roles:
                 raise InterlockSpecError(
-                    f"REFUSED: peer {peer_id!r} 'allowed_roles' must be a list",
+                    f"REFUSED: peer {peer_id!r} 'allowed_roles' must be a non-empty list",
                     reason_code="invalid_keyring",
                 )
             for role in raw_roles:
@@ -741,6 +804,7 @@ class SignedPeerAttestationProbe:
     release_digest: str
     no_follow: bool = True
     max_clock_skew_seconds: int = 0
+    max_ttl_seconds: int = DEFAULT_MAX_ATTESTATION_TTL_SECONDS
     kind: Literal["signed-peer-attestation"] = "signed-peer-attestation"
 
 
@@ -866,7 +930,7 @@ def _check_bool(val: Any, *, label: str) -> bool:
 
 
 def _check_int_range(val: Any, *, label: str, minimum: int, maximum: int) -> int:
-    if isinstance(val, bool) or not isinstance(val, int):
+    if type(val) is not int:
         raise InterlockSpecError(
             f"REFUSED: {label} must be an integer",
             reason_code="invalid_type",
@@ -1053,39 +1117,12 @@ def _parse_probe(raw: Any, *, index: int) -> ProbeSpec:
             label=label,
         )
         raw_argv = raw.get("argv")
-        if not isinstance(raw_argv, list) or not raw_argv:
+        if not isinstance(raw_argv, list):
             raise InterlockSpecError(
                 f"REFUSED: {label}.argv must be a non-empty list of strings (shell strings forbidden)",
                 reason_code="invalid_argv",
             )
-        if len(raw_argv) > MAX_ARGV_ITEMS:
-            raise InterlockSpecError(
-                f"REFUSED: {label}.argv exceeds maximum length {MAX_ARGV_ITEMS}",
-                reason_code="invalid_argv",
-            )
-        exe = _validate_canonical_abs_path(
-            raw_argv[0],
-            label=f"{label}.argv[0]",
-            allow_exec_charset_only=True,
-        )
-        if os.path.basename(exe).lower() in FORBIDDEN_SHELL_BASENAMES:
-            raise InterlockSpecError(
-                f"REFUSED: {label}.argv[0] invokes forbidden shell interpreter",
-                reason_code="shell_interpreter_refused",
-            )
-        checked_argv: list[str] = [exe]
-        for arg_idx, arg in enumerate(raw_argv[1:], start=1):
-            if not isinstance(arg, str) or len(arg) > MAX_ARG_LENGTH:
-                raise InterlockSpecError(
-                    f"REFUSED: {label}.argv[{arg_idx}] must be a string <= {MAX_ARG_LENGTH} chars",
-                    reason_code="invalid_argv",
-                )
-            if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in arg):
-                raise InterlockSpecError(
-                    f"REFUSED: {label}.argv[{arg_idx}] contains forbidden control characters",
-                    reason_code="invalid_argv",
-                )
-            checked_argv.append(arg)
+        checked_argv = _validate_argv_sequence(raw_argv, label=f"{label}.argv")
         expected_exit = _check_int_range(
             raw.get("expected_exit_code", 0),
             label=f"{label}.expected_exit_code",
@@ -1099,7 +1136,7 @@ def _parse_probe(raw: Any, *, index: int) -> ProbeSpec:
         )
         return CommandExitProbe(
             id=probe_id,
-            argv=tuple(checked_argv),
+            argv=checked_argv,
             expected_exit_code=expected_exit,
             timeout_seconds=timeout_seconds,
         )
@@ -1115,6 +1152,7 @@ def _parse_probe(raw: Any, *, index: int) -> ProbeSpec:
                 "release_digest",
                 "no_follow",
                 "max_clock_skew_seconds",
+                "max_ttl_seconds",
             },
             label=label,
         )
@@ -1144,6 +1182,12 @@ def _parse_probe(raw: Any, *, index: int) -> ProbeSpec:
             minimum=0,
             maximum=MAX_CLOCK_SKEW_SECONDS,
         )
+        max_ttl = _check_int_range(
+            raw.get("max_ttl_seconds", DEFAULT_MAX_ATTESTATION_TTL_SECONDS),
+            label=f"{label}.max_ttl_seconds",
+            minimum=1,
+            maximum=MAX_ATTESTATION_TTL_SECONDS,
+        )
         return SignedPeerAttestationProbe(
             id=probe_id,
             path=path,
@@ -1152,6 +1196,7 @@ def _parse_probe(raw: Any, *, index: int) -> ProbeSpec:
             release_digest=release_digest,
             no_follow=no_follow,
             max_clock_skew_seconds=max_skew,
+            max_ttl_seconds=max_ttl,
         )
 
     raise InterlockSpecError(
@@ -1176,7 +1221,7 @@ def parse_bundle_spec(doc: Any) -> BundleInterlockSpec:
     _check_const_blocks_and_report(doc, label="$")
 
     sv = doc.get("schema_version", SPEC_SCHEMA_VERSION)
-    if isinstance(sv, bool) or sv != SPEC_SCHEMA_VERSION:
+    if type(sv) is not int or sv != SPEC_SCHEMA_VERSION:
         raise InterlockSpecError(
             f"REFUSED: schema_version must be integer {SPEC_SCHEMA_VERSION}",
             reason_code="invalid_schema_version",
@@ -1225,16 +1270,29 @@ def parse_bundle_spec_bytes(raw: bytes) -> BundleInterlockSpec:
 def _read_cli_input_file(path: Path, *, max_bytes: int, label: str) -> bytes:
     flags = (
         os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_NONBLOCK", 0)
         | getattr(os, "O_CLOEXEC", 0)
     )
     try:
-        st_pre = os.stat(os.fspath(path))
+        os.fspath(path).encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise InterlockSpecError(
+            f"REFUSED: {label} path is not valid UTF-8",
+            reason_code="unreadable_input",
+        ) from exc
+    try:
+        st_pre = os.lstat(os.fspath(path))
     except OSError as exc:
         raise InterlockSpecError(
             f"REFUSED: cannot stat {label}: {exc.strerror or type(exc).__name__}",
             reason_code="unreadable_input",
         ) from exc
+    if stat.S_ISLNK(st_pre.st_mode):
+        raise InterlockSpecError(
+            f"REFUSED: {label} symlink refused",
+            reason_code="unreadable_input",
+        )
     if not stat.S_ISREG(st_pre.st_mode):
         raise InterlockSpecError(
             f"REFUSED: {label} must be a regular file",
@@ -1576,6 +1634,23 @@ def _eval_unix_socket_listening(probe: UnixSocketListeningProbe) -> ProbeResult:
                     raise _ProbeOutcome("inconclusive", "symlink_traversal_refused")
                 if not stat.S_ISSOCK(st.st_mode):
                     raise _ProbeOutcome("inconclusive", "not_unix_socket")
+
+                # On Linux, connect via `/proc/self/fd/<parent_fd>/<leaf>` while holding
+                # `parent_fd` open so ancestor directory swaps cannot redirect `connect()`.
+                connect_target = probe.path
+                if sys.platform.startswith("linux") and os.path.isdir("/proc/self/fd"):
+                    proc_candidate = f"/proc/self/fd/{parent_fd}/{leaf}"
+                    if len(proc_candidate.encode("utf-8")) <= MAX_UNIX_SOCKET_PATH_BYTES:
+                        connect_target = proc_candidate
+
+                _connect_probe_nonblocking(
+                    socket.AF_UNIX,
+                    connect_target,
+                    timeout_seconds=probe.timeout_seconds,
+                    refused_reason="socket_not_listening",
+                    timeout_reason="socket_timeout",
+                    error_reason="socket_connect_error",
+                )
             finally:
                 os.close(parent_fd)
         else:
@@ -1590,14 +1665,14 @@ def _eval_unix_socket_listening(probe: UnixSocketListeningProbe) -> ProbeResult:
             if not stat.S_ISSOCK(st.st_mode):
                 raise _ProbeOutcome("inconclusive", "not_unix_socket")
 
-        _connect_probe_nonblocking(
-            socket.AF_UNIX,
-            probe.path,
-            timeout_seconds=probe.timeout_seconds,
-            refused_reason="socket_not_listening",
-            timeout_reason="socket_timeout",
-            error_reason="socket_connect_error",
-        )
+            _connect_probe_nonblocking(
+                socket.AF_UNIX,
+                probe.path,
+                timeout_seconds=probe.timeout_seconds,
+                refused_reason="socket_not_listening",
+                timeout_reason="socket_timeout",
+                error_reason="socket_connect_error",
+            )
         return ProbeResult(id=probe.id, kind=probe.kind, verdict="satisfied", reason_code="ok")
     except _ProbeOutcome as out:
         return ProbeResult(
@@ -1638,19 +1713,33 @@ def _eval_tcp_loopback_listening(probe: TcpLoopbackListeningProbe) -> ProbeResul
         )
 
 
+def _kill_process_group_best_effort(proc: subprocess.Popen[Any]) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=5.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def _eval_command_exit(
     probe: CommandExitProbe,
     *,
     command_allowlist: CommandAllowlist,
 ) -> ProbeResult:
-    exe = probe.argv[0]
-    if not command_allowlist.is_allowed(exe):
+    if not probe.argv or not command_allowlist.is_allowed(probe.argv):
         return ProbeResult(
             id=probe.id,
             kind=probe.kind,
             verdict="inconclusive",
             reason_code="command_not_allowlisted",
         )
+    exe = probe.argv[0]
     try:
         st = os.stat(exe)
     except FileNotFoundError:
@@ -1682,21 +1771,26 @@ def _eval_command_exit(
             reason_code="command_not_allowlisted",
         )
 
+    proc: subprocess.Popen[Any] | None = None
     try:
         # L6 opacity: stdout/stderr go directly to DEVNULL so raw process output can never
-        # leak into reports or stall pipes; shell=False always; clean minimal env only.
-        completed = subprocess.run(
+        # leak into reports or stall pipes; shell=False always; clean minimal env; cwd="/";
+        # start_new_session=True so timeout kills the entire process group (zero survivors).
+        proc = subprocess.Popen(
             list(probe.argv),
             shell=False,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             env=dict(SAFE_MINIMAL_ENV),
-            timeout=probe.timeout_seconds,
-            check=False,
+            cwd="/",
             close_fds=True,
+            start_new_session=True,
         )
+        rc = proc.wait(timeout=probe.timeout_seconds)
     except subprocess.TimeoutExpired:
+        if proc is not None:
+            _kill_process_group_best_effort(proc)
         return ProbeResult(
             id=probe.id,
             kind=probe.kind,
@@ -1711,14 +1805,19 @@ def _eval_command_exit(
             reason_code="command_not_found",
         )
     except OSError:
+        if proc is not None and proc.poll() is None:
+            _kill_process_group_best_effort(proc)
         return ProbeResult(
             id=probe.id,
             kind=probe.kind,
             verdict="inconclusive",
             reason_code="command_exec_error",
         )
+    except BaseException:
+        if proc is not None and proc.poll() is None:
+            _kill_process_group_best_effort(proc)
+        raise
 
-    rc = completed.returncode
     if rc < 0:
         return ProbeResult(
             id=probe.id,
@@ -1727,20 +1826,23 @@ def _eval_command_exit(
             reason_code="command_terminated_by_signal",
             detail={"signal": -rc},
         )
+    detail: dict[str, Any] = {"exit_code": rc, "expected_exit_code": probe.expected_exit_code}
+    if probe.expected_exit_code != 0:
+        detail["nonzero_expected_exit"] = True
     if rc == probe.expected_exit_code:
         return ProbeResult(
             id=probe.id,
             kind=probe.kind,
             verdict="satisfied",
             reason_code="ok",
-            detail={"exit_code": rc, "expected_exit_code": probe.expected_exit_code},
+            detail=detail,
         )
     return ProbeResult(
         id=probe.id,
         kind=probe.kind,
         verdict="defer",
         reason_code="command_exit_mismatch",
-        detail={"exit_code": rc, "expected_exit_code": probe.expected_exit_code},
+        detail=detail,
     )
 
 
@@ -1758,7 +1860,7 @@ def _eval_signed_peer_attestation(
             verdict="inconclusive",
             reason_code="untrusted_peer",
         )
-    if trusted_peer.allowed_roles and probe.role not in trusted_peer.allowed_roles:
+    if not trusted_peer.allowed_roles or probe.role not in trusted_peer.allowed_roles:
         return ProbeResult(
             id=probe.id,
             kind=probe.kind,
@@ -1829,7 +1931,7 @@ def _eval_signed_peer_attestation(
             verdict="inconclusive",
             reason_code="attestation_malformed",
         )
-    if isinstance(doc["schema_version"], bool) or doc["schema_version"] != ATTESTATION_SCHEMA_VERSION:
+    if type(doc["schema_version"]) is not int or doc["schema_version"] != ATTESTATION_SCHEMA_VERSION:
         return ProbeResult(
             id=probe.id,
             kind=probe.kind,
@@ -1953,6 +2055,14 @@ def _eval_signed_peer_attestation(
             reason_code="attestation_release_mismatch",
         )
 
+    if (expires_dt - issued_dt).total_seconds() > probe.max_ttl_seconds:
+        return ProbeResult(
+            id=probe.id,
+            kind=probe.kind,
+            verdict="inconclusive",
+            reason_code="attestation_lifetime_exceeded",
+        )
+
     now_checked = now_utc.astimezone(datetime.timezone.utc)
     if expires_dt <= now_checked:
         return ProbeResult(
@@ -2042,12 +2152,20 @@ def evaluate_bundle(
     results: list[ProbeResult] = []
     deferrals: list[dict[str, str]] = []
     for probe in spec.probes:
-        res = evaluate_probe(
-            probe,
-            command_allowlist=command_allowlist,
-            peer_keyring=peer_keyring,
-            now_utc=now,
-        )
+        try:
+            res = evaluate_probe(
+                probe,
+                command_allowlist=command_allowlist,
+                peer_keyring=peer_keyring,
+                now_utc=now,
+            )
+        except Exception:  # noqa: BLE001 — fail-closed bundle isolation (§7/B1): never abort sibling probes
+            res = ProbeResult(
+                id=probe.id,
+                kind=probe.kind,
+                verdict="inconclusive",
+                reason_code="probe_internal_error",
+            )
         results.append(res)
         if res.verdict != "satisfied":
             deferrals.append(
@@ -2087,7 +2205,13 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--allow-cmd",
         action="append",
         default=[],
-        help="Allowlist an exact canonical absolute executable path for command-exit probes (repeatable).",
+        help="Allowlist an exact zero-argument canonical absolute executable path for command-exit probes (repeatable).",
+    )
+    p_eval.add_argument(
+        "--allow-argv-json",
+        action="append",
+        default=[],
+        help="Allowlist an exact full argv JSON array for command-exit probes (repeatable).",
     )
     p_eval.add_argument(
         "--peer-keyring",
@@ -2133,7 +2257,27 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             return EXIT_PROCEED
 
-        allowlist = CommandAllowlist.from_paths(args.allow_cmd) if args.allow_cmd else EMPTY_COMMAND_ALLOWLIST
+        allow_argvs: list[list[str]] = [[p] for p in args.allow_cmd]
+        for raw_json in args.allow_argv_json:
+            try:
+                raw_json_bytes = raw_json.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise InterlockSpecError(
+                    "REFUSED: --allow-argv-json is not valid UTF-8",
+                    reason_code="invalid_allowlist",
+                ) from exc
+            parsed_argv = _parse_strict_json_bytes(
+                raw_json_bytes,
+                max_bytes=MAX_ARGV_ITEMS * (MAX_ARG_LENGTH + 4),
+                label="--allow-argv-json",
+            )
+            if not isinstance(parsed_argv, list):
+                raise InterlockSpecError(
+                    "REFUSED: --allow-argv-json must decode to a JSON array of strings",
+                    reason_code="invalid_allowlist",
+                )
+            allow_argvs.append(parsed_argv)
+        allowlist = CommandAllowlist.from_argvs(allow_argvs) if allow_argvs else EMPTY_COMMAND_ALLOWLIST
         keyring = PeerTrustKeyring.from_file(Path(args.peer_keyring)) if args.peer_keyring else EMPTY_PEER_KEYRING
         now_utc = (
             parse_utc_timestamp(args.now_utc, label="--now-utc")
@@ -2153,6 +2297,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             {
                 "error": "interlock_spec_error",
                 "reason_code": exc.reason_code,
+            },
+            stream=sys.stderr,
+        )
+        return EXIT_INVALID
+    except Exception:  # noqa: BLE001 — CLI fail-closed 0/10/2 contract (B1): never emit raw traceback
+        _emit_json(
+            {
+                "error": "interlock_internal_error",
+                "reason_code": "internal_error",
             },
             stream=sys.stderr,
         )

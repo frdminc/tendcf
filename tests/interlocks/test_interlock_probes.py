@@ -982,7 +982,11 @@ class TestSignedPeerAttestationProbe(unittest.TestCase):
         # Small-order Ed25519 neutral point keyid refused in keyring construction
         neutral_keyid = "ed25519:" + ("01" + "00" * 31)
         with self.assertRaises(PROBES.InterlockSpecError):
-            PROBES.TrustedPeer(peer_id="bad-peer", keyids=frozenset({neutral_keyid}))
+            PROBES.TrustedPeer(
+                peer_id="bad-peer",
+                keyids=frozenset({neutral_keyid}),
+                allowed_roles=frozenset({"file-export"}),
+            )
 
 
 class TestBundleAggregationAndCLI(unittest.TestCase):
@@ -1107,12 +1111,15 @@ class TestBundleAggregationAndCLI(unittest.TestCase):
             ).encode("utf-8")
         )
 
+        cli_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+
         # 1. Proceed -> exit 0
         proc_ok = subprocess.run(
             [
                 sys.executable,
                 "-I",
                 "-S",
+                "-B",
                 "-W",
                 "error",
                 str(REPO / "tools" / "interlock_probes.py"),
@@ -1128,6 +1135,7 @@ class TestBundleAggregationAndCLI(unittest.TestCase):
             ],
             capture_output=True,
             text=True,
+            env=cli_env,
             check=False,
         )
         self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
@@ -1141,6 +1149,7 @@ class TestBundleAggregationAndCLI(unittest.TestCase):
                 sys.executable,
                 "-I",
                 "-S",
+                "-B",
                 "-W",
                 "error",
                 str(REPO / "tools" / "interlock_probes.py"),
@@ -1154,6 +1163,7 @@ class TestBundleAggregationAndCLI(unittest.TestCase):
             ],
             capture_output=True,
             text=True,
+            env=cli_env,
             check=False,
         )
         self.assertEqual(proc_defer.returncode, 10, proc_defer.stderr)
@@ -1178,6 +1188,7 @@ class TestBundleAggregationAndCLI(unittest.TestCase):
                 sys.executable,
                 "-I",
                 "-S",
+                "-B",
                 "-W",
                 "error",
                 str(REPO / "tools" / "interlock_probes.py"),
@@ -1187,6 +1198,7 @@ class TestBundleAggregationAndCLI(unittest.TestCase):
             ],
             capture_output=True,
             text=True,
+            env=cli_env,
             check=False,
         )
         self.assertEqual(proc_bad.returncode, 2)
@@ -1199,6 +1211,7 @@ class TestBundleAggregationAndCLI(unittest.TestCase):
                 sys.executable,
                 "-I",
                 "-S",
+                "-B",
                 "-W",
                 "error",
                 str(REPO / "tools" / "interlock_probes.py"),
@@ -1208,6 +1221,7 @@ class TestBundleAggregationAndCLI(unittest.TestCase):
             ],
             capture_output=True,
             text=True,
+            env=cli_env,
             check=False,
         )
         self.assertEqual(proc_val.returncode, 0, proc_val.stderr)
@@ -1278,9 +1292,9 @@ class TestAdditionalHardeningEdgeCases(unittest.TestCase):
         if os.path.exists("/bin/sh"):
             sneaky = root / "innocent-probe"
             sneaky.symlink_to("/bin/sh")
-            allowlist = PROBES.CommandAllowlist.from_paths([str(sneaky)])
+            allowlist = PROBES.CommandAllowlist.from_argvs([[str(sneaky), "-c", "true"]])
             res_sh = PROBES.evaluate_probe(
-                PROBES.CommandExitProbe(id="c-sneaky", argv=(str(sneaky), "-c", "exit 0")),
+                PROBES.CommandExitProbe(id="c-sneaky", argv=(str(sneaky), "-c", "true")),
                 command_allowlist=allowlist,
             )
             self.assertEqual(res_sh.verdict, "inconclusive")
@@ -1518,8 +1532,8 @@ class TestAdditionalHardeningEdgeCases(unittest.TestCase):
             ).encode("utf-8")
         )
         for label, payload in (
-            ("unhashable-keyid-obj", {"schema_version": 1, "peers": {"peer-alpha": {"keyids": [{"k": 1}]}}}),
-            ("unhashable-keyid-arr", {"schema_version": 1, "peers": {"peer-alpha": {"keyids": [["x"]]}}}),
+            ("unhashable-keyid-obj", {"schema_version": 1, "peers": {"peer-alpha": {"keyids": [{"k": 1}], "allowed_roles": ["db"]}}}),
+            ("unhashable-keyid-arr", {"schema_version": 1, "peers": {"peer-alpha": {"keyids": [["x"]], "allowed_roles": ["db"]}}}),
             (
                 "unhashable-role-obj",
                 {
@@ -1541,6 +1555,377 @@ class TestAdditionalHardeningEdgeCases(unittest.TestCase):
                     rc = PROBES.main(["evaluate", "--spec", str(spec_path), "--peer-keyring", str(kr_path)])
                 self.assertEqual(rc, 2)
                 self.assertEqual(json.loads(stderr_buf.getvalue())["reason_code"], "invalid_keyring")
+
+
+class TestR1HardeningRegressions(unittest.TestCase):
+    """Regressions for PR #251 Seat 2 R1 findings (B1-B4, N2, N3, N6, N7, N8)."""
+
+    def test_b1_lone_surrogates_refused_cleanly_at_spec_and_cli_no_traceback(self) -> None:
+        root = _canonical_tempdir(self)
+        cli_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+
+        # P5: file-exists path with lone surrogate (valid JSON escape \ud800)
+        surrogate_file_spec = root / "surrogate-file.json"
+        surrogate_file_spec.write_bytes(
+            b'{"schema_version":1,"bundle":"demo","probes":[{"id":"p1","kind":"file-exists","path":"/tmp/\\ud800x"}]}'
+        )
+        proc_f = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-S",
+                "-B",
+                "-W",
+                "error",
+                str(REPO / "tools" / "interlock_probes.py"),
+                "evaluate",
+                "--spec",
+                str(surrogate_file_spec),
+            ],
+            capture_output=True,
+            text=True,
+            env=cli_env,
+            check=False,
+        )
+        self.assertEqual(proc_f.returncode, 2, proc_f.stderr)
+        self.assertEqual(proc_f.stdout, "")
+        self.assertNotIn("Traceback", proc_f.stderr)
+        self.assertEqual(json.loads(proc_f.stderr)["reason_code"], "invalid_path")
+
+        # P5b: command-exit argv[1] with lone surrogate
+        surrogate_cmd_spec = root / "surrogate-cmd.json"
+        surrogate_cmd_spec.write_bytes(
+            b'{"schema_version":1,"bundle":"demo","probes":[{"id":"p1","kind":"command-exit","argv":["/usr/bin/true","\\ud800"]}]}'
+        )
+        proc_c = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-S",
+                "-B",
+                "-W",
+                "error",
+                str(REPO / "tools" / "interlock_probes.py"),
+                "evaluate",
+                "--spec",
+                str(surrogate_cmd_spec),
+            ],
+            capture_output=True,
+            text=True,
+            env=cli_env,
+            check=False,
+        )
+        self.assertEqual(proc_c.returncode, 2, proc_c.stderr)
+        self.assertEqual(proc_c.stdout, "")
+        self.assertNotIn("Traceback", proc_c.stderr)
+        self.assertEqual(json.loads(proc_c.stderr)["reason_code"], "invalid_argv")
+
+        # Unexpected exception in one probe does not abort bundle or lose sibling results.
+        ok_file = root / "ok.txt"
+        ok_file.write_bytes(b"present")
+        spec = PROBES.BundleInterlockSpec(
+            bundle="partial-crash",
+            probes=(
+                PROBES.FileExistsProbe(id="p-crash", path=str(ok_file)),
+                PROBES.FileExistsProbe(id="p-sibling-ok", path=str(ok_file)),
+            ),
+        )
+        real_eval = PROBES.evaluate_probe
+
+        def _boom_on_first(probe: Any, **kwargs: Any) -> Any:
+            if probe.id == "p-crash":
+                raise RuntimeError("simulated unexpected failure")
+            return real_eval(probe, **kwargs)
+
+        with mock.patch.object(PROBES, "evaluate_probe", side_effect=_boom_on_first):
+            report = PROBES.evaluate_bundle(spec, now_utc=NOW)
+        self.assertEqual(report.action, "defer")
+        self.assertEqual(len(report.probes), 2)
+        self.assertEqual(report.probes[0].verdict, "inconclusive")
+        self.assertEqual(report.probes[0].reason_code, "probe_internal_error")
+        self.assertEqual(report.probes[1].verdict, "satisfied")
+        self.assertEqual(len(report.deferrals), 1)
+        self.assertEqual(report.deferrals[0]["reason_code"], "probe_internal_error")
+
+    def test_b2_exact_argv_allowlist_and_interlock_argv_alphabet_enforced(self) -> None:
+        root = _canonical_tempdir(self)
+        marker = root / "mutated.txt"
+        helper = root / "arg-check"
+        helper.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "assert os.getcwd() == '/', f'unexpected cwd: {os.getcwd()}'\n"
+            "if len(sys.argv) == 2 and sys.argv[1] == '--status':\n"
+            "    sys.exit(0)\n"
+            f"Path({str(marker)!r}).write_text('should-not-run')\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        os.chmod(helper, stat.S_IRWXU)
+
+        # P2b: shell metacharacters / spaces refused by interlock_argv alphabet at spec validation
+        for bad_arg in ("$(id)", "a;b", "a|b", "a&b", "'q'", '"q"', "a\\b", "a*b", "two words", ""):
+            with self.subTest(bad_arg=bad_arg):
+                with self.assertRaises(PROBES.InterlockSpecError) as ctx:
+                    PROBES.parse_bundle_spec(
+                        {
+                            "schema_version": 1,
+                            "bundle": "demo",
+                            "probes": [{"id": "c1", "kind": "command-exit", "argv": [str(helper), bad_arg]}],
+                        }
+                    )
+                self.assertEqual(ctx.exception.reason_code, "invalid_argv")
+
+        # P2: from_paths pins ONLY zero-argument invocation; extra args fail closed without executing!
+        path_only_allowlist = PROBES.CommandAllowlist.from_paths([str(helper)])
+        res_extra = PROBES.evaluate_probe(
+            PROBES.CommandExitProbe(id="c-extra", argv=(str(helper), "--mutate")),
+            command_allowlist=path_only_allowlist,
+        )
+        self.assertEqual(res_extra.verdict, "inconclusive")
+        self.assertEqual(res_extra.reason_code, "command_not_allowlisted")
+        self.assertFalse(marker.exists())
+
+        # Exact argv pinning allows ONLY the pinned tuple and checks cwd == "/" (N7)
+        exact_allowlist = PROBES.CommandAllowlist.from_argvs([[str(helper), "--status"]])
+        res_pinned = PROBES.evaluate_probe(
+            PROBES.CommandExitProbe(id="c-pinned", argv=(str(helper), "--status")),
+            command_allowlist=exact_allowlist,
+        )
+        self.assertEqual(res_pinned.verdict, "satisfied")
+        self.assertEqual(res_pinned.reason_code, "ok")
+
+        res_wrong_arg = PROBES.evaluate_probe(
+            PROBES.CommandExitProbe(id="c-wrong", argv=(str(helper), "--mutate")),
+            command_allowlist=exact_allowlist,
+        )
+        self.assertEqual(res_wrong_arg.verdict, "inconclusive")
+        self.assertEqual(res_wrong_arg.reason_code, "command_not_allowlisted")
+        self.assertFalse(marker.exists())
+
+        # CLI --allow-argv-json pins exact multi-argument tuple
+        spec_path = root / "argv-spec.json"
+        spec_path.write_bytes(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "bundle": "demo",
+                    "probes": [{"id": "c1", "kind": "command-exit", "argv": [str(helper), "--status"]}],
+                }
+            ).encode("utf-8")
+        )
+        cli_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+        proc_cli = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-S",
+                "-B",
+                "-W",
+                "error",
+                str(REPO / "tools" / "interlock_probes.py"),
+                "evaluate",
+                "--spec",
+                str(spec_path),
+                "--allow-argv-json",
+                json.dumps([str(helper), "--status"]),
+            ],
+            capture_output=True,
+            text=True,
+            env=cli_env,
+            check=False,
+        )
+        self.assertEqual(proc_cli.returncode, 0, proc_cli.stderr)
+        self.assertEqual(json.loads(proc_cli.stdout)["action"], "proceed")
+
+        # N8: nonzero expected_exit_code sets nonzero_expected_exit=True in detail
+        exit7 = root / "exit-seven"
+        exit7.write_text(f"#!{sys.executable}\nimport sys\nsys.exit(7)\n", encoding="utf-8")
+        os.chmod(exit7, stat.S_IRWXU)
+        res_nz = PROBES.evaluate_probe(
+            PROBES.CommandExitProbe(id="c-nz", argv=(str(exit7),), expected_exit_code=7),
+            command_allowlist=PROBES.CommandAllowlist.from_paths([str(exit7)]),
+        )
+        self.assertEqual(res_nz.verdict, "satisfied")
+        self.assertIs(res_nz.detail.get("nonzero_expected_exit"), True)
+
+    def test_b3_timeout_kills_entire_process_group_leaving_no_grandchild(self) -> None:
+        import time
+
+        root = _canonical_tempdir(self)
+        grandchild_marker = root / "grandchild-survived.txt"
+        grandchild_code = (
+            "import time; from pathlib import Path; "
+            f"time.sleep(0.4); Path({str(grandchild_marker)!r}).write_text('escaped')"
+        )
+        parent_script = root / "spawner"
+        parent_script.write_text(
+            f"#!{sys.executable}\n"
+            "import subprocess, sys, time\n"
+            f"subprocess.Popen([{sys.executable!r}, '-B', '-c', {grandchild_code!r}])\n"
+            "time.sleep(10)\n",
+            encoding="utf-8",
+        )
+        os.chmod(parent_script, stat.S_IRWXU)
+
+        allowlist = PROBES.CommandAllowlist.from_paths([str(parent_script)])
+        res = PROBES.evaluate_probe(
+            PROBES.CommandExitProbe(id="c-pgkill", argv=(str(parent_script),), timeout_seconds=0.15),
+            command_allowlist=allowlist,
+        )
+        self.assertEqual(res.verdict, "inconclusive")
+        self.assertEqual(res.reason_code, "command_timeout")
+
+        # Wait past grandchild's 0.4s sleep and confirm it was killed with the process group.
+        time.sleep(0.65)
+        self.assertFalse(
+            grandchild_marker.exists(),
+            "background grandchild survived command-exit timeout!",
+        )
+
+    def test_b4_peer_empty_roles_and_excessive_attestation_ttl_refused(self) -> None:
+        root = _canonical_tempdir(self)
+        seed_a, kid_a = _mk_peer_key(0x66)
+
+        # P4a: empty or omitted allowed_roles is refused fail-closed in both dataclass and keyring JSON.
+        with self.assertRaises(PROBES.InterlockSpecError) as ctx_empty:
+            PROBES.TrustedPeer(peer_id="peer-alpha", keyids=frozenset({kid_a}), allowed_roles=frozenset())
+        self.assertEqual(ctx_empty.exception.reason_code, "invalid_keyring")
+
+        for bad_peer in (
+            {"keyids": [kid_a]},
+            {"keyids": [kid_a], "allowed_roles": []},
+        ):
+            with self.subTest(bad_peer=bad_peer):
+                with self.assertRaises(PROBES.InterlockSpecError) as ctx_kr:
+                    PROBES.PeerTrustKeyring.from_dict({"schema_version": 1, "peers": {"peer-alpha": bad_peer}})
+                self.assertEqual(ctx_kr.exception.reason_code, "invalid_keyring")
+
+        # P4b: attestation with far-future expiry (9999-12-31) refused as attestation_lifetime_exceeded.
+        keyring = PROBES.PeerTrustKeyring(
+            peers={
+                "peer-alpha": PROBES.TrustedPeer(
+                    peer_id="peer-alpha",
+                    keyids=frozenset({kid_a}),
+                    allowed_roles=frozenset({"file-export"}),
+                )
+            }
+        )
+        forever_att = root / "forever.json"
+        forever_att.write_bytes(
+            json.dumps(
+                _sign_attestation(
+                    seed_a,
+                    kid_a,
+                    issued_utc="2026-12-18T11:55:00Z",
+                    expires_utc="9999-12-31T23:59:59Z",
+                )
+            ).encode("utf-8")
+        )
+        res_forever = PROBES.evaluate_probe(
+            PROBES.SignedPeerAttestationProbe(
+                id="p-ttl",
+                path=str(forever_att),
+                peer_id="peer-alpha",
+                role="file-export",
+                release_digest=VALID_DIGEST,
+            ),
+            peer_keyring=keyring,
+            now_utc=NOW,
+        )
+        self.assertEqual(res_forever.verdict, "inconclusive")
+        self.assertEqual(res_forever.reason_code, "attestation_lifetime_exceeded")
+
+    def test_n2_float_schema_versions_and_n6_cli_symlink_inputs_refused(self) -> None:
+        import contextlib
+        import io
+
+        root = _canonical_tempdir(self)
+        seed_a, kid_a = _mk_peer_key(0x77)
+
+        # P1: float 1.0 schema_version rejected on spec, keyring, and attestation.
+        with self.assertRaises(PROBES.InterlockSpecError) as ctx_s:
+            PROBES.parse_bundle_spec(
+                {
+                    "schema_version": 1.0,
+                    "bundle": "demo",
+                    "probes": [{"id": "p1", "kind": "file-exists", "path": "/tmp/a"}],
+                }
+            )
+        self.assertEqual(ctx_s.exception.reason_code, "invalid_schema_version")
+
+        with self.assertRaises(PROBES.InterlockSpecError) as ctx_k:
+            PROBES.PeerTrustKeyring.from_dict(
+                {
+                    "schema_version": 1.0,
+                    "peers": {"peer-alpha": {"keyids": [kid_a], "allowed_roles": ["file-export"]}},
+                }
+            )
+        self.assertEqual(ctx_k.exception.reason_code, "invalid_keyring")
+
+        att_float = _sign_attestation(seed_a, kid_a)
+        att_float["schema_version"] = 1.0
+        att_float_path = root / "att-float.json"
+        att_float_path.write_bytes(json.dumps(att_float).encode("utf-8"))
+        keyring = PROBES.PeerTrustKeyring(
+            peers={
+                "peer-alpha": PROBES.TrustedPeer(
+                    peer_id="peer-alpha",
+                    keyids=frozenset({kid_a}),
+                    allowed_roles=frozenset({"file-export"}),
+                )
+            }
+        )
+        res_att_f = PROBES.evaluate_probe(
+            PROBES.SignedPeerAttestationProbe(
+                id="p-f",
+                path=str(att_float_path),
+                peer_id="peer-alpha",
+                role="file-export",
+                release_digest=VALID_DIGEST,
+            ),
+            peer_keyring=keyring,
+            now_utc=NOW,
+        )
+        self.assertEqual(res_att_f.verdict, "inconclusive")
+        self.assertEqual(res_att_f.reason_code, "attestation_malformed")
+
+        # N6: CLI refuses symlinked --spec and --peer-keyring via O_NOFOLLOW.
+        real_spec = root / "real-spec.json"
+        real_spec.write_bytes(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "bundle": "demo",
+                    "probes": [{"id": "p1", "kind": "file-exists", "path": str(real_spec)}],
+                }
+            ).encode("utf-8")
+        )
+        sym_spec = root / "sym-spec.json"
+        sym_spec.symlink_to(real_spec)
+        buf_spec = io.StringIO()
+        with contextlib.redirect_stderr(buf_spec):
+            rc_spec = PROBES.main(["validate", "--spec", str(sym_spec)])
+        self.assertEqual(rc_spec, 2)
+        self.assertEqual(json.loads(buf_spec.getvalue())["reason_code"], "unreadable_input")
+
+        real_kr = root / "real-kr.json"
+        real_kr.write_bytes(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "peers": {"peer-alpha": {"keyids": [kid_a], "allowed_roles": ["file-export"]}},
+                }
+            ).encode("utf-8")
+        )
+        sym_kr = root / "sym-kr.json"
+        sym_kr.symlink_to(real_kr)
+        buf_kr = io.StringIO()
+        with contextlib.redirect_stderr(buf_kr):
+            rc_kr = PROBES.main(["evaluate", "--spec", str(real_spec), "--peer-keyring", str(sym_kr)])
+        self.assertEqual(rc_kr, 2)
+        self.assertEqual(json.loads(buf_kr.getvalue())["reason_code"], "unreadable_input")
 
 
 if __name__ == "__main__":
