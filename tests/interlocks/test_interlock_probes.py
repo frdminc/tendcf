@@ -1927,6 +1927,63 @@ class TestR1HardeningRegressions(unittest.TestCase):
         self.assertEqual(rc_kr, 2)
         self.assertEqual(json.loads(buf_kr.getvalue())["reason_code"], "unreadable_input")
 
+    def test_coderabbit_hardening_immutable_keyring_year_padding_timeout_and_virtual_zero_size(
+        self,
+    ) -> None:
+        # 1. EMPTY_PEER_KEYRING.peers is read-only (MappingProxyType)
+        valid_kid = "ed25519:" + SIGNER.public_key_from_seed(bytes([0x77] * 32)).hex()
+        with self.assertRaises(TypeError):
+            PROBES.EMPTY_PEER_KEYRING.peers["rogue"] = PROBES.TrustedPeer(  # type: ignore[index]
+                peer_id="rogue",
+                keyids=frozenset({valid_kid}),
+                allowed_roles=frozenset({"role-a"}),
+            )
+
+        # 2. Year < 1000 retains 4-digit RFC3339 padding on Linux
+        yr1 = datetime.datetime(1, 1, 1, 0, 0, 0, tzinfo=datetime.timezone.utc)
+        formatted = PROBES.format_utc_timestamp(yr1)
+        self.assertEqual(formatted, "0001-01-01T00:00:00Z")
+        self.assertEqual(PROBES.parse_utc_timestamp(formatted, label="test"), yr1)
+
+        # 3. Oversized timeout integer (10**309) raises InterlockSpecError('out_of_range'), not OverflowError
+        with self.assertRaises(PROBES.InterlockSpecError) as ctx:
+            PROBES.parse_bundle_spec(
+                {
+                    "schema_version": 1,
+                    "bundle": "demo",
+                    "probes": [
+                        {
+                            "id": "p1",
+                            "kind": "tcp-loopback-listening",
+                            "host": "127.0.0.1",
+                            "port": 443,
+                            "timeout_seconds": 10**309,
+                        }
+                    ],
+                }
+            )
+        self.assertEqual(ctx.exception.reason_code, "out_of_range")
+
+        # 4. non_empty on a 0-st_size readable pseudo-file (e.g. /proc/version on Linux)
+        proc_ver = Path("/proc/version")
+        if proc_ver.is_file():
+            bundle = PROBES.parse_bundle_spec(
+                {
+                    "schema_version": 1,
+                    "bundle": "proc-check",
+                    "probes": [
+                        {
+                            "id": "p-proc",
+                            "kind": "file-exists",
+                            "path": "/proc/version",
+                            "non_empty": True,
+                        }
+                    ],
+                }
+            )
+            rep = PROBES.evaluate_bundle(bundle)
+            self.assertEqual(rep.action, "proceed")
+
 
 if __name__ == "__main__":
     unittest.main()

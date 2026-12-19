@@ -75,6 +75,7 @@ import socket
 import stat
 import subprocess
 import sys
+import types
 from pathlib import Path
 from typing import Any, Literal, Mapping, Sequence, Union
 
@@ -349,7 +350,11 @@ def format_utc_timestamp(dt: datetime.datetime) -> str:
             "REFUSED: timestamp must be timezone-aware UTC",
             reason_code="invalid_timestamp",
         )
-    return dt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    utc = dt.astimezone(datetime.timezone.utc)
+    return (
+        f"{utc.year:04d}-{utc.month:02d}-{utc.day:02d}"
+        f"T{utc.hour:02d}:{utc.minute:02d}:{utc.second:02d}Z"
+    )
 
 
 def _parse_strict_json_bytes(raw: bytes, *, max_bytes: int, label: str) -> Any:
@@ -658,7 +663,7 @@ class PeerTrustKeyring:
                     reason_code="invalid_keyring",
                 )
             normalized[peer_id] = entry
-        object.__setattr__(self, "peers", normalized)
+        object.__setattr__(self, "peers", types.MappingProxyType(normalized))
 
     def get(self, peer_id: str) -> TrustedPeer | None:
         return self.peers.get(peer_id)
@@ -949,13 +954,17 @@ def _check_timeout(val: Any, *, label: str, maximum: float) -> float:
             f"REFUSED: {label} must be a finite number",
             reason_code="invalid_type",
         )
-    fval = float(val)
-    if not math.isfinite(fval) or fval <= 0.0 or fval > maximum:
+    if isinstance(val, float) and not math.isfinite(val):
         raise InterlockSpecError(
             f"REFUSED: {label} must be in (0, {maximum}]",
             reason_code="out_of_range",
         )
-    return fval
+    if val <= 0 or val > maximum:
+        raise InterlockSpecError(
+            f"REFUSED: {label} must be in (0, {maximum}]",
+            reason_code="out_of_range",
+        )
+    return float(val)
 
 
 def _check_const_blocks_and_report(doc: Mapping[str, Any], *, label: str) -> None:
@@ -1555,8 +1564,6 @@ def _eval_file_exists(probe: FileExistsProbe) -> ProbeResult:
             io_error_reason="file_io_error",
         )
         try:
-            if probe.non_empty and st.st_size == 0:
-                return ProbeResult(id=probe.id, kind=probe.kind, verdict="defer", reason_code="file_empty")
             if probe.sha256 is not None:
                 if st.st_size > probe.max_bytes:
                     return ProbeResult(
@@ -1601,6 +1608,23 @@ def _eval_file_exists(probe: FileExistsProbe) -> ProbeResult:
                         kind=probe.kind,
                         verdict="defer",
                         reason_code="file_digest_mismatch",
+                    )
+            elif probe.non_empty and st.st_size == 0:
+                try:
+                    sample = os.read(fd, 1)
+                except OSError:
+                    return ProbeResult(
+                        id=probe.id,
+                        kind=probe.kind,
+                        verdict="inconclusive",
+                        reason_code="file_io_error",
+                    )
+                if not sample:
+                    return ProbeResult(
+                        id=probe.id,
+                        kind=probe.kind,
+                        verdict="defer",
+                        reason_code="file_empty",
                     )
         finally:
             os.close(fd)
