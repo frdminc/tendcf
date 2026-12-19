@@ -3117,7 +3117,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _emit_cli_refusal(exc.code, exc.detail)
     except ToolchainCheckError as exc:
         return _emit_cli_refusal(exc.code, exc.detail)
-    except Exception as exc:  # pragma: no cover - defensive top-level JSON refusal boundary
+    except (OSError, ValueError, TypeError, RecursionError, MemoryError) as exc:
         return _emit_cli_refusal("unexpected_error", f"{type(exc).__name__}: {exc}")
 
 
