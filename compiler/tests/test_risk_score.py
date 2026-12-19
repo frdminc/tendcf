@@ -1262,6 +1262,9 @@ def test_prechange_review_result_adapter_flag_hunks_and_proceed() -> None:
         cross_family_verified=True,
         author_family="anthropic",
         reviewer_family="openai",
+        host=diff["host"],
+        baseline_sha256=diff["baseline_sha256"],
+        proposed_sha256=diff["proposed_sha256"],
     )
     report = ai_review_from_prechange_result(flagged, per_citation_deduction=12)
     res = _score_checked(diff, ai_reviews=[report])
@@ -3064,3 +3067,65 @@ def test_r4_legacy_v8_launchd_user_to_system_escalation_triggers_privilege_cap()
     assert res.score == 40
     assert res.mechanical_ceiling == 40
     assert [d.rule_id for d in res.deductions] == ["R-svc-2"]
+
+
+def test_r5_incomplete_affirmative_prechange_binding_parity_direct_adapted_and_mapping() -> None:
+    """Astra R4 #1: Omitting any of host, baseline_sha256, proposed_sha256 (or all three)
+    on an affirmative PrechangeReviewResult MUST fail closed to review_binding_mismatch
+    (cap 60, no findings, no tier) identically across direct scoring, pre-adaptation,
+    and mapping serialization, while standalone AIReviewReport stays compatible."""
+    diff = _plain_diff_95()
+    cases = (
+        ("missing-host", None, diff["baseline_sha256"], diff["proposed_sha256"]),
+        ("missing-baseline", diff["host"], None, diff["proposed_sha256"]),
+        ("missing-proposed", diff["host"], diff["baseline_sha256"], None),
+        ("missing-all", None, None, None),
+    )
+    for label, h, b, p in cases:
+        inc = PrechangeReviewResult(
+            verdict=PrechangeVerdict.PROCEED_TO_OWNER_CONSENT,
+            rationale=f"Incomplete binding ({label}).",
+            flagged_hunks=(),
+            risk_flags=(),
+            cross_family_verified=True,
+            author_family="anthropic",
+            reviewer_family="openai",
+            host=h,
+            baseline_sha256=b,
+            proposed_sha256=p,
+        )
+        # 1. Direct scoring
+        r_direct = _score_checked(diff, ai_reviews=[inc])
+        assert r_direct.score == 60, label
+        assert [c.code for c in r_direct.caps_applied] == ["check_failed"]
+        assert any("review_binding_mismatch" in t for t in r_direct.caps_applied[0].triggers)
+
+        # 2. Pre-adapted without expectations
+        adapted = ai_review_from_prechange_result(inc)
+        assert adapted.status == "error", label
+        assert adapted.error_code == "review_binding_mismatch"
+        assert adapted.findings == ()
+        assert adapted.overall_tier is None
+        r_adapted = _score_checked(diff, ai_reviews=[adapted])
+        assert r_adapted.score == 60, label
+        assert [c.code for c in r_adapted.caps_applied] == ["check_failed"]
+
+        # 3. Mapping form of adapted report
+        adapted_map = {
+            "reviewer_id": adapted.reviewer_id,
+            "model": adapted.model,
+            "family": adapted.family,
+            "status": adapted.status,
+            "findings": [],
+            "overall_tier": adapted.overall_tier,
+            "error_code": adapted.error_code,
+        }
+        r_map = _score_checked(diff, ai_reviews=[adapted_map])
+        assert r_map.score == 60, label
+        assert [c.code for c in r_map.caps_applied] == ["check_failed"]
+
+    # Standalone AIReviewReport without optional bindings remains compatible.
+    standalone = AIReviewReport(reviewer_id="r1", model="gpt-5", status="ok", overall_tier="plain")
+    r_standalone = _score_checked(diff, ai_reviews=[standalone])
+    assert r_standalone.score == 95
+    assert r_standalone.caps_applied == ()

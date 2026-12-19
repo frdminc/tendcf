@@ -1986,7 +1986,15 @@ def ai_review_from_prechange_result(
         PrechangeVerdict.PROCEED_TO_OWNER_CONSENT,
         PrechangeVerdict.FLAG_HUNKS,
     )
-    binding_mismatch = _review_binding_mismatched(
+    incomplete_affirmative_binding = is_affirmative and (
+        not isinstance(result.host, str)
+        or not _HOST_RE.match(result.host)
+        or not isinstance(result.baseline_sha256, str)
+        or not _SHA256_RE.match(result.baseline_sha256)
+        or not isinstance(result.proposed_sha256, str)
+        or not _SHA256_RE.match(result.proposed_sha256)
+    )
+    binding_mismatch = incomplete_affirmative_binding or _review_binding_mismatched(
         actual_host=result.host,
         actual_baseline_sha256=result.baseline_sha256,
         actual_proposed_sha256=result.proposed_sha256,
