@@ -225,9 +225,9 @@ class AdvisorSlotTestCase(unittest.TestCase):
                     "coverage": "comprehensive",
                     "entries": {
                         "advisor-key": {
-                            self.advisor_key_id: {"state": "present", "role": "owner"},
-                            self.revoked_key_id: {"state": "absent", "role": "owner"},
-                            self.wrong_role_key_id: {"state": "present", "role": "covered-signer"},
+                            self.advisor_key_id: {"state": "present", "role": "covered-signer"},
+                            self.revoked_key_id: {"state": "absent", "role": "covered-signer"},
+                            self.wrong_role_key_id: {"state": "present", "role": "owner"},
                         }
                     },
                 }
@@ -697,9 +697,11 @@ class AdvisorSlotTestCase(unittest.TestCase):
 
     def test_baseline_goal_file_registry_bridge(self) -> None:
         reg = ADVISOR_SLOT.AdvisorKeyRegistry.from_baseline_goal_file(
-            self.baseline_goal, self.host_id
+            self.baseline_goal,
+            self.host_id,
+            expected_baseline_sha256=self.offer.baseline_goal_sha256,
         )
-        # Present owner -> advisor (passes)
+        # B1 Design A: Present covered-signer -> advisor (passes)
         raw_ok = _make_signed_response_bytes(
             self.offer,
             seed=self.advisor_seed,
@@ -710,7 +712,7 @@ class AdvisorSlotTestCase(unittest.TestCase):
         v_ok = ADVISOR_SLOT.verify_advisor_response(raw_ok, self.offer, reg, now_utc=self.now_utc)
         self.assertEqual(v_ok.decision, "accept")
 
-        # Absent owner tombstone -> refused
+        # Absent covered-signer tombstone -> refused
         raw_abs = _make_signed_response_bytes(
             self.offer,
             seed=self.revoked_seed,
@@ -723,8 +725,8 @@ class AdvisorSlotTestCase(unittest.TestCase):
             "advisor_signature_invalid",
         )
 
-        # covered-signer -> refused
-        raw_cs = _make_signed_response_bytes(
+        # B1 Design A: owner key MUST NEVER sign AI advisor-slot responses -> refused
+        raw_owner = _make_signed_response_bytes(
             self.offer,
             seed=self.wrong_role_seed,
             signer_id=self.wrong_role_key_id,
@@ -732,9 +734,18 @@ class AdvisorSlotTestCase(unittest.TestCase):
             expires_utc=self.expires_utc,
         )
         self.assertEqual(
-            ADVISOR_SLOT.verify_advisor_response(raw_cs, self.offer, reg, now_utc=self.now_utc).reason_code,
+            ADVISOR_SLOT.verify_advisor_response(raw_owner, self.offer, reg, now_utc=self.now_utc).reason_code,
             "advisor_signature_invalid",
         )
+
+        # B3: mismatched expected_baseline_sha256 -> refused fail-closed
+        wrong_sha = "sha256:" + ("0" * 64)
+        with self.assertRaises(ValueError):
+            ADVISOR_SLOT.AdvisorKeyRegistry.from_baseline_goal_file(
+                self.baseline_goal,
+                self.host_id,
+                expected_baseline_sha256=wrong_sha,
+            )
 
     def test_offer_binding_mismatches_refused(self) -> None:
         alt_hash = "sha256:" + hashlib.sha256(b"tampered").hexdigest()
@@ -814,14 +825,14 @@ class AdvisorSlotTestCase(unittest.TestCase):
             raw_valid, self.offer, self.registry, now_utc=self.expires_utc
         )
         self.assertEqual(v_eq.decision, "deny")
-        self.assertEqual(v_eq.reason_code, "advisor_invalid_response")
+        self.assertEqual(v_eq.reason_code, "advisor_offer_expired")
 
         # Expired (now > expires_utc)
         v_past = ADVISOR_SLOT.verify_advisor_response(
             raw_valid, self.offer, self.registry, now_utc="2026-12-18T12:20:00Z"
         )
         self.assertEqual(v_past.decision, "deny")
-        self.assertEqual(v_past.reason_code, "advisor_invalid_response")
+        self.assertEqual(v_past.reason_code, "advisor_offer_expired")
 
         # Future issued_utc > now_utc
         v_future = ADVISOR_SLOT.verify_advisor_response(
@@ -1104,7 +1115,7 @@ class AdvisorSlotTestCase(unittest.TestCase):
             operation_kind="revocation",
         )
 
-        # 1) Revocation WITHOUT explicit verified_restrictive_revocation=True -> fails closed!
+        # 1) Revocation WITHOUT explicit caller_asserted_restrictive_revocation=True -> fails closed!
         v_unflagged = missing_client.consult(rev_offer, now_utc=self.now_utc)
         self.assertEqual(v_unflagged.decision, "deny")
         self.assertEqual(v_unflagged.reason_code, "advisor_unavailable")
@@ -1113,14 +1124,14 @@ class AdvisorSlotTestCase(unittest.TestCase):
         v_truthy = missing_client.consult(
             rev_offer,
             now_utc=self.now_utc,
-            verified_restrictive_revocation="yes",  # type: ignore[arg-type]
+            caller_asserted_restrictive_revocation="yes",  # type: ignore[arg-type]
         )
         self.assertEqual(v_truthy.decision, "deny")
         self.assertEqual(v_truthy.reason_code, "advisor_unavailable")
 
-        # 3) Revocation WITH explicit verified_restrictive_revocation=True -> revocation permitted per D42/§11
+        # 3) Revocation WITH explicit caller_asserted_restrictive_revocation=True -> unverified handoff
         v_rev_ok = missing_client.consult(
-            rev_offer, now_utc=self.now_utc, verified_restrictive_revocation=True
+            rev_offer, now_utc=self.now_utc, caller_asserted_restrictive_revocation=True
         )
         self.assertEqual(v_rev_ok.decision, "revocation_permitted")
         self.assertEqual(v_rev_ok.reason_code, "advisor_unavailable_revocation_permitted")
@@ -1128,10 +1139,25 @@ class AdvisorSlotTestCase(unittest.TestCase):
         self.assertEqual(v_rev_ok.enforcement_authority, "tendcf-validate")
         self.assertIsNotNone(v_rev_ok.executor_handoff)
         self.assertEqual(v_rev_ok.executor_handoff["underlying_failure_code"], "advisor_unavailable")
+        self.assertTrue(v_rev_ok.executor_handoff["caller_asserted_restrictive_revocation"])
+        self.assertFalse(v_rev_ok.executor_handoff["restrictive_revocation_verified_by_slot"])
+        self.assertNotIn("verified_restrictive_revocation", v_rev_ok.executor_handoff)
+        self.assertEqual(
+            v_rev_ok.executor_handoff["status"],
+            "unverified_caller_asserted_revocation_executor_must_recompute",
+        )
 
-        # 4) Install EVEN WITH verified_restrictive_revocation=True -> MUST NEVER permit!
+        # 3b) B4: Already-expired revocation offer MUST NEVER become revocation_permitted!
+        v_rev_exp = missing_client.consult(
+            rev_offer, now_utc="2026-12-18T12:20:00Z", caller_asserted_restrictive_revocation=True
+        )
+        self.assertEqual(v_rev_exp.decision, "deny")
+        self.assertEqual(v_rev_exp.reason_code, "advisor_offer_expired")
+        self.assertIsNone(v_rev_exp.executor_handoff)
+
+        # 4) Install EVEN WITH caller_asserted_restrictive_revocation=True -> MUST NEVER permit!
         v_inst = missing_client.consult(
-            self.offer, now_utc=self.now_utc, verified_restrictive_revocation=True
+            self.offer, now_utc=self.now_utc, caller_asserted_restrictive_revocation=True
         )
         self.assertEqual(v_inst.decision, "deny")
         self.assertEqual(v_inst.reason_code, "advisor_unavailable")
@@ -1224,9 +1250,9 @@ class AdvisorSlotTestCase(unittest.TestCase):
         )
         resp_bad_path.write_bytes(bad_bytes)
 
-        cli = [sys.executable, "-I", "-S", "-W", "error", str(REPO_ROOT / "tools" / "advisor_slot.py")]
+        cli = [sys.executable, "-I", "-S", "-B", "-W", "error", str(REPO_ROOT / "tools" / "advisor_slot.py")]
 
-        # 1) verify-response accept -> exit 0
+        # 1) verify-response accept (with explicit --allow-unanchored-key-file) -> exit 0
         r_ok = subprocess.run(
             [
                 *cli,
@@ -1237,6 +1263,7 @@ class AdvisorSlotTestCase(unittest.TestCase):
                 str(resp_ok_path),
                 "--keys",
                 str(keys_path),
+                "--allow-unanchored-key-file",
                 "--now-utc",
                 self.now_utc,
                 "--require-briefing",
@@ -1250,6 +1277,26 @@ class AdvisorSlotTestCase(unittest.TestCase):
         self.assertEqual(out_ok["decision"], "accept")
         self.assertFalse(out_ok["authorizes_apply"])
         self.assertEqual(out_ok["enforcement_authority"], "tendcf-validate")
+
+        # 1a) B3: flat JSON --keys WITHOUT --allow-unanchored-key-file fails closed -> exit 2
+        r_unanchored = subprocess.run(
+            [
+                *cli,
+                "verify-response",
+                "--offer",
+                str(offer_path),
+                "--response",
+                str(resp_ok_path),
+                "--keys",
+                str(keys_path),
+                "--now-utc",
+                self.now_utc,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(r_unanchored.returncode, 2)
 
         # 1b) verify-response with --keys-from-goal-file -> exit 0
         r_goal = subprocess.run(
@@ -1285,6 +1332,7 @@ class AdvisorSlotTestCase(unittest.TestCase):
                 str(resp_bad_path),
                 "--keys",
                 str(keys_path),
+                "--allow-unanchored-key-file",
                 "--now-utc",
                 self.now_utc,
                 "--require-briefing",
@@ -1309,6 +1357,7 @@ class AdvisorSlotTestCase(unittest.TestCase):
                 str(resp_ok_path),
                 "--keys",
                 str(keys_path),
+                "--allow-unanchored-key-file",
                 "--now-utc",
                 self.now_utc,
                 "--max-response-bytes",
@@ -1338,6 +1387,7 @@ class AdvisorSlotTestCase(unittest.TestCase):
                 str(offer_path),
                 "--keys",
                 str(keys_path),
+                "--allow-unanchored-key-file",
                 "--now-utc",
                 self.now_utc,
                 "--require-briefing",
@@ -1351,7 +1401,7 @@ class AdvisorSlotTestCase(unittest.TestCase):
         self.assertEqual(out_sock["decision"], "accept")
         self.assertFalse(out_sock["authorizes_apply"])
 
-        # 3b) consult-socket missing socket on D42 verified restrictive revocation -> exit 0
+        # 3b) consult-socket missing socket on D42 caller-asserted restrictive revocation -> exit 5 (H5)
         r_rev = subprocess.run(
             [
                 *cli,
@@ -1362,18 +1412,20 @@ class AdvisorSlotTestCase(unittest.TestCase):
                 str(rev_offer_path),
                 "--keys",
                 str(keys_path),
+                "--allow-unanchored-key-file",
                 "--now-utc",
                 self.now_utc,
-                "--verified-restrictive-revocation",
+                "--caller-asserted-restrictive-revocation",
             ],
             capture_output=True,
             text=True,
             check=False,
         )
-        self.assertEqual(r_rev.returncode, 0, msg=r_rev.stderr)
+        self.assertEqual(r_rev.returncode, 5, msg=r_rev.stderr)
         out_rev = json.loads(r_rev.stdout)
         self.assertEqual(out_rev["decision"], "revocation_permitted")
         self.assertEqual(out_rev["reason_code"], "advisor_unavailable_revocation_permitted")
+        self.assertFalse(out_rev["executor_handoff"]["restrictive_revocation_verified_by_slot"])
 
         # 4) verify-response invalid --now-utc -> exit 2
         r_err = subprocess.run(
@@ -1386,6 +1438,7 @@ class AdvisorSlotTestCase(unittest.TestCase):
                 str(resp_ok_path),
                 "--keys",
                 str(keys_path),
+                "--allow-unanchored-key-file",
                 "--now-utc",
                 "not-a-timestamp",
             ],
@@ -1406,6 +1459,7 @@ class AdvisorSlotTestCase(unittest.TestCase):
                 str(offer_path),
                 "--keys",
                 str(keys_path),
+                "--allow-unanchored-key-file",
                 "--now-utc",
                 "not-a-timestamp",
             ],
@@ -1491,7 +1545,7 @@ class AdvisorSlotTestCase(unittest.TestCase):
         )
         v_offer_exp = client_offer_exp.consult(self.offer)
         self.assertEqual(v_offer_exp.decision, "deny")
-        self.assertEqual(v_offer_exp.reason_code, "advisor_invalid_response")
+        self.assertEqual(v_offer_exp.reason_code, "advisor_offer_expired")
         self.assertIn("expired", v_offer_exp.detail)
 
         # 4) Explicit now_utc stays deterministic and is NOT refreshed after transport wait.
@@ -1556,7 +1610,7 @@ class AdvisorSlotTestCase(unittest.TestCase):
         server.start()
         self.addCleanup(server.close)
 
-        cli = [sys.executable, "-I", "-S", "-W", "error", str(REPO_ROOT / "tools" / "advisor_slot.py")]
+        cli = [sys.executable, "-I", "-S", "-B", "-W", "error", str(REPO_ROOT / "tools" / "advisor_slot.py")]
         r_live = subprocess.run(
             [
                 *cli,
@@ -1567,6 +1621,7 @@ class AdvisorSlotTestCase(unittest.TestCase):
                 str(offer_path),
                 "--keys",
                 str(keys_path),
+                "--allow-unanchored-key-file",
                 "--require-briefing",
             ],
             capture_output=True,
@@ -1578,6 +1633,268 @@ class AdvisorSlotTestCase(unittest.TestCase):
         self.assertEqual(out_live["decision"], "accept")
         self.assertEqual(out_live["reason_code"], "advisor_accepted")
         self.assertFalse(out_live["authorizes_apply"])
+
+    def test_r1_hardening_b2_b3_h5_m6_m7_m8_m9_l10_l14(self) -> None:
+        import copy as _copy
+        import struct as _struct
+        from unittest import mock
+
+        cli = [sys.executable, "-I", "-S", "-B", "-W", "error", str(REPO_ROOT / "tools" / "advisor_slot.py")]
+
+        # B2: Missing SO_PEERCRED on non-darwin fails closed when require_peercred=True
+        s1, s2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        with s1, s2:
+            with mock.patch.object(ADVISOR_SLOT.socket, "SO_PEERCRED", None, create=True):
+                with mock.patch.object(ADVISOR_SLOT.sys, "platform", "freebsd14"):
+                    with self.assertRaises(ADVISOR_SLOT.AdvisorUnavailableError):
+                        ADVISOR_SLOT._verify_peercred(
+                            s1, expected_uid=os.geteuid(), expected_gid=None
+                        )
+
+        # B2: Darwin LOCAL_PEERCRED struct xucred verification (success + bad version + wrong UID/GID)
+        class _FakeDarwinSock:
+            def __init__(self, payload: bytes) -> None:
+                self._payload = payload
+
+            def getsockopt(self, level: int, optname: int, buflen: int) -> bytes:
+                assert level == ADVISOR_SLOT._DARWIN_SOL_LOCAL
+                assert optname == ADVISOR_SLOT._DARWIN_LOCAL_PEERCRED
+                assert buflen == len(self._payload)
+                return self._payload
+
+        uid = 501
+        gid = 20
+        ok_xucred = _struct.pack(
+            ADVISOR_SLOT._DARWIN_XUCRED_FMT, 0, uid, 1, gid, *([0] * 15)
+        )
+        with mock.patch.object(ADVISOR_SLOT.socket, "SO_PEERCRED", None, create=True):
+            with mock.patch.object(ADVISOR_SLOT.sys, "platform", "darwin"):
+                creds = ADVISOR_SLOT._verify_peercred(
+                    _FakeDarwinSock(ok_xucred),  # type: ignore[arg-type]
+                    expected_uid=uid,
+                    expected_gid=gid,
+                )
+                self.assertEqual(creds, (-1, uid, gid))
+                # Wrong version
+                bad_ver = _struct.pack(
+                    ADVISOR_SLOT._DARWIN_XUCRED_FMT, 1, uid, 1, gid, *([0] * 15)
+                )
+                with self.assertRaises(ADVISOR_SLOT.AdvisorUnavailableError):
+                    ADVISOR_SLOT._verify_peercred(
+                        _FakeDarwinSock(bad_ver),  # type: ignore[arg-type]
+                        expected_uid=uid,
+                        expected_gid=gid,
+                    )
+                # Wrong UID
+                with self.assertRaises(ADVISOR_SLOT.AdvisorUnavailableError):
+                    ADVISOR_SLOT._verify_peercred(
+                        _FakeDarwinSock(ok_xucred),  # type: ignore[arg-type]
+                        expected_uid=uid + 1,
+                        expected_gid=gid,
+                    )
+                # Wrong GID
+                with self.assertRaises(ADVISOR_SLOT.AdvisorUnavailableError):
+                    ADVISOR_SLOT._verify_peercred(
+                        _FakeDarwinSock(ok_xucred),  # type: ignore[arg-type]
+                        expected_uid=uid,
+                        expected_gid=gid + 1,
+                    )
+
+        # M6: Offer TTL > MAX_OFFER_TTL_SECONDS refused at construction and verification
+        far_future = "9999-12-31T23:59:59Z"
+        with self.assertRaises(ADVISOR_SLOT.AdvisorOfferError):
+            ADVISOR_SLOT.AdmissionOffer.from_device_artifacts(
+                baseline_goal=self.baseline_goal,
+                proposed_goal=self.proposed_goal,
+                goal_diff=self.goal_diff,
+                host_id=self.host_id,
+                expires_utc=far_future,
+                now_utc=self.now_utc,
+            )
+        far_offer = ADVISOR_SLOT.AdmissionOffer.from_device_artifacts(
+            baseline_goal=self.baseline_goal,
+            proposed_goal=self.proposed_goal,
+            goal_diff=self.goal_diff,
+            host_id=self.host_id,
+            expires_utc=far_future,
+            operation_kind="revocation",
+        )
+        raw_far = _make_signed_response_bytes(
+            far_offer,
+            seed=self.advisor_seed,
+            signer_id=self.advisor_key_id,
+            issued_utc=self.issued_utc,
+            expires_utc=self.expires_utc,
+        )
+        v_far = ADVISOR_SLOT.verify_advisor_response(
+            raw_far,
+            far_offer,
+            self.registry,
+            now_utc=self.now_utc,
+            caller_asserted_restrictive_revocation=True,
+        )
+        self.assertEqual(v_far.decision, "deny")
+        self.assertEqual(v_far.reason_code, "advisor_offer_ttl_exceeded")
+
+        # M7: Unscoped EnrolledAdvisorKey (host_id=None or missing in dict) refused
+        with self.assertRaises(ValueError):
+            ADVISOR_SLOT.EnrolledAdvisorKey(
+                key_id=self.advisor_key_id,
+                host_id=None,  # type: ignore[arg-type]
+            )
+        with self.assertRaises(ValueError):
+            ADVISOR_SLOT.AdvisorKeyRegistry.from_dict(
+                {"keys": [{"key_id": self.advisor_key_id, "role": "advisor", "state": "present"}]}
+            )
+
+        # M8: Forbidden proposer/release signer refused even if enrolled
+        raw_ok = _make_signed_response_bytes(
+            self.offer,
+            seed=self.advisor_seed,
+            signer_id=self.advisor_key_id,
+            issued_utc=self.issued_utc,
+            expires_utc=self.expires_utc,
+        )
+        v_forb = ADVISOR_SLOT.verify_advisor_response(
+            raw_ok,
+            self.offer,
+            self.registry,
+            now_utc=self.now_utc,
+            forbidden_signers=[self.advisor_key_id],
+        )
+        self.assertEqual(v_forb.decision, "deny")
+        self.assertEqual(v_forb.reason_code, "advisor_signature_invalid")
+
+        # M9: C1 control (\x85), BiDi RLO (\u202e), ZWSP (\u200b) refused in reason & rejected_hunks
+        for bad_text in ("ok\x85next", "ok\u202ereversed", "ok\u200bzero"):
+            raw_bad_reason = _make_signed_response_bytes(
+                self.offer,
+                seed=self.advisor_seed,
+                signer_id=self.advisor_key_id,
+                verdict="accept",
+                issued_utc=self.issued_utc,
+                expires_utc=self.expires_utc,
+                overrides={"reason": bad_text},
+            )
+            v_m9 = ADVISOR_SLOT.verify_advisor_response(
+                raw_bad_reason, self.offer, self.registry, now_utc=self.now_utc
+            )
+            self.assertEqual(v_m9.decision, "deny")
+            self.assertEqual(v_m9.reason_code, "advisor_invalid_response")
+
+        # L10: Invalid reason_code rejected structurally
+        with self.assertRaises(ValueError):
+            ADVISOR_SLOT.AdvisorVerdict(
+                decision="deny",
+                reason_code="not_a_real_code",
+                detail="x",
+                host_id=self.host_id,
+                operation_kind="install",
+                baseline_goal_sha256=self.offer.baseline_goal_sha256,
+                proposed_goal_sha256=self.offer.proposed_goal_sha256,
+                goal_diff_sha256=self.offer.goal_diff_sha256,
+                device_nonce=self.offer.device_nonce,
+            )
+
+        # L14: Boolean expected_uid/expected_gid refused
+        with self.assertRaises(ValueError):
+            ADVISOR_SLOT.UnixSocketAdvisorTransport("/tmp/fake.sock", expected_uid=True)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            ADVISOR_SLOT.UnixSocketAdvisorTransport("/tmp/fake.sock", expected_gid=False)  # type: ignore[arg-type]
+
+        # H5 & B3 CLI: distinct exit codes for reject (3) and withdraw (4), plus goal digest mismatch (2)
+        td = self._make_temp_socket_dir()
+        offer_path = td / "offer.json"
+        goal_path = td / "goal.json"
+        wrong_goal_path = td / "wrong-goal.json"
+        rej_path = td / "rej.json"
+        wdr_path = td / "wdr.json"
+        offer_path.write_bytes(self.offer.to_wire_bytes())
+        goal_path.write_bytes(ADVISOR_SLOT.jcs_bytes(self.baseline_goal))
+        wrong_goal = _copy.deepcopy(self.baseline_goal)
+        wrong_goal["domains"]["device-trust"]["coverage"] = "not-yet-migrated"
+        wrong_goal_path.write_bytes(ADVISOR_SLOT.jcs_bytes(wrong_goal))
+        rej_path.write_bytes(
+            _make_signed_response_bytes(
+                self.offer,
+                seed=self.advisor_seed,
+                signer_id=self.advisor_key_id,
+                verdict="reject",
+                issued_utc=self.issued_utc,
+                expires_utc=self.expires_utc,
+                overrides={"rejected_hunks": ["domains/service/entries/nginx"]},
+            )
+        )
+        wdr_path.write_bytes(
+            _make_signed_response_bytes(
+                self.offer,
+                seed=self.advisor_seed,
+                signer_id=self.advisor_key_id,
+                verdict="withdraw",
+                issued_utc=self.issued_utc,
+                expires_utc=self.expires_utc,
+            )
+        )
+        r_rej = subprocess.run(
+            [
+                *cli,
+                "verify-response",
+                "--offer",
+                str(offer_path),
+                "--response",
+                str(rej_path),
+                "--keys",
+                str(goal_path),
+                "--keys-from-goal-file",
+                "--now-utc",
+                self.now_utc,
+                "--require-briefing",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(r_rej.returncode, 3, msg=r_rej.stderr)
+        r_wdr = subprocess.run(
+            [
+                *cli,
+                "verify-response",
+                "--offer",
+                str(offer_path),
+                "--response",
+                str(wdr_path),
+                "--keys",
+                str(goal_path),
+                "--keys-from-goal-file",
+                "--now-utc",
+                self.now_utc,
+                "--require-briefing",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(r_wdr.returncode, 4, msg=r_wdr.stderr)
+        r_wrong_goal = subprocess.run(
+            [
+                *cli,
+                "verify-response",
+                "--offer",
+                str(offer_path),
+                "--response",
+                str(rej_path),
+                "--keys",
+                str(wrong_goal_path),
+                "--keys-from-goal-file",
+                "--now-utc",
+                self.now_utc,
+                "--require-briefing",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(r_wrong_goal.returncode, 2)
 
 
 if __name__ == "__main__":

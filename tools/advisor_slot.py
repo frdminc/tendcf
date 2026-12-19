@@ -16,26 +16,35 @@ and `D42` (restrictive emergency revocation without local yes when advisor is do
      includes author prose or private host secrets.
   2. `AdvisorTransport` (`UnixSocketAdvisorTransport`, `CallableAdvisorTransport`):
      strictly local-only pluggable transport with `0o700` directory checks,
-     symlink refusal, Linux `SO_PEERCRED` peer-UID verification where available,
-     strict monotonic wall-clock timeout, and streaming `max_response_bytes` cap
-     (zero remote HTTP / SSRF surface).
+     symlink refusal, fail-closed peer-UID verification (Linux `SO_PEERCRED` /
+     macOS `LOCAL_PEERCRED`; fails closed when `require_peercred=True` on any
+     unsupported platform), strict monotonic wall-clock timeout, and streaming
+     `max_response_bytes` cap (zero remote HTTP / SSRF surface).
   3. Strict `DC-5` (`accept | reject | withdraw`) signed response verification:
      strict RFC 8032 canonical Ed25519 verification over domain-separated RFC 8785
      JCS bytes (`tendcf-advisor-slot-v1\\x00` + response payload minus `signature`)
-     against the device's enrolled `advisor`-role key registry (refusing unenrolled
-     keys, revoked keys, mismatched roles, and the device's own host key).
+     against the device's enrolled `advisor`-role key registry (bridged from
+     Schema v11 `covered-signer` keys per Design A / 2026-12-18 Hold (b) so an
+     AI advisor daemon never holds an `owner` key; refusing `owner`, unenrolled,
+     revoked, wrong-host, forbidden proposer/release, and device host keys).
   4. All-or-nothing `§9.3`: `accept` MUST NOT carry partial/selective hunk lists;
      `reject` MAY carry bounded `rejected_hunks` annotations; `withdraw` cleanly
      halts without applying or marking accepted.
   5. Fail-closed availability & timeout (`§11`, `D42`): any timeout, unavailable
      socket, EOF, oversized payload, malformed/duplicate-key JSON, binding error,
-     or signature failure fails closed as `decision="deny"` for `install`. Only
-     when `operation_kind == "revocation"` AND the caller explicitly passes
-     `verified_restrictive_revocation=True` does an advisor failure return
-     `reason_code="advisor_unavailable_revocation_permitted"`.
+     or signature failure fails closed as `decision="deny"` for `install`. Expired
+     or excessive-TTL offers ALWAYS fail closed as `decision="deny"` on every path
+     (including `revocation`). Only when `operation_kind == "revocation"`, the
+     offer itself is fresh and within `MAX_OFFER_TTL_SECONDS`, AND the caller
+     explicitly passes `caller_asserted_restrictive_revocation=True` does an
+     advisor failure return `reason_code="advisor_unavailable_revocation_permitted"`
+     with an explicitly unverified caller-asserted handoff that `tendcf-validate`
+     MUST independently recompute from the device-computed `goal_diff`.
   6. Never authorizes directly: every `AdvisorVerdict` structurally enforces
      `authorizes_apply is False` and `enforcement_authority == "tendcf-validate"`.
-     The device executor (`tendcf-validate`) remains the sole enforcement authority.
+     The device executor (`tendcf-validate`) remains the sole enforcement authority
+     (including Design A `standing-enrollment`, `SafeguardPolicy`, and `R1`/`R7`
+     owner-only carve-outs).
 """
 
 from __future__ import annotations
@@ -100,11 +109,33 @@ ENROLLED_ADVISOR_ROLE = "advisor"
 VALID_OPERATION_KINDS = frozenset({"install", "revocation"})
 VALID_VERDICTS = frozenset({"accept", "reject", "withdraw"})
 VALID_DECISIONS = frozenset({"accept", "reject", "withdraw", "deny", "revocation_permitted"})
+VALID_REASON_CODES = frozenset(
+    {
+        "advisor_accepted",
+        "advisor_rejected",
+        "advisor_withdrawn",
+        "advisor_invalid_response",
+        "advisor_signature_invalid",
+        "advisor_timeout",
+        "advisor_unavailable",
+        "advisor_offer_expired",
+        "advisor_offer_ttl_exceeded",
+        "advisor_unavailable_revocation_permitted",
+    }
+)
+CLI_EXIT_CODES: Mapping[str, int] = {
+    "accept": 0,
+    "deny": 1,
+    "reject": 3,
+    "withdraw": 4,
+    "revocation_permitted": 5,
+}
 VALID_SIG_ALGS = frozenset({"ed25519"})
 VALID_KEY_STATES = frozenset({"present", "absent", "revoked"})
 
 DEFAULT_TIMEOUT_SECONDS = 5.0
 MAX_TIMEOUT_SECONDS = 60.0
+MAX_OFFER_TTL_SECONDS = 3600
 DEFAULT_MAX_RESPONSE_BYTES = 65536
 HARD_MAX_RESPONSE_BYTES = 1024 * 1024
 MAX_OFFER_BYTES = 65536
@@ -113,6 +144,14 @@ MAX_REGISTRY_BYTES = 1024 * 1024
 MAX_REJECTED_HUNKS = 256
 MAX_HUNK_PATH_LEN = 256
 MAX_REASON_LEN = 256
+MAX_DETAIL_LEN = 512
+
+# macOS / BSD LOCAL_PEERCRED (struct xucred in <sys/ucred.h>: cr_version, cr_uid, cr_ngroups, cr_groups[16])
+_DARWIN_SOL_LOCAL = 0
+_DARWIN_LOCAL_PEERCRED = 1
+_DARWIN_XUCRED_VERSION = 0
+_DARWIN_XUCRED_NGROUPS = 16
+_DARWIN_XUCRED_FMT = "=IIh2x16I"
 
 SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")
 NONCE_RE = re.compile(r"^[!-~]{22,128}\Z")
@@ -313,12 +352,22 @@ def _check_nfc_recursive(node: Any, path: str = "") -> None:
                 raise ValueError(f"JSON string at {cur_path or '<root>'} is not NFC-normalized")
 
 
+_FORBIDDEN_UNICODE_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co"})
+
+
 def _has_control_chars(text: str) -> bool:
     for ch in text:
         code = ord(ch)
-        if code < 0x20 or code == 0x7F:
+        if code < 0x20 or code == 0x7F or unicodedata.category(ch) in _FORBIDDEN_UNICODE_CATEGORIES:
             return True
     return False
+
+
+def _sanitize_detail(detail: str) -> str:
+    cleaned = "".join("?" if _has_control_chars(ch) else ch for ch in str(detail))
+    if len(cleaned) > MAX_DETAIL_LEN:
+        return cleaned[: MAX_DETAIL_LEN - 3] + "..."
+    return cleaned
 
 
 def parse_strict_json_object(
@@ -388,15 +437,26 @@ def parse_strict_json_object(
 
 @dataclasses.dataclass(frozen=True)
 class EnrolledAdvisorKey:
-    """One enrolled key entry in the device's local advisor-slot key registry."""
+    """One enrolled key entry in the device's local advisor-slot key registry.
+
+    Every enrolled key MUST be bound to an explicit canonical `host_id` (M7);
+    unscoped cross-host advisor keys are rejected fail-closed.
+    """
 
     key_id: str
+    host_id: str
     role: str = ENROLLED_ADVISOR_ROLE
     state: str = "present"
-    host_id: str | None = None
 
     def __post_init__(self) -> None:
         _validate_canonical_key_id(self.key_id, field="enrolled key_id")
+        if self.host_id is None:
+            raise ValueError("enrolled key host_id is required (unscoped keys are forbidden)")
+        _validate_canonical_key_id(self.host_id, field="enrolled key host_id")
+        if self.key_id == self.host_id:
+            raise ValueError(
+                "device's own host_id must never be enrolled as an advisor key (Item 10)"
+            )
         if not isinstance(self.role, str) or not self.role or _has_control_chars(self.role):
             raise ValueError(f"invalid enrolled key role {self.role!r}")
         if not unicodedata.is_normalized("NFC", self.role):
@@ -405,12 +465,6 @@ class EnrolledAdvisorKey:
             raise ValueError(
                 f"enrolled key state must be in {sorted(VALID_KEY_STATES)}, got {self.state!r}"
             )
-        if self.host_id is not None:
-            _validate_canonical_key_id(self.host_id, field="enrolled key host_id")
-            if self.key_id == self.host_id:
-                raise ValueError(
-                    "device's own host_id must never be enrolled as an advisor key (Item 10)"
-                )
 
 
 class AdvisorKeyRegistry:
@@ -452,12 +506,14 @@ class AdvisorKeyRegistry:
                 raise ValueError(f"keys[{idx}] has unexpected fields: {sorted(extra)}")
             if "key_id" not in item:
                 raise ValueError(f"keys[{idx}] missing required 'key_id'")
+            if "host_id" not in item or item["host_id"] is None:
+                raise ValueError(f"keys[{idx}] missing required 'host_id'")
             entries.append(
                 EnrolledAdvisorKey(
                     key_id=item["key_id"],
+                    host_id=item["host_id"],
                     role=item.get("role", ENROLLED_ADVISOR_ROLE),
                     state=item.get("state", "present"),
-                    host_id=item.get("host_id"),
                 )
             )
         return cls(entries)
@@ -480,19 +536,36 @@ class AdvisorKeyRegistry:
         cls,
         baseline_goal: Mapping[str, Any],
         host_id: str,
+        *,
+        expected_baseline_sha256: str | None = None,
     ) -> AdvisorKeyRegistry:
         """Bridge enrolled `device-trust/advisor-key` entries from an applied baseline goal file.
 
-        Maps `owner`-role keys in `device-trust/advisor-key` to `role="advisor"` bound to
-        `host_id`, retains `absent` entries as revoked tombstones, preserves `covered-signer`
-        keys under their non-advisor role so role checks refuse them, and fails closed if the
-        device's own `host_id` appears in `advisor-key`.
+        Per Design A (2026-12-18 operator ruling, AGENTS.md hold (b), map §12 item 9),
+        delegated AI decisions use ONLY a distinct, revocable owner-enrolled AI
+        `covered-signer` key — an AI daemon must NEVER hold an `owner` key. Accordingly:
+          - Maps `covered-signer` keys in `device-trust/advisor-key` to `role="advisor"`
+            bound to `host_id` (downstream `tendcf-validate` enforces `standing-enrollment`,
+            `SafeguardPolicy`, and `R1`/`R7` owner-only carve-outs).
+          - Keeps `owner`-role keys under `role="owner"` so AI advisor-slot verification
+            refuses them (preserving strict owner/AI key separation).
+          - Retains `absent` entries as revoked tombstones and fails closed if the
+            device's own `host_id` appears in `advisor-key` (Item 10).
+          - When `expected_baseline_sha256` is supplied, verifies
+            `canonical_sha256(baseline_goal) == expected_baseline_sha256` fail-closed (B3).
         """
         _validate_canonical_key_id(host_id, field="host_id")
         if not isinstance(baseline_goal, Mapping):
             raise ValueError("baseline_goal must be an object")
         if baseline_goal.get("host") != host_id:
             raise ValueError("baseline_goal host does not match host_id")
+        if expected_baseline_sha256 is not None:
+            _validate_sha256(expected_baseline_sha256, field="expected_baseline_sha256")
+            actual_sha256 = canonical_sha256(baseline_goal)
+            if not hmac.compare_digest(actual_sha256, expected_baseline_sha256):
+                raise ValueError(
+                    "baseline_goal canonical digest does not match expected_baseline_sha256"
+                )
         try:
             advisor_map = baseline_goal["domains"]["device-trust"]["entries"]["advisor-key"]
         except (KeyError, TypeError) as exc:
@@ -514,13 +587,13 @@ class AdvisorKeyRegistry:
                 raise ValueError(f"advisor-key entry {key_id!r} has invalid state {state!r}")
             if goal_role not in ("owner", "covered-signer"):
                 raise ValueError(f"advisor-key entry {key_id!r} has invalid role {goal_role!r}")
-            mapped_role = ENROLLED_ADVISOR_ROLE if goal_role == "owner" else goal_role
+            mapped_role = ENROLLED_ADVISOR_ROLE if goal_role == "covered-signer" else goal_role
             entries.append(
                 EnrolledAdvisorKey(
                     key_id=key_id,
+                    host_id=host_id,
                     role=mapped_role,
                     state=state,
-                    host_id=host_id,
                 )
             )
         return cls(entries)
@@ -651,6 +724,7 @@ class AdmissionOffer:
         goal_diff: Mapping[str, Any],
         host_id: str,
         expires_utc: str,
+        now_utc: datetime.datetime | str | None = None,
         device_nonce: str | None = None,
         operation_kind: str = "install",
         briefing_bytes: bytes | None = None,
@@ -670,6 +744,18 @@ class AdmissionOffer:
             raise AdvisorOfferError("proposed_goal host does not match host_id")
         if goal_diff.get("host") != host_id:
             raise AdvisorOfferError("goal_diff host does not match host_id")
+
+        if now_utc is not None:
+            now_dt = _coerce_now_utc(now_utc)
+            exp_dt = _parse_utc(expires_utc, field="expires_utc")
+            if exp_dt <= now_dt:
+                raise AdvisorOfferError(
+                    f"expires_utc {expires_utc} must be strictly in the future relative to now_utc"
+                )
+            if (exp_dt - now_dt) > datetime.timedelta(seconds=MAX_OFFER_TTL_SECONDS):
+                raise AdvisorOfferError(
+                    f"expires_utc exceeds MAX_OFFER_TTL_SECONDS ({MAX_OFFER_TTL_SECONDS}s)"
+                )
 
         base_hash = canonical_sha256(baseline_goal)
         prop_hash = canonical_sha256(proposed_goal)
@@ -750,6 +836,9 @@ class AdvisorVerdict:
     def __post_init__(self) -> None:
         if self.decision not in VALID_DECISIONS:
             raise ValueError(f"invalid decision {self.decision!r}")
+        if self.reason_code not in VALID_REASON_CODES:
+            raise ValueError(f"invalid reason_code {self.reason_code!r}")
+        object.__setattr__(self, "detail", _sanitize_detail(self.detail))
         if self.authorizes_apply is not False:
             raise ValueError(
                 "advisor slot NEVER authorizes apply directly (§11); authorizes_apply must be False"
@@ -807,18 +896,52 @@ def response_signing_payload(response_without_signature: Mapping[str, Any]) -> b
     return SIGNATURE_DOMAIN_PREFIX + jcs_bytes(unsigned)
 
 
+def _deny_verdict(
+    offer: AdmissionOffer,
+    *,
+    reason_code: str,
+    detail: str,
+) -> AdvisorVerdict:
+    """Return an unconditional fail-closed `deny` verdict (never permits revocation bypass)."""
+    return AdvisorVerdict(
+        decision="deny",
+        reason_code=reason_code,
+        detail=_sanitize_detail(detail),
+        host_id=offer.host_id,
+        operation_kind=offer.operation_kind,
+        baseline_goal_sha256=offer.baseline_goal_sha256,
+        proposed_goal_sha256=offer.proposed_goal_sha256,
+        goal_diff_sha256=offer.goal_diff_sha256,
+        device_nonce=offer.device_nonce,
+        briefing_sha256=offer.briefing_sha256,
+        authorizes_apply=False,
+        enforcement_authority=ENFORCEMENT_AUTHORITY,
+        executor_handoff=None,
+    )
+
+
 def _failure_verdict(
     offer: AdmissionOffer,
     *,
     reason_code: str,
     detail: str,
-    verified_restrictive_revocation: bool,
+    caller_asserted_restrictive_revocation: bool,
 ) -> AdvisorVerdict:
-    """Apply §11 / D42 fail-closed semantics for installs and restrictive revocations."""
+    """Apply §11 / D42 fail-closed semantics for installs and caller-asserted restrictive revocations.
+
+    Note (B4): `advisor_slot` does NOT verify restrictive-only diff semantics itself.
+    When `operation_kind == "revocation"` and `caller_asserted_restrictive_revocation is True`
+    (for a fresh, TTL-valid offer), the emitted handoff explicitly records
+    `restrictive_revocation_verified_by_slot: False` and
+    `status: "unverified_caller_asserted_revocation_executor_must_recompute"` so
+    `tendcf-validate` MUST independently recompute restrictive-only semantics from the
+    device-computed `goal_diff` before applying.
+    """
+    safe_detail = _sanitize_detail(detail)
     if (
         offer.operation_kind == "revocation"
-        and type(verified_restrictive_revocation) is bool
-        and verified_restrictive_revocation is True
+        and type(caller_asserted_restrictive_revocation) is bool
+        and caller_asserted_restrictive_revocation is True
     ):
         handoff: dict[str, Any] = {
             "handoff_kind": "advisor-slot-revocation-bypass/v1",
@@ -830,14 +953,18 @@ def _failure_verdict(
             "proposed_sha256": offer.proposed_goal_sha256,
             "goal_diff_sha256": offer.goal_diff_sha256,
             "nonce": offer.device_nonce,
-            "verified_restrictive_revocation": True,
+            "caller_asserted_restrictive_revocation": True,
+            "restrictive_revocation_verified_by_slot": False,
             "underlying_failure_code": reason_code,
-            "status": "candidate_revocation_pending_executor_verification",
+            "status": "unverified_caller_asserted_revocation_executor_must_recompute",
         }
         return AdvisorVerdict(
             decision="revocation_permitted",
             reason_code="advisor_unavailable_revocation_permitted",
-            detail=f"D42 restrictive revocation permitted while advisor failed ({reason_code}: {detail})",
+            detail=(
+                f"D42 caller-asserted restrictive revocation handoff while advisor failed "
+                f"({reason_code}; executor MUST recompute restrictive diff)"
+            ),
             host_id=offer.host_id,
             operation_kind=offer.operation_kind,
             baseline_goal_sha256=offer.baseline_goal_sha256,
@@ -850,21 +977,7 @@ def _failure_verdict(
             executor_handoff=handoff,
         )
 
-    return AdvisorVerdict(
-        decision="deny",
-        reason_code=reason_code,
-        detail=detail,
-        host_id=offer.host_id,
-        operation_kind=offer.operation_kind,
-        baseline_goal_sha256=offer.baseline_goal_sha256,
-        proposed_goal_sha256=offer.proposed_goal_sha256,
-        goal_diff_sha256=offer.goal_diff_sha256,
-        device_nonce=offer.device_nonce,
-        briefing_sha256=offer.briefing_sha256,
-        authorizes_apply=False,
-        enforcement_authority=ENFORCEMENT_AUTHORITY,
-        executor_handoff=None,
-    )
+    return _deny_verdict(offer, reason_code=reason_code, detail=safe_detail)
 
 
 def _validate_rejected_hunks(raw_hunks: Any) -> tuple[str, ...]:
@@ -906,6 +1019,20 @@ def _validate_optional_reason(raw_reason: Any) -> str:
     return raw_reason
 
 
+def _normalize_forbidden_signers(
+    forbidden_signers: Sequence[str] | frozenset[str] | None,
+) -> tuple[str, ...]:
+    if not forbidden_signers:
+        return ()
+    if isinstance(forbidden_signers, (str, bytes)):
+        raise ValueError("forbidden_signers must be a sequence/set of canonical key IDs, not a bare string")
+    out: list[str] = []
+    for key_id in forbidden_signers:
+        _validate_canonical_key_id(key_id, field="forbidden_signer")
+        out.append(key_id)
+    return tuple(out)
+
+
 def verify_advisor_response(
     raw_response: bytes | str,
     offer: AdmissionOffer,
@@ -913,14 +1040,16 @@ def verify_advisor_response(
     *,
     now_utc: datetime.datetime | str | None = None,
     max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
-    verified_restrictive_revocation: bool = False,
+    caller_asserted_restrictive_revocation: bool = False,
+    forbidden_signers: Sequence[str] | frozenset[str] = (),
 ) -> AdvisorVerdict:
     """Strictly verify a signed DC-5 advisor response against `offer` and `key_registry`.
 
-    Fail-closed on every error: malformed/oversized/duplicate-key JSON, unknown fields,
-    §9.3 partial-accept attempts, unenrolled/revoked/wrong-role keys, host-key misuse,
-    invalid RFC 8032 Ed25519 signatures, offer hash/nonce/briefing mismatches, and
-    expiry / future-issued freshness violations.
+    Fail-closed on every error: expired/over-TTL offer (always `deny`, even for
+    revocations), malformed/oversized/duplicate-key JSON, unknown fields, §9.3
+    partial-accept attempts, unenrolled/revoked/wrong-role/wrong-host keys,
+    host-key or forbidden proposer/release signer misuse, invalid RFC 8032 Ed25519
+    signatures, offer hash/nonce/briefing mismatches, and response freshness violations.
     """
     if not isinstance(offer, AdmissionOffer):
         raise TypeError("offer must be an AdmissionOffer")
@@ -932,15 +1061,31 @@ def verify_advisor_response(
         minimum=1,
         maximum=HARD_MAX_RESPONSE_BYTES,
     )
+    normalized_forbidden = _normalize_forbidden_signers(forbidden_signers)
     now_dt = _coerce_now_utc(now_utc)
     offer_expires_dt = _parse_utc(offer.expires_utc, field="offer.expires_utc")
+
+    # B4 / M6: An expired or over-TTL offer is a dead/invalid offer and MUST fail closed
+    # as `deny` on EVERY path (including `operation_kind == "revocation"`).
+    if now_dt >= offer_expires_dt:
+        return _deny_verdict(
+            offer,
+            reason_code="advisor_offer_expired",
+            detail=f"admission offer expired at {offer.expires_utc}",
+        )
+    if (offer_expires_dt - now_dt) > datetime.timedelta(seconds=MAX_OFFER_TTL_SECONDS):
+        return _deny_verdict(
+            offer,
+            reason_code="advisor_offer_ttl_exceeded",
+            detail=f"admission offer expires_utc exceeds MAX_OFFER_TTL_SECONDS ({MAX_OFFER_TTL_SECONDS}s)",
+        )
 
     def _fail(reason_code: str, detail: str) -> AdvisorVerdict:
         return _failure_verdict(
             offer,
             reason_code=reason_code,
             detail=detail,
-            verified_restrictive_revocation=verified_restrictive_revocation,
+            caller_asserted_restrictive_revocation=caller_asserted_restrictive_revocation,
         )
 
     # 1. Strict bounded JSON parse (UTF-8, duplicate keys, floats/NaN/Inf, NFC).
@@ -956,7 +1101,7 @@ def verify_advisor_response(
     if not isinstance(verdict, str) or verdict not in VALID_VERDICTS:
         return _fail(
             "advisor_invalid_response",
-            f"verdict must be one of {sorted(VALID_VERDICTS)}, got {verdict!r}",
+            f"verdict must be one of {sorted(VALID_VERDICTS)}",
         )
 
     if verdict == "accept":
@@ -976,7 +1121,7 @@ def verify_advisor_response(
     if extra_keys:
         return _fail(
             "advisor_invalid_response",
-            f"unexpected fields in {verdict!r} response: {extra_keys}",
+            f"unexpected fields in {verdict} response ({len(extra_keys)} field(s))",
         )
 
     missing_keys = sorted(_RESPONSE_REQUIRED_KEYS - set(doc))
@@ -989,13 +1134,13 @@ def verify_advisor_response(
     if doc["protocol_version"] != PROTOCOL_VERSION:
         return _fail(
             "advisor_invalid_response",
-            f"unsupported protocol_version {doc['protocol_version']!r}",
+            f"unsupported protocol_version (expected {PROTOCOL_VERSION})",
         )
 
     if not isinstance(doc["operation_kind"], str) or doc["operation_kind"] not in VALID_OPERATION_KINDS:
         return _fail(
             "advisor_invalid_response",
-            f"invalid operation_kind {doc['operation_kind']!r}",
+            f"invalid operation_kind (expected one of {sorted(VALID_OPERATION_KINDS)})",
         )
 
     rejected_hunks: tuple[str, ...] = ()
@@ -1037,7 +1182,7 @@ def verify_advisor_response(
     signature = doc["signature"]
 
     if not isinstance(sig_alg, str) or sig_alg not in VALID_SIG_ALGS:
-        return _fail("advisor_signature_invalid", f"unsupported sig_alg {sig_alg!r}")
+        return _fail("advisor_signature_invalid", "unsupported sig_alg")
 
     try:
         signer_pub_bytes = _validate_canonical_key_id(signer, field="signer")
@@ -1055,26 +1200,32 @@ def verify_advisor_response(
             "device's own host_id key is forbidden from signing advisor responses (Item 10)",
         )
 
+    if any(hmac.compare_digest(signer, fs) for fs in normalized_forbidden):
+        return _fail(
+            "advisor_signature_invalid",
+            "signer matches a forbidden proposer/release key (Hold (b) / X-safety-06 separation)",
+        )
+
     enrolled = key_registry.lookup(signer)
     if enrolled is None:
         return _fail(
             "advisor_signature_invalid",
-            f"signer {signer!r} is not enrolled in device advisor key registry",
+            "signer is not enrolled in device advisor key registry",
         )
     if enrolled.state != "present":
         return _fail(
             "advisor_signature_invalid",
-            f"enrolled advisor key {signer!r} is revoked/inactive (state={enrolled.state!r})",
+            f"enrolled advisor key is revoked/inactive (state={enrolled.state})",
         )
     if enrolled.role != ENROLLED_ADVISOR_ROLE:
         return _fail(
             "advisor_signature_invalid",
-            f"enrolled key {signer!r} has mismatched role {enrolled.role!r} (required {ENROLLED_ADVISOR_ROLE!r})",
+            f"enrolled key has mismatched role {enrolled.role!r} (required {ENROLLED_ADVISOR_ROLE!r})",
         )
-    if enrolled.host_id is not None and not hmac.compare_digest(enrolled.host_id, offer.host_id):
+    if not hmac.compare_digest(enrolled.host_id, offer.host_id):
         return _fail(
             "advisor_signature_invalid",
-            f"enrolled advisor key {signer!r} is scoped to a different host_id",
+            "enrolled advisor key is scoped to a different host_id",
         )
 
     try:
@@ -1341,32 +1492,94 @@ class CallableAdvisorTransport:
         return resp
 
 
+def _verify_darwin_local_peercred(
+    sock: socket.socket,
+    *,
+    expected_uid: int,
+    expected_gid: int | None,
+) -> tuple[int, int, int]:
+    """Verify peer UID (and optional GID) via macOS `LOCAL_PEERCRED` (`struct xucred`)."""
+    expected_size = struct.calcsize(_DARWIN_XUCRED_FMT)
+    try:
+        raw = sock.getsockopt(_DARWIN_SOL_LOCAL, _DARWIN_LOCAL_PEERCRED, expected_size)
+    except OSError as exc:
+        raise AdvisorUnavailableError(f"LOCAL_PEERCRED verification failed: {exc}") from exc
+    if len(raw) != expected_size:
+        raise AdvisorUnavailableError("LOCAL_PEERCRED returned unexpected xucred struct size")
+    unpacked = struct.unpack(_DARWIN_XUCRED_FMT, raw)
+    cr_version = unpacked[0]
+    cr_uid = unpacked[1]
+    cr_ngroups = unpacked[2]
+    cr_groups = unpacked[3:]
+    if cr_version != _DARWIN_XUCRED_VERSION:
+        raise AdvisorUnavailableError(
+            f"LOCAL_PEERCRED returned unexpected cr_version {cr_version} (expected {_DARWIN_XUCRED_VERSION})"
+        )
+    if cr_uid != expected_uid:
+        raise AdvisorUnavailableError(
+            f"advisor socket peer UID {cr_uid} does not match expected UID {expected_uid}"
+        )
+    if cr_ngroups < 0 or cr_ngroups > _DARWIN_XUCRED_NGROUPS:
+        raise AdvisorUnavailableError(
+            f"LOCAL_PEERCRED returned invalid cr_ngroups {cr_ngroups}"
+        )
+    peer_gid = cr_groups[0] if cr_ngroups >= 1 else -1
+    if expected_gid is not None:
+        if cr_ngroups < 1 or peer_gid != expected_gid:
+            raise AdvisorUnavailableError(
+                f"advisor socket peer GID {peer_gid} does not match expected GID {expected_gid}"
+            )
+    return (-1, cr_uid, peer_gid)
+
+
+def _verify_peercred(
+    sock: socket.socket,
+    *,
+    expected_uid: int,
+    expected_gid: int | None,
+) -> tuple[int, int, int]:
+    """Fail-closed peer credential verification (Linux `SO_PEERCRED` or macOS `LOCAL_PEERCRED`).
+
+    Never returns None silently: if the platform supports neither mechanism, raises
+    `AdvisorUnavailableError` so `require_peercred=True` ALWAYS fails closed (B2).
+    """
+    so_peercred = getattr(socket, "SO_PEERCRED", None)
+    if so_peercred is not None:
+        try:
+            raw = sock.getsockopt(socket.SOL_SOCKET, so_peercred, struct.calcsize("iII"))
+        except OSError as exc:
+            raise AdvisorUnavailableError(f"SO_PEERCRED verification failed: {exc}") from exc
+        if len(raw) != struct.calcsize("iII"):
+            raise AdvisorUnavailableError("SO_PEERCRED returned unexpected credential struct size")
+        peer_pid, peer_uid, peer_gid = struct.unpack("iII", raw)
+        if peer_uid != expected_uid:
+            raise AdvisorUnavailableError(
+                f"advisor socket peer UID {peer_uid} does not match expected UID {expected_uid}"
+            )
+        if expected_gid is not None and peer_gid != expected_gid:
+            raise AdvisorUnavailableError(
+                f"advisor socket peer GID {peer_gid} does not match expected GID {expected_gid}"
+            )
+        return (peer_pid, peer_uid, peer_gid)
+
+    if sys.platform == "darwin":
+        return _verify_darwin_local_peercred(
+            sock, expected_uid=expected_uid, expected_gid=expected_gid
+        )
+
+    raise AdvisorUnavailableError(
+        f"peer credential verification unavailable on platform {sys.platform!r} (require_peercred=True)"
+    )
+
+
 def _verify_linux_peercred(
     sock: socket.socket,
     *,
     expected_uid: int,
     expected_gid: int | None,
-) -> tuple[int, int, int] | None:
-    """Verify peer UID (and optional GID) via Linux `SO_PEERCRED` where supported."""
-    so_peercred = getattr(socket, "SO_PEERCRED", None)
-    if so_peercred is None:
-        return None
-    try:
-        raw = sock.getsockopt(socket.SOL_SOCKET, so_peercred, struct.calcsize("iII"))
-    except OSError as exc:
-        raise AdvisorUnavailableError(f"SO_PEERCRED verification failed: {exc}") from exc
-    if len(raw) != struct.calcsize("iII"):
-        raise AdvisorUnavailableError("SO_PEERCRED returned unexpected credential struct size")
-    peer_pid, peer_uid, peer_gid = struct.unpack("iII", raw)
-    if peer_uid != expected_uid:
-        raise AdvisorUnavailableError(
-            f"advisor socket peer UID {peer_uid} does not match expected UID {expected_uid}"
-        )
-    if expected_gid is not None and peer_gid != expected_gid:
-        raise AdvisorUnavailableError(
-            f"advisor socket peer GID {peer_gid} does not match expected GID {expected_gid}"
-        )
-    return (peer_pid, peer_uid, peer_gid)
+) -> tuple[int, int, int]:
+    """Backward-compatible wrapper around fail-closed `_verify_peercred`."""
+    return _verify_peercred(sock, expected_uid=expected_uid, expected_gid=expected_gid)
 
 
 class UnixSocketAdvisorTransport:
@@ -1378,7 +1591,8 @@ class UnixSocketAdvisorTransport:
         mode `0o700` (when `require_dir_mode_0700=True`, default).
       - Socket inode is a real non-symlink `S_ISSOCK` owned by `expected_uid` with
         no group/other access bits (`(mode & 0o077) == 0`).
-      - Linux `SO_PEERCRED` peer-UID verification (and optional GID check) after connect.
+      - Fail-closed peer-UID verification (Linux `SO_PEERCRED` or macOS `LOCAL_PEERCRED`)
+        after connect; fails closed on unsupported platforms when `require_peercred=True`.
       - Monotonic wall-clock `timeout_seconds` across connect, send, and all recv calls.
       - Streaming `max_response_bytes` cap so oversized responses abort immediately.
     """
@@ -1401,8 +1615,20 @@ class UnixSocketAdvisorTransport:
         _validate_exact_bool(require_dir_mode_0700, field="require_dir_mode_0700")
         _validate_exact_bool(require_peercred, field="require_peercred")
         self._socket_path = p
-        self._expected_uid = os.geteuid() if expected_uid is None else int(expected_uid)
-        self._expected_gid = None if expected_gid is None else int(expected_gid)
+        self._expected_uid = (
+            os.geteuid()
+            if expected_uid is None
+            else _validate_exact_int(
+                expected_uid, field="expected_uid", minimum=0, maximum=0xFFFFFFFF
+            )
+        )
+        self._expected_gid = (
+            None
+            if expected_gid is None
+            else _validate_exact_int(
+                expected_gid, field="expected_gid", minimum=0, maximum=0xFFFFFFFF
+            )
+        )
         self._require_dir_mode_0700 = require_dir_mode_0700
         self._require_peercred = require_peercred
 
@@ -1506,7 +1732,7 @@ class UnixSocketAdvisorTransport:
                 ) from exc
 
             if self._require_peercred:
-                _verify_linux_peercred(
+                _verify_peercred(
                     sock,
                     expected_uid=self._expected_uid,
                     expected_gid=self._expected_gid,
@@ -1600,20 +1826,28 @@ class AdvisorSlotClient:
         offer: AdmissionOffer,
         *,
         now_utc: datetime.datetime | str | None = None,
-        verified_restrictive_revocation: bool = False,
+        caller_asserted_restrictive_revocation: bool = False,
+        forbidden_signers: Sequence[str] | frozenset[str] = (),
     ) -> AdvisorVerdict:
         """Consult the local advisor slot and verify the signed response fail-closed."""
         if not isinstance(offer, AdmissionOffer):
             raise TypeError("offer must be an AdmissionOffer")
+        normalized_forbidden = _normalize_forbidden_signers(forbidden_signers)
         explicit_now_dt = _coerce_now_utc(now_utc) if now_utc is not None else None
         start_now_dt = explicit_now_dt if explicit_now_dt is not None else _coerce_now_utc(None)
         offer_expires_dt = _parse_utc(offer.expires_utc, field="offer.expires_utc")
+        # B4 / M6: Expired or over-TTL offers ALWAYS fail closed as `deny` (never revocation_permitted).
         if start_now_dt >= offer_expires_dt:
-            return _failure_verdict(
+            return _deny_verdict(
                 offer,
-                reason_code="advisor_invalid_response",
+                reason_code="advisor_offer_expired",
                 detail=f"admission offer already expired at {offer.expires_utc}",
-                verified_restrictive_revocation=verified_restrictive_revocation,
+            )
+        if (offer_expires_dt - start_now_dt) > datetime.timedelta(seconds=MAX_OFFER_TTL_SECONDS):
+            return _deny_verdict(
+                offer,
+                reason_code="advisor_offer_ttl_exceeded",
+                detail=f"admission offer expires_utc exceeds MAX_OFFER_TTL_SECONDS ({MAX_OFFER_TTL_SECONDS}s)",
             )
 
         offer_bytes = offer.to_wire_bytes()
@@ -1628,28 +1862,28 @@ class AdvisorSlotClient:
                 offer,
                 reason_code="advisor_timeout",
                 detail=str(exc),
-                verified_restrictive_revocation=verified_restrictive_revocation,
+                caller_asserted_restrictive_revocation=caller_asserted_restrictive_revocation,
             )
         except AdvisorResponseOversizedError as exc:
             return _failure_verdict(
                 offer,
                 reason_code="advisor_invalid_response",
                 detail=str(exc),
-                verified_restrictive_revocation=verified_restrictive_revocation,
+                caller_asserted_restrictive_revocation=caller_asserted_restrictive_revocation,
             )
         except AdvisorUnavailableError as exc:
             return _failure_verdict(
                 offer,
                 reason_code="advisor_unavailable",
                 detail=str(exc),
-                verified_restrictive_revocation=verified_restrictive_revocation,
+                caller_asserted_restrictive_revocation=caller_asserted_restrictive_revocation,
             )
         except AdvisorTransportError as exc:
             return _failure_verdict(
                 offer,
                 reason_code="advisor_unavailable",
                 detail=str(exc),
-                verified_restrictive_revocation=verified_restrictive_revocation,
+                caller_asserted_restrictive_revocation=caller_asserted_restrictive_revocation,
             )
 
         return verify_advisor_response(
@@ -1658,7 +1892,8 @@ class AdvisorSlotClient:
             self._key_registry,
             now_utc=explicit_now_dt,
             max_response_bytes=self._max_response_bytes,
-            verified_restrictive_revocation=verified_restrictive_revocation,
+            caller_asserted_restrictive_revocation=caller_asserted_restrictive_revocation,
+            forbidden_signers=normalized_forbidden,
         )
 
 
@@ -1672,6 +1907,8 @@ def _load_registry_for_cli(
     *,
     from_goal_file: bool,
     host_id: str,
+    expected_baseline_sha256: str,
+    allow_unanchored_key_file: bool = False,
 ) -> AdvisorKeyRegistry:
     if from_goal_file:
         try:
@@ -1683,7 +1920,14 @@ def _load_registry_for_cli(
         doc = parse_strict_json_object(
             raw, max_bytes=MAX_REGISTRY_BYTES, label="baseline goal file"
         )
-        return AdvisorKeyRegistry.from_baseline_goal_file(doc, host_id)
+        return AdvisorKeyRegistry.from_baseline_goal_file(
+            doc, host_id, expected_baseline_sha256=expected_baseline_sha256
+        )
+    if not allow_unanchored_key_file:
+        raise ValueError(
+            "flat JSON --keys registry is unanchored to offer.baseline_goal_sha256; "
+            "use --keys-from-goal-file (or pass --allow-unanchored-key-file for testing only)"
+        )
     return AdvisorKeyRegistry.from_json_file(keys_path)
 
 
@@ -1726,7 +1970,10 @@ def _cmd_verify_response(args: argparse.Namespace) -> int:
             Path(args.keys),
             from_goal_file=bool(args.keys_from_goal_file),
             host_id=offer.host_id,
+            expected_baseline_sha256=offer.baseline_goal_sha256,
+            allow_unanchored_key_file=bool(args.allow_unanchored_key_file),
         )
+        forbidden = _normalize_forbidden_signers(args.forbidden_signer)
         max_bytes = _validate_exact_int(
             args.max_response_bytes,
             field="max_response_bytes",
@@ -1745,10 +1992,11 @@ def _cmd_verify_response(args: argparse.Namespace) -> int:
         registry,
         now_utc=now_dt,
         max_response_bytes=max_bytes,
-        verified_restrictive_revocation=bool(args.verified_restrictive_revocation),
+        caller_asserted_restrictive_revocation=bool(args.caller_asserted_restrictive_revocation),
+        forbidden_signers=forbidden,
     )
     print(json.dumps(verdict.to_dict(), sort_keys=True, indent=2))
-    return 1 if verdict.decision == "deny" else 0
+    return CLI_EXIT_CODES[verdict.decision]
 
 
 def _cmd_consult_socket(args: argparse.Namespace) -> int:
@@ -1763,7 +2011,10 @@ def _cmd_consult_socket(args: argparse.Namespace) -> int:
             Path(args.keys),
             from_goal_file=bool(args.keys_from_goal_file),
             host_id=offer.host_id,
+            expected_baseline_sha256=offer.baseline_goal_sha256,
+            allow_unanchored_key_file=bool(args.allow_unanchored_key_file),
         )
+        forbidden = _normalize_forbidden_signers(args.forbidden_signer)
         explicit_now_dt = _coerce_now_utc(args.now_utc) if args.now_utc is not None else None
         transport = UnixSocketAdvisorTransport(
             Path(args.socket),
@@ -1782,16 +2033,21 @@ def _cmd_consult_socket(args: argparse.Namespace) -> int:
     verdict = client.consult(
         offer,
         now_utc=explicit_now_dt,
-        verified_restrictive_revocation=bool(args.verified_restrictive_revocation),
+        caller_asserted_restrictive_revocation=bool(args.caller_asserted_restrictive_revocation),
+        forbidden_signers=forbidden,
     )
     print(json.dumps(verdict.to_dict(), sort_keys=True, indent=2))
-    return 1 if verdict.decision == "deny" else 0
+    return CLI_EXIT_CODES[verdict.decision]
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="advisor_slot.py",
-        description="Stage 16 consented-tier admission webhook & advisor slot adapter (§11, D39, DC-5, D42).",
+        description=(
+            "Stage 16 consented-tier admission webhook & advisor slot adapter (§11, D39, DC-5, D42). "
+            "Exit codes: 0=accept, 1=deny, 2=setup/input error, 3=reject, 4=withdraw, "
+            "5=revocation_permitted (unverified caller-asserted D42 handoff; executor must recompute)."
+        ),
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -1801,11 +2057,22 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_verify.add_argument("--offer", required=True, help="Path to canonical admission offer JSON")
     p_verify.add_argument("--response", required=True, help="Path to signed advisor response JSON")
-    p_verify.add_argument("--keys", required=True, help="Path to enrolled advisor key registry JSON")
+    p_verify.add_argument("--keys", required=True, help="Path to baseline goal file or key registry JSON")
     p_verify.add_argument(
         "--keys-from-goal-file",
         action="store_true",
-        help="Load enrolled keys from a baseline goal file's device-trust/advisor-key map",
+        help="Load enrolled covered-signer keys from applied baseline goal file (digest-bound to offer)",
+    )
+    p_verify.add_argument(
+        "--allow-unanchored-key-file",
+        action="store_true",
+        help="Allow flat JSON --keys registry not bound to offer.baseline_goal_sha256 (testing only)",
+    )
+    p_verify.add_argument(
+        "--forbidden-signer",
+        action="append",
+        default=[],
+        help="Canonical ed25519:... key ID forbidden from signing advisor responses (e.g. proposer/release key; repeatable)",
     )
     p_verify.add_argument(
         "--now-utc",
@@ -1818,9 +2085,9 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Require briefing_sha256 to be present in both offer and signed response",
     )
     p_verify.add_argument(
-        "--verified-restrictive-revocation",
+        "--caller-asserted-restrictive-revocation",
         action="store_true",
-        help="Assert caller verified this bundle is a D42 restrictive revocation-only update",
+        help="Caller asserts D42 restrictive revocation-only update (unverified; tendcf-validate MUST recompute)",
     )
     p_verify.add_argument(
         "--max-response-bytes",
@@ -1836,11 +2103,22 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_sock.add_argument("--socket", required=True, help="Absolute path to local advisor Unix socket")
     p_sock.add_argument("--offer", required=True, help="Path to canonical admission offer JSON")
-    p_sock.add_argument("--keys", required=True, help="Path to enrolled advisor key registry JSON")
+    p_sock.add_argument("--keys", required=True, help="Path to baseline goal file or key registry JSON")
     p_sock.add_argument(
         "--keys-from-goal-file",
         action="store_true",
-        help="Load enrolled keys from a baseline goal file's device-trust/advisor-key map",
+        help="Load enrolled covered-signer keys from applied baseline goal file (digest-bound to offer)",
+    )
+    p_sock.add_argument(
+        "--allow-unanchored-key-file",
+        action="store_true",
+        help="Allow flat JSON --keys registry not bound to offer.baseline_goal_sha256 (testing only)",
+    )
+    p_sock.add_argument(
+        "--forbidden-signer",
+        action="append",
+        default=[],
+        help="Canonical ed25519:... key ID forbidden from signing advisor responses (e.g. proposer/release key; repeatable)",
     )
     p_sock.add_argument(
         "--timeout",
@@ -1865,9 +2143,9 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Require briefing_sha256 to be present in both offer and signed response",
     )
     p_sock.add_argument(
-        "--verified-restrictive-revocation",
+        "--caller-asserted-restrictive-revocation",
         action="store_true",
-        help="Assert caller verified this bundle is a D42 restrictive revocation-only update",
+        help="Caller asserts D42 restrictive revocation-only update (unverified; tendcf-validate MUST recompute)",
     )
     p_sock.add_argument(
         "--allow-non-0700-dir",
