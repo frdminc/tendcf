@@ -61,6 +61,7 @@ def _load_sibling_tool(module_name: str, filename: str) -> Any:
 
 _PROJECTOR = _load_sibling_tool("_tendcf_tuf_projector", "projector.py")
 _APPROVAL = _load_sibling_tool("_tendcf_tuf_approval", "approval_enforce.py")
+_V11_CONTRACT_CACHE: Any | None = None
 
 TUF_SPEC_VERSION = "1.0.31"
 MAX_SAFE_INT = 2**53 - 1
@@ -1142,7 +1143,18 @@ def _validate_target_entry_bounds(tpath: str, raw_len: Any, raw_digest: Any) -> 
 
 
 def _get_v11_contract() -> Any:
-    return _load_sibling_tool("_tendcf_v11_contract", "v11_contract.py")
+    """Lazily load and cache sibling `v11_contract.py` only on Schema v11 paths (keeps standalone v9 bundles intact)."""
+    global _V11_CONTRACT_CACHE
+    if _V11_CONTRACT_CACHE is None:
+        try:
+            _V11_CONTRACT_CACHE = _load_sibling_tool("_tendcf_v11_contract", "v11_contract.py")
+        except TufReleaseError:
+            raise
+        except Exception as exc:
+            raise TufReleaseError(
+                f"REFUSED: Schema v11 support requires sibling v11_contract.py: {exc}"
+            ) from exc
+    return _V11_CONTRACT_CACHE
 
 
 def verify_v11_goal_targets(
