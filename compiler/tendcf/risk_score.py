@@ -1508,9 +1508,12 @@ def _validate_entry_side_basics(
 ) -> None:
     """Validate structural field types accessed by deterministic rules so rules never crash."""
     where = f"hunks/{dom}/{kind}/{entry_id}.{side}"
-    state = entry.get("state")
-    if state is not None and (not isinstance(state, str) or state not in ("present", "absent")):
-        raise RiskScoreError("invalid_entry_state", f"{where}.state must be 'present' or 'absent'")
+    if "state" in entry:
+        state = entry["state"]
+        if not isinstance(state, str) or state not in ("present", "absent"):
+            raise RiskScoreError("invalid_entry_state", f"{where}.state must be 'present' or 'absent'")
+    elif kind == "symlink":
+        raise RiskScoreError("invalid_entry_state", f"{where}.state is required for symlink entries ('present' or 'absent')")
 
     if dom == TRUST_DOMAIN and kind == "trust-policy":
         if "tier" in entry and (not isinstance(entry["tier"], str) or entry["tier"] not in TRUST_TIER_STRICTNESS):
@@ -1894,6 +1897,11 @@ def ai_review_from_prechange_result(
     """
     if not isinstance(result, PrechangeReviewResult):
         raise RiskScoreError("invalid_ai_review", "expected PrechangeReviewResult instance")
+    if not isinstance(result.verdict, PrechangeVerdict):
+        raise RiskScoreError(
+            "invalid_ai_review",
+            f"prechange_review.verdict must be a PrechangeVerdict enum, got {result.verdict!r}",
+        )
     if not _is_exact_int(per_citation_deduction) or per_citation_deduction < 0:
         raise RiskScoreError(
             "invalid_ai_deduction",
@@ -1921,16 +1929,20 @@ def ai_review_from_prechange_result(
             binding_mismatch = True
     if expected_baseline_sha256 is not None:
         if result.baseline_sha256 is not None:
-            if not isinstance(result.baseline_sha256, str) or not hmac.compare_digest(
-                result.baseline_sha256, expected_baseline_sha256
+            if (
+                not isinstance(result.baseline_sha256, str)
+                or not _SHA256_RE.match(result.baseline_sha256)
+                or not hmac.compare_digest(result.baseline_sha256, expected_baseline_sha256)
             ):
                 binding_mismatch = True
         elif is_affirmative:
             binding_mismatch = True
     if expected_proposed_sha256 is not None:
         if result.proposed_sha256 is not None:
-            if not isinstance(result.proposed_sha256, str) or not hmac.compare_digest(
-                result.proposed_sha256, expected_proposed_sha256
+            if (
+                not isinstance(result.proposed_sha256, str)
+                or not _SHA256_RE.match(result.proposed_sha256)
+                or not hmac.compare_digest(result.proposed_sha256, expected_proposed_sha256)
             ):
                 binding_mismatch = True
         elif is_affirmative:
@@ -1993,13 +2005,19 @@ def ai_review_from_prechange_result(
             overall_tier="caution",
         )
 
-    return AIReviewReport(
-        reviewer_id=eff_id.strip(),
-        model=eff_model.strip(),
-        family=resolved_family,
-        status="ok",
-        findings=(),
-        overall_tier="plain",
+    if result.verdict is PrechangeVerdict.PROCEED_TO_OWNER_CONSENT:
+        return AIReviewReport(
+            reviewer_id=eff_id.strip(),
+            model=eff_model.strip(),
+            family=resolved_family,
+            status="ok",
+            findings=(),
+            overall_tier="plain",
+        )
+
+    raise RiskScoreError(
+        "invalid_ai_review",
+        f"unsupported prechange_review.verdict {result.verdict!r}",
     )
 
 
@@ -3059,17 +3077,10 @@ def score_goal_diff(
             if rev.overall_tier is not None:
                 family_overall_tiers.setdefault(fam, set()).add(rev.overall_tier)
             elif rev.status == "ok":
-                valid_finding_tiers = [
-                    f.tier
-                    for f in rev.findings
-                    if f.tier is not None and bool(f.key_path) and f.key_path in valid_key_paths
-                ]
-                if valid_finding_tiers:
-                    family_overall_tiers.setdefault(fam, set()).add(
-                        max(valid_finding_tiers, key=lambda t: TIER_RANK[t])
-                    )
-                else:
-                    family_overall_tiers.setdefault(fam, set()).add("plain")
+                # Implicit overall default for an ok review without explicit overall_tier
+                # stays 'plain', strictly independent of nested findings so adding findings
+                # can never overwrite an overall-axis disagreement.
+                family_overall_tiers.setdefault(fam, set()).add("plain")
         all_ai_findings.extend(rev.findings)
 
     applied_ai: list[AppliedAIFinding] = []

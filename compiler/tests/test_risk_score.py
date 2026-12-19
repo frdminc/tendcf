@@ -2826,37 +2826,178 @@ def test_r2_p2_8_ignored_finding_null_vs_empty_key_path_order_deterministic() ->
 
 @settings(max_examples=40, deadline=None)
 @given(
+    gpt_overall=st.sampled_from(["plain", None]),
+    nested_findings=st.lists(
+        st.tuples(
+            st.sampled_from(list(TIERS) + [None]),
+            st.integers(min_value=0, max_value=10),
+        ),
+        min_size=0,
+        max_size=4,
+    ),
     extra_findings=st.lists(
         st.tuples(
             st.sampled_from(["openai", "anthropic", "google"]),
             st.sampled_from(list(TIERS) + [None]),
             st.integers(min_value=0, max_value=20),
         ),
-        min_size=1,
-        max_size=6,
+        min_size=0,
+        max_size=5,
     ),
 )
 def test_r2_property_adding_tiered_evidence_to_disagreement_is_monotonic(
+    gpt_overall: str | None,
+    nested_findings: list[tuple[str | None, int]],
     extra_findings: list[tuple[str, str | None, int]],
 ) -> None:
-    """Property check (P1 #1): Adding arbitrary tiered findings from any mix of families
-    onto an existing cross-family disagreement can NEVER erase the 70-point cap or raise
-    the score."""
+    """Property check (R1 #1 / R2 #1): Adding arbitrary nested or top-level tiered findings
+    from any mix of families (including when a review omits overall_tier) onto an existing
+    cross-family disagreement can NEVER erase the 70-point cap or raise the score."""
     diff = _plain_diff_95()
     kp = "coverage_changes/supervision"
     base_reviews = [
-        AIReviewReport(reviewer_id="r-oa", model="gpt-5", status="ok", overall_tier="plain"),
+        AIReviewReport(reviewer_id="r-oa", model="gpt-5", status="ok", overall_tier=gpt_overall),
         AIReviewReport(reviewer_id="r-an", model="claude-opus-4", status="ok", overall_tier="danger"),
     ]
-    base_res = _score_checked(diff, ai_reviews=base_reviews)
+    base_res = _score_checked(diff, ai_reviews=base_reviews, auto_refuse_floor=80)
     assert base_res.score == 70
+    assert base_res.auto_refused is True
     assert any(c.code == "ai_family_disagreement" for c in base_res.caps_applied)
 
+    nested_objs = tuple(
+        AIFinding(
+            key_path=kp,
+            deduction=ded,
+            reason=f"nested-{idx}",
+            reviewer_id="r-oa",
+            model="gpt-5",
+            family="openai",
+            tier=tier,
+        )
+        for idx, (tier, ded) in enumerate(nested_findings)
+    )
+    updated_reviews = [
+        AIReviewReport(
+            reviewer_id="r-oa",
+            model="gpt-5",
+            status="ok",
+            overall_tier=gpt_overall,
+            findings=nested_objs,
+        ),
+        AIReviewReport(reviewer_id="r-an", model="claude-opus-4", status="ok", overall_tier="danger"),
+    ]
     findings = [
         AIFinding(key_path=kp, deduction=ded, reason=f"extra-{idx}", family=fam, tier=tier)
         for idx, (fam, tier, ded) in enumerate(extra_findings)
     ]
-    after_res = _score_checked(diff, ai_reviews=base_reviews, ai_findings=findings)
+    after_res = _score_checked(
+        diff,
+        ai_reviews=updated_reviews,
+        ai_findings=findings,
+        auto_refuse_floor=80,
+    )
     assert after_res.score <= base_res.score
     assert after_res.mechanical_ceiling <= base_res.mechanical_ceiling
+    assert after_res.auto_refused is True
     assert any(c.code == "ai_family_disagreement" for c in after_res.caps_applied)
+
+
+def test_r3_omitted_overall_tier_nested_findings_cannot_erase_disagreement() -> None:
+    """R2 #1 exact regression: Claude overall='danger' + GPT-5 overall=None (ok);
+    appending zero-point plain then danger findings directly to GPT-5's findings
+    must remain 70 -> 70 -> 70 with auto_refused=True at floor 80."""
+    diff = _plain_diff_95()
+    kp = "coverage_changes/supervision"
+    rev_an = AIReviewReport(reviewer_id="r-an", model="claude-opus-4", status="ok", overall_tier="danger")
+
+    f_plain = AIFinding(key_path=kp, deduction=0, reason="plain note", reviewer_id="r-oa", model="gpt-5", family="openai", tier="plain")
+    f_danger = AIFinding(key_path=kp, deduction=0, reason="danger note", reviewer_id="r-oa", model="gpt-5", family="openai", tier="danger")
+
+    for gpt_findings in ((), (f_plain,), (f_plain, f_danger)):
+        rev_oa = AIReviewReport(
+            reviewer_id="r-oa",
+            model="gpt-5",
+            status="ok",
+            overall_tier=None,
+            findings=gpt_findings,
+        )
+        res = _score_checked(diff, ai_reviews=[rev_an, rev_oa], auto_refuse_floor=80)
+        assert res.score == 70
+        assert res.mechanical_ceiling == 70
+        assert res.auto_refused is True
+        assert [c.code for c in res.caps_applied] == ["ai_family_disagreement"]
+
+
+def test_r3_non_ascii_digest_binding_and_non_enum_prechange_verdict() -> None:
+    """R2 #2 and R2 #4: Non-ASCII digests in PrechangeReviewResult route through
+    review_binding_mismatch (cap 60, no TypeError); non-enum verdict strings raise RiskScoreError."""
+    diff = _plain_diff_95()
+    non_ascii_sha = "sha256:" + ("\u00e9" * 64)
+
+    for bad_base, bad_prop in (
+        (non_ascii_sha, diff["proposed_sha256"]),
+        (diff["baseline_sha256"], non_ascii_sha),
+    ):
+        bad_res = PrechangeReviewResult(
+            verdict=PrechangeVerdict.PROCEED_TO_OWNER_CONSENT,
+            rationale="Non-ASCII digest binding.",
+            flagged_hunks=(),
+            risk_flags=(),
+            cross_family_verified=True,
+            author_family="anthropic",
+            reviewer_family="openai",
+            host=diff["host"],
+            baseline_sha256=bad_base,
+            proposed_sha256=bad_prop,
+        )
+        scored = _score_checked(diff, ai_reviews=[bad_res])
+        assert scored.score == 60
+        assert scored.mechanical_ceiling == 60
+        assert scored.ai_findings_applied == ()
+        assert [c.code for c in scored.caps_applied] == ["check_failed"]
+        assert any("review_binding_mismatch" in t for t in scored.caps_applied[0].triggers)
+
+    # Non-enum verdict strings ("pause-rollout" or unknown) must raise RiskScoreError, never ok/95.
+    for raw_verdict in ("pause-rollout", "proceed-to-owner-consent", "unknown-verdict"):
+        bad_enum = PrechangeReviewResult(
+            verdict=raw_verdict,  # type: ignore[arg-type]
+            rationale="Raw string verdict.",
+            flagged_hunks=(),
+            risk_flags=(),
+            cross_family_verified=True,
+            author_family="anthropic",
+            reviewer_family="openai",
+            host=diff["host"],
+            baseline_sha256=diff["baseline_sha256"],
+            proposed_sha256=diff["proposed_sha256"],
+        )
+        with pytest.raises(RiskScoreError) as exc_enum:
+            _score_checked(diff, ai_reviews=[bad_enum])
+        assert exc_enum.value.code == "invalid_ai_review"
+
+
+def test_r3_symlink_missing_or_null_state_rejected_on_old_and_new_sides() -> None:
+    """R2 #3: Explicit state=None on any entry and omitted state on symlinks must fail closed
+    with invalid_entry_state on both old and new sides (never dropping dev_path cap 80)."""
+    dev_sym_null = _symlink_present(target={"dev_path": "/Users/alice/src/cfg"})
+    dev_sym_null["state"] = None
+    dev_sym_omitted = _symlink_present(target={"dev_path": "/Users/alice/src/cfg"})
+    del dev_sym_omitted["state"]
+
+    for side in ("old", "new"):
+        for bad_sym in (dev_sym_null, dev_sym_omitted):
+            diff_bad = _make_diff(
+                hunks={"dots": {"symlink": {"/Users/alice/app/devlink": {side: bad_sym}}}}
+            )
+            with pytest.raises(RiskScoreError) as exc_st:
+                _score_checked(diff_bad, auto_refuse_floor=82)
+            assert exc_st.value.code == "invalid_entry_state"
+
+    # Explicit state=None on non-symlink entries (e.g. file) must also be rejected.
+    file_null = _file_present()
+    file_null["state"] = None
+    for side in ("old", "new"):
+        diff_f = _make_diff(hunks={"dots": {"file": {"/Users/alice/app/a.conf": {side: file_null}}}})
+        with pytest.raises(RiskScoreError) as exc_f:
+            _score_checked(diff_f)
+        assert exc_f.value.code == "invalid_entry_state"
