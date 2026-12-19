@@ -239,7 +239,18 @@ _ALLOWED_AI_FINDING_KEYS: frozenset[str] = frozenset(
     {"key_path", "deduction", "reason", "reviewer_id", "model", "family", "tier"}
 )
 _ALLOWED_AI_REVIEW_KEYS: frozenset[str] = frozenset(
-    {"reviewer_id", "model", "family", "status", "findings", "overall_tier", "error_code"}
+    {
+        "reviewer_id",
+        "model",
+        "family",
+        "status",
+        "findings",
+        "overall_tier",
+        "error_code",
+        "host",
+        "baseline_sha256",
+        "proposed_sha256",
+    }
 )
 _ALLOWED_CHECK_KEYS: frozenset[str] = frozenset({"name", "status", "detail"})
 _ALLOWED_INTEGRITY_KEYS: frozenset[str] = frozenset({"code", "detail"})
@@ -824,6 +835,9 @@ class AIReviewReport:
     findings: tuple[AIFinding, ...] = ()
     overall_tier: str | None = None
     error_code: str | None = None
+    host: str | None = None
+    baseline_sha256: str | None = None
+    proposed_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1876,6 +1890,56 @@ def _normalize_ai_finding(
     )
 
 
+def _review_binding_mismatched(
+    *,
+    actual_host: Any,
+    actual_baseline_sha256: Any,
+    actual_proposed_sha256: Any,
+    expected_host: Any,
+    expected_baseline_sha256: Any,
+    expected_proposed_sha256: Any,
+    require_present: bool,
+) -> bool:
+    """Return True if any supplied expected/actual review binding disagrees or is malformed."""
+    if expected_host is not None:
+        if not isinstance(expected_host, str):
+            return True
+        if actual_host is not None:
+            if not isinstance(actual_host, str) or actual_host != expected_host:
+                return True
+        elif require_present:
+            return True
+    if expected_baseline_sha256 is not None:
+        if not isinstance(expected_baseline_sha256, str) or not _SHA256_RE.match(
+            expected_baseline_sha256
+        ):
+            return True
+        if actual_baseline_sha256 is not None:
+            if (
+                not isinstance(actual_baseline_sha256, str)
+                or not _SHA256_RE.match(actual_baseline_sha256)
+                or not hmac.compare_digest(actual_baseline_sha256, expected_baseline_sha256)
+            ):
+                return True
+        elif require_present:
+            return True
+    if expected_proposed_sha256 is not None:
+        if not isinstance(expected_proposed_sha256, str) or not _SHA256_RE.match(
+            expected_proposed_sha256
+        ):
+            return True
+        if actual_proposed_sha256 is not None:
+            if (
+                not isinstance(actual_proposed_sha256, str)
+                or not _SHA256_RE.match(actual_proposed_sha256)
+                or not hmac.compare_digest(actual_proposed_sha256, expected_proposed_sha256)
+            ):
+                return True
+        elif require_present:
+            return True
+    return False
+
+
 def ai_review_from_prechange_result(
     result: PrechangeReviewResult,
     *,
@@ -1891,7 +1955,9 @@ def ai_review_from_prechange_result(
     When `expected_host` / `expected_baseline_sha256` / `expected_proposed_sha256` are
     supplied (always supplied by `score_goal_diff`), verifies the review's identity
     bindings against the current diff and fails closed with `status='error'`
-    (`error_code='review_binding_mismatch'`) on any stale or unbound success result.
+    (`error_code='review_binding_mismatch'`) on any stale, malformed, or unbound
+    success result. Preserves original binding fields on the returned `AIReviewReport`
+    so downstream `score_goal_diff` calls re-verify them even when adapted beforehand.
     Preserves validated `flagged_hunks` citations even on `PAUSE_ROLLOUT` while applying
     the independent failed-check cap.
     """
@@ -1920,33 +1986,15 @@ def ai_review_from_prechange_result(
         PrechangeVerdict.PROCEED_TO_OWNER_CONSENT,
         PrechangeVerdict.FLAG_HUNKS,
     )
-    binding_mismatch = False
-    if expected_host is not None:
-        if result.host is not None:
-            if not isinstance(result.host, str) or result.host != expected_host:
-                binding_mismatch = True
-        elif is_affirmative:
-            binding_mismatch = True
-    if expected_baseline_sha256 is not None:
-        if result.baseline_sha256 is not None:
-            if (
-                not isinstance(result.baseline_sha256, str)
-                or not _SHA256_RE.match(result.baseline_sha256)
-                or not hmac.compare_digest(result.baseline_sha256, expected_baseline_sha256)
-            ):
-                binding_mismatch = True
-        elif is_affirmative:
-            binding_mismatch = True
-    if expected_proposed_sha256 is not None:
-        if result.proposed_sha256 is not None:
-            if (
-                not isinstance(result.proposed_sha256, str)
-                or not _SHA256_RE.match(result.proposed_sha256)
-                or not hmac.compare_digest(result.proposed_sha256, expected_proposed_sha256)
-            ):
-                binding_mismatch = True
-        elif is_affirmative:
-            binding_mismatch = True
+    binding_mismatch = _review_binding_mismatched(
+        actual_host=result.host,
+        actual_baseline_sha256=result.baseline_sha256,
+        actual_proposed_sha256=result.proposed_sha256,
+        expected_host=expected_host,
+        expected_baseline_sha256=expected_baseline_sha256,
+        expected_proposed_sha256=expected_proposed_sha256,
+        require_present=is_affirmative,
+    )
 
     if binding_mismatch:
         return AIReviewReport(
@@ -1993,6 +2041,9 @@ def ai_review_from_prechange_result(
             findings=findings,
             overall_tier=None,
             error_code=result.error_code or "pause_rollout",
+            host=result.host,
+            baseline_sha256=result.baseline_sha256,
+            proposed_sha256=result.proposed_sha256,
         )
 
     if result.verdict is PrechangeVerdict.FLAG_HUNKS:
@@ -2003,6 +2054,9 @@ def ai_review_from_prechange_result(
             status="ok",
             findings=_adapt_citations("caution"),
             overall_tier="caution",
+            host=result.host,
+            baseline_sha256=result.baseline_sha256,
+            proposed_sha256=result.proposed_sha256,
         )
 
     if result.verdict is PrechangeVerdict.PROCEED_TO_OWNER_CONSENT:
@@ -2013,6 +2067,9 @@ def ai_review_from_prechange_result(
             status="ok",
             findings=(),
             overall_tier="plain",
+            host=result.host,
+            baseline_sha256=result.baseline_sha256,
+            proposed_sha256=result.proposed_sha256,
         )
 
     raise RiskScoreError(
@@ -2056,6 +2113,9 @@ def _normalize_ai_reviews(
             raw_findings: Any = item.findings
             overall_tier = item.overall_tier
             error_code = item.error_code
+            rev_host = item.host
+            rev_base = item.baseline_sha256
+            rev_prop = item.proposed_sha256
         elif isinstance(item, Mapping):
             _check_json_value_safety(item, label=label)
             extra = set(item.keys()) - _ALLOWED_AI_REVIEW_KEYS
@@ -2076,6 +2136,9 @@ def _normalize_ai_reviews(
             raw_findings = item.get("findings", ())
             overall_tier = item.get("overall_tier")
             error_code = item.get("error_code")
+            rev_host = item.get("host")
+            rev_base = item.get("baseline_sha256")
+            rev_prop = item.get("proposed_sha256")
         else:
             raise RiskScoreError(
                 "invalid_ai_review",
@@ -2109,6 +2172,28 @@ def _normalize_ai_reviews(
             raise RiskScoreError("invalid_ai_review", f"{label}.findings must be a sequence")
 
         family = _resolve_family(raw_family, model, label=label)
+        if _review_binding_mismatched(
+            actual_host=rev_host,
+            actual_baseline_sha256=rev_base,
+            actual_proposed_sha256=rev_prop,
+            expected_host=expected_host,
+            expected_baseline_sha256=expected_baseline_sha256,
+            expected_proposed_sha256=expected_proposed_sha256,
+            require_present=False,
+        ):
+            out.append(
+                AIReviewReport(
+                    reviewer_id=reviewer_id.strip(),
+                    model=model.strip(),
+                    family=family,
+                    status="error",
+                    findings=(),
+                    overall_tier=None,
+                    error_code="review_binding_mismatch",
+                )
+            )
+            continue
+
         norm_findings = tuple(
             _normalize_ai_finding(
                 f,
@@ -2129,6 +2214,9 @@ def _normalize_ai_reviews(
                 findings=norm_findings,
                 overall_tier=overall_tier,
                 error_code=error_code.strip() if isinstance(error_code, str) else None,
+                host=rev_host,
+                baseline_sha256=rev_base,
+                proposed_sha256=rev_prop,
             )
         )
     return out
@@ -2472,7 +2560,7 @@ def _evaluate_service_hunk(
         findings.append(
             _make_deduction("R-svc-2", key_path=key_path, detail="run_as unset on root supervisor")
         )
-    elif old_is_present and old_launchd_dom in ("user-gui", "user-background") and new_launchd_dom == "system":
+    elif old_is_present and old_launchd_dom in ("user", "user-gui", "user-background") and new_launchd_dom == "system":
         findings.append(
             _make_deduction(
                 "R-svc-2",
@@ -3506,14 +3594,25 @@ def main(argv: Sequence[str] | None = None) -> int:
             auto_refuse_floor=args.auto_refuse_floor,
         )
         if args.format == "plain":
-            rendered = format_plain(result)
+            rendered_text: str | None = format_plain(result)
+            rendered_bytes: bytes | None = None
         else:
-            rendered = result.to_canonical_json().decode("utf-8") + "\n"
+            rendered_text = None
+            rendered_bytes = result.to_canonical_json() + b"\n"
     except RiskScoreError as exc:
         print(f"risk-score error [{exc.code}]: {exc.message}", file=sys.stderr)
         return EXIT_ERROR
 
-    sys.stdout.write(rendered)
+    if rendered_bytes is not None:
+        buf = getattr(sys.stdout, "buffer", None)
+        if buf is not None:
+            buf.write(rendered_bytes)
+            buf.flush()
+        else:
+            sys.stdout.write(rendered_bytes.decode("utf-8"))
+    else:
+        assert rendered_text is not None
+        sys.stdout.write(rendered_text)
     return EXIT_AUTO_REFUSED if result.auto_refused else EXIT_OK
 
 

@@ -3001,3 +3001,66 @@ def test_r3_symlink_missing_or_null_state_rejected_on_old_and_new_sides() -> Non
         with pytest.raises(RiskScoreError) as exc_f:
             _score_checked(diff_f)
         assert exc_f.value.code == "invalid_entry_state"
+
+
+def test_r4_direct_adapter_non_ascii_expected_digests_and_preserved_bindings() -> None:
+    """Astra R3 #1 + CodeRabbit: direct ai_review_from_prechange_result calls with non-ASCII
+    expected digests must return review_binding_mismatch (no TypeError); pre-adapted stale
+    AIReviewReport instances must retain bindings and cap at 60 when scored against another diff."""
+    diff = _plain_diff_95()
+    non_ascii_sha = "sha256:" + ("\u00e9" * 64)
+    valid_proceed = PrechangeReviewResult(
+        verdict=PrechangeVerdict.PROCEED_TO_OWNER_CONSENT,
+        rationale="Valid matching review.",
+        flagged_hunks=(),
+        risk_flags=(),
+        cross_family_verified=True,
+        author_family="anthropic",
+        reviewer_family="openai",
+        host=diff["host"],
+        baseline_sha256=diff["baseline_sha256"],
+        proposed_sha256=diff["proposed_sha256"],
+    )
+
+    for exp_base, exp_prop in (
+        (non_ascii_sha, diff["proposed_sha256"]),
+        (diff["baseline_sha256"], non_ascii_sha),
+    ):
+        rep = ai_review_from_prechange_result(
+            valid_proceed,
+            expected_host=diff["host"],
+            expected_baseline_sha256=exp_base,
+            expected_proposed_sha256=exp_prop,
+        )
+        assert rep.status == "error"
+        assert rep.error_code == "review_binding_mismatch"
+        assert rep.findings == ()
+        assert rep.overall_tier is None
+
+    # Pre-adapted report preserves host/baseline/proposed bindings and fails closed when scored on another diff.
+    adapted = ai_review_from_prechange_result(valid_proceed)
+    assert adapted.host == diff["host"]
+    assert adapted.baseline_sha256 == diff["baseline_sha256"]
+    assert adapted.proposed_sha256 == diff["proposed_sha256"]
+
+    other_diff = _make_diff(
+        proposed_sha256="sha256:" + ("9" * 64),
+        coverage_changes={"supervision": {"old": "not-yet-migrated", "new": "comprehensive"}},
+    )
+    r_stale_adapted = _score_checked(other_diff, ai_reviews=[adapted])
+    assert r_stale_adapted.score == 60
+    assert [c.code for c in r_stale_adapted.caps_applied] == ["check_failed"]
+    assert any("review_binding_mismatch" in t for t in r_stale_adapted.caps_applied[0].triggers)
+
+
+def test_r4_legacy_v8_launchd_user_to_system_escalation_triggers_privilege_cap() -> None:
+    """CodeRabbit minor: legacy v8 launchd domain 'user' -> 'system' must trigger R-svc-2 privilege cap 40."""
+    old_svc = _service_present(run_as="alice")
+    old_svc["unit"] = {"launchd": {"domain": "user"}}
+    new_svc = _service_present(run_as="alice")
+    new_svc["unit"] = {"launchd": {"domain": "system"}}
+    diff = _make_diff(hunks={"supervision": {"service": {"com.example.app": {"old": old_svc, "new": new_svc}}}})
+    res = _score_checked(diff, domain_coverage={"supervision": "comprehensive"})
+    assert res.score == 40
+    assert res.mechanical_ceiling == 40
+    assert [d.rule_id for d in res.deductions] == ["R-svc-2"]
