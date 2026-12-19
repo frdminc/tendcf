@@ -2618,6 +2618,11 @@ def test_json_decoder_limit_failures_refused_as_invalid_json(
         parse_fleet_json(deep_nest_json, schemas=schemas)
     assert "invalid_json" in exc_depth.value.codes
 
+    deep_obj_json = '{"a": ' * 100 + "1" + "}" * 100
+    with pytest.raises(RoleMoveError) as exc_obj_depth:
+        parse_fleet_json(deep_obj_json, schemas=schemas)
+    assert "invalid_json" in exc_obj_depth.value.codes
+
     # Duplicate key diagnostic stays intact.
     with pytest.raises(RoleMoveError) as exc_dup:
         parse_fleet_json('{"a": 1, "a": 2}', schemas=schemas)

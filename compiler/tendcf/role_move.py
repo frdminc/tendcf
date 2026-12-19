@@ -422,6 +422,36 @@ def _reject_nonstandard_constant(token: str) -> Any:
     )
 
 
+MAX_JSON_NESTING_DEPTH = 64
+
+
+def _check_json_nesting_depth(value: Any, *, max_depth: int, label: str) -> None:
+    """Iteratively reject deeply nested JSON independent of CPython's C-stack recursion limit."""
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    while stack:
+        current, depth = stack.pop()
+        if isinstance(current, dict):
+            next_depth = depth + 1
+            if next_depth > max_depth:
+                raise RoleMoveError(
+                    [f"{label} exceeds maximum JSON nesting depth ({max_depth})"],
+                    codes=("invalid_json",),
+                )
+            for item in current.values():
+                if isinstance(item, (dict, list)):
+                    stack.append((item, next_depth))
+        elif isinstance(current, list):
+            next_depth = depth + 1
+            if next_depth > max_depth:
+                raise RoleMoveError(
+                    [f"{label} exceeds maximum JSON nesting depth ({max_depth})"],
+                    codes=("invalid_json",),
+                )
+            for item in current:
+                if isinstance(item, (dict, list)):
+                    stack.append((item, next_depth))
+
+
 def _strict_json_loads(raw: str | bytes, *, label: str) -> Any:
     if isinstance(raw, bytes):
         try:
@@ -437,7 +467,7 @@ def _strict_json_loads(raw: str | bytes, *, label: str) -> Any:
             [f"{label} must be UTF-8 text or bytes"], codes=("invalid_json",)
         )
     try:
-        return json.loads(
+        parsed = json.loads(
             text,
             object_pairs_hook=_reject_duplicate_keys,
             parse_constant=_reject_nonstandard_constant,
@@ -449,6 +479,8 @@ def _strict_json_loads(raw: str | bytes, *, label: str) -> Any:
             [f"{label} could not be parsed as strict JSON: {exc}"],
             codes=("invalid_json",),
         ) from exc
+    _check_json_nesting_depth(parsed, max_depth=MAX_JSON_NESTING_DEPTH, label=label)
+    return parsed
 
 
 def _read_regular_file_bounded(path: Path, *, label: str) -> bytes:
