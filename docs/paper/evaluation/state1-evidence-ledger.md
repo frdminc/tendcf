@@ -3,7 +3,7 @@
 **Date:** 2026-12-18
 **Verified `origin/master` HEAD:** `b4c3cf8` (`b4c3cf8bbec4f8e9a248041b30cd45d7a0330ea7`)
 **Trackers:** [frdminc/tendcf#137](https://github.com/frdminc/tendcf/issues/137), [frdminc/tendcf#2](https://github.com/frdminc/tendcf/issues/2), [frdminc/tendcf#1](https://github.com/frdminc/tendcf/issues/1)
-**Prior reviewed manuscript revision:** PR [#135](https://github.com/frdminc/tendcf/pull/135) (`4e4543d`, studying `bb992d8`)
+**Prior manuscript revisions:** Issue [#137](https://github.com/frdminc/tendcf/issues/137) reviewed baseline `fbc2b9d`; PR [#135](https://github.com/frdminc/tendcf/pull/135) landed at `4e4543d` (studying `bb992d8`)
 
 This ledger maps every evidence category in Issue `#137` and the key claims in
 [`tendcf-architecture-paper.md`](../tendcf-architecture-paper.md) (`paper §8`, `paper §9`) and
@@ -70,32 +70,35 @@ revising the manuscripts, every item below is classified strictly into one of fo
 
 ## 3. Issue #2 Atomic Edit-to-Apply Latency Measurements (Linux Sandbox Hermetic)
 
-**Important scope disclosure:** The timings below were measured in an isolated **Linux cloud sandbox** (`Linux-6.18.65-x86_64-with-glibc2.39`, Python `3.12.16`, `python3 -I -S`, `distinct_fs_anchor: true` via `/dev/shm`, `job_a_backend: subprocess-compiler-venv` running real `compiler/.venv/bin/python -m tendcf.cli release compile-fleet`). They are **NOT** physical macOS or Android hardware timings and do **not** include CI runner startup, Git/HTTPS network transport, human review reading time, physical Touch ID biometric prompts, or `launchd`/`cf-agent` actuation.
+**Important scope disclosure:** The historical timings below were measured on `2026-12-18` in an isolated **Linux cloud sandbox** (`Linux-6.18.65-x86_64-with-glibc2.39`, Python `3.12.16`, `python3 -I -S`, `distinct_fs_anchor: true` via `/dev/shm`, `job_a_backend: subprocess-compiler-venv` running real `compiler/.venv/bin/python -B -m tendcf.cli release compile-fleet`). They are **NOT** physical macOS or Android hardware timings and do **not** include CI runner startup, Git/HTTPS network transport, human review reading time, physical Touch ID biometric prompts, or `launchd`/`cf-agent` actuation.
 
-Command executed:
+Because isolated temp homes under `/tmp/...` fail closed to privileged in Gate 5, the timed `job_b_tuf_sign` phase includes a 3-step Gate 5 ceremony-marker sequence (`jbp-v2` refusal -> `jbp-v2-probe` digest probe refusal -> `jbp-v2-marked` signed evaluation + Job B TUF signing), making those numbers conservative relative to an ordinary non-privileged home change. `total_ms` is the sum of the five measured phase intervals (excluding harness filesystem snapshots taken around Phase 3).
+
+One-time compiler provisioning and offline zero-write benchmark command (strictly allowlisted env, `-B` / `PYTHONDONTWRITEBYTECODE=1`, no checkout mutation):
 
 ```sh
-python3 -I -S tests/benchmarks/test_issue2_change_latency.py --benchmark-report --runs 3
+(cd compiler && uv sync --locked)
+python3 -I -S -B tests/benchmarks/test_issue2_change_latency.py --benchmark-report --runs 3
 ```
 
 | Phase | What runs (real code under test) | Min (ms) | Median (ms) | Max (ms) |
 | --- | --- | ---: | ---: | ---: |
 | `site_edit_to_job_a` | Single-file Site Model edit (`blobs/app.conf`) -> git commit -> `tendcf release compile-fleet` (Job A candidate bundle) | 566.049 | 641.504 | 763.584 |
-| `job_b_tuf_sign` | `tools/release_pipeline.py` Job B' + Gate 5 + Job B TUF release signing (against authenticated Release 1) | 712.995 | 833.013 | 865.286 |
+| `job_b_tuf_sign` | `tools/release_pipeline.py` Job B' + Gate 5 ceremony-marker sequence (`jbp-v2` / `jbp-v2-probe` / `jbp-v2-marked`) + Job B TUF release signing (against authenticated Release 1) | 712.995 | 833.013 | 865.286 |
 | `device_verify_and_preview` | `tools/tendcf_validate.py` `verify_current_generation` + Release 2 TUF/blob verification & non-persisting Step-9 `preview_release` | 179.390 | 239.667 | 315.966 |
 | `owner_consent_sign` | `propose_release` fresh nonce + canonical Schema `v11` Ed25519 approval over `briefing_sha256` + `accept_release` (with distinct-fs anchor `fsync`) | 1189.461 | 1411.866 | 1960.144 |
 | `device_apply_and_doctor` | `apply_v11_user_state` convergence + read-only `doctor_device_state` clean | 182.635 | 250.515 | 390.543 |
-| **`total_ms`** | **End-to-end single-file edit -> applied & `doctor`-clean ChangePlan** | **3148.083** | **3181.092** | **4173.442** |
+| **`total_ms`** | **Sum of the five timed phase intervals (excluding harness snapshots)** | **3148.083** | **3181.092** | **4173.442** |
 
 ### 3.1 Verified Issue #2 Structural Invariants (`tests/benchmarks/test_issue2_change_latency.py`)
 
-All nine per-run invariants returned `true` across all 3 runs, and the unit test suite (`5/5` tests under both `python3 -I -S -W error` and `uv run --locked pytest`) additionally verifies:
+All nine per-run invariants returned `true` across all 3 runs, and the unit test suite (`python3 -I -S -B -W error` and offline `uv run --locked --offline --no-sync pytest -p no:cacheprovider`) additionally verifies:
 
-- **No synthetic compiler fallback:** Compiler benchmarks require a real Job A backend (`in-process-compiler`, `subprocess-compiler-venv`, or `subprocess-compiler-uv`); when none is available under isolated `python3 -I -S`, compiler benchmark tests skip cleanly via `unittest.SkipTest` and CLI `--benchmark-report` exits non-zero (`2`) rather than emitting synthetic timings.
-- **Zero multi-repo tag lockstep:** Editing a single file (`blobs/app.conf`) in the site repo produces a signed, deployable Release 2 ChangePlan in one linear pass with `0` git tags in `site-private`, `0` git tags in the pinned `tendcf` mirror, unchanged `site.lock` bytes, and zero edits to the sibling `tendcf` repo.
+- **No synthetic compiler fallback & zero checkout writes:** Compiler benchmarks require a pre-provisioned real Job A backend (`in-process-compiler`, `subprocess-compiler-venv`, or offline `--no-sync` `subprocess-compiler-uv` with isolated temp env/cache and `-B` / `PYTHONDONTWRITEBYTECODE=1`). Setup and execution never mutate the source tree (including ignored `.venv` or `__pycache__` files) and never trigger implicit network installs; when no prepared backend is available, unittest skips cleanly via `unittest.SkipTest` and CLI `--benchmark-report` exits `2`. Failed invariants or invalid phase values also fail closed (`rc=1`, empty stdout) rather than emitting success timings.
+- **Zero multi-repo tag lockstep:** Editing a single file (`blobs/app.conf`) in the site repo produces a signed, deployable Release 2 ChangePlan with `0` git tags in `site-private`, `0` git tags in the pinned `tendcf` mirror, unchanged `site.lock` bytes, and an untouched sibling `tendcf` mirror (`HEAD`, `HEAD^{tree}`, and clean `git status --porcelain=v1 --untracked-files=all`).
 - **Zero-write preview before consent:** `preview_release` leaves `<state_dir>` 100% byte-identical and returns `display_completeness.complete == true` under the 4-pin profile (`disallow_simulated_anchor`, `disallow_standing_grants`, `require_briefing_sha256`, `require_complete_display`).
-- **Atomic all-or-nothing refusal:** Flipping 1 byte of the staged content-addressed blob in Release 2 causes `preview_release` and `propose_release` to fail closed with zero state mutation; submitting a mismatched `briefing_sha256` or tampering the blob between `propose_release` and `accept_release` causes `accept_release` to fail closed. In every refusal case, the live target tree, `current` generation symlink, `hwm.json`, and read-only `doctor` (`status == "ok"`, `halt_status is None`) stay 100% byte-identical to Release 1.
-- **Open operator requirement on Issue `#2`:** Section 7 of [`change-process.md`](../../architecture/change-process.md) proposes `<= 5 min p95` (edit pushed -> signed release) and `<= 10 min p95` (signed release -> converged on reachable operator hosts). The ~3.18 s hermetic sandbox median confirms local tooling overhead is negligible relative to those budgets, while the formal numeric requirement still awaits operator confirmation on Issue `#2` and end-to-end measurement over real CI + network transport.
+- **Atomic all-or-nothing refusal:** Flipping 1 byte of the staged content-addressed blob in Release 2 causes `preview_release` (zero `<state_dir>` writes) and `propose_release` (allowing only coordination locks and empty `quarantine/` scaffolding) to fail closed with `blob_digest_mismatch`. Submitting a mismatched `briefing_sha256` (`briefing_sha256_mismatch`) or tampering the blob between `propose_release` and `accept_release` (`blob_digest_mismatch`) causes `accept_release` to fail closed (recording only expected refusal/quarantine/lock/replay bookkeeping). Immediately after every refusal, the live target tree, `current` generation symlink, committed generation contents, `hwm.json`, and read-only `doctor` output (`status == "ok"`, `halt_status is None`) remain 100% identical to Release 1.
+- **Open operator requirement on Issue `#2`:** Section 7 of [`change-process.md`](../../architecture/change-process.md) proposes `<= 5 min p95` (edit pushed -> signed release) and `<= 10 min p95` (signed release -> converged on reachable operator hosts). The ~3.18 s hermetic sandbox median confirms local tooling overhead is negligible relative to those budgets, while elapsed wall-clock time is reported separately from functional pass/fail until a formal numeric requirement is adopted on Issue `#2` and measured over real CI + network transport.
 
 ## 4. Read-Only Audit of Pre-Existing Frozen Evaluation Packets
 

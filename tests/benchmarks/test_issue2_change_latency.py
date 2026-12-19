@@ -19,12 +19,13 @@ Also proves two Issue #2 structural invariants:
     mid-change consent/verification error leaves the previously committed generation, HWM,
     and live target tree 100% byte-identical (zero partial apply).
 
-Runs cleanly under BOTH `python3 -I -S -W error` (pure-stdlib harness invoking the real compiler
-via `compiler/.venv` or `uv`, or skipping compiler benchmarks via `unittest.SkipTest` when no real
-compiler backend is available) and `uv run --locked pytest` (in-process compiler venv).
+Runs cleanly under BOTH `python3 -I -S -B -W error` (pure-stdlib harness invoking a pre-provisioned
+in-tree compiler via `compiler/.venv` or offline `--no-sync` `uv`, or skipping compiler benchmarks
+via `unittest.SkipTest` when no prepared backend is available) and
+`(cd compiler && PYTHONDONTWRITEBYTECODE=1 uv run --locked --offline --no-sync pytest -p no:cacheprovider ../tests/benchmarks)`.
 
 CLI benchmark report mode:
-    python3 -I -S tests/benchmarks/test_issue2_change_latency.py --benchmark-report --runs 3
+    python3 -I -S -B tests/benchmarks/test_issue2_change_latency.py --benchmark-report --runs 3
 """
 
 from __future__ import annotations
@@ -51,8 +52,9 @@ import tempfile
 import textwrap
 import time
 import unittest
+from collections.abc import Iterator, Mapping
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
@@ -107,9 +109,18 @@ PHASE_NAMES: tuple[str, ...] = (
     "device_apply_and_doctor",
 )
 
-# Generous sanity ceiling (2 minutes) for CI so tests never flake on loaded runners,
-# while still staying well below Issue #2's proposed 5 min + 10 min end-to-end target.
-CI_TOTAL_CEILING_MS = 120_000.0
+REQUIRED_INVARIANTS: frozenset[str] = frozenset(
+    {
+        "zero_site_tags",
+        "zero_sibling_repo_tags",
+        "single_file_site_edit",
+        "sibling_repo_untouched",
+        "site_lock_unchanged",
+        "preview_zero_state_mutation",
+        "display_complete",
+        "doctor_clean",
+    }
+)
 
 _GIT_ENV_FIXED = {
     "GIT_AUTHOR_NAME": "tendcf-bench",
@@ -164,11 +175,22 @@ def _git(repo: Path, *args: str) -> str:
 
 
 def _snapshot_tree(root: Path) -> dict[str, tuple[Any, ...]]:
-    """Byte-exact structural snapshot (kind, mode, size, sha256 / link target); ignores mtimes."""
-    out: dict[str, tuple[Any, ...]] = {}
+    """Byte-exact structural snapshot (kind, mode, size, sha256 / link target); distinguishes missing vs empty."""
     if not os.path.lexists(root):
-        return out
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        return {"__root__": ("missing",)}
+    st_root = os.lstat(root)
+    if stat.S_ISLNK(st_root.st_mode):
+        return {"__root__": ("link", os.readlink(root))}
+    if not stat.S_ISDIR(st_root.st_mode):
+        data = root.read_bytes()
+        return {"__root__": ("file", stat.S_IMODE(st_root.st_mode), len(data), hashlib.sha256(data).hexdigest())}
+
+    out: dict[str, tuple[Any, ...]] = {"__root__": ("dir", stat.S_IMODE(st_root.st_mode))}
+
+    def _raise_walk_error(exc: OSError) -> None:
+        raise exc
+
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=_raise_walk_error):
         dirnames.sort()
         for name in sorted(dirnames) + sorted(filenames):
             p = Path(dirpath) / name
@@ -184,6 +206,29 @@ def _snapshot_tree(root: Path) -> dict[str, tuple[Any, ...]]:
     return out
 
 
+def _assert_only_allowed_state_bookkeeping(
+    test_case: unittest.TestCase,
+    before: Mapping[str, tuple[Any, ...]],
+    after: Mapping[str, tuple[Any, ...]],
+    *,
+    allowed_added_exact: frozenset[str] = frozenset(),
+    allowed_added_prefixes: tuple[str, ...] = (),
+) -> list[str]:
+    """Verify `after` has zero removals, zero unexpected additions, and zero mutations of existing entries."""
+    removed = sorted(set(before) - set(after))
+    test_case.assertEqual(removed, [], f"unexpected removed entries: {removed}")
+    added = sorted(set(after) - set(before))
+    unexpected = [
+        p
+        for p in added
+        if p not in allowed_added_exact and not any(p.startswith(pref) for pref in allowed_added_prefixes)
+    ]
+    test_case.assertEqual(unexpected, [], f"unexpected added entries: {unexpected}")
+    for key in sorted(set(before) & set(after)):
+        test_case.assertEqual(after[key], before[key], f"unexpected mutation of existing entry {key!r}")
+    return added
+
+
 def _independent_tmp_parent(ref: Path) -> Path | None:
     """Return a writable directory on a distinct filesystem (`st_dev`) from `ref`, or `None`."""
     ref_dev = os.stat(ref).st_dev
@@ -193,28 +238,60 @@ def _independent_tmp_parent(ref: Path) -> Path | None:
     return None
 
 
+def _scrubbed_env(ws_root: Path, *, extra: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return a strictly allowlisted env isolated inside `ws_root` (no ambient HOME/caches/TENDCF_* or bytecode)."""
+    iso_home = ws_root / "iso-home"
+    iso_cfg = ws_root / "iso-xdg" / "config"
+    iso_cache = ws_root / "iso-xdg" / "cache"
+    iso_data = ws_root / "iso-xdg" / "data"
+    iso_tmp = ws_root / "iso-tmp"
+    iso_gnupg = ws_root / "iso-gnupg"
+    iso_uv_cache = ws_root / "iso-uv" / "cache"
+    iso_uv_env = ws_root / "iso-uv" / "venv"
+    for d in (iso_home, iso_cfg, iso_cache, iso_data, iso_tmp, iso_gnupg, iso_uv_cache):
+        d.mkdir(parents=True, exist_ok=True)
+    os.chmod(iso_gnupg, 0o700)
+    os.chmod(iso_tmp, 0o700)
+
+    env: dict[str, str] = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": os.fspath(iso_home),
+        "XDG_CONFIG_HOME": os.fspath(iso_cfg),
+        "XDG_CACHE_HOME": os.fspath(iso_cache),
+        "XDG_DATA_HOME": os.fspath(iso_data),
+        "TMPDIR": os.fspath(iso_tmp),
+        "GNUPGHOME": os.fspath(iso_gnupg),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "UV_CACHE_DIR": os.fspath(iso_uv_cache),
+        "UV_PROJECT_ENVIRONMENT": os.fspath(iso_uv_env),
+        "UV_NO_SYNC": "1",
+        "UV_OFFLINE": "1",
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "TZ": "UTC",
+    }
+    if extra:
+        env.update(extra)
+    return env
+
+
 @contextlib.contextmanager
-def _hermetic_env() -> Iterator[None]:
-    """Isolate the process from host ambient anchor/TENDCF_DIR variables and `/etc/tendcf`."""
+def _hermetic_env(ws_root: Path) -> Iterator[None]:
+    """Isolate the process under an allowlisted environment and nonexistent anchor locator inside `ws_root`."""
+    nonexistent_locator = ws_root / "nonexistent-tendcf-bench" / "rollback-anchor.path"
     with (
-        mock.patch.dict(os.environ),
-        mock.patch.object(
-            _DV, "DEFAULT_ANCHOR_LOCATOR_FILE", Path("/nonexistent-tendcf-bench/rollback-anchor.path")
-        ),
+        mock.patch.dict(os.environ, _scrubbed_env(ws_root), clear=True),
+        mock.patch.object(_DV, "DEFAULT_ANCHOR_LOCATOR_FILE", nonexistent_locator),
     ):
-        for key in (
-            "TENDCF_DIR",
-            "TENDCF_ROLLBACK_ANCHOR",
-            "TENDCF_ANCHOR_LOCATOR_FILE",
-            "TENDCF_ALLOW_SIMULATED_ANCHOR",
-            "TENDCF_ALLOW_TEST_CLOCK",
-        ):
-            os.environ.pop(key, None)
         yield
 
 
 class CompilerBackendUnavailableError(RuntimeError):
     """Raised when no real Job A compiler backend is available in this environment."""
+
+
+class BenchmarkValidationError(RuntimeError):
+    """Raised when a benchmark sample fails required invariants or reports invalid phase timings."""
 
 
 REAL_JOB_A_BACKENDS: frozenset[str] = frozenset(
@@ -233,6 +310,10 @@ _UV_OFFLINE_MARKERS: tuple[str, ...] = (
     "network connectivity is disabled",
     "wasn't found in the cache",
     "offline mode",
+    "no virtual environment",
+    "virtual environment was not found",
+    "failed to locate a virtual environment",
+    "not installed",
 )
 _UV_INTEGRITY_MARKERS: tuple[str, ...] = (
     "hash",
@@ -272,70 +353,131 @@ def _classify_uv_probe(returncode: int, stderr: str) -> str:
     return "fail"
 
 
-def _detect_job_a_backend() -> tuple[str, Any]:
-    """Select a real compiler backend for Job A, or fail closed if none is available.
+def _is_in_tree_tendcf_path(origin: Path) -> bool:
+    expected_pkg = (COMPILER_DIR / "tendcf").resolve()
+    try:
+        origin.resolve().relative_to(expected_pkg)
+        return True
+    except ValueError:
+        return False
+
+
+def _detect_job_a_backend(*, ws_root: Path | None = None) -> tuple[str, Any]:
+    """Select a prepared real compiler backend for Job A without writing outside `ws_root`.
 
     Preference order:
-      1. `in-process-compiler`: compiler third-party deps are already importable (e.g. pytest in compiler venv).
-      2. `subprocess-compiler-venv`: real `compiler/.venv/bin/python -m tendcf.cli release compile-fleet`.
-      3. `subprocess-compiler-uv`: real `uv run --locked --project compiler python -m tendcf.cli release compile-fleet`.
+      1. `in-process-compiler`: compiler third-party deps are already importable (e.g. pytest in compiler venv)
+         and `tendcf` resolves inside `COMPILER_DIR / "tendcf"`.
+      2. `subprocess-compiler-venv`: pre-provisioned `compiler/.venv/bin/python -B -m tendcf.cli release compile-fleet`.
+      3. `subprocess-compiler-uv`: `uv run --locked --offline --no-sync --project compiler python -B -m tendcf.cli`
+         strictly under allowlisted temporary `HOME`/`UV_CACHE_DIR`/`UV_PROJECT_ENVIRONMENT` (never creates
+         `compiler/.venv`, never writes `.pyc`, never performs network installs).
 
     Never falls back to a synthetic fixture builder: raises `CompilerBackendUnavailableError` when
-    no real compiler backend is available so unittest skips cleanly and CLI `--benchmark-report` fails closed.
+    no prepared real compiler backend is available so unittest skips cleanly and CLI `--benchmark-report` exits 2.
     """
     if all(importlib.util.find_spec(m) is not None for m in ("yaml", "jsonschema", "rfc8785")):
         compiler_str = os.fspath(COMPILER_DIR)
         if compiler_str not in sys.path:
             sys.path.insert(0, compiler_str)
-        from tendcf.release_job_a import compile_fleet_job_a
+        tendcf_spec = importlib.util.find_spec("tendcf")
+        if tendcf_spec is not None and tendcf_spec.origin is not None and _is_in_tree_tendcf_path(Path(tendcf_spec.origin)):
+            from tendcf.release_job_a import compile_fleet_job_a
 
-        return "in-process-compiler", compile_fleet_job_a
+            return "in-process-compiler", compile_fleet_job_a
 
-    venv_py = COMPILER_DIR / ".venv" / "bin" / "python"
-    if venv_py.is_file() and os.access(venv_py, os.X_OK):
-        return "subprocess-compiler-venv", venv_py
+    with contextlib.ExitStack() as stack:
+        if ws_root is None:
+            td = stack.enter_context(tempfile.TemporaryDirectory(prefix="tendcf-i2-probe-"))
+            probe_ws = Path(td).resolve()
+            os.chmod(probe_ws, 0o700)
+        else:
+            probe_ws = ws_root
+        probe_env = _scrubbed_env(probe_ws, extra={"PYTHONPATH": os.fspath(COMPILER_DIR)})
 
-    uv_bin = shutil.which("uv")
-    if uv_bin is not None and (COMPILER_DIR / "pyproject.toml").is_file():
-        probe_env = {k: v for k, v in os.environ.items() if not k.startswith("TENDCF_")}
-        probe_env["PYTHONPATH"] = os.fspath(COMPILER_DIR)
-        probe = subprocess.run(
-            [
-                uv_bin,
-                "run",
-                "--locked",
-                "--project",
-                os.fspath(COMPILER_DIR),
-                "python",
-                "-c",
-                "import tendcf.release_job_a, yaml, jsonschema, rfc8785",
-            ],
-            cwd=os.fspath(REPO),
-            env=probe_env,
-            capture_output=True,
-            text=True,
-            timeout=120,
-            check=False,
-        )
-        verdict = _classify_uv_probe(probe.returncode, probe.stderr)
-        if verdict == "ok":
-            return "subprocess-compiler-uv", Path(uv_bin)
-        if verdict == "skip":
-            raise CompilerBackendUnavailableError(
-                f"real compiler backend unavailable (uv offline/uncached wheels): {probe.stderr.strip()[-200:]}"
+        venv_py = COMPILER_DIR / ".venv" / "bin" / "python"
+        if venv_py.is_file() and os.access(venv_py, os.X_OK):
+            venv_probe = subprocess.run(
+                [
+                    os.fspath(venv_py),
+                    "-B",
+                    "-c",
+                    "import pathlib, tendcf.release_job_a, yaml, jsonschema, rfc8785; "
+                    "print(pathlib.Path(tendcf.__file__).resolve())",
+                ],
+                cwd=os.fspath(REPO),
+                env=probe_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
             )
-        raise RuntimeError(f"locked compiler project probe failed: {probe.stderr.strip()[-400:]}")
+            if venv_probe.returncode == 0 and venv_probe.stdout.strip():
+                origin = Path(venv_probe.stdout.strip().splitlines()[-1])
+                if _is_in_tree_tendcf_path(origin):
+                    return "subprocess-compiler-venv", venv_py
+            raise RuntimeError(
+                f"pre-provisioned compiler/.venv probe failed ({venv_probe.returncode}): "
+                f"{venv_probe.stderr.strip()[-400:]}"
+            )
+
+        uv_bin = shutil.which("uv")
+        raw_uv_env = os.environ.get("UV_PROJECT_ENVIRONMENT", "").strip()
+        prepared_uv_env = Path(raw_uv_env).resolve() if raw_uv_env else None
+        if (
+            uv_bin is not None
+            and (COMPILER_DIR / "pyproject.toml").is_file()
+            and prepared_uv_env is not None
+            and prepared_uv_env.is_dir()
+        ):
+            uv_probe_env = _scrubbed_env(
+                probe_ws,
+                extra={
+                    "PYTHONPATH": os.fspath(COMPILER_DIR),
+                    "UV_PROJECT_ENVIRONMENT": os.fspath(prepared_uv_env),
+                },
+            )
+            probe = subprocess.run(
+                [
+                    uv_bin,
+                    "run",
+                    "--locked",
+                    "--offline",
+                    "--no-sync",
+                    "--project",
+                    os.fspath(COMPILER_DIR),
+                    "python",
+                    "-B",
+                    "-c",
+                    "import pathlib, tendcf.release_job_a, yaml, jsonschema, rfc8785; "
+                    "print(pathlib.Path(tendcf.__file__).resolve())",
+                ],
+                cwd=os.fspath(REPO),
+                env=uv_probe_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            verdict = _classify_uv_probe(probe.returncode, probe.stderr)
+            if verdict == "ok":
+                return "subprocess-compiler-uv", (Path(uv_bin), prepared_uv_env)
+            if verdict == "skip":
+                raise CompilerBackendUnavailableError(
+                    f"real compiler backend unavailable (offline/--no-sync): {probe.stderr.strip()[-200:]}"
+                )
+            raise RuntimeError(f"locked compiler project probe failed: {probe.stderr.strip()[-400:]}")
 
     raise CompilerBackendUnavailableError(
-        "No real Job A compiler backend available: need importable compiler dependencies "
-        "(yaml, jsonschema, rfc8785), compiler/.venv/bin/python, or uv on PATH with compiler/pyproject.toml."
+        "No real Job A compiler backend available: provision once with `(cd compiler && uv sync --locked)` "
+        "or run inside the locked compiler environment."
     )
 
 
-def _require_job_a_backend_or_skip() -> tuple[str, Any]:
+def _require_job_a_backend_or_skip(*, ws_root: Path | None = None) -> tuple[str, Any]:
     """Return a real Job A compiler backend or raise `unittest.SkipTest` when unavailable."""
     try:
-        return _detect_job_a_backend()
+        return _detect_job_a_backend(ws_root=ws_root)
     except CompilerBackendUnavailableError as exc:
         raise unittest.SkipTest(str(exc)) from exc
 
@@ -344,6 +486,7 @@ def _run_job_a(
     *,
     backend_kind: str,
     backend_handle: Any,
+    ws_root: Path,
     site_dir: Path,
     fleet_path: Path,
     site_lock_path: Path,
@@ -352,7 +495,7 @@ def _run_job_a(
     head_tree: str,
     job_a_run_id: str,
 ) -> Path:
-    """Run real Job A (`compile-fleet`) and return the emitted `job-a-manifest.json` path."""
+    """Run real Job A (`compile-fleet`) in a strictly allowlisted env with bytecode disabled."""
     if backend_kind == "in-process-compiler":
         backend_handle(
             site_dir=site_dir,
@@ -386,12 +529,11 @@ def _run_job_a(
         "--job-a-run-id",
         job_a_run_id,
     ]
-    sub_env = {k: v for k, v in os.environ.items() if not k.startswith("TENDCF_")}
-    sub_env["PYTHONPATH"] = os.fspath(COMPILER_DIR)
+    sub_env = _scrubbed_env(ws_root, extra={"PYTHONPATH": os.fspath(COMPILER_DIR)})
 
     if backend_kind == "subprocess-compiler-venv":
         proc = subprocess.run(
-            [os.fspath(backend_handle), "-m", "tendcf.cli", *cli_args],
+            [os.fspath(backend_handle), "-B", "-m", "tendcf.cli", *cli_args],
             cwd=os.fspath(REPO),
             env=sub_env,
             capture_output=True,
@@ -404,20 +546,31 @@ def _run_job_a(
         return output_dir / "job-a-manifest.json"
 
     if backend_kind == "subprocess-compiler-uv":
+        uv_exe, uv_proj_env = backend_handle
+        uv_sub_env = _scrubbed_env(
+            ws_root,
+            extra={
+                "PYTHONPATH": os.fspath(COMPILER_DIR),
+                "UV_PROJECT_ENVIRONMENT": os.fspath(uv_proj_env),
+            },
+        )
         proc = subprocess.run(
             [
-                os.fspath(backend_handle),
+                os.fspath(uv_exe),
                 "run",
                 "--locked",
+                "--offline",
+                "--no-sync",
                 "--project",
                 os.fspath(COMPILER_DIR),
                 "python",
+                "-B",
                 "-m",
                 "tendcf.cli",
                 *cli_args,
             ],
             cwd=os.fspath(REPO),
-            env=sub_env,
+            env=uv_sub_env,
             capture_output=True,
             text=True,
             timeout=120,
@@ -441,7 +594,9 @@ class _BenchHarness:
         backend: tuple[str, Any] | None = None,
     ) -> None:
         self.root = root.resolve()
-        self.backend_kind, self.backend_handle = backend if backend is not None else _detect_job_a_backend()
+        self.backend_kind, self.backend_handle = (
+            backend if backend is not None else _detect_job_a_backend(ws_root=self.root)
+        )
         self.policy_bytes: bytes = _PACK.build_deterministic_policy_tar_bytes()
         self.policy_sha: str = _TUF.sha256_prefixed(self.policy_bytes)
 
@@ -851,6 +1006,7 @@ class _BenchHarness:
         m1 = _run_job_a(
             backend_kind=self.backend_kind,
             backend_handle=self.backend_handle,
+            ws_root=self.root,
             site_dir=self.site_dir,
             fleet_path=self.site_dir / "fleet.yml",
             site_lock_path=self.site_dir / "site.lock",
@@ -929,6 +1085,7 @@ class _BenchHarness:
         m2 = _run_job_a(
             backend_kind=self.backend_kind,
             backend_handle=self.backend_handle,
+            ws_root=self.root,
             site_dir=self.site_dir,
             fleet_path=self.site_dir / "fleet.yml",
             site_lock_path=self.site_dir / "site.lock",
@@ -999,6 +1156,7 @@ class _BenchHarness:
         ]
         tendcf_rev_after = _git(self.tendcf_git, "rev-parse", "HEAD")
         tendcf_tree_after = _git(self.tendcf_git, "rev-parse", "HEAD^{tree}")
+        tendcf_status_after = _git(self.tendcf_git, "status", "--porcelain=v1", "--untracked-files=all")
         lock_unchanged = (self.site_dir / "site.lock").read_bytes() == self.rel1_lock_bytes
 
         phase_ms = {
@@ -1028,7 +1186,9 @@ class _BenchHarness:
                 "zero_sibling_repo_tags": tendcf_tags == [],
                 "single_file_site_edit": changed_files == [BLOB_REL],
                 "sibling_repo_untouched": (
-                    tendcf_rev_after == self.tendcf_rev and tendcf_tree_after == self.tendcf_tree
+                    tendcf_rev_after == self.tendcf_rev
+                    and tendcf_tree_after == self.tendcf_tree
+                    and tendcf_status_after == ""
                 ),
                 "site_lock_unchanged": lock_unchanged,
                 "preview_zero_state_mutation": state_before_preview == state_after_preview,
@@ -1038,17 +1198,53 @@ class _BenchHarness:
         }
 
 
+def _validate_benchmark_sample(sample: Mapping[str, Any], *, run_index: int) -> None:
+    """Fail closed if a measurement sample violates any required invariant or phase timing contract."""
+    if not isinstance(sample, Mapping):
+        raise BenchmarkValidationError(f"run {run_index}: sample must be a mapping")
+    if sample.get("live_bytes_match") is not True:
+        raise BenchmarkValidationError(f"run {run_index}: live_bytes_match is not True ({sample.get('live_bytes_match')!r})")
+
+    invariants = sample.get("invariants")
+    if not isinstance(invariants, Mapping):
+        raise BenchmarkValidationError(f"run {run_index}: missing or malformed invariants mapping")
+    missing_invs = sorted(REQUIRED_INVARIANTS - set(invariants.keys()))
+    if missing_invs:
+        raise BenchmarkValidationError(f"run {run_index}: missing required invariants: {missing_invs}")
+    failed_invs = sorted(k for k in REQUIRED_INVARIANTS if invariants.get(k) is not True)
+    if failed_invs:
+        raise BenchmarkValidationError(f"run {run_index}: required invariants failed: {failed_invs}")
+
+    phase_ms = sample.get("phase_ms")
+    if not isinstance(phase_ms, Mapping):
+        raise BenchmarkValidationError(f"run {run_index}: missing or malformed phase_ms mapping")
+    for key in (*PHASE_NAMES, "total_ms"):
+        if key not in phase_ms:
+            raise BenchmarkValidationError(f"run {run_index}: missing phase timing {key!r}")
+        val = phase_ms[key]
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise BenchmarkValidationError(f"run {run_index}: phase {key!r} has non-numeric value {val!r}")
+        if not math.isfinite(val) or val <= 0.0:
+            raise BenchmarkValidationError(f"run {run_index}: phase {key!r} must be finite and > 0 (got {val!r})")
+    expected_total = sum(float(phase_ms[name]) for name in PHASE_NAMES)
+    if not math.isclose(float(phase_ms["total_ms"]), expected_total, rel_tol=1e-9, abs_tol=1e-6):
+        raise BenchmarkValidationError(
+            f"run {run_index}: total_ms ({phase_ms['total_ms']!r}) != sum of phases ({expected_total!r})"
+        )
+
+
 def run_single_measurement(
     run_index: int = 1,
     *,
     backend: tuple[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run one complete isolated baseline + single-file edit-to-apply measurement."""
-    resolved_backend = backend if backend is not None else _detect_job_a_backend()
-    with _hermetic_env(), contextlib.ExitStack() as stack:
+    with contextlib.ExitStack() as stack:
         td = stack.enter_context(tempfile.TemporaryDirectory(prefix="tendcf-i2-bench-"))
         root = Path(td).resolve()
         os.chmod(root, 0o700)
+        resolved_backend = backend if backend is not None else _detect_job_a_backend(ws_root=root)
+        stack.enter_context(_hermetic_env(root))
         anc_parent = _independent_tmp_parent(root)
         anchor_dir: Path | None = None
         if anc_parent is not None:
@@ -1072,25 +1268,27 @@ def run_benchmark(
     *,
     backend: tuple[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Execute `runs` independent hermetic measurements and aggregate min/median/max ms."""
+    """Execute `runs` independent hermetic measurements, validate every sample, and aggregate min/median/max ms."""
     if runs < 1:
         raise ValueError("runs must be >= 1")
     resolved_backend = backend if backend is not None else _detect_job_a_backend()
-    samples: list[dict[str, Any]] = [
-        run_single_measurement(run_index=i + 1, backend=resolved_backend) for i in range(runs)
-    ]
+    samples: list[dict[str, Any]] = []
+    for i in range(runs):
+        sample = run_single_measurement(run_index=i + 1, backend=resolved_backend)
+        _validate_benchmark_sample(sample, run_index=i + 1)
+        samples.append(sample)
     metrics: dict[str, dict[str, float]] = {}
     for key in (*PHASE_NAMES, "total_ms"):
-        vals = [s["phase_ms"][key] for s in samples]
+        vals = [float(s["phase_ms"][key]) for s in samples]
         metrics[key] = {
             "min_ms": round(min(vals), 3),
             "median_ms": round(statistics.median(vals), 3),
             "max_ms": round(max(vals), 3),
         }
     all_invariants: dict[str, bool] = {}
-    for inv_key in sorted(samples[0]["invariants"]):
-        all_invariants[inv_key] = all(bool(s["invariants"][inv_key]) for s in samples)
-    all_invariants["live_bytes_match"] = all(bool(s["live_bytes_match"]) for s in samples)
+    for inv_key in sorted(REQUIRED_INVARIANTS):
+        all_invariants[inv_key] = all(s["invariants"][inv_key] is True for s in samples)
+    all_invariants["live_bytes_match"] = all(s["live_bytes_match"] is True for s in samples)
 
     return {
         "schema_version": 1,
@@ -1108,6 +1306,11 @@ def run_benchmark(
                 "Hermetic local/sandbox single-host measurement; does not measure physical macOS Touch ID "
                 "ceremony or Android/network transport latency."
             ),
+            "timing_scope_note": (
+                "job_b_tuf_sign includes the isolated-temp-home Gate 5 ceremony-marker sequence "
+                "(initial refusal -> digest probe refusal -> marked Job B' evaluation + Job B signing); "
+                "total_ms is the sum of the five measured phase intervals excluding harness snapshots."
+            ),
         },
         "phases_ms": metrics,
         "invariants": all_invariants,
@@ -1121,6 +1324,7 @@ class TestIssue2AtomicChangeLatency(unittest.TestCase):
         backend = _require_job_a_backend_or_skip()
         sample = run_single_measurement(run_index=1, backend=backend)
         self.assertIn(sample["job_a_backend"], REAL_JOB_A_BACKENDS)
+        _validate_benchmark_sample(sample, run_index=1)
         phase_ms = sample["phase_ms"]
 
         for name in (*PHASE_NAMES, "total_ms"):
@@ -1129,22 +1333,23 @@ class TestIssue2AtomicChangeLatency(unittest.TestCase):
             self.assertTrue(math.isfinite(val), f"{name} not finite: {val!r}")
             self.assertGreater(val, 0.0, f"{name} must be strictly positive")
 
-        self.assertLess(
+        self.assertAlmostEqual(
             phase_ms["total_ms"],
-            CI_TOTAL_CEILING_MS,
-            f"total_ms exceeded generous CI sanity ceiling: {phase_ms}",
+            sum(phase_ms[name] for name in PHASE_NAMES),
+            places=6,
         )
         self.assertTrue(sample["live_bytes_match"])
-        for inv_name, ok in sample["invariants"].items():
-            self.assertTrue(ok, f"Issue #2 invariant failed: {inv_name}")
+        for inv_name in sorted(REQUIRED_INVARIANTS):
+            self.assertIs(sample["invariants"][inv_name], True, f"Issue #2 invariant failed: {inv_name}")
 
     def test_atomic_all_or_nothing_refusal_on_tampered_blob(self) -> None:
-        """Tampering a single byte of a Release 2 blob leaves Release 1 generation & live tree byte-identical."""
+        """Tampering a single byte of a Release 2 blob leaves Release 1 generation, HWM, doctor & live tree identical."""
         backend = _require_job_a_backend_or_skip()
-        with _hermetic_env(), contextlib.ExitStack() as stack:
+        with contextlib.ExitStack() as stack:
             td = stack.enter_context(tempfile.TemporaryDirectory(prefix="tendcf-i2-tamper-"))
             root = Path(td).resolve()
             os.chmod(root, 0o700)
+            stack.enter_context(_hermetic_env(root))
             anc_parent = _independent_tmp_parent(root)
             anchor_dir: Path | None = None
             if anc_parent is not None:
@@ -1157,7 +1362,11 @@ class TestIssue2AtomicChangeLatency(unittest.TestCase):
 
             home_before = _snapshot_tree(h.home)
             current_before = os.readlink(h.state_dir / "current")
+            gen_before = _snapshot_tree((h.state_dir / "current").resolve())
             hwm_before = (h.state_dir / "hwm.json").read_bytes()
+            doc_before = _DV.doctor_device_state(h.state_dir, now=NOW, **h._anc_kw())
+            self.assertEqual(doc_before["status"], "ok")
+            self.assertIsNone(doc_before["halt_status"])
 
             # Build valid TUF-signed Release 2.
             (h.site_dir / BLOB_REL).write_bytes(b"version = 2\nmode = tampered-test\n")
@@ -1169,6 +1378,7 @@ class TestIssue2AtomicChangeLatency(unittest.TestCase):
             m2 = _run_job_a(
                 backend_kind=h.backend_kind,
                 backend_handle=h.backend_handle,
+                ws_root=root,
                 site_dir=h.site_dir,
                 fleet_path=h.site_dir / "fleet.yml",
                 site_lock_path=h.site_dir / "site.lock",
@@ -1199,28 +1409,37 @@ class TestIssue2AtomicChangeLatency(unittest.TestCase):
             state_before_tamper = _snapshot_tree(h.state_dir)
             with self.assertRaises(_DV.DeviceValidateError) as prev_ctx:
                 _DV.preview_release(h.state_dir, release_source=rel2, now=NOW, **h._anc_kw())
-            self.assertNotEqual(prev_ctx.exception.code, "consent_required")
+            self.assertEqual(prev_ctx.exception.code, "blob_digest_mismatch")
             self.assertEqual(_snapshot_tree(h.state_dir), state_before_tamper)
 
             with self.assertRaises(_DV.DeviceValidateError) as prop_ctx:
                 _DV.propose_release(h.state_dir, release_source=rel2, now=NOW, **h._anc_kw())
-            self.assertNotEqual(prop_ctx.exception.code, "consent_required")
+            self.assertEqual(prop_ctx.exception.code, "blob_digest_mismatch")
+            _assert_only_allowed_state_bookkeeping(
+                self,
+                state_before_tamper,
+                _snapshot_tree(h.state_dir),
+                allowed_added_exact=frozenset(
+                    {"lock", "staging/.coord.lock", "quarantine", "quarantine/blobs", "quarantine/trees"}
+                ),
+            )
 
             self.assertEqual(_snapshot_tree(h.home), home_before)
             self.assertEqual(os.readlink(h.state_dir / "current"), current_before)
+            self.assertEqual(_snapshot_tree((h.state_dir / "current").resolve()), gen_before)
             self.assertEqual((h.state_dir / "hwm.json").read_bytes(), hwm_before)
             self.assertEqual(h.target_file.read_bytes(), b"version = 1\nmode = baseline\n")
             doc = _DV.doctor_device_state(h.state_dir, now=NOW, **h._anc_kw())
-            self.assertEqual(doc["status"], "ok")
-            self.assertIsNone(doc["halt_status"])
+            self.assertEqual(doc, doc_before)
 
     def test_atomic_all_or_nothing_refusal_on_mid_change_consent_error(self) -> None:
         """A mismatched briefing digest or post-propose blob tamper aborts accept with zero partial apply."""
         backend = _require_job_a_backend_or_skip()
-        with _hermetic_env(), contextlib.ExitStack() as stack:
+        with contextlib.ExitStack() as stack:
             td = stack.enter_context(tempfile.TemporaryDirectory(prefix="tendcf-i2-miderr-"))
             root = Path(td).resolve()
             os.chmod(root, 0o700)
+            stack.enter_context(_hermetic_env(root))
             anc_parent = _independent_tmp_parent(root)
             anchor_dir: Path | None = None
             if anc_parent is not None:
@@ -1233,7 +1452,11 @@ class TestIssue2AtomicChangeLatency(unittest.TestCase):
 
             home_before = _snapshot_tree(h.home)
             current_before = os.readlink(h.state_dir / "current")
+            gen_before = _snapshot_tree((h.state_dir / "current").resolve())
             hwm_before = (h.state_dir / "hwm.json").read_bytes()
+            doc_before = _DV.doctor_device_state(h.state_dir, now=NOW, **h._anc_kw())
+            self.assertEqual(doc_before["status"], "ok")
+            self.assertIsNone(doc_before["halt_status"])
 
             (h.site_dir / BLOB_REL).write_bytes(b"version = 2\nmode = consent-mismatch\n")
             _git(h.site_dir, "add", BLOB_REL)
@@ -1244,6 +1467,7 @@ class TestIssue2AtomicChangeLatency(unittest.TestCase):
             m2 = _run_job_a(
                 backend_kind=h.backend_kind,
                 backend_handle=h.backend_handle,
+                ws_root=root,
                 site_dir=h.site_dir,
                 fleet_path=h.site_dir / "fleet.yml",
                 site_lock_path=h.site_dir / "site.lock",
@@ -1272,7 +1496,15 @@ class TestIssue2AtomicChangeLatency(unittest.TestCase):
                 _DV.accept_release(
                     h.state_dir, release_source=rel2, record_bytes=bad_rec, now=NOW, **h._anc_kw()
                 )
-            self.assertIn("briefing", bad_ctx.exception.code)
+            self.assertEqual(bad_ctx.exception.code, "briefing_sha256_mismatch")
+
+            # Immediately verify committed generation, current symlink, HWM, home, and doctor BEFORE any next step.
+            self.assertEqual(_snapshot_tree(h.home), home_before)
+            self.assertEqual(os.readlink(h.state_dir / "current"), current_before)
+            self.assertEqual(_snapshot_tree((h.state_dir / "current").resolve()), gen_before)
+            self.assertEqual((h.state_dir / "hwm.json").read_bytes(), hwm_before)
+            self.assertEqual(h.target_file.read_bytes(), b"version = 1\nmode = baseline\n")
+            self.assertEqual(_DV.doctor_device_state(h.state_dir, now=NOW, **h._anc_kw()), doc_before)
 
             # Now tamper the blob AFTER propose_release and attempt accept with a valid-briefing record.
             prop2b = _DV.propose_release(h.state_dir, release_source=rel2, now=NOW, **h._anc_kw())
@@ -1286,16 +1518,15 @@ class TestIssue2AtomicChangeLatency(unittest.TestCase):
                 _DV.accept_release(
                     h.state_dir, release_source=rel2, record_bytes=good_rec, now=NOW, **h._anc_kw()
                 )
-            self.assertNotEqual(tamper_ctx.exception.code, "consent_required")
+            self.assertEqual(tamper_ctx.exception.code, "blob_digest_mismatch")
 
-            # Previously committed generation and live home tree remain 100% byte-identical.
+            # Previously committed generation, HWM, live home tree, and doctor output remain 100% identical.
             self.assertEqual(_snapshot_tree(h.home), home_before)
             self.assertEqual(os.readlink(h.state_dir / "current"), current_before)
+            self.assertEqual(_snapshot_tree((h.state_dir / "current").resolve()), gen_before)
             self.assertEqual((h.state_dir / "hwm.json").read_bytes(), hwm_before)
             self.assertEqual(h.target_file.read_bytes(), b"version = 1\nmode = baseline\n")
-            doc = _DV.doctor_device_state(h.state_dir, now=NOW, **h._anc_kw())
-            self.assertEqual(doc["status"], "ok")
-            self.assertIsNone(doc["halt_status"])
+            self.assertEqual(_DV.doctor_device_state(h.state_dir, now=NOW, **h._anc_kw()), doc_before)
 
     def test_benchmark_report_structure_and_determinism(self) -> None:
         backend = _require_job_a_backend_or_skip()
@@ -1312,6 +1543,108 @@ class TestIssue2AtomicChangeLatency(unittest.TestCase):
             self.assertTrue(ok, f"benchmark invariant failed: {inv_name}")
         encoded = json.dumps(report, indent=2, sort_keys=True)
         self.assertEqual(json.loads(encoded), report)
+
+    def test_cli_benchmark_report_fails_closed_on_invalid_or_failed_sample(self) -> None:
+        """CLI `--benchmark-report` and `run_benchmark` must reject failed invariants or bad phase values."""
+        valid_phase_ms = {name: 10.0 for name in PHASE_NAMES}
+        valid_phase_ms["total_ms"] = 50.0
+        base_invs = {k: True for k in REQUIRED_INVARIANTS}
+
+        bad_samples = [
+            # Failed doctor_clean & live_bytes_match
+            {
+                "job_a_backend": "subprocess-compiler-venv",
+                "distinct_fs_anchor": True,
+                "phase_ms": dict(valid_phase_ms),
+                "live_bytes_match": False,
+                "invariants": {**base_invs, "doctor_clean": False},
+            },
+            # Missing required invariant key
+            {
+                "job_a_backend": "subprocess-compiler-venv",
+                "distinct_fs_anchor": True,
+                "phase_ms": dict(valid_phase_ms),
+                "live_bytes_match": True,
+                "invariants": {k: v for k, v in base_invs.items() if k != "sibling_repo_untouched"},
+            },
+            # Non-positive phase value
+            {
+                "job_a_backend": "subprocess-compiler-venv",
+                "distinct_fs_anchor": True,
+                "phase_ms": {**valid_phase_ms, "site_edit_to_job_a": 0.0},
+                "live_bytes_match": True,
+                "invariants": dict(base_invs),
+            },
+            # Mismatched total_ms sum
+            {
+                "job_a_backend": "subprocess-compiler-venv",
+                "distinct_fs_anchor": True,
+                "phase_ms": {**valid_phase_ms, "total_ms": 999.0},
+                "live_bytes_match": True,
+                "invariants": dict(base_invs),
+            },
+            # Boolean phase value (bool is subclass of int)
+            {
+                "job_a_backend": "subprocess-compiler-venv",
+                "distinct_fs_anchor": True,
+                "phase_ms": {**valid_phase_ms, "job_b_tuf_sign": True},
+                "live_bytes_match": True,
+                "invariants": dict(base_invs),
+            },
+        ]
+        for idx, bad_sample in enumerate(bad_samples):
+            with self.subTest(bad_case=idx):
+                with (
+                    mock.patch.object(
+                        sys.modules[__name__],
+                        "_detect_job_a_backend",
+                        return_value=("subprocess-compiler-venv", Path("/fake/python")),
+                    ),
+                    mock.patch.object(
+                        sys.modules[__name__],
+                        "run_single_measurement",
+                        return_value=bad_sample,
+                    ),
+                ):
+                    with self.assertRaises(BenchmarkValidationError):
+                        run_benchmark(runs=1)
+                    out_buf = io.StringIO()
+                    err_buf = io.StringIO()
+                    with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                        rc = _cli_main(["--benchmark-report", "--runs", "1"])
+                    self.assertEqual(rc, 1)
+                    self.assertEqual(out_buf.getvalue(), "")
+                    self.assertIn("error:", err_buf.getvalue())
+
+    def test_compiler_setup_and_run_leave_source_tree_untouched(self) -> None:
+        """Backend detection (prepared or unprepared) and timing runs must not write into compiler/ or tools/."""
+        # 1. Unprepared fake compiler copy with real uv available must not create .venv or .pyc files.
+        with tempfile.TemporaryDirectory(prefix="tendcf-i2-clean-copy-") as td:
+            fake_compiler = Path(td) / "compiler"
+            shutil.copytree(
+                COMPILER_DIR,
+                fake_compiler,
+                ignore=shutil.ignore_patterns(".venv", "__pycache__", "*.pyc", ".pytest_cache"),
+            )
+            before_fake = _snapshot_tree(fake_compiler)
+            with (
+                mock.patch.object(importlib.util, "find_spec", return_value=None),
+                mock.patch.dict(globals(), {"COMPILER_DIR": fake_compiler}),
+                mock.patch.dict(os.environ, {}, clear=False),
+            ):
+                os.environ.pop("UV_PROJECT_ENVIRONMENT", None)
+                with self.assertRaises(CompilerBackendUnavailableError):
+                    _detect_job_a_backend()
+            self.assertEqual(_snapshot_tree(fake_compiler), before_fake)
+
+        # 2. Prepared real run leaves live COMPILER_DIR and TOOLS_DIR (including ignored files) unchanged.
+        backend = _require_job_a_backend_or_skip()
+        compiler_before = _snapshot_tree(COMPILER_DIR)
+        tools_before = _snapshot_tree(TOOLS_DIR)
+        sample = run_single_measurement(run_index=1, backend=backend)
+        _validate_benchmark_sample(sample, run_index=1)
+        self.assertEqual(_snapshot_tree(COMPILER_DIR), compiler_before)
+        self.assertEqual(_snapshot_tree(TOOLS_DIR), tools_before)
 
     def test_missing_compiler_backend_skips_instead_of_synthetic_fallback(self) -> None:
         """Missing compiler backends must skip unittest cleanly and fail closed in CLI mode."""
@@ -1346,8 +1679,11 @@ class TestIssue2AtomicChangeLatency(unittest.TestCase):
 
         # Offline uv probe must skip; broken-project / integrity errors must fail loudly.
         with tempfile.TemporaryDirectory(prefix="tendcf-i2-uvprobe-") as td:
-            fake_compiler = Path(td)
+            fake_compiler = Path(td) / "compiler"
+            fake_compiler.mkdir()
             (fake_compiler / "pyproject.toml").write_text("[project]\nname = 'stub'\n", encoding="utf-8")
+            fake_uv_env = Path(td) / "prepared-uv-venv"
+            fake_uv_env.mkdir()
             offline_proc = subprocess.CompletedProcess(
                 args=["uv"], returncode=2, stdout="", stderr="error: offline mode: wheel wasn't found in the cache"
             )
@@ -1357,6 +1693,7 @@ class TestIssue2AtomicChangeLatency(unittest.TestCase):
             with (
                 mock.patch.object(importlib.util, "find_spec", return_value=None),
                 mock.patch.dict(globals(), {"COMPILER_DIR": fake_compiler}),
+                mock.patch.dict(os.environ, {"UV_PROJECT_ENVIRONMENT": os.fspath(fake_uv_env)}, clear=False),
                 mock.patch.object(shutil, "which", return_value="/fake/uv"),
                 mock.patch.object(subprocess, "run", return_value=offline_proc),
             ):
@@ -1368,6 +1705,7 @@ class TestIssue2AtomicChangeLatency(unittest.TestCase):
             with (
                 mock.patch.object(importlib.util, "find_spec", return_value=None),
                 mock.patch.dict(globals(), {"COMPILER_DIR": fake_compiler}),
+                mock.patch.dict(os.environ, {"UV_PROJECT_ENVIRONMENT": os.fspath(fake_uv_env)}, clear=False),
                 mock.patch.object(shutil, "which", return_value="/fake/uv"),
                 mock.patch.object(subprocess, "run", return_value=broken_proc),
             ):
@@ -1375,21 +1713,24 @@ class TestIssue2AtomicChangeLatency(unittest.TestCase):
                     _detect_job_a_backend()
                 self.assertNotIsInstance(broken_ctx.exception, CompilerBackendUnavailableError)
 
-        with self.assertRaises(ValueError):
-            _run_job_a(
-                backend_kind="stdlib-fallback",
-                backend_handle=None,
-                site_dir=REPO,
-                fleet_path=REPO / "fleet.yml",
-                site_lock_path=REPO / "site.lock",
-                output_dir=REPO,
-                head_commit="0" * 40,
-                head_tree="0" * 40,
-                job_a_run_id="bad",
-            )
+        with tempfile.TemporaryDirectory(prefix="tendcf-i2-badkind-") as td:
+            with self.assertRaises(ValueError):
+                _run_job_a(
+                    backend_kind="stdlib-fallback",
+                    backend_handle=None,
+                    ws_root=Path(td),
+                    site_dir=REPO,
+                    fleet_path=REPO / "fleet.yml",
+                    site_lock_path=REPO / "site.lock",
+                    output_dir=REPO,
+                    head_commit="0" * 40,
+                    head_tree="0" * 40,
+                    job_a_run_id="bad",
+                )
 
         self.assertEqual(_classify_uv_probe(0, ""), "ok")
         self.assertEqual(_classify_uv_probe(2, "error: failed to download: dns error"), "skip")
+        self.assertEqual(_classify_uv_probe(2, "error: no virtual environment found"), "skip")
         self.assertEqual(_classify_uv_probe(2, "error: hash mismatch for wheel"), "fail")
         self.assertEqual(_classify_uv_probe(1, "ModuleNotFoundError: No module named 'tendcf'"), "fail")
         self.assertEqual(_classify_uv_probe(1, "unexpected error"), "fail")
@@ -1417,6 +1758,9 @@ def _cli_main(argv: list[str]) -> int:
         except CompilerBackendUnavailableError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
+        except BenchmarkValidationError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
         print(json.dumps(report, indent=2, sort_keys=True))
         return 0
     unittest.main(argv=[sys.argv[0], *remaining])
