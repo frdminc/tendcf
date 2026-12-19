@@ -47,6 +47,20 @@ except ImportError:  # pragma: no cover - pure-stdlib `python3 -I -S` execution
     rfc8785 = None  # type: ignore[assignment]
     HAVE_SCHEMA_DEPS = False
 
+REQUIRE_SCHEMA_DEPS = os.environ.get("TENDCF_REQUIRE_PASSTHROUGH_SCHEMA_DEPS") == "1"
+
+
+def _minimal_subprocess_env(*, extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "LC_ALL": "C",
+        "LANG": "C",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    if extra:
+        env.update(extra)
+    return env
+
 REPO = Path(__file__).resolve().parents[2]
 PASSTHROUGH_DIR = REPO / "deploy" / "linux" / "passthrough"
 SCHEMA_DIR = REPO / "schema"
@@ -609,6 +623,8 @@ class InTreePassthroughFixtureParityTests(unittest.TestCase):
 
     def test_in_tree_passthrough_passes_schema_lint_and_jsonschema(self) -> None:
         if not HAVE_SCHEMA_DEPS:
+            if REQUIRE_SCHEMA_DEPS:
+                self.fail("TENDCF_REQUIRE_PASSTHROUGH_SCHEMA_DEPS=1 set but jsonschema/rfc8785 unavailable")
             self.skipTest("requires jsonschema/rfc8785 (run via uv run --locked pytest)")
 
         goal_path = PASSTHROUGH_DIR / "goal-file.json"
@@ -631,9 +647,10 @@ class InTreePassthroughFixtureParityTests(unittest.TestCase):
             lint.findings.clear()
 
         res = subprocess.run(
-            [sys.executable, "-I", str(REPO / "tools" / "schema_lint.py"), "--check-goal-file", str(goal_path)],
+            [sys.executable, "-I", "-B", str(REPO / "tools" / "schema_lint.py"), "--check-goal-file", str(goal_path)],
             capture_output=True,
             text=True,
+            env=_minimal_subprocess_env(),
             check=False,
         )
         self.assertEqual(res.returncode, 0, f"schema_lint --check-goal-file failed: {res.stdout}\n{res.stderr}")
@@ -683,6 +700,8 @@ class SyntheticNixOSGatewayAndVPSTests(unittest.TestCase):
 
     def test_gateway_and_vps_validate_against_real_schema_and_schema_lint(self) -> None:
         if not HAVE_SCHEMA_DEPS:
+            if REQUIRE_SCHEMA_DEPS:
+                self.fail("TENDCF_REQUIRE_PASSTHROUGH_SCHEMA_DEPS=1 set but jsonschema/rfc8785 unavailable")
             self.skipTest("requires jsonschema/rfc8785 (run via uv run --locked pytest)")
 
         validator = _build_draft202012_validator()
@@ -702,9 +721,10 @@ class SyntheticNixOSGatewayAndVPSTests(unittest.TestCase):
                     p = tdp / fname
                     p.write_bytes(_jcs_dumps(doc))
                     res = subprocess.run(
-                        [sys.executable, "-I", str(lint_script), "--check-goal-file", str(p)],
+                        [sys.executable, "-I", "-B", str(lint_script), "--check-goal-file", str(p)],
                         capture_output=True,
                         text=True,
+                        env=_minimal_subprocess_env(),
                         check=False,
                     )
                     self.assertEqual(res.returncode, 0, f"{fname}: {res.stdout}\n{res.stderr}")
@@ -833,12 +853,14 @@ class AdversarialRefusalAndNonMutationTests(unittest.TestCase):
                         [
                             sys.executable,
                             "-I",
+                            "-B",
                             str(REPO / "tools" / "schema_lint.py"),
                             "--check-goal-file",
                             str(bad_path),
                         ],
                         capture_output=True,
                         text=True,
+                        env=_minimal_subprocess_env(),
                         check=False,
                     )
                     self.assertNotEqual(
@@ -1454,8 +1476,7 @@ class AdversarialRefusalAndNonMutationTests(unittest.TestCase):
                     )
                     self.assertEqual(init_rep["status"], "initialized")
 
-                    env = dict(os.environ)
-                    env["TENDCF_ALLOW_TEST_CLOCK"] = "1"
+                    env = _minimal_subprocess_env(extra={"TENDCF_ALLOW_TEST_CLOCK": "1"})
                     now_str = _TUF.format_utc_timestamp(NOW)
 
                     # 2. CLI `verify` (read-only): exits 0 and writes zero state.
@@ -1464,6 +1485,7 @@ class AdversarialRefusalAndNonMutationTests(unittest.TestCase):
                             sys.executable,
                             "-I",
                             "-S",
+                            "-B",
                             str(REPO / "tools" / "tendcf_validate.py"),
                             "verify",
                             "--state-dir",
@@ -1501,6 +1523,7 @@ class AdversarialRefusalAndNonMutationTests(unittest.TestCase):
                             sys.executable,
                             "-I",
                             "-S",
+                            "-B",
                             str(REPO / "tools" / "tendcf_validate.py"),
                             "apply",
                             "--dry-run",
