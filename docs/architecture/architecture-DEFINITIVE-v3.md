@@ -1380,7 +1380,7 @@ CFEngine + `tendcf-validate` (D45, below).
        `localizedFallbackTitle = ""` and strict biometric-only policy: no
        passcode, Apple Watch or `userPresence` fallback;
      - strict JCS parse and canonical byte-equality before the prompt,
-       separated by record type (no schema change):
+       separated by record kind / grant state (no schema change):
        - **per-change accepts (`accept`):** verify `briefing_sha256` over
          the actual complete briefing bytes (`N2`, `tools/tendcf_validate.py:13634–13646`)
          and bind host, release, and single-use `nonce`; applies to every
@@ -1393,12 +1393,15 @@ CFEngine + `tendcf-validate` (D45, below).
          control);
        - **Design A delegated governance ceremonies (item 9 below):** the
          owner uses local Touch ID `tendcf-owner-sign` over a trusted
-         display to sign `standing-enrollment` (distinct, revocable AI
-         `covered-signer` key; binds canonical grant payload, baseline
-         generation, grant ID, and `nonce` — `schema/approval-record.schema.json:250–265`
-         forbids `briefing_sha256`), `revocation` (binds canonical
-         revocation payload and grant ID — `:279–287` forbids `nonce` and
-         `briefing_sha256`), and `safeguard-policy-update` (binds host,
+         display to sign active `standing-enrollment` (`grant_state: "active"`,
+         distinct, revocable AI `covered-signer` key; binds canonical grant
+         payload, grant ID, grant `generation`, and `nonce`, with an active
+         committed baseline as a validator precondition — `schema/approval-record.schema.json:95–105,250–265`
+         forbids `baseline_sha256` at `:257` and `briefing_sha256` at `:260`),
+         revoked `standing-enrollment` (`grant_state: "revoked"`, binds
+         canonical revocation payload, grant ID, and grant `generation` —
+         `:260` forbids `briefing_sha256` and `:279–287` forbids `nonce`
+         and scope members), and `safeguard-policy-update` (binds host,
          signer, algorithm, `safeguard-nonce`, canonical `SafeguardPolicy`,
          and `r9_disclosure_sha256` when disabling R9 categories —
          `tools/v11_contract.py:2331–2344` excludes `briefing_sha256`).
@@ -1407,14 +1410,15 @@ CFEngine + `tendcf-validate` (D45, below).
        caller-supplied bytes is not enough. The helper checks the pinned
        host and the pinned signer, shows the trusted, complete,
        non-truncated display on its own surface (`N6`/`E10` change display
-       for `accept`; full canonical governance payload for enrollment,
-       revocation, or safeguard update), puts record-appropriate context in
-       the prompt (host, release, and `nonce` for `accept`; host, grant
-       ID/generation, and applicable `nonce` / `safeguard-nonce` / R9
-       disclosure for governance records), and signs exactly the frozen
-       canonical bytes it displayed. The device independently recomputes
-       the binding for every pilot accept and governance update. The helper
-       and its launch path must stay outside proposer and agent control:
+       for `accept`; full canonical governance payload for active/revoked
+       `standing-enrollment` or `safeguard-policy-update`), puts
+       record-appropriate context in the prompt (host, release, and `nonce`
+       for `accept`; host, grant ID, grant `generation`, and applicable
+       `nonce` / `safeguard-nonce` / R9 disclosure for governance records),
+       and signs exactly the frozen canonical bytes it displayed. The device
+       independently recomputes the binding for every pilot accept and
+       governance update. The helper and its launch path must stay outside
+       proposer and agent control:
        **required behavior, not yet shown.** Evidence pending (`N3`): (i)
        the helper's install path and its write permissions lie outside
        every agent-writable directory; (ii) a negative test shows the
