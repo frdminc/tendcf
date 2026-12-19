@@ -137,6 +137,15 @@ jobs:
       - name: Release pipeline and TUF contract tests
         run: python3 -I -S -m unittest discover -s tests/release -v
 
+      # Pure-stdlib mise toolchain check contract tests (tools/toolchain_mise_check.py, #167).
+      - name: Toolchain mise check contract tests
+        run: python3 -I -S -B -W error -m unittest discover -s tests/toolchain -v
+
+      # Pure-stdlib NixOS passthrough verification contract tests (tests/passthrough/, #250;
+      # full jsonschema/rfc8785 leg also runs in the compiler job with TENDCF_REQUIRE_PASSTHROUGH_SCHEMA_DEPS=1).
+      - name: NixOS passthrough contract tests (stdlib leg)
+        run: python3 -I -S -B -W error -m unittest discover -s tests/passthrough -v
+
       # Linux installer hardening contract & hermetic tests (#53, #57, #58).
       - name: Linux installer contract tests
         run: python3 -I -m unittest discover -s tests/deploy -v
@@ -179,6 +188,14 @@ jobs:
       # compiler/ is given (pytest otherwise roots at the common ancestor).
       - name: Tests (compiler + property suite)
         run: uv run --locked pytest -c pyproject.toml tests ../tests/property
+
+      # Clean-machine B13 public-docs-only rehearsal suite (tests/rehearsal/, #245),
+      # Issue #2 atomic change-latency invariant suite (tests/benchmarks/, #255), and
+      # full-deps NixOS passthrough schema verification leg (tests/passthrough/, #250).
+      # Runs strictly offline against the already-synced locked compiler/.venv with
+      # zero bytecode writes into the checkout.
+      - name: Rehearsal, benchmark, and passthrough full-deps suites
+        run: PYTHONDONTWRITEBYTECODE=1 TENDCF_REQUIRE_PASSTHROUGH_SCHEMA_DEPS=1 uv run --locked --offline --no-sync pytest -p no:cacheprovider -c pyproject.toml ../tests/rehearsal ../tests/benchmarks ../tests/passthrough -v
 
   # Drift against upstream is NOT hermetic, so it runs on a schedule and on
   # demand rather than on every push: shallow-clone each upstream and prove
