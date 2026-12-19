@@ -157,14 +157,19 @@ def _write_v2_ai_attestation(
 def test_validate_allowed_reviewer_families_strict_canonical_validation() -> None:
     assert validate_allowed_reviewer_families(None) is None
     assert validate_allowed_reviewer_families(["openai", "anthropic"]) == frozenset({"openai", "anthropic"})
-    assert validate_allowed_reviewer_families(("Google", "XAI")) == frozenset({"google", "xai"})
+    assert validate_allowed_reviewer_families(("google", "xai")) == frozenset({"google", "xai"})
 
-    # Rejects bare string, empty, raw model IDs, aliases, unknown, whitespace, non-ASCII
+    # Rejects bare string, empty, duplicates, uppercase/mixed-case (L1), raw model IDs,
+    # aliases, unknown, whitespace, non-ASCII
     for bad in (
         "openai",
         b"openai",
         [],
         set(),
+        ["openai", "openai"],
+        ["OpenAI"],
+        ["OPENAI"],
+        ("Google", "XAI"),
         ["gpt-6.3-astra"],
         ["claude"],
         ["gemini"],
@@ -408,6 +413,7 @@ def test_e8_human_ack_hard_refused_in_library_and_cli(
             entry_relpath="recipe.nix",
             strict_release=True,
             live_ai_reviewer=_spoof_ack,
+            allowed_reviewer_families=["openai"],
         )
     with pytest.raises(ImportVerdictError, match="without_ai_mode"):
         verify_recipe_verdict(
@@ -416,6 +422,7 @@ def test_e8_human_ack_hard_refused_in_library_and_cli(
             entry_relpath="recipe.nix",
             strict_release=True,
             live_ai_reviewer=_spoof_without_ai,
+            allowed_reviewer_families=["openai"],
         )
     with pytest.raises(ImportVerdictError, match="non-AIReviewRecord"):
         verify_recipe_verdict(
@@ -424,6 +431,7 @@ def test_e8_human_ack_hard_refused_in_library_and_cli(
             entry_relpath="recipe.nix",
             strict_release=True,
             live_ai_reviewer=lambda _scan: None,  # type: ignore[arg-type, return-value]
+            allowed_reviewer_families=["openai"],
         )
 
     # CLI release entrypoints (`eval-nix` and `recipe verify`) explicitly refuse --human-ack.
@@ -529,6 +537,7 @@ def test_e8_pre_and_post_snapshot_and_source_reverification(
             store=store,
             strict_release=True,
             live_ai_reviewer=live_cb,
+            allowed_reviewer_families=["openai"],
         ) as (snap_root, snap_entry, _chk):
             os.chmod(snap_root, 0o700)
             os.chmod(snap_entry, 0o600)
@@ -544,6 +553,7 @@ def test_e8_pre_and_post_snapshot_and_source_reverification(
                 store=store,
                 strict_release=True,
                 live_ai_reviewer=live_cb,
+                allowed_reviewer_families=["openai"],
             ):
                 (recipe_dir / "recipe.nix").write_text('{ services = { race = {}; }; }\n', encoding="utf-8")
     finally:
@@ -583,6 +593,7 @@ def test_e8_pre_and_post_snapshot_and_source_reverification(
             store=store,
             strict_release=True,
             live_ai_reviewer=live_cb,
+            allowed_reviewer_families=["openai"],
         ):
             yielded = True  # pragma: no cover
     assert yielded is False
@@ -655,3 +666,184 @@ def test_e8_evaluate_verified_recipe_snapshot_passes_only_on_explicit_true(tmp_p
             store=store,
             evaluator="not-callable",  # type: ignore[arg-type]
         )
+
+
+def test_e7_m1_l3_strict_requires_allowlist_and_eval_nix_cli(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M1/L3: strict_release with live AI MUST require allowed_reviewer_families (library + CLI),
+    and eval-nix enforces --allowed-reviewer-family in strict mode and refuses it in non-strict mode."""
+    from tendcf import cli as tendcf_cli
+
+    trust_root, tr_path = _make_trust_root(tmp_path)
+    recipe_dir, verdicts_path, store, tree = _make_clean_recipe(tmp_path)
+    att_path = tmp_path / "att-openai.json"
+    _write_v2_ai_attestation(att_path, tree=tree, reviewer="codex/gpt-6.3-astra")
+
+    # 1. Library M1: strict_release=True + live_ai_reviewer WITHOUT allowed_reviewer_families -> REFUSED
+    live_unknown = lambda _scan: AIReviewRecord(  # noqa: E731
+        status="accept",
+        reviewer="totally-unknown",
+        summary="unfiltered",
+        without_ai_mode=None,
+        human_ack=False,
+    )
+    with pytest.raises(ImportVerdictError, match="allowed_reviewer_families"):
+        verify_recipe_verdict(
+            recipe_dir,
+            store,
+            entry_relpath="recipe.nix",
+            strict_release=True,
+            live_ai_reviewer=live_unknown,
+        )
+
+    # 2. CLI M1: recipe verify --strict-release --ai-attestation WITHOUT --allowed-reviewer-family -> REFUSED
+    rc_missing = cli_main(
+        [
+            "recipe",
+            "verify",
+            str(recipe_dir),
+            "--verdicts",
+            str(verdicts_path),
+            "--strict-release",
+            "--base-trust-root",
+            str(tr_path),
+            "--ai-attestation",
+            str(att_path),
+            "--expected-run-id",
+            "gh-run-e7e8-001",
+        ]
+    )
+    assert rc_missing == 1
+    assert "--allowed-reviewer-family" in capsys.readouterr().err
+
+    # 3. CLI L3: eval-nix --allowed-reviewer-family WITHOUT --strict-release -> REFUSED
+    rc_nonstrict = cli_main(
+        [
+            "eval-nix",
+            str(recipe_dir / "recipe.nix"),
+            "--recipe-dir",
+            str(recipe_dir),
+            "--verdicts",
+            str(verdicts_path),
+            "--base-trust-root",
+            str(tr_path),
+            "--allowed-reviewer-family",
+            "openai",
+        ]
+    )
+    assert rc_nonstrict == 1
+    assert "--strict-release" in capsys.readouterr().err
+
+    # 4. CLI L3: eval-nix --strict-release --ai-attestation with matching vs mismatched --allowed-reviewer-family
+    (tmp_path / "recipe-entrypoints.json").write_bytes(rfc8785.dumps({"acme": "recipe.nix"}))
+    site_lock = tmp_path / "site.lock"
+    site_lock.write_bytes(
+        rfc8785.dumps(
+            {
+                "schema_version": 1,
+                "inputs": {
+                    "tendcf": {
+                        "type": "git",
+                        "url": "https://github.com/frdminc/tendcf.git",
+                        "ref": "refs/heads/master",
+                        "rev": "a" * 40,
+                        "tree": "b" * 40,
+                    },
+                    "acme": {
+                        "type": "git",
+                        "url": "https://github.com/example/acme.git",
+                        "ref": "refs/heads/main",
+                        "rev": "c" * 40,
+                        "tree": tree,
+                        "namespace": "acme",
+                    },
+                },
+            }
+        )
+    )
+
+    class _StubNix:
+        def eval_nix_file(self, path: Path, *, recipe_dir: Path | None = None) -> dict[str, object]:
+            return {"evaluated": path.name}
+
+    monkeypatch.setattr(tendcf_cli, "load_plugin", lambda *a, **kw: _StubNix())
+    capsys.readouterr()
+
+    # Missing --allowed-reviewer-family -> REFUSED (M1)
+    assert (
+        cli_main(
+            [
+                "eval-nix",
+                str(recipe_dir / "recipe.nix"),
+                "--recipe-dir",
+                str(recipe_dir),
+                "--strict-release",
+                "--verdicts",
+                str(verdicts_path),
+                "--base-trust-root",
+                str(tr_path),
+                "--site-lock",
+                str(site_lock),
+                "--ai-attestation",
+                str(att_path),
+                "--expected-run-id",
+                "gh-run-e7e8-001",
+            ]
+        )
+        == 1
+    )
+    assert "--allowed-reviewer-family" in capsys.readouterr().err
+
+    # Mismatched --allowed-reviewer-family anthropic -> REFUSED
+    assert (
+        cli_main(
+            [
+                "eval-nix",
+                str(recipe_dir / "recipe.nix"),
+                "--recipe-dir",
+                str(recipe_dir),
+                "--strict-release",
+                "--verdicts",
+                str(verdicts_path),
+                "--base-trust-root",
+                str(tr_path),
+                "--site-lock",
+                str(site_lock),
+                "--ai-attestation",
+                str(att_path),
+                "--expected-run-id",
+                "gh-run-e7e8-001",
+                "--allowed-reviewer-family",
+                "anthropic",
+            ]
+        )
+        == 1
+    )
+    assert "allowed_reviewer_families" in capsys.readouterr().err
+
+    # Matching --allowed-reviewer-family openai -> ACCEPTED
+    rc_eval_ok = cli_main(
+        [
+            "eval-nix",
+            str(recipe_dir / "recipe.nix"),
+            "--recipe-dir",
+            str(recipe_dir),
+            "--strict-release",
+            "--verdicts",
+            str(verdicts_path),
+            "--base-trust-root",
+            str(tr_path),
+            "--site-lock",
+            str(site_lock),
+            "--ai-attestation",
+            str(att_path),
+            "--expected-run-id",
+            "gh-run-e7e8-001",
+            "--allowed-reviewer-family",
+            "openai",
+        ]
+    )
+    out_eval = capsys.readouterr()
+    assert rc_eval_ok == 0, out_eval.err
+    assert json.loads(out_eval.out) == {"evaluated": "recipe.nix"}

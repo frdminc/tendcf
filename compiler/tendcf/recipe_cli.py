@@ -281,7 +281,7 @@ def resolve_allowed_reviewer_families_arg(args: argparse.Namespace) -> frozenset
     strict_release = bool(getattr(args, "strict_release", False))
     if not strict_release:
         raise TrustRootError(
-            "REFUSED: --allowed-reviewer-family requires --strict-release so CI-fixed reviewer "
+            "--allowed-reviewer-family requires --strict-release so CI-fixed reviewer "
             "family allowlists are never silently ignored in advisory mode"
         )
     try:
@@ -323,6 +323,11 @@ def build_step6d_verifiers(
         raise TrustRootError(
             "REFUSED: --ai-attestation and --ai-endpoint require --strict-release so live AI "
             "verification evidence is never silently ignored in advisory mode"
+        )
+    if (ai_att is not None or ai_ep is not None) and allowed_families is None:
+        raise TrustRootError(
+            "--strict-release with --ai-attestation or --ai-endpoint requires "
+            "--allowed-reviewer-family (CI-fixed canonical model family allowlist; E7)"
         )
     if ai_att is None and (exp_run is not None or max_age_raw is not None):
         raise TrustRootError(

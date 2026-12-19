@@ -907,18 +907,20 @@ def test_h6_h7_h8_unauthenticated_override_strict_live_ai_and_immutable_snapshot
     with pytest.raises(ImportVerdictError, match="never trusts advisory stored AI verdicts"):
         verify_recipe_verdict(good_dir, reloaded, strict_release=True)
 
-    # H7: strict_release succeeds ONLY when live_ai_reviewer returns accept on the verified scan!
+    # H7: strict_release succeeds ONLY when live_ai_reviewer returns accept on the verified scan
+    # and its reviewer family is in the CI-fixed allowed_reviewer_families (E7)!
     live_chk = verify_recipe_verdict(
         good_dir,
         reloaded,
         strict_release=True,
         live_ai_reviewer=lambda scan: AIReviewRecord(
             status="accept",
-            reviewer="job-b-prime/ai",
+            reviewer="codex/gpt-6.3-astra",
             summary=f"Live verified {scan.tree[:12]}",
             without_ai_mode=None,
             human_ack=False,
         ),
+        allowed_reviewer_families=["openai"],
     )
     assert live_chk.accepted is True and live_chk.advisory_ai_verdict is False
 
@@ -937,11 +939,12 @@ def test_h6_h7_h8_unauthenticated_override_strict_live_ai_and_immutable_snapshot
             strict_release=True,
             live_ai_reviewer=lambda scan: AIReviewRecord(
                 status="accept",
-                reviewer="job-b-prime/ai",
+                reviewer="codex/gpt-6.3-astra",
                 summary=f"Fresh accept {scan.tree[:12]}",
                 without_ai_mode=None,
                 human_ack=False,
             ),
+            allowed_reviewer_families=["openai"],
         )
 
     # H6: Self-asserted ceremony_override in JSON is IGNORED and REFUSED without independent verifier!

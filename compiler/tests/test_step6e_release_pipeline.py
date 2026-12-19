@@ -1836,7 +1836,7 @@ def test_r9_h1_h2_strict_eval_nix_with_signer_produced_v2_attestation(
         "p.add_argument('--entry-relpath', default=None)\n"
         "args = p.parse_args()\n"
         "with open(args.output, 'w', encoding='utf-8') as fh:\n"
-        "    json.dump({'frontend': 'nix', 'ai_status': 'accept', 'reviewer': 'r9-live', 'summary': 'clean'}, fh)\n",
+        "    json.dump({'frontend': 'nix', 'ai_status': 'accept', 'reviewer': 'codex/gpt-6.3-astra', 'summary': 'clean'}, fh)\n",
         encoding="utf-8",
     )
     raw_rv_p = tmp_path / "raw-reviews.json"
@@ -1964,6 +1964,7 @@ def test_r9_h1_h2_strict_eval_nix_with_signer_produced_v2_attestation(
             "--input-name", "acme",
             "--ai-attestation", str(att_file),
             "--expected-run-id", "gha-bp-r9-1",
+            "--allowed-reviewer-family", "openai",
         ]
     )
     out_ok = capsys.readouterr()
@@ -1984,6 +1985,7 @@ def test_r9_h1_h2_strict_eval_nix_with_signer_produced_v2_attestation(
             "--input-name", "acme",
             "--ai-attestation", str(att_file),
             "--expected-run-id", "gha-bp-r9-1",
+            "--allowed-reviewer-family", "openai",
         ]
     )
     assert rc_bad_ep == 1
@@ -2205,7 +2207,7 @@ def test_r10_h1_h2_h3_m3_strict_eval_recipe_verify_and_v2_null_schema(
                 "frontend": "nix",
                 "static_scan_status": "pass",
                 "ai_status": "accept",
-                "reviewer": "r10-live",
+                "reviewer": "codex/gpt-6.3-astra",
                 "summary": "legacy v1",
                 "run_id": "gha-bp-r10-1",
                 "reviewed_at": now_str,
@@ -2226,7 +2228,7 @@ def test_r10_h1_h2_h3_m3_strict_eval_recipe_verify_and_v2_null_schema(
                 "frontend": "nix",
                 "static_scan_status": "pass",
                 "ai_status": "accept",
-                "reviewer": "r10-live",
+                "reviewer": "codex/gpt-6.3-astra",
                 "summary": "custom nix",
                 "run_id": "gha-bp-r10-1",
                 "reviewed_at": now_str,
@@ -2247,7 +2249,7 @@ def test_r10_h1_h2_h3_m3_strict_eval_recipe_verify_and_v2_null_schema(
                 "frontend": "nix",
                 "static_scan_status": "pass",
                 "ai_status": "accept",
-                "reviewer": "r10-live",
+                "reviewer": "codex/gpt-6.3-astra",
                 "summary": "recipe nix",
                 "run_id": "gha-bp-r10-1",
                 "reviewed_at": now_str,
@@ -2330,6 +2332,7 @@ def test_r10_h1_h2_h3_m3_strict_eval_recipe_verify_and_v2_null_schema(
                 "recipe", "verify", str(acme_work), "--entry", "custom.nix",
                 "--strict-release", "--verdicts", str(verdicts_p), "--base-trust-root", str(base_tr_p),
                 "--ai-attestation", str(v1_att_p), "--expected-run-id", "gha-bp-r10-1",
+                "--allowed-reviewer-family", "openai",
             ]
         )
         == 1
@@ -2342,6 +2345,7 @@ def test_r10_h1_h2_h3_m3_strict_eval_recipe_verify_and_v2_null_schema(
                 "recipe", "verify", str(acme_work), "--entry", "custom.nix",
                 "--strict-release", "--verdicts", str(verdicts_p), "--base-trust-root", str(base_tr_p),
                 "--ai-attestation", str(v2_other_p), "--expected-run-id", "gha-bp-r10-1",
+                "--allowed-reviewer-family", "openai",
             ]
         )
         == 1
@@ -2354,6 +2358,7 @@ def test_r10_h1_h2_h3_m3_strict_eval_recipe_verify_and_v2_null_schema(
                 "recipe", "verify", str(acme_work), "--entry", "custom.nix",
                 "--strict-release", "--verdicts", str(verdicts_p), "--base-trust-root", str(base_tr_p),
                 "--ai-attestation", str(v2_custom_p), "--expected-run-id", "gha-bp-r10-1",
+                "--allowed-reviewer-family", "openai",
             ]
         )
         == 0
@@ -2369,6 +2374,7 @@ def test_r10_h1_h2_h3_m3_strict_eval_recipe_verify_and_v2_null_schema(
                 "eval-nix", str(acme_work / "recipe.nix"), "--recipe-dir", str(acme_work),
                 "--strict-release", "--verdicts", str(verdicts_p), "--base-trust-root", str(base_tr_p),
                 "--site-lock", str(lock_p), "--ai-attestation", str(v2_null_p), "--expected-run-id", "gha-bp-r10-1",
+                "--allowed-reviewer-family", "openai",
             ]
         )
         == 1
@@ -2382,6 +2388,7 @@ def test_r10_h1_h2_h3_m3_strict_eval_recipe_verify_and_v2_null_schema(
                 "eval-nix", str(acme_work / "custom.nix"), "--recipe-dir", str(acme_work),
                 "--strict-release", "--verdicts", str(verdicts_p), "--base-trust-root", str(base_tr_p),
                 "--site-lock", str(lock_p), "--ai-attestation", str(v1_att_p), "--expected-run-id", "gha-bp-r10-1",
+                "--allowed-reviewer-family", "openai",
             ]
         )
         == 1
@@ -2394,6 +2401,7 @@ def test_r10_h1_h2_h3_m3_strict_eval_recipe_verify_and_v2_null_schema(
                 "eval-nix", str(acme_work / "custom.nix"), "--recipe-dir", str(acme_work),
                 "--strict-release", "--verdicts", str(verdicts_p), "--base-trust-root", str(base_tr_p),
                 "--site-lock", str(lock_p), "--ai-attestation", str(v2_other_p), "--expected-run-id", "gha-bp-r10-1",
+                "--allowed-reviewer-family", "openai",
             ]
         )
         == 1
@@ -2406,6 +2414,7 @@ def test_r10_h1_h2_h3_m3_strict_eval_recipe_verify_and_v2_null_schema(
             "eval-nix", str(acme_work / "custom.nix"), "--recipe-dir", str(acme_work),
             "--strict-release", "--verdicts", str(verdicts_p), "--base-trust-root", str(base_tr_p),
             "--site-lock", str(lock_p), "--ai-attestation", str(v2_custom_p), "--expected-run-id", "gha-bp-r10-1",
+            "--allowed-reviewer-family", "openai",
         ]
     )
     out_unnamed = capsys.readouterr()
@@ -2461,7 +2470,8 @@ def test_r10_h1_h2_h3_m3_strict_eval_recipe_verify_and_v2_null_schema(
                 "--strict-release", "--verdicts", str(verdicts_p), "--base-trust-root", str(base_tr_p),
                 "--site-lock", str(unpinned_lock_p),
                 "--ai-endpoint", "https://reviewer.example/v1/chat/completions",
-                "--ai-model", "test-model",
+                "--ai-model", "gpt-6.3-astra",
+                "--allowed-reviewer-family", "openai",
             ]
         )
         == 1
@@ -2477,7 +2487,8 @@ def test_r10_h1_h2_h3_m3_strict_eval_recipe_verify_and_v2_null_schema(
             "--strict-release", "--verdicts", str(verdicts_p), "--base-trust-root", str(base_tr_p),
             "--site-lock", str(lock_p),
             "--ai-endpoint", "https://reviewer.example/v1/chat/completions",
-            "--ai-model", "test-model",
+            "--ai-model", "gpt-6.3-astra",
+            "--allowed-reviewer-family", "openai",
         ]
     )
     out_https = capsys.readouterr()
@@ -2496,6 +2507,7 @@ def test_r10_h1_h2_h3_m3_strict_eval_recipe_verify_and_v2_null_schema(
                 "--strict-release", "--verdicts", str(verdicts_p), "--base-trust-root", str(base_tr_p),
                 "--site-lock", str(lock_p), "--recipe-entrypoints", str(huge_ep_p),
                 "--ai-attestation", str(v2_custom_p), "--expected-run-id", "gha-bp-r10-1",
+                "--allowed-reviewer-family", "openai",
             ]
         )
         == 1
@@ -2552,6 +2564,7 @@ def test_r10_h1_h2_h3_m3_strict_eval_recipe_verify_and_v2_null_schema(
                 "--strict-release", "--verdicts", str(verdicts_p), "--base-trust-root", str(base_tr_p),
                 "--site-lock", str(lock_p), *ep_args,
                 "--ai-attestation", str(v2_custom_p), "--expected-run-id", "gha-bp-r10-1",
+                "--allowed-reviewer-family", "openai",
             ]
         )
         assert rc_m4 == 0, capsys.readouterr().err
@@ -2570,6 +2583,7 @@ def test_r10_h1_h2_h3_m3_strict_eval_recipe_verify_and_v2_null_schema(
                 "--strict-release", "--verdicts", str(verdicts_p), "--base-trust-root", str(base_tr_p),
                 "--site-lock", str(case_cand_dir / "site.lock"),
                 "--ai-attestation", str(v2_null_p), "--expected-run-id", "gha-bp-r10-1",
+                "--allowed-reviewer-family", "openai",
             ]
         )
         == 1
@@ -2592,6 +2606,7 @@ def test_r10_h1_h2_h3_m3_strict_eval_recipe_verify_and_v2_null_schema(
                 "--strict-release", "--verdicts", str(verdicts_p), "--base-trust-root", str(base_tr_p),
                 "--site-lock", str(lock_p), "--recipe-entrypoints", str(traversed_ep),
                 "--ai-attestation", str(v2_custom_p), "--expected-run-id", "gha-bp-r10-1",
+                "--allowed-reviewer-family", "openai",
             ]
         )
         == 1
@@ -2604,6 +2619,7 @@ def test_r10_h1_h2_h3_m3_strict_eval_recipe_verify_and_v2_null_schema(
             "--strict-release", "--verdicts", str(verdicts_p), "--base-trust-root", str(base_tr_p),
             "--site-lock", str(lock_p), "--recipe-entrypoints", str(traversed_ep),
             "--ai-attestation", str(v2_other_p), "--expected-run-id", "gha-bp-r10-1",
+            "--allowed-reviewer-family", "openai",
         ]
     )
     out_trav = capsys.readouterr()
@@ -2630,6 +2646,7 @@ def test_r10_h1_h2_h3_m3_strict_eval_recipe_verify_and_v2_null_schema(
             "--strict-release", "--verdicts", str(verdicts_p), "--base-trust-root", str(base_tr_p),
             "--site-lock", str(lock_p), "--recipe-entrypoints", str(cand_alias / "recipe-entrypoints.json"),
             "--ai-attestation", str(v2_custom_p), "--expected-run-id", "gha-bp-r10-1",
+            "--allowed-reviewer-family", "openai",
         ]
     )
     assert rc_alias_ok == 0, capsys.readouterr().err
@@ -2669,6 +2686,8 @@ def test_r10_h1_h2_h3_m3_strict_eval_recipe_verify_and_v2_null_schema(
                 "--site-lock", str(movable_cand / "site.lock"),
                 "--recipe-entrypoints", str(diff_cand_alias / "recipe-entrypoints.json"),
                 "--ai-attestation", str(v2_other_p), "--expected-run-id", "gha-bp-r10-1",
+                "--allowed-reviewer-family", "openai",
+                "--allowed-reviewer-family", "openai",
             ]
         )
         == 1

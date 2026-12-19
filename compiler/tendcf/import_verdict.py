@@ -280,11 +280,12 @@ def validate_allowed_reviewer_families(
 ) -> frozenset[str] | None:
     """Validate a CI-fixed canonical model-family allowlist for strict D-b AI review (`E7`).
 
-    Returns ``None`` when omitted (no allowlist filter configured). When supplied,
-    must be a non-empty iterable of canonical ASCII model-family identifiers
+    Returns ``None`` when omitted. When supplied, must be a non-empty iterable of
+    strictly lowercase, duplicate-free, canonical ASCII model-family identifiers
     recognized by ``prechange_review.normalize_model_family`` (for example
-    ``"openai"``, ``"anthropic"``, ``"google"``, ``"xai"``). Non-canonical aliases,
-    raw model IDs, empty allowlists, bare strings, and unknown values fail closed.
+    ``"openai"``, ``"anthropic"``, ``"google"``, ``"xai"``). Uppercase/mixed-case
+    variants, duplicates, non-canonical aliases, raw model IDs, empty allowlists,
+    bare strings, and unknown values fail closed.
     """
     if allowed_reviewer_families is None:
         return None
@@ -294,16 +295,25 @@ def validate_allowed_reviewer_families(
         )
     families: set[str] = set()
     for raw in allowed_reviewer_families:
-        if not isinstance(raw, str) or not raw.isascii() or raw != raw.strip():
+        if (
+            not isinstance(raw, str)
+            or not raw.isascii()
+            or raw != raw.strip()
+            or raw != raw.lower()
+        ):
             raise ImportVerdictError(
-                f"REFUSED: {label} contains invalid non-canonical family entry {raw!r}"
+                f"REFUSED: {label} contains invalid non-canonical family entry {raw!r} "
+                "(must be strictly lowercase ASCII without surrounding whitespace)"
             )
-        lowered = raw.lower()
-        fam = _normalize_reviewer_family(lowered)
-        if fam == "unknown" or lowered != fam:
+        fam = _normalize_reviewer_family(raw)
+        if fam == "unknown" or raw != fam:
             raise ImportVerdictError(
                 f"REFUSED: {label} entry {raw!r} is not a canonical model family name "
                 "(expected canonical family such as 'openai', 'anthropic', 'google', or 'xai')"
+            )
+        if fam in families:
+            raise ImportVerdictError(
+                f"REFUSED: {label} contains duplicate family entry {raw!r}"
             )
         families.add(fam)
     if not families:
@@ -1088,6 +1098,11 @@ def _evaluate_verdict_against_live_scan(
     if strict_release:
         live_static_status = "pass" if live_scan.ok else "fail"
         if live_ai_reviewer is not None:
+            if allowed_fams is None:
+                raise ImportVerdictError(
+                    "REFUSED: strict release (Job B') with live_ai_reviewer requires an explicit "
+                    "CI-fixed allowed_reviewer_families allowlist (E7); fail-closed"
+                )
             live_ai = live_ai_reviewer(live_scan)
             if not isinstance(live_ai, AIReviewRecord):
                 raise ImportVerdictError(
@@ -1099,7 +1114,7 @@ def _evaluate_verdict_against_live_scan(
                     "REFUSED: strict release (Job B') forbids human_ack or without_ai_mode "
                     "bypasses on live AI review (E8)"
                 )
-            if live_ai.status == "accept" and allowed_fams is not None:
+            if live_ai.status == "accept":
                 reviewer_fam = _normalize_reviewer_family(live_ai.reviewer)
                 if reviewer_fam == "unknown" or reviewer_fam not in allowed_fams:
                     raise ImportVerdictError(

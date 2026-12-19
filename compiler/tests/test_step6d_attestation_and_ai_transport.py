@@ -672,6 +672,8 @@ def test_h6_authenticated_recipe_ceremony_override_and_status_binding(
             str(bad_ai_att_p),
             "--expected-run-id",
             "run-bad-1",
+            "--allowed-reviewer-family",
+            "openai",
             "--strict-release",
             "--json",
         ]
@@ -1031,6 +1033,8 @@ def test_job_b_prime_signed_ai_attestation_and_live_https_transport(
             str(ai_att_p),
             "--expected-run-id",
             run_id,
+            "--allowed-reviewer-family",
+            "openai",
             "--json",
         ]
     )
@@ -1053,6 +1057,8 @@ def test_job_b_prime_signed_ai_attestation_and_live_https_transport(
             "--strict-release",
             "--ai-attestation",
             str(ai_att_p),
+            "--allowed-reviewer-family",
+            "openai",
         ]
     )
     assert rc_no_run == 1
@@ -1143,6 +1149,8 @@ def test_job_b_prime_signed_ai_attestation_and_live_https_transport(
             "gpt-6.2-astra",
             "--ai-token-file",
             str(tok_p),
+            "--allowed-reviewer-family",
+            "openai",
             "--json",
         ]
     )
@@ -1187,6 +1195,8 @@ def test_job_b_prime_signed_ai_attestation_and_live_https_transport(
             "gpt-6.2-astra",
             "--ai-token-file",
             str(tok_p),
+            "--allowed-reviewer-family",
+            "openai",
         ]
     )
     assert rc_rej == 1
@@ -1529,6 +1539,8 @@ def test_round1_regressions_h1_h2_m1_m2_m3(
             str(rogue_ai_att_p),
             "--expected-run-id",
             run_id,
+            "--allowed-reviewer-family",
+            "openai",
         ],
         [
             "eval-nix",
@@ -1544,6 +1556,8 @@ def test_round1_regressions_h1_h2_m1_m2_m3(
             str(rogue_ai_att_p),
             "--expected-run-id",
             run_id,
+            "--allowed-reviewer-family",
+            "openai",
         ],
     ):
         assert cli_main(argv) == 1
@@ -1563,6 +1577,8 @@ def test_round1_regressions_h1_h2_m1_m2_m3(
             str(good_ai_att_p),
             "--expected-run-id",
             run_id,
+            "--allowed-reviewer-family",
+            "openai",
             "--json",
         ],
         [
@@ -1579,6 +1595,8 @@ def test_round1_regressions_h1_h2_m1_m2_m3(
             str(good_ai_att_p),
             "--expected-run-id",
             run_id,
+            "--allowed-reviewer-family",
+            "openai",
         ],
     ):
         assert cli_main(argv) == 0
@@ -1655,6 +1673,7 @@ def test_round1_regressions_h1_h2_m1_m2_m3(
             st_rec_rej,
             strict_release=True,
             live_ai_reviewer=_failing_live_ai,
+            allowed_reviewer_families=["openai"],
             ceremony_verifier=CeremonyOverrideVerifier(cm_pass_rej),
         )
     assert live_called["n"] == 1
@@ -2005,7 +2024,10 @@ def test_round1_regressions_h1_h2_m1_m2_m3(
             bad_rec_r3,
             st_rec_pass_rej_on_bad,
             strict_release=True,
-            live_ai_reviewer=lambda _s: AIReviewRecord("reject", "live", "Live reject.", None, False),
+            live_ai_reviewer=lambda _s: AIReviewRecord(
+                "reject", "codex/gpt-6.3-astra", "Live reject.", None, False
+            ),
+            allowed_reviewer_families=["openai"],
             ceremony_verifier=CeremonyOverrideVerifier(cm_fail_rej_r3),
         )
 
@@ -2032,7 +2054,10 @@ def test_round1_regressions_h1_h2_m1_m2_m3(
         rec_dir,
         st_rec_fail_rej_on_good,
         strict_release=True,
-        live_ai_reviewer=lambda _s: AIReviewRecord("accept", "live", "Live accept.", None, False),
+        live_ai_reviewer=lambda _s: AIReviewRecord(
+            "accept", "codex/gpt-6.3-astra", "Live accept.", None, False
+        ),
+        allowed_reviewer_families=["openai"],
         ceremony_verifier=CeremonyOverrideVerifier(cm_fail_rej_r3),
     )
     assert res_rec_fail_rej.accepted is True
