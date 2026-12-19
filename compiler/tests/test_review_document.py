@@ -1582,3 +1582,215 @@ def test_supported_jcs_numbers_roundtrip_parse_render_parse() -> None:
     _, sha2 = parse_review_json_bytes(second_json, expected_briefing_sha256=sha1)
     assert first_json == second_json
     assert sha1 == sha2
+
+
+# ---------------------------------------------------------------------------
+# 8. Round 3 Hardening Regressions (G-4 Dev-Path Label, Strict Defaults, Bounds, Usage Safety)
+# ---------------------------------------------------------------------------
+
+
+def test_dev_path_symlink_requires_content_not_bound_label_on_both_sides() -> None:
+    dev_val = {"state": "present", "target": {"dev_path": "/Users/demo/src/test"}}
+    base_doc = json.loads((FIXTURES_DIR / "plain_ordinary_update.json").read_text(encoding="utf-8"))["document"]
+
+    # 1. new_value with target.dev_path without label -> refused on bare parse and builder.
+    bare_new = copy.deepcopy(base_doc)
+    bare_new["coverage"] = [
+        {"domain": "dots", "old_coverage": "not-yet-migrated", "new_coverage": "not-yet-migrated", "retreat": False}
+    ]
+    bare_new["hunks"] = [
+        {
+            "domain": "dots",
+            "kind": "symlink",
+            "entry_id": "/Users/demo/.config/demo",
+            "operation": "add",
+            "tier": "notice",
+            "severity": "reversible",
+            "summary": "Add developer-link symlink",
+            "new_value": dev_val,
+        }
+    ]
+    bare_new["safety_score"]["deductions"] = []
+    with pytest.raises(ReviewDocumentError) as exc_new:
+        parse_review_json_bytes(bytes(rfc8785.dumps(bare_new)))
+    assert exc_new.value.code == "missing_dev_path_warning"
+
+    with pytest.raises(ReviewDocumentError) as exc_new_b:
+        build_review_document(
+            metadata=_sample_metadata(),
+            hunks=[
+                _sample_hunk(
+                    domain="dots",
+                    kind="symlink",
+                    entry_id="/Users/demo/.config/demo",
+                    operation="add",
+                    new_value=dev_val,
+                    labels=[],
+                )
+            ],
+            coverage=[_sample_coverage(domain="dots", old_coverage="not-yet-migrated", new_coverage="not-yet-migrated")],
+            safety_score=_sample_score(deductions=[]),
+            display_completeness=_sample_display_completeness(),
+        )
+    assert exc_new_b.value.code == "missing_dev_path_warning"
+
+    # Supplying exact "content not bound" label succeeds and renders visibly.
+    bare_new_ok = copy.deepcopy(bare_new)
+    bare_new_ok["hunks"][0]["labels"] = ["content not bound"]
+    doc_new_ok, _ = parse_review_json_bytes(bytes(rfc8785.dumps(bare_new_ok)))
+    assert "Labels:    content not bound" in render_plain(doc_new_ok)
+
+    # 2. old_value with target.dev_path without label -> refused on bare parse and builder.
+    bare_old = copy.deepcopy(bare_new)
+    bare_old["hunks"][0] = {
+        "domain": "dots",
+        "kind": "symlink",
+        "entry_id": "/Users/demo/.config/demo",
+        "operation": "tombstone_remove",
+        "tier": "caution",
+        "severity": "reversible",
+        "summary": "Remove developer-link symlink",
+        "old_value": dev_val,
+        "new_value": {"state": "absent"},
+    }
+    with pytest.raises(ReviewDocumentError) as exc_old:
+        parse_review_json_bytes(bytes(rfc8785.dumps(bare_old)))
+    assert exc_old.value.code == "missing_dev_path_warning"
+
+    bare_old_ok = copy.deepcopy(bare_old)
+    bare_old_ok["hunks"][0]["labels"] = ["content not bound"]
+    doc_old_ok, _ = parse_review_json_bytes(bytes(rfc8785.dumps(bare_old_ok)))
+    assert "Labels:    content not bound" in render_plain(doc_old_ok)
+
+
+@pytest.mark.parametrize("bad_val", [False, 0, None, [], {}])
+def test_malformed_key_path_and_score_meaning_rejected_not_defaulted(bad_val: Any) -> None:
+    base_doc = json.loads((FIXTURES_DIR / "plain_ordinary_update.json").read_text(encoding="utf-8"))["document"]
+
+    # 1. Bare JSON parser rejects non-string key_path and score_meaning.
+    bad_kp_doc = copy.deepcopy(base_doc)
+    bad_kp_doc["hunks"][0]["key_path"] = bad_val
+    with pytest.raises(ReviewDocumentError) as exc_kp:
+        parse_review_json_bytes(bytes(rfc8785.dumps(bad_kp_doc)))
+    assert exc_kp.value.code == "invalid_type"
+
+    bad_sm_doc = copy.deepcopy(base_doc)
+    bad_sm_doc["safety_score"]["score_meaning"] = bad_val
+    with pytest.raises(ReviewDocumentError) as exc_sm:
+        parse_review_json_bytes(bytes(rfc8785.dumps(bad_sm_doc)))
+    assert exc_sm.value.code == "invalid_type"
+
+    # 2. Builder rejects non-string key_path and score_meaning too.
+    with pytest.raises(ReviewDocumentError) as exc_kp_b:
+        build_review_document(
+            metadata=_sample_metadata(),
+            hunks=[_sample_hunk(key_path=bad_val)],
+            coverage=[_sample_coverage()],
+            safety_score=_sample_score(),
+            display_completeness=_sample_display_completeness(),
+        )
+    assert exc_kp_b.value.code == "invalid_type"
+
+    with pytest.raises(ReviewDocumentError) as exc_sm_b:
+        build_review_document(
+            metadata=_sample_metadata(),
+            hunks=[_sample_hunk()],
+            coverage=[_sample_coverage()],
+            safety_score=_sample_score(score_meaning=bad_val),
+            display_completeness=_sample_display_completeness(),
+        )
+    assert exc_sm_b.value.code == "invalid_type"
+
+
+def test_envelope_nesting_depth_and_size_bounds_roundtrip_consistently(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _nest(levels: int) -> Any:
+        val: Any = 0
+        for _ in range(levels):
+            val = [val]
+        return val
+
+    base_doc = json.loads((FIXTURES_DIR / "plain_ordinary_update.json").read_text(encoding="utf-8"))["document"]
+
+    # 60 nested arrays inside hunk.new_value -> envelope depth == 4 + 60 == 64 -> succeeds and round-trips.
+    doc60_dict = copy.deepcopy(base_doc)
+    doc60_dict["hunks"][0]["new_value"] = _nest(60)
+    doc60_bare = bytes(rfc8785.dumps(doc60_dict))
+    doc60, sha60 = parse_review_json_bytes(doc60_bare)
+    env60_bytes = render_json(doc60).encode("utf-8")
+    doc60_rt, sha60_rt = parse_review_json_bytes(env60_bytes, expected_briefing_sha256=sha60)
+    assert doc60_rt == doc60
+    assert sha60_rt == sha60
+
+    # 61 nested arrays -> envelope depth == 65 > 64 -> refused consistently on BOTH bare parse and builder.
+    doc61_dict = copy.deepcopy(base_doc)
+    doc61_dict["hunks"][0]["new_value"] = _nest(61)
+    with pytest.raises(ReviewDocumentError) as exc_bare61:
+        parse_review_json_bytes(bytes(rfc8785.dumps(doc61_dict)))
+    assert exc_bare61.value.code == "nesting_depth_exceeded"
+
+    with pytest.raises(ReviewDocumentError) as exc_build61:
+        build_review_document(
+            metadata=_sample_metadata(),
+            hunks=[_sample_hunk(new_value=_nest(61))],
+            coverage=[_sample_coverage()],
+            safety_score=_sample_score(),
+            display_completeness=_sample_display_completeness(),
+        )
+    assert exc_build61.value.code == "nesting_depth_exceeded"
+
+    # Byte-size envelope boundary: bare input that fits under MAX_INPUT_BYTES but whose
+    # {briefing_sha256, document} envelope exceeds MAX_INPUT_BYTES fails closed before emission.
+    import tendcf.review_document as rd_mod
+
+    bare_normal = bytes(rfc8785.dumps(base_doc))
+    normal_doc, _ = parse_review_json_bytes(bare_normal)
+    normal_env_len = len(render_json(normal_doc).encode("utf-8"))
+    assert len(bare_normal) < normal_env_len
+    monkeypatch.setattr(rd_mod, "MAX_INPUT_BYTES", len(bare_normal))
+    with pytest.raises(ReviewDocumentError) as exc_size_bare:
+        parse_review_json_bytes(bare_normal)
+    assert exc_size_bare.value.code == "input_too_large"
+    with pytest.raises(ReviewDocumentError) as exc_size_emit:
+        render_json(normal_doc)
+    assert exc_size_emit.value.code == "input_too_large"
+
+
+def test_cli_usage_errors_escape_controls_and_reject_repeated_conflicting_format() -> None:
+    raw = (FIXTURES_DIR / "plain_ordinary_update.json").read_bytes()
+
+    # Unknown option containing literal ESC and LF must be sanitized to one printable ASCII line.
+    proc_bad_opt = subprocess.run(
+        [sys.executable, "-m", "tendcf.review_document", "--input", "-", "--bad\x1b[31m\nFAKE"],
+        input=raw,
+        capture_output=True,
+        check=False,
+    )
+    assert proc_bad_opt.returncode == EXIT_USAGE_ERROR
+    assert proc_bad_opt.stdout == b""
+    stderr_opt = proc_bad_opt.stderr.decode("utf-8")
+    assert "\x1b" not in stderr_opt
+    assert len(stderr_opt.splitlines()) == 1
+    assert all(ch == "\n" or (0x20 <= ord(ch) <= 0x7E) for ch in stderr_opt)
+    assert "review_document: usage error:" in stderr_opt
+    assert "\\x1b[31m\\x0aFAKE" in stderr_opt
+
+    # Repeated conflicting --format plain --format json fails closed with EXIT_USAGE_ERROR.
+    proc_rep = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "tendcf.review_document",
+            "--input",
+            "-",
+            "--format",
+            "plain",
+            "--format",
+            "json",
+        ],
+        input=raw,
+        capture_output=True,
+        check=False,
+    )
+    assert proc_rep.returncode == EXIT_USAGE_ERROR
+    assert proc_rep.stdout == b""
+    assert "conflicting format flags" in proc_rep.stderr.decode("utf-8")

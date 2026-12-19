@@ -45,7 +45,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, NoReturn
 
 import rfc8785
 
@@ -612,6 +612,19 @@ class ReviewMetadata:
         )
 
 
+def _has_symlink_dev_path(value: Any) -> bool:
+    """Return True if a displayed symlink value carries a `target.dev_path` (Map G-4)."""
+    if not isinstance(value, Mapping):
+        return False
+    target = value.get("target")
+    return isinstance(target, Mapping) and "dev_path" in target
+
+
+# Depth of hunk.old_value / hunk.new_value inside the outer {briefing_sha256, document} envelope:
+# envelope(0) -> document(1) -> hunks(2) -> hunks[i](3) -> old_value|new_value(4).
+_ENVELOPE_HUNK_VALUE_DEPTH = 4
+
+
 @dataclass(frozen=True)
 class ReviewHunk:
     """One authoritative structural diff hunk with pre-computed tier, severity, and §9.8 operation."""
@@ -642,7 +655,9 @@ class ReviewHunk:
         if "\x00" in eid:
             raise ReviewDocumentError("hunk.entry_id must not contain NUL bytes", code="invalid_value")
         expected_kp = f"{self.domain}/{self.kind}/{self.entry_id}"
-        if not self.key_path:
+        if not isinstance(self.key_path, str):
+            raise ReviewDocumentError("hunk.key_path must be a string", code="invalid_type")
+        if self.key_path == "":
             object.__setattr__(self, "key_path", expected_kp)
         else:
             kp = _validate_utf8_str(self.key_path, label="hunk.key_path", allow_empty=False)
@@ -685,13 +700,21 @@ class ReviewHunk:
             object.__setattr__(
                 self,
                 "old_value",
-                _freeze_json_value(self.old_value, label="hunk.old_value"),
+                _freeze_json_value(
+                    self.old_value,
+                    label="hunk.old_value",
+                    depth=_ENVELOPE_HUNK_VALUE_DEPTH,
+                ),
             )
         if self.new_value is not None:
             object.__setattr__(
                 self,
                 "new_value",
-                _freeze_json_value(self.new_value, label="hunk.new_value"),
+                _freeze_json_value(
+                    self.new_value,
+                    label="hunk.new_value",
+                    depth=_ENVELOPE_HUNK_VALUE_DEPTH,
+                ),
             )
         if self.operation == "add" and self.old_value is not None:
             raise ReviewDocumentError("add hunk must not carry old_value", code="operation_value_mismatch")
@@ -720,6 +743,14 @@ class ReviewHunk:
             _validate_utf8_str(lbl, label="hunk.labels[]", allow_empty=False)
         if list(self.labels) != sorted(set(self.labels)):
             raise ReviewDocumentError("hunk.labels must be sorted and unique", code="non_canonical_order")
+        if self.kind == "symlink" and (
+            _has_symlink_dev_path(self.old_value) or _has_symlink_dev_path(self.new_value)
+        ):
+            if "content not bound" not in self.labels:
+                raise ReviewDocumentError(
+                    "symlink hunk displaying target.dev_path must carry the 'content not bound' label (Map G-4)",
+                    code="missing_dev_path_warning",
+                )
 
     def sort_key(self) -> tuple[int, str, str, str]:
         return (SEVERITY_RANK[self.severity], self.domain, self.kind, self.entry_id)
@@ -777,11 +808,16 @@ class ReviewHunk:
             _validate_utf8_str(lbl, label="hunk.labels[]", allow_empty=False)
         labels = tuple(sorted(set(raw_labels))) if normalize else tuple(raw_labels)
 
+        if "key_path" in m:
+            raw_kp = _validate_utf8_str(m["key_path"], label="hunk.key_path", allow_empty=False)
+        else:
+            raw_kp = ""
+
         return cls(
             domain=m["domain"],
             kind=m["kind"],
             entry_id=m["entry_id"],
-            key_path=m.get("key_path", ""),
+            key_path=raw_kp,
             operation=m["operation"],
             tier=m["tier"],
             severity=m["severity"],
@@ -1069,7 +1105,9 @@ class SafetyScore:
             )
         _validate_utf8_str(self.if_wrong_summary, label="safety_score.if_wrong_summary", allow_empty=False)
         _validate_utf8_str(self.ai_deduction_cap_note, label="safety_score.ai_deduction_cap_note", allow_empty=False)
-        if not self.score_meaning:
+        if not isinstance(self.score_meaning, str):
+            raise ReviewDocumentError("safety_score.score_meaning must be a string", code="invalid_type")
+        if self.score_meaning == "":
             object.__setattr__(self, "score_meaning", default_score_meaning(self.score))
         else:
             meaning = _validate_utf8_str(self.score_meaning, label="safety_score.score_meaning", allow_empty=False)
@@ -1139,6 +1177,13 @@ class SafetyScore:
         if normalize:
             caps_list.sort(key=lambda c: c.sort_key())
 
+        if "score_meaning" in m:
+            raw_meaning = _validate_utf8_str(
+                m["score_meaning"], label="safety_score.score_meaning", allow_empty=False
+            )
+        else:
+            raw_meaning = ""
+
         return cls(
             score=m["score"],
             band=m["band"],
@@ -1152,7 +1197,7 @@ class SafetyScore:
             auto_refuse_floor=m.get("auto_refuse_floor"),
             auto_refused=m["auto_refused"],
             ai_deduction_cap_note=m.get("ai_deduction_cap_note", DEFAULT_Q7_AI_DEDUCTION_NOTE),
-            score_meaning=m.get("score_meaning", ""),
+            score_meaning=raw_meaning,
         )
 
 
@@ -1566,13 +1611,32 @@ def compute_briefing_sha256(doc: ReviewDocument) -> str:
     return f"sha256:{digest}"
 
 
+def _serialize_bounded_envelope(envelope: Mapping[str, Any]) -> bytes:
+    """Validate envelope depth and byte bounds so emitted envelopes always parse back cleanly."""
+    _validate_json_value(envelope, label="review_envelope", depth=0)
+    try:
+        encoded = bytes(rfc8785.dumps(envelope))
+    except (TypeError, ValueError) as exc:
+        raise ReviewDocumentError(
+            f"failed to JCS-serialize review envelope: {exc}", code="jcs_error"
+        ) from exc
+    if len(encoded) > MAX_INPUT_BYTES:
+        raise ReviewDocumentError(
+            f"canonical review envelope exceeds maximum size ({MAX_INPUT_BYTES} bytes)",
+            code="input_too_large",
+        )
+    return encoded
+
+
 def to_envelope(doc: ReviewDocument) -> dict[str, Any]:
-    """Wrap a validated `ReviewDocument` in `{briefing_sha256, document}`."""
+    """Wrap a validated `ReviewDocument` in `{briefing_sha256, document}` and verify round-trip bounds."""
     validated = validate_review_document(doc)
-    return {
+    envelope = {
         "briefing_sha256": compute_briefing_sha256(validated),
         "document": validated.to_dict(),
     }
+    _serialize_bounded_envelope(envelope)
+    return envelope
 
 
 def parse_review_json_bytes(
@@ -1609,6 +1673,7 @@ def parse_review_json_bytes(
     else:
         doc = ReviewDocument.from_dict(parsed, strict_order=False)
         computed_sha = compute_briefing_sha256(doc)
+        _serialize_bounded_envelope({"briefing_sha256": computed_sha, "document": doc.to_dict()})
 
     if expected_briefing_sha256 is not None:
         exp_sha = _validate_sha256(expected_briefing_sha256, label="expected_briefing_sha256")
@@ -1654,7 +1719,7 @@ def verify_briefing_sha256(
 def render_json(doc: ReviewDocument) -> str:
     """Strictly non-computing `--json` renderer: emits RFC 8785 JCS `{briefing_sha256, document}`."""
     envelope = to_envelope(doc)
-    return bytes(rfc8785.dumps(envelope)).decode("utf-8")
+    return _serialize_bounded_envelope(envelope).decode("utf-8")
 
 
 def _format_jcs_plain(value: Any) -> str:
@@ -1852,8 +1917,16 @@ def _read_bounded_input(input_arg: str) -> bytes:
     return raw
 
 
+class _SafeArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that routes all usage errors through the terminal-safe stderr writer."""
+
+    def error(self, message: str) -> NoReturn:
+        _write_stderr_safe("review_document: usage error: ", message)
+        raise SystemExit(EXIT_USAGE_ERROR)
+
+
 def _build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _SafeArgumentParser(
         prog="python -m tendcf.review_document",
         description="Render and verify Stage 8 R14 canonical review documents (--format plain|json, or --plain / --json).",
     )
@@ -1866,6 +1939,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--format",
         "-f",
+        action="append",
         choices=("plain", "json"),
         default=None,
         help="Output format: 'plain' (ASCII-safe text, default) or 'json' (RFC 8785 JCS envelope).",
@@ -1897,7 +1971,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 def _resolve_cli_format(args: argparse.Namespace) -> str:
     chosen: list[str] = []
     if args.format is not None:
-        chosen.append(args.format)
+        chosen.extend(args.format)
     if args.plain:
         chosen.append("plain")
     if args.json:
