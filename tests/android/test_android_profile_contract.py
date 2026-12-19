@@ -69,10 +69,15 @@ DARWIN_ONLY_USER_SCOPE_KINDS: frozenset[str] = frozenset(
 # Matches live `tools/approval_enforce.py`: default-deny over `device-trust` (only `supervisor` is grantable).
 ALLOWED_STANDING_DEVICE_TRUST_KINDS: frozenset[str] = frozenset({"supervisor"})
 V11_R1_NON_TRUST_KINDS: frozenset[str] = frozenset({"link-writer"})
+# Mirrors live `tools/v11_contract.py` validator-state prefixes (system + user state dirs).
 VALIDATOR_STATE_PATH_PREFIXES: tuple[str, ...] = (
-    "/var/db/tendcf",
+    "/opt/tendcf",
     "/etc/tendcf",
-    "/data/user/0/org.frdminc.tendcf",
+    "/private/etc/tendcf",
+)
+VALIDATOR_USER_STATE_MARKERS: tuple[str, ...] = (
+    "/.local/state/tendcf",
+    "/.local/state/fiefd",
 )
 UNREACHABLE_PROFILE_REASONS: frozenset[str] = frozenset(
     {
@@ -299,6 +304,14 @@ def validate_v12_goal_contract(goal_doc: dict[str, Any]) -> list[tuple[str, str]
                 if not isinstance(il, dict):
                     errors.append(("invalid_interlock", f"{dom_name}/interlock/{il_id!r} must be an object"))
                     continue
+                if il.get("state") != "present":
+                    errors.append(
+                        (
+                            "invalid_interlock_state",
+                            f"{dom_name}/interlock/{il_id!r} must have state='present' (interlock_entry is present-only)",
+                        )
+                    )
+                    continue
                 if sup_name == "runit":
                     if "profile" not in il:
                         errors.append(
@@ -424,9 +437,12 @@ def validate_v12_profile_transition(
     proposed_entry: dict[str, Any],
     *,
     old_tombstone_converged: bool = False,
+    prior_unconverged_profile: dict[str, str] | None = None,
 ) -> tuple[bool, str]:
     """Enforce the two-step profile-move identity rule so an old-profile service is never silently orphaned."""
     if baseline_entry is None:
+        if prior_unconverged_profile is not None and proposed_entry.get("profile") != prior_unconverged_profile:
+            return False, "profile_tombstone_not_converged"
         return True, "ok"
     old_state = baseline_entry.get("state")
     new_state = proposed_entry.get("state")
@@ -485,7 +501,8 @@ def validate_standing_grant_target_hunk(
     *,
     target_path: str | None = None,
 ) -> tuple[bool, str]:
-    """Default-deny R1/R7 carve-out matching live `approval_enforce.py` (only `device-trust/supervisor` grantable)."""
+    """Default-deny R1/R7 carve-out matching live `approval_enforce.py` (only `device-trust/supervisor` grantable;
+    illustrative non-trust check covers `link-writer` and live `v11_contract` validator-state paths)."""
     if domain == "device-trust":
         if kind in ALLOWED_STANDING_DEVICE_TRUST_KINDS:
             return True, "grantable"
@@ -493,8 +510,10 @@ def validate_standing_grant_target_hunk(
     if kind in V11_R1_NON_TRUST_KINDS:
         return False, "r1_carveout_requires_per_change_owner"
     if target_path is not None:
-        norm = target_path.strip()
+        norm = target_path.strip().lower()
         if any(norm == pref or norm.startswith(pref + "/") for pref in VALIDATOR_STATE_PATH_PREFIXES):
+            return False, "r1_carveout_requires_per_change_owner"
+        if any(norm.endswith(m) or (m + "/") in norm for m in VALIDATOR_USER_STATE_MARKERS):
             return False, "r1_carveout_requires_per_change_owner"
     return True, "grantable"
 
@@ -557,6 +576,21 @@ def _is_loopback_or_unspecified_host(endpoint: str) -> bool:
     raw = endpoint.strip().lower()
     if not raw:
         return False
+    # Check raw (unbracketed or bracketed) IP literals BEFORE urlsplit, because urlsplit("dummy://::1")
+    # returns an empty hostname for unbracketed IPv6 literals.
+    raw_candidate = raw[1:-1] if raw.startswith("[") and raw.endswith("]") else raw
+    try:
+        direct_addr = ipaddress.ip_address(raw_candidate)
+    except ValueError:
+        direct_addr = None
+    if direct_addr is not None:
+        if direct_addr.is_loopback or direct_addr.is_unspecified:
+            return True
+        if isinstance(direct_addr, ipaddress.IPv6Address) and direct_addr.ipv4_mapped is not None:
+            if direct_addr.ipv4_mapped.is_loopback or direct_addr.ipv4_mapped.is_unspecified:
+                return True
+        return False
+
     parsed = urlsplit(raw if "://" in raw else f"dummy://{raw}")
     host = (parsed.hostname or "").strip().rstrip(".")
     if not host:
@@ -598,7 +632,7 @@ def validate_developer_mode_enrollment(
     persistent_indicator: bool,
     revoked: bool,
     ignore_revoke: bool,
-    now: datetime.datetime | None = None,
+    now: datetime.datetime,
 ) -> tuple[bool, str]:
     """Validate Smaller 1 + R6 + #76 item 17 + android-shizukutendcf.md items 1–5 boundaries."""
     if build_flavour not in {"public", "contributor-dev"}:
@@ -626,7 +660,7 @@ def validate_developer_mode_enrollment(
         if not persistent_indicator:
             return False, "smaller1_requires_persistent_indicator"
 
-    if parsed_not_after is not None and now is not None and parsed_not_after <= now:
+    if parsed_not_after is not None and parsed_not_after <= now:
         return False, "grant_expired"
 
     if revoked and not (build_flavour == "contributor-dev" and ignore_revoke):
@@ -1207,6 +1241,16 @@ class V12AndroidProfileContractTests(unittest.TestCase):
             ),
             (True, "ok"),
         )
+        # Deleting an unconverged tombstone (baseline_entry=None) must NOT bypass anti-orphaning
+        # when the authoritative §3.3 store still tracks an unconverged prior profile!
+        self.assertEqual(
+            validate_v12_profile_transition(
+                None,
+                present_work,
+                prior_unconverged_profile={"target_user": "owner", "work_profile_owner": "none"},
+            ),
+            (False, "profile_tombstone_not_converged"),
+        )
 
     def test_v11_user_scope_kinds_remain_forbidden_on_runit_in_v12(self) -> None:
         for darwin_kind in sorted(DARWIN_ONLY_USER_SCOPE_KINDS):
@@ -1287,17 +1331,23 @@ class V12AgentIdentifierAndTrustSplitTests(unittest.TestCase):
             validate_standing_grant_target_hunk("device-trust", "supervisor"),
             (True, "grantable"),
         )
-        # v11 R1 non-trust extensions: link-writer and validator-state paths remain carved out.
+        # v11 R1 non-trust extensions: link-writer and live v11_contract validator-state paths remain carved out.
         self.assertEqual(
             validate_standing_grant_target_hunk("dotfiles", "link-writer"),
             (False, "r1_carveout_requires_per_change_owner"),
         )
-        self.assertEqual(
-            validate_standing_grant_target_hunk(
-                "dotfiles", "file", target_path="/var/db/tendcf/device-config.json"
-            ),
-            (False, "r1_carveout_requires_per_change_owner"),
-        )
+        for live_state_path in (
+            "/opt/tendcf/device-config.json",
+            "/private/etc/tendcf/device-config.json",
+            "/etc/tendcf/device-config.json",
+            "/Users/alice/.local/state/tendcf/device-config.json",
+            "/Users/alice/.local/state/fiefd/device-config.json",
+        ):
+            with self.subTest(state_path=live_state_path):
+                self.assertEqual(
+                    validate_standing_grant_target_hunk("dotfiles", "file", target_path=live_state_path),
+                    (False, "r1_carveout_requires_per_change_owner"),
+                )
 
         ok_ordinary, reason_ordinary = validate_standing_grant_target_hunk(
             "android-termux-services", "service"
@@ -1324,6 +1374,8 @@ class V12AgentIdentifierAndTrustSplitTests(unittest.TestCase):
             ("tcp", "127.0.0.1:15555"),
             ("http", "http://localhost:8080"),
             ("loopback", "[::1]:15555"),
+            ("shizuku-binder", "::1"),
+            ("shizuku-binder", "::"),
             ("shizuku-binder", "127.0.0.1:15555"),
             ("shizuku-binder", "0.0.0.0:15555"),
             ("shizuku-binder", "127.1:15555"),
@@ -1485,6 +1537,8 @@ class MonotonicVersionAndCeilingDispatchTests(unittest.TestCase):
 class DeveloperModeAndFlavourBoundaryTests(unittest.TestCase):
     """Smaller 1 + R6 + docs/agents/android-shizukutendcf.md items 1–5."""
 
+    FIXED_NOW = datetime.datetime(2026, 12, 19, 0, 0, 0, tzinfo=datetime.timezone.utc)
+
     def test_public_build_developer_mode_enforces_r6_and_honors_revoke(self) -> None:
         self.assertEqual(
             validate_developer_mode_enrollment(
@@ -1497,6 +1551,7 @@ class DeveloperModeAndFlavourBoundaryTests(unittest.TestCase):
                 persistent_indicator=True,
                 revoked=False,
                 ignore_revoke=False,
+                now=self.FIXED_NOW,
             ),
             (True, "allowed"),
         )
@@ -1512,6 +1567,7 @@ class DeveloperModeAndFlavourBoundaryTests(unittest.TestCase):
                 persistent_indicator=True,
                 revoked=True,
                 ignore_revoke=False,
+                now=self.FIXED_NOW,
             ),
             (False, "grant_revoked"),
         )
@@ -1527,6 +1583,7 @@ class DeveloperModeAndFlavourBoundaryTests(unittest.TestCase):
                 persistent_indicator=True,
                 revoked=True,
                 ignore_revoke=True,
+                now=self.FIXED_NOW,
             ),
             (False, "public_build_forbids_ignore_revoke"),
         )
@@ -1542,6 +1599,7 @@ class DeveloperModeAndFlavourBoundaryTests(unittest.TestCase):
                 persistent_indicator=True,
                 revoked=False,
                 ignore_revoke=False,
+                now=self.FIXED_NOW,
             ),
             (False, "r6_developer_mode_ordinary_only"),
         )
@@ -1556,6 +1614,7 @@ class DeveloperModeAndFlavourBoundaryTests(unittest.TestCase):
                 persistent_indicator=True,
                 revoked=False,
                 ignore_revoke=False,
+                now=self.FIXED_NOW,
             ),
             (False, "r6_developer_mode_requires_privileged_ceremony"),
         )
@@ -1570,6 +1629,7 @@ class DeveloperModeAndFlavourBoundaryTests(unittest.TestCase):
                 persistent_indicator=True,
                 revoked=False,
                 ignore_revoke=False,
+                now=self.FIXED_NOW,
             ),
             (False, "r6_developer_mode_requires_not_after"),
         )
@@ -1584,6 +1644,7 @@ class DeveloperModeAndFlavourBoundaryTests(unittest.TestCase):
                 persistent_indicator=False,
                 revoked=False,
                 ignore_revoke=False,
+                now=self.FIXED_NOW,
             ),
             (False, "smaller1_requires_persistent_indicator"),
         )
@@ -1600,6 +1661,7 @@ class DeveloperModeAndFlavourBoundaryTests(unittest.TestCase):
                 persistent_indicator=True,
                 revoked=True,
                 ignore_revoke=True,
+                now=self.FIXED_NOW,
             ),
             (True, "allowed"),
         )
@@ -1614,10 +1676,10 @@ class DeveloperModeAndFlavourBoundaryTests(unittest.TestCase):
                 persistent_indicator=True,
                 revoked=True,
                 ignore_revoke=True,
+                now=self.FIXED_NOW,
             ),
             (False, "contributor_dev_build_never_publishable"),
         )
-
 
         # Strict RFC 3339 calendar validation (#76 item 17) rejects impossible dates like Feb 30
         self.assertEqual(
@@ -1631,6 +1693,7 @@ class DeveloperModeAndFlavourBoundaryTests(unittest.TestCase):
                 persistent_indicator=True,
                 revoked=False,
                 ignore_revoke=False,
+                now=self.FIXED_NOW,
             ),
             (False, "invalid_not_after_timestamp"),
         )
@@ -1646,7 +1709,7 @@ class DeveloperModeAndFlavourBoundaryTests(unittest.TestCase):
                 persistent_indicator=True,
                 revoked=False,
                 ignore_revoke=False,
-                now=datetime.datetime(2026, 12, 19, 0, 0, 0, tzinfo=datetime.timezone.utc),
+                now=self.FIXED_NOW,
             ),
             (False, "grant_expired"),
         )
@@ -1662,6 +1725,7 @@ class DeveloperModeAndFlavourBoundaryTests(unittest.TestCase):
                 persistent_indicator=False,
                 revoked=True,
                 ignore_revoke=True,
+                now=self.FIXED_NOW,
             ),
             (False, "ignore_revoke_scope_violation"),
         )
