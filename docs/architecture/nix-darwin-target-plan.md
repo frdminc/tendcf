@@ -211,10 +211,10 @@ invariants now while deferring Stage 10 wire schema, any amendment to standing
    - **Mode 2 (`nix-darwin` + Home Manager co-writing user scope) is rejected
      for enforcement:** running root `darwin-rebuild` / Home Manager activation
      as a user-scope co-writer cannot preserve per-user consent diffs, `E9`
-     privilege/persistence boundaries, `SafeguardPolicy`, or `N2` display
-     completeness. Hosts that already manage home via Nix stay permanently on
-     standing `D3` / `D12` passthrough-only (reporting and refusal, `cf-execd`
-     off).
+     privilege/persistence boundaries, `SafeguardPolicy`, or `N2`/`N6` briefing
+     binding and display completeness. Hosts that already manage home via Nix
+     stay on standing `D3` / `D12` passthrough-only (reporting and refusal,
+     `cf-execd` off).
    - **Mode 3 (narrow `nix-darwin` defaults-only with `tendcf`-owned Homebrew)
      is deferred** while preserving its boundary (no conflicting Brew writer
      assumptions in Stage 10). Plain-Mac (zero-Nix) Homebrew cask management is
@@ -242,8 +242,11 @@ invariants now while deferring Stage 10 wire schema, any amendment to standing
      `HOMEBREW_NO_AUTO_UPDATE=1` and `HOMEBREW_NO_INSTALL_UPGRADE=1` outside
      approved runs (via `brew.env` — exact writer assignment deferred to Stage
      10 — alongside immutable pinned taps and blanket upgrades, cleanup, and
-     zap disabled) so background, GUI, or `brew install` invocations do not
-     silently mutate or upgrade installed casks.
+     zap disabled) to block automatic tap/index refresh and implicit upgrades
+     during `brew install`. Named installs and upgrades still require
+     approved-run checks through the sole executor; any out-of-band manual or
+     GUI `brew upgrade <cask>` remains unapproved drift surfaced by
+     observation.
    - Support a global policy with per-cask override between **`pinned`**
      (default for new entries: retrievable reviewed definition and artifact,
      digest, and observable exact version; refuse unavailable pins or silent

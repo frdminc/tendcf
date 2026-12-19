@@ -1270,7 +1270,7 @@ the primary workstation adopts nix-darwin is Step 7, gated on §14.1.
 *(Ruled 2026-12-19: `nix-darwin` is an optional first-class choice on macOS —
 plain Macs retain zero Nix runtime; Stage 10 targets Mode 1 single-writer
 ownership subject to a dual-frontier-reviewed amendment to standing `D3` at
-the Stage 10 design review, with Mode 2 permanently passthrough-only, Homebrew
+the Stage 10 design review, with Mode 2 kept passthrough-only, Homebrew
 casks pinned by default with per-cask authoring-time `floating` and a
 post-Stage-7 receipt ledger, and Option A + opportunistic zero-bump prep
 sequencing without preempting `U2` or Android Stage 6 regardless of schema
@@ -1758,11 +1758,13 @@ configuration, unchanged; tendcf supplies distribution, consent and
 reporting around it ([`linux-targets.md`](linux-targets.md) §5, Step 8
 there). First host: vps-primary. Under standing `D3`
 ([`schema-v4-reconciliation-2026-10-31.md`](schema-v4-reconciliation-2026-10-31.md#1-rulings-djbclark-2026-10-31-r-s3-3-and-r-s3-4-2026-11-01)),
-every Nix host remains passthrough-only until a dual-frontier-reviewed
-standing-`D3` amendment lands at Stage 10; per the 2026-12-19 macOS rulings
+every Nix host remains passthrough-only (apart from the conditional
+2026-12-06 Darwin exact-closure `D1` exception for exact-closure activation)
+until a dual-frontier-reviewed standing-`D3` amendment for `nix-darwin` mixed
+writers lands at Stage 10; per the 2026-12-19 macOS rulings
 ([`nix-darwin-target-plan.md`](nix-darwin-target-plan.md#operator-rulings-2026-12-19)),
 hosts that manage user home state via `nix-darwin` + Home Manager (Mode 2)
-stay permanently passthrough-only rather than co-written by `tendcf`.
+stay passthrough-only rather than co-written by `tendcf`.
 
 **`tendcf-validate`: the device-side component off Android (D45,
 operator ruling 2026-11-02; the name was chosen by the amending
