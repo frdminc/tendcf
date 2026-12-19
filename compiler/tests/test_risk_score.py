@@ -35,11 +35,13 @@ from tendcf.risk_score import (
     EXIT_ERROR,
     EXIT_OK,
     MAX_AI_AGGREGATE_DEDUCTION,
+    MAX_SAFE_INT,
     MAX_SCORE,
     MIN_SCORE,
     REQUIRED_CHECKS,
     RULE_BY_ID,
     SEVERITY_PENALTIES,
+    TIERS,
     AIFinding,
     AIReviewReport,
     CheckStatus,
@@ -2339,3 +2341,522 @@ def test_regression_ai_review_family_spoofing_and_omitted_tier_blocked(
     with pytest.raises(RiskScoreError) as exc_adapt:
         ai_review_from_prechange_result(proceed_openai, reviewer_model="claude-opus-4")
     assert exc_adapt.value.code == "ai_family_mismatch"
+
+
+# ---------------------------------------------------------------------------
+# 11. PR #234 Astra R1 regression tests (P1 #1-#3, P2 #4-#8)
+# ---------------------------------------------------------------------------
+
+
+def test_r2_p1_1_adding_evidence_never_erases_cross_family_disagreement() -> None:
+    """P1 #1: Adding zero-point findings or third-family findings MUST NEVER erase an
+    existing cross-family tier disagreement or raise the score."""
+    diff = _plain_diff_95()
+    kp = "coverage_changes/supervision"
+
+    rev_openai_plain = AIReviewReport(
+        reviewer_id="r-gpt",
+        model="gpt-5",
+        status="ok",
+        overall_tier="plain",
+    )
+    rev_anthropic_danger = AIReviewReport(
+        reviewer_id="r-claude",
+        model="claude-opus-4",
+        status="ok",
+        overall_tier="danger",
+    )
+    base_res = _score_checked(
+        diff,
+        ai_reviews=[rev_openai_plain, rev_anthropic_danger],
+        auto_refuse_floor=80,
+    )
+    assert base_res.score == 70
+    assert base_res.mechanical_ceiling == 70
+    assert base_res.auto_refused is True
+    assert [c.code for c in base_res.caps_applied] == ["ai_family_disagreement"]
+
+    # Adding an OpenAI zero-point danger finding on kp MUST NOT collapse overall disagreement!
+    with_extra_finding = _score_checked(
+        diff,
+        ai_reviews=[rev_openai_plain, rev_anthropic_danger],
+        ai_findings=[
+            AIFinding(key_path=kp, deduction=0, reason="note", family="openai", tier="danger"),
+        ],
+        auto_refuse_floor=80,
+    )
+    assert with_extra_finding.score == 70
+    assert with_extra_finding.mechanical_ceiling == 70
+    assert with_extra_finding.auto_refused is True
+    assert [c.code for c in with_extra_finding.caps_applied] == ["ai_family_disagreement"]
+
+    # Adding a second OpenAI overall_tier='danger' review MUST also preserve the disagreement!
+    rev_openai_danger = AIReviewReport(
+        reviewer_id="r-gpt-2",
+        model="gpt-5",
+        status="ok",
+        overall_tier="danger",
+    )
+    with_second_openai = _score_checked(
+        diff,
+        ai_reviews=[rev_openai_plain, rev_openai_danger, rev_anthropic_danger],
+        auto_refuse_floor=80,
+    )
+    assert with_second_openai.score == 70
+    assert with_second_openai.auto_refused is True
+    assert [c.code for c in with_second_openai.caps_applied] == ["ai_family_disagreement"]
+
+    # Per-key-path disagreement MUST survive adding higher-tier findings from the lower family or a 3rd family.
+    f_oa_plain = AIFinding(key_path=kp, deduction=0, reason="a", family="openai", tier="plain")
+    f_an_danger = AIFinding(key_path=kp, deduction=0, reason="b", family="anthropic", tier="danger")
+    f_oa_danger = AIFinding(key_path=kp, deduction=0, reason="c", family="openai", tier="danger")
+    f_go_danger = AIFinding(key_path=kp, deduction=0, reason="d", family="google", tier="danger")
+    kp_before = _score_checked(diff, ai_findings=[f_oa_plain, f_an_danger])
+    kp_after = _score_checked(diff, ai_findings=[f_oa_plain, f_an_danger, f_oa_danger, f_go_danger])
+    assert kp_before.score == 70
+    assert kp_after.score == 70
+    assert [c.code for c in kp_after.caps_applied] == ["ai_family_disagreement"]
+
+
+def test_r2_p1_2_prechange_binding_and_external_status_error_checks() -> None:
+    """P1 #2: Stale/unbound PrechangeReviewResult must fail closed to cap 60; external
+    mapping reviews must specify status explicitly and cannot pair status='ok' with error_code."""
+    diff = _plain_diff_95()
+    other_sha = "sha256:" + ("9" * 64)
+
+    # Matching host & digests -> counts as valid ok review (score 95)
+    matching_proceed = PrechangeReviewResult(
+        verdict=PrechangeVerdict.PROCEED_TO_OWNER_CONSENT,
+        rationale="Matches exact diff.",
+        flagged_hunks=(),
+        risk_flags=(),
+        cross_family_verified=True,
+        author_family="anthropic",
+        reviewer_family="openai",
+        host=diff["host"],
+        baseline_sha256=diff["baseline_sha256"],
+        proposed_sha256=diff["proposed_sha256"],
+    )
+    res_ok = _score_checked(diff, ai_reviews=[matching_proceed])
+    assert res_ok.score == 95
+    assert res_ok.caps_applied == ()
+
+    # Stale host, baseline, proposed, or missing bindings on affirmative verdict -> cap 60!
+    for stale in (
+        PrechangeReviewResult(
+            verdict=PrechangeVerdict.PROCEED_TO_OWNER_CONSENT,
+            rationale="Wrong host.",
+            flagged_hunks=(),
+            risk_flags=(),
+            cross_family_verified=True,
+            author_family="anthropic",
+            reviewer_family="openai",
+            host="other-host",
+            baseline_sha256=diff["baseline_sha256"],
+            proposed_sha256=diff["proposed_sha256"],
+        ),
+        PrechangeReviewResult(
+            verdict=PrechangeVerdict.PROCEED_TO_OWNER_CONSENT,
+            rationale="Wrong baseline.",
+            flagged_hunks=(),
+            risk_flags=(),
+            cross_family_verified=True,
+            author_family="anthropic",
+            reviewer_family="openai",
+            host=diff["host"],
+            baseline_sha256=other_sha,
+            proposed_sha256=diff["proposed_sha256"],
+        ),
+        PrechangeReviewResult(
+            verdict=PrechangeVerdict.PROCEED_TO_OWNER_CONSENT,
+            rationale="Wrong proposed.",
+            flagged_hunks=(),
+            risk_flags=(),
+            cross_family_verified=True,
+            author_family="anthropic",
+            reviewer_family="openai",
+            host=diff["host"],
+            baseline_sha256=diff["baseline_sha256"],
+            proposed_sha256=other_sha,
+        ),
+        PrechangeReviewResult(
+            verdict=PrechangeVerdict.PROCEED_TO_OWNER_CONSENT,
+            rationale="Missing bindings.",
+            flagged_hunks=(),
+            risk_flags=(),
+            cross_family_verified=True,
+            author_family="anthropic",
+            reviewer_family="openai",
+        ),
+    ):
+        r_stale = _score_checked(diff, ai_reviews=[stale])
+        assert r_stale.score == 60
+        assert [c.code for c in r_stale.caps_applied] == ["check_failed"]
+        assert any("review_binding_mismatch" in t for t in r_stale.caps_applied[0].triggers)
+
+    # External mapping omitting status (even with error_code) -> RiskScoreError
+    with pytest.raises(RiskScoreError) as exc_missing_status:
+        _score_checked(
+            diff,
+            ai_reviews=[{"reviewer_id": "r1", "model": "gpt-5", "error_code": "transport_timeout"}],
+        )
+    assert exc_missing_status.value.code == "invalid_ai_review"
+
+    # External mapping combining status='ok' with error_code -> RiskScoreError
+    with pytest.raises(RiskScoreError) as exc_contra_map:
+        _score_checked(
+            diff,
+            ai_reviews=[
+                {
+                    "reviewer_id": "r1",
+                    "model": "gpt-5",
+                    "status": "ok",
+                    "error_code": "transport_timeout",
+                }
+            ],
+        )
+    assert exc_contra_map.value.code == "invalid_ai_review"
+
+    # AIReviewReport dataclass combining status='ok' with error_code -> RiskScoreError
+    with pytest.raises(RiskScoreError) as exc_contra_dc:
+        _score_checked(
+            diff,
+            ai_reviews=[
+                AIReviewReport(
+                    reviewer_id="r1",
+                    model="gpt-5",
+                    status="ok",
+                    error_code="transport_timeout",
+                )
+            ],
+        )
+    assert exc_contra_dc.value.code == "invalid_ai_review"
+
+
+def test_r2_p1_3_pause_rollout_preserves_validated_citations_alongside_60_cap() -> None:
+    """P1 #3: Substantive PAUSE_ROLLOUT with valid citations MUST preserve its deductions
+    while independently applying the 60-point failed-check cap."""
+    file_path = "/Users/alice/app/config.toml"
+    diff = _make_diff(
+        hunks={
+            "dots": {
+                "file": {
+                    file_path: {
+                        "old": _file_present(),
+                        "new": {"state": "absent"},
+                    }
+                }
+            }
+        }
+    )
+    kp = f"hunks/dots/file/{file_path}"
+    cited_pause = PrechangeReviewResult(
+        verdict=PrechangeVerdict.PAUSE_ROLLOUT,
+        rationale="Substantive pause with cited hunk.",
+        flagged_hunks=(
+            HunkCitation(
+                key_path=kp,
+                domain="dots",
+                kind="file",
+                entry_id=file_path,
+                reason="suspicious data-loss tombstone",
+            ),
+        ),
+        risk_flags=("suspicious-tombstone",),
+        cross_family_verified=True,
+        author_family="anthropic",
+        reviewer_family="openai",
+        host=diff["host"],
+        baseline_sha256=diff["baseline_sha256"],
+        proposed_sha256=diff["proposed_sha256"],
+    )
+    res_cited = _score_checked(
+        diff,
+        domain_coverage={"dots": "comprehensive"},
+        ai_reviews=[cited_pause],
+        auto_refuse_floor=50,
+    )
+    # Ordinary file tombstone = 40 mechanical penalty (base 95 -> 55), minus 10 cited AI = 45!
+    assert res_cited.ai_deduction == 10
+    assert len(res_cited.ai_findings_applied) == 1
+    assert res_cited.mechanical_ceiling == 60
+    assert res_cited.score == 45
+    assert res_cited.auto_refused is True
+    assert [c.code for c in res_cited.caps_applied] == ["check_failed"]
+
+    # Empty transport error pause has 0 citations and caps at 60 (score 55 from tombstone alone).
+    empty_pause = PrechangeReviewResult(
+        verdict=PrechangeVerdict.PAUSE_ROLLOUT,
+        rationale="Transport timeout.",
+        flagged_hunks=(),
+        risk_flags=("reviewer-inconclusive",),
+        cross_family_verified=True,
+        author_family="anthropic",
+        reviewer_family="openai",
+        error_code="transport_timeout",
+    )
+    res_empty = _score_checked(
+        diff,
+        domain_coverage={"dots": "comprehensive"},
+        ai_reviews=[empty_pause],
+    )
+    assert res_empty.ai_deduction == 0
+    assert res_empty.ai_findings_applied == ()
+    assert res_empty.mechanical_ceiling == 60
+    assert res_empty.score == 55
+
+
+def test_r2_p2_4_exact_key_path_matching_preserves_trailing_spaces() -> None:
+    """P2 #4: Key paths must match verbatim without stripping trailing spaces."""
+    p_plain = "/Users/alice/app/foo.conf"
+    p_space = "/Users/alice/app/foo.conf "
+    kp_plain = f"hunks/dots/file/{p_plain}"
+    kp_space = f"hunks/dots/file/{p_space}"
+
+    # 1. Diff containing only unspaced name: spaced citation is ignored (not deducted from unspaced).
+    diff_plain = _make_diff(
+        hunks={"dots": {"file": {p_plain: {"old": _file_present(mode="0644"), "new": _file_present(mode="0640")}}}}
+    )
+    r1 = _score_checked(
+        diff_plain,
+        domain_coverage={"dots": "comprehensive"},
+        ai_findings=[AIFinding(key_path=kp_space, deduction=15, reason="spaced", family="openai")],
+    )
+    assert r1.ai_deduction == 0
+    assert len(r1.ai_findings_ignored) == 1
+    assert r1.ai_findings_ignored[0].key_path == kp_space
+
+    # 2. Diff containing only spaced name: spaced citation matches; unspaced does not.
+    diff_space = _make_diff(
+        hunks={"dots": {"file": {p_space: {"old": _file_present(mode="0644"), "new": _file_present(mode="0640")}}}}
+    )
+    r2 = _score_checked(
+        diff_space,
+        domain_coverage={"dots": "comprehensive"},
+        ai_findings=[
+            AIFinding(key_path=kp_space, deduction=12, reason="exact spaced", family="openai"),
+            AIFinding(key_path=kp_plain, deduction=15, reason="missing unspaced", family="openai"),
+        ],
+    )
+    assert r2.ai_deduction == 12
+    assert [f.key_path for f in r2.ai_findings_applied] == [kp_space]
+    assert [f.key_path for f in r2.ai_findings_ignored] == [kp_plain]
+
+    # 3. Diff containing BOTH names: each citation attributes only to its exact path.
+    diff_both = _make_diff(
+        hunks={
+            "dots": {
+                "file": {
+                    p_plain: {"old": _file_present(mode="0644"), "new": _file_present(mode="0640")},
+                    p_space: {"old": _file_present(mode="0644"), "new": _file_present(mode="0640")},
+                }
+            }
+        }
+    )
+    r3 = _score_checked(
+        diff_both,
+        domain_coverage={"dots": "comprehensive"},
+        ai_findings=[AIFinding(key_path=kp_space, deduction=10, reason="spaced only", family="openai")],
+    )
+    assert [f.key_path for f in r3.ai_findings_applied] == [kp_space]
+    assert r3.ai_deduction == 10
+
+
+def test_r2_p2_5_malformed_known_entries_and_version_bump_refused(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """P2 #5: Unhashable trust tier, null launchd mapping, bool expect_exit, malformed absent
+    entries, and mismatched version_bump.new must raise RiskScoreError (CLI exit 2)."""
+    # 1. Unhashable trust-policy tier=[]
+    d_tier = _make_diff(hunks={"device-trust": {"trust-policy": {"default": {"new": {"tier": []}}}}})
+    with pytest.raises(RiskScoreError) as exc1:
+        _score_checked(d_tier)
+    assert exc1.value.code == "invalid_trust_policy"
+
+    # 2. Service with unit.launchd = None
+    bad_svc = _service_present()
+    bad_svc["unit"] = {"launchd": None}
+    d_svc = _make_diff(hunks={"supervision": {"service": {"web.service": {"new": bad_svc}}}})
+    with pytest.raises(RiskScoreError) as exc2:
+        _score_checked(d_svc)
+    assert exc2.value.code == "invalid_service"
+
+    # 3. Interlock expect_exit changed 0 -> False (bool must be refused, never equal to 0)
+    ilk_bool = _interlock_present()
+    ilk_bool["pre_action"]["expect_exit"] = False
+    d_ilk = _make_diff(
+        hunks={"supervision": {"interlock": {"chk": {"old": _interlock_present(expect_exit=0), "new": ilk_bool}}}}
+    )
+    with pytest.raises(RiskScoreError) as exc3:
+        _score_checked(d_ilk)
+    assert exc3.value.code == "invalid_interlock"
+
+    # 4. Out-of-range expect_exit (256)
+    ilk_oor = _interlock_present(expect_exit=256)
+    d_oor = _make_diff(hunks={"supervision": {"interlock": {"chk": {"new": ilk_oor}}}})
+    with pytest.raises(RiskScoreError) as exc4:
+        _score_checked(d_oor)
+    assert exc4.value.code == "invalid_interlock"
+
+    # 5. Absent entry carrying malformed known field
+    d_abs = _make_diff(
+        hunks={"device-trust": {"trust-policy": {"default": {"old": {"state": "absent", "tier": []}}}}}
+    )
+    with pytest.raises(RiskScoreError) as exc5:
+        _score_checked(d_abs)
+    assert exc5.value.code == "invalid_trust_policy"
+
+    # 6. version_bump.new disagreeing with diff schema_version
+    d_vb = _make_diff(schema_version=11, version_bump={"old": 8, "new": 9})
+    with pytest.raises(RiskScoreError) as exc6:
+        _score_checked(d_vb)
+    assert exc6.value.code == "invalid_version_bump"
+
+    # CLI exits cleanly with EXIT_ERROR (2), never uncaught TypeError/AttributeError.
+    diff_path = tmp_path / "bad_svc.json"
+    diff_path.write_text(json.dumps(d_svc), encoding="utf-8")
+    rc = main(["--diff-json", str(diff_path), "--format", "json"])
+    assert rc == EXIT_ERROR
+    err = capsys.readouterr().err
+    assert "invalid_service" in err
+
+
+def test_r2_p2_6_text_safety_nul_c1_line_separators_and_surrogates(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """P2 #6: Escaped NUL in service command, C1 U+0085/U+2028 in AI reason, and lone
+    UTF-16 surrogates must fail closed with RiskScoreError (CLI exit 2 in json and plain)."""
+    # 1. NUL in service command
+    svc_nul = _service_present(command=["/usr/bin/caddy\x00evil"])
+    d_nul = _make_diff(hunks={"supervision": {"service": {"web.service": {"new": svc_nul}}}})
+    with pytest.raises(RiskScoreError) as exc_nul:
+        _score_checked(d_nul)
+    assert exc_nul.value.code == "invalid_text"
+
+    # 2. U+0085 (NEL) and U+2028 (Line Separator) in AI reason
+    diff = _plain_diff_95()
+    kp = "coverage_changes/supervision"
+    for bad_ch in ("\u0085", "\u2028", "\u2029"):
+        with pytest.raises(RiskScoreError) as exc_ls:
+            _score_checked(
+                diff,
+                ai_findings=[AIFinding(key_path=kp, deduction=5, reason=f"line1{bad_ch}line2", family="openai")],
+            )
+        assert exc_ls.value.code == "invalid_ai_finding"
+
+    # 3. Lone UTF-16 surrogate via CLI in both --format json and --format plain -> EXIT_ERROR (2)
+    diff_path = tmp_path / "surrogate.json"
+    raw_surrogate = json.dumps(_plain_diff_95()).replace("supervision", "super\\ud800vision")
+    diff_path.write_text(raw_surrogate, encoding="utf-8")
+    for fmt in ("json", "plain"):
+        rc = main(["--diff-json", str(diff_path), "--format", fmt])
+        assert rc == EXIT_ERROR
+        assert "invalid_text" in capsys.readouterr().err
+
+
+def test_r2_p2_7_aggregate_ai_deduction_rfc8785_safe_bound(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """P2 #7: Exact MAX_SAFE_INT aggregate succeeds; MAX_SAFE_INT + 1 fails consistently
+    with RiskScoreError (and CLI EXIT_ERROR in both json and plain formats)."""
+    diff = _plain_diff_95()
+    kp = "coverage_changes/supervision"
+
+    # Exact MAX_SAFE_INT succeeds and serializes to canonical JSON.
+    r_exact = _score_checked(
+        diff,
+        ai_findings=[AIFinding(key_path=kp, deduction=MAX_SAFE_INT, reason="max safe", family="openai")],
+    )
+    assert r_exact.raw_ai_deduction == MAX_SAFE_INT
+    assert r_exact.ai_deduction == 30
+    assert r_exact.to_canonical_json()
+
+    # MAX_SAFE_INT + 1 across two findings -> RiskScoreError!
+    overflow_findings = [
+        {"key_path": kp, "deduction": MAX_SAFE_INT, "reason": "a", "family": "openai"},
+        {"key_path": kp, "deduction": 1, "reason": "b", "family": "openai"},
+    ]
+    with pytest.raises(RiskScoreError) as exc_ov:
+        _score_checked(diff, ai_findings=overflow_findings)
+    assert exc_ov.value.code == "integer_out_of_range"
+
+    diff_path = tmp_path / "diff.json"
+    findings_path = tmp_path / "findings.json"
+    checks_path = tmp_path / "checks.json"
+    reviews_path = tmp_path / "reviews.json"
+    diff_path.write_text(json.dumps(diff), encoding="utf-8")
+    findings_path.write_text(json.dumps(overflow_findings), encoding="utf-8")
+    checks_path.write_text(
+        json.dumps([{"name": "schema", "status": "passed"}, {"name": "simulate-preview", "status": "passed"}]),
+        encoding="utf-8",
+    )
+    reviews_path.write_text(
+        json.dumps([{"reviewer_id": "r1", "model": "gpt-5", "status": "ok", "overall_tier": "plain"}]),
+        encoding="utf-8",
+    )
+    for fmt in ("json", "plain"):
+        rc = main(
+            [
+                "--diff-json",
+                str(diff_path),
+                "--checks",
+                str(checks_path),
+                "--ai-reviews",
+                str(reviews_path),
+                "--ai-findings",
+                str(findings_path),
+                "--format",
+                fmt,
+            ]
+        )
+        assert rc == EXIT_ERROR
+        assert "integer_out_of_range" in capsys.readouterr().err
+
+
+def test_r2_p2_8_ignored_finding_null_vs_empty_key_path_order_deterministic() -> None:
+    """P2 #8: Permuting otherwise identical ignored findings with key_path=None vs '' MUST
+    produce byte-identical canonical JSON and SHA-256 digest."""
+    diff = _plain_diff_95()
+    f_null = AIFinding(key_path=None, deduction=5, reason="uncited", reviewer_id="r1", model="gpt-5", family="openai")
+    f_empty = AIFinding(key_path="", deduction=5, reason="uncited", reviewer_id="r1", model="gpt-5", family="openai")
+    r_ab = _score_checked(diff, ai_findings=[f_null, f_empty])
+    r_ba = _score_checked(diff, ai_findings=[f_empty, f_null])
+    assert r_ab.to_canonical_json() == r_ba.to_canonical_json()
+    assert r_ab.canonical_sha256() == r_ba.canonical_sha256()
+    assert [f.key_path for f in r_ab.ai_findings_ignored] == [None, ""]
+
+
+@settings(max_examples=40, deadline=None)
+@given(
+    extra_findings=st.lists(
+        st.tuples(
+            st.sampled_from(["openai", "anthropic", "google"]),
+            st.sampled_from(list(TIERS) + [None]),
+            st.integers(min_value=0, max_value=20),
+        ),
+        min_size=1,
+        max_size=6,
+    ),
+)
+def test_r2_property_adding_tiered_evidence_to_disagreement_is_monotonic(
+    extra_findings: list[tuple[str, str | None, int]],
+) -> None:
+    """Property check (P1 #1): Adding arbitrary tiered findings from any mix of families
+    onto an existing cross-family disagreement can NEVER erase the 70-point cap or raise
+    the score."""
+    diff = _plain_diff_95()
+    kp = "coverage_changes/supervision"
+    base_reviews = [
+        AIReviewReport(reviewer_id="r-oa", model="gpt-5", status="ok", overall_tier="plain"),
+        AIReviewReport(reviewer_id="r-an", model="claude-opus-4", status="ok", overall_tier="danger"),
+    ]
+    base_res = _score_checked(diff, ai_reviews=base_reviews)
+    assert base_res.score == 70
+    assert any(c.code == "ai_family_disagreement" for c in base_res.caps_applied)
+
+    findings = [
+        AIFinding(key_path=kp, deduction=ded, reason=f"extra-{idx}", family=fam, tier=tier)
+        for idx, (fam, tier, ded) in enumerate(extra_findings)
+    ]
+    after_res = _score_checked(diff, ai_reviews=base_reviews, ai_findings=findings)
+    assert after_res.score <= base_res.score
+    assert after_res.mechanical_ceiling <= base_res.mechanical_ceiling
+    assert any(c.code == "ai_family_disagreement" for c in after_res.caps_applied)

@@ -962,6 +962,10 @@ class ScoreResult:
             raise ValueError(f"mechanical_ceiling out of range: {self.mechanical_ceiling!r}")
         if self.score > self.mechanical_ceiling:
             raise ValueError("score must never exceed mechanical_ceiling")
+        if not _is_exact_int(self.mechanical_penalty) or self.mechanical_penalty < 0 or self.mechanical_penalty > MAX_SAFE_INT:
+            raise ValueError(f"mechanical_penalty out of RFC 8785 safe range: {self.mechanical_penalty!r}")
+        if not _is_exact_int(self.raw_ai_deduction) or self.raw_ai_deduction < 0 or self.raw_ai_deduction > MAX_SAFE_INT:
+            raise ValueError(f"raw_ai_deduction out of RFC 8785 safe range: {self.raw_ai_deduction!r}")
         if not _is_exact_int(self.ai_deduction) or not (
             0 <= self.ai_deduction <= MAX_AI_AGGREGATE_DEDUCTION
         ):
@@ -1023,7 +1027,12 @@ def _is_exact_bool(value: Any) -> bool:
 
 
 def _has_control_chars(text: str) -> bool:
-    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
+    """Return True if text contains C0/C1 controls (incl. NUL/NEL), DEL, surrogates, or Unicode line separators."""
+    for ch in text:
+        cp = ord(ch)
+        if cp < 0x20 or cp == 0x7F or (0x80 <= cp <= 0x9F) or (0xD800 <= cp <= 0xDFFF) or cp in (0x2028, 0x2029):
+            return True
+    return False
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -1060,7 +1069,14 @@ def _check_json_value_safety(value: Any, *, label: str) -> None:
                 "node_budget_exceeded",
                 f"{label} exceeds maximum JSON node count ({MAX_JSON_NODES})",
             )
-        if cur is None or _is_exact_bool(cur) or isinstance(cur, str):
+        if cur is None or _is_exact_bool(cur):
+            continue
+        if isinstance(cur, str):
+            if _has_control_chars(cur):
+                raise RiskScoreError(
+                    "invalid_text",
+                    f"{label} contains forbidden control character, surrogate, or line separator",
+                )
             continue
         if _is_exact_int(cur):
             if abs(cur) > MAX_SAFE_INT:
@@ -1083,6 +1099,11 @@ def _check_json_value_safety(value: Any, *, label: str) -> None:
                     raise RiskScoreError(
                         "non_string_key",
                         f"{label} contains non-string mapping key {type(k).__name__}",
+                    )
+                if _has_control_chars(k):
+                    raise RiskScoreError(
+                        "invalid_text",
+                        f"{label} contains mapping key with forbidden control character, surrogate, or line separator",
                     )
                 stack.append((v, next_depth))
             continue
@@ -1383,10 +1404,11 @@ def _validate_goal_diff_envelope(diff: Any) -> dict[str, Any]:
             or new_v < 1
             or new_v <= old_v
             or new_v not in SUPPORTED_DIFF_SCHEMA_VERSIONS
+            or new_v != sv
         ):
             raise RiskScoreError(
                 "invalid_version_bump",
-                f"invalid version_bump transition {old_v!r} -> {new_v!r}",
+                f"invalid version_bump transition {old_v!r} -> {new_v!r} for schema_version {sv!r}",
             )
 
     if has_cc:
@@ -1487,19 +1509,19 @@ def _validate_entry_side_basics(
     """Validate structural field types accessed by deterministic rules so rules never crash."""
     where = f"hunks/{dom}/{kind}/{entry_id}.{side}"
     state = entry.get("state")
-    if state is not None and state not in ("present", "absent"):
+    if state is not None and (not isinstance(state, str) or state not in ("present", "absent")):
         raise RiskScoreError("invalid_entry_state", f"{where}.state must be 'present' or 'absent'")
-    if state == "absent":
-        return
 
     if dom == TRUST_DOMAIN and kind == "trust-policy":
-        if "tier" in entry and entry["tier"] not in TRUST_TIER_STRICTNESS:
+        if "tier" in entry and (not isinstance(entry["tier"], str) or entry["tier"] not in TRUST_TIER_STRICTNESS):
             raise RiskScoreError("invalid_trust_policy", f"{where}.tier invalid: {entry['tier']!r}")
         if "local_yes_required" in entry and not _is_exact_bool(entry["local_yes_required"]):
             raise RiskScoreError("invalid_trust_policy", f"{where}.local_yes_required must be bool")
     elif kind == "service":
         if "run_as" in entry and not isinstance(entry["run_as"], str):
             raise RiskScoreError("invalid_service", f"{where}.run_as must be string")
+        if "working_dir" in entry and not isinstance(entry["working_dir"], str):
+            raise RiskScoreError("invalid_service", f"{where}.working_dir must be string")
         if "command" in entry and (
             not isinstance(entry["command"], list)
             or not entry["command"]
@@ -1508,9 +1530,26 @@ def _validate_entry_side_basics(
             raise RiskScoreError("invalid_service", f"{where}.command must be non-empty list[str]")
         if "env" in entry and not isinstance(entry["env"], Mapping):
             raise RiskScoreError("invalid_service", f"{where}.env must be mapping")
-        if "unit" in entry and not isinstance(entry["unit"], Mapping):
-            raise RiskScoreError("invalid_service", f"{where}.unit must be mapping")
+        if "unit" in entry:
+            unit = entry["unit"]
+            if not isinstance(unit, Mapping):
+                raise RiskScoreError("invalid_service", f"{where}.unit must be mapping")
+            for flavour in ("launchd", "systemd", "runit"):
+                if flavour in unit:
+                    if not isinstance(unit[flavour], Mapping):
+                        raise RiskScoreError(
+                            "invalid_service",
+                            f"{where}.unit.{flavour} must be mapping",
+                        )
+            if "launchd" in unit and "domain" in unit["launchd"] and not isinstance(unit["launchd"]["domain"], str):
+                raise RiskScoreError("invalid_service", f"{where}.unit.launchd.domain must be string")
     elif kind == "interlock":
+        if "blocks" in entry and not isinstance(entry["blocks"], str):
+            raise RiskScoreError("invalid_interlock", f"{where}.blocks must be string")
+        if "bundle" in entry and not isinstance(entry["bundle"], str):
+            raise RiskScoreError("invalid_interlock", f"{where}.bundle must be string")
+        if "defines_class" in entry and not isinstance(entry["defines_class"], str):
+            raise RiskScoreError("invalid_interlock", f"{where}.defines_class must be string")
         if "pre_action" in entry:
             pa = entry["pre_action"]
             if not isinstance(pa, Mapping):
@@ -1524,20 +1563,35 @@ def _validate_entry_side_basics(
                     "invalid_interlock",
                     f"{where}.pre_action.command must be non-empty list[str]",
                 )
+            if "expect_exit" in pa and (
+                not _is_exact_int(pa["expect_exit"]) or not (0 <= pa["expect_exit"] <= 255)
+            ):
+                raise RiskScoreError(
+                    "invalid_interlock",
+                    f"{where}.pre_action.expect_exit must be exact int in 0..255, got {pa['expect_exit']!r}",
+                )
+            if "timeout_seconds" in pa and (
+                not _is_exact_int(pa["timeout_seconds"]) or pa["timeout_seconds"] < 1
+            ):
+                raise RiskScoreError(
+                    "invalid_interlock",
+                    f"{where}.pre_action.timeout_seconds must be exact int >= 1, got {pa['timeout_seconds']!r}",
+                )
         if "report" in entry and not _is_exact_bool(entry["report"]):
             raise RiskScoreError("invalid_interlock", f"{where}.report must be bool")
     elif kind in ("file", "symlink"):
         if "owner" in entry and not isinstance(entry["owner"], str):
             raise RiskScoreError("invalid_v11_entry", f"{where}.owner must be string")
-        if "conflict_policy" in entry and entry["conflict_policy"] not in (
-            "refuse",
-            "backup",
-            "overwrite",
+        if "conflict_policy" in entry and (
+            not isinstance(entry["conflict_policy"], str)
+            or entry["conflict_policy"] not in ("refuse", "backup", "overwrite")
         ):
             raise RiskScoreError(
                 "invalid_v11_entry",
                 f"{where}.conflict_policy invalid: {entry['conflict_policy']!r}",
             )
+        if kind == "file" and "mode" in entry and not isinstance(entry["mode"], str):
+            raise RiskScoreError("invalid_v11_entry", f"{where}.mode must be string")
         if kind == "symlink" and "target" in entry and not isinstance(entry["target"], Mapping):
             raise RiskScoreError("invalid_v11_entry", f"{where}.target must be mapping")
 
@@ -1763,7 +1817,6 @@ def _normalize_ai_finding(
     if key_path is not None:
         if not isinstance(key_path, str) or _has_control_chars(key_path):
             raise RiskScoreError("invalid_ai_finding", f"{label}.key_path must be None or single-line str")
-        key_path = key_path.strip()
 
     if not _is_exact_int(deduction):
         raise RiskScoreError(
@@ -1826,8 +1879,19 @@ def ai_review_from_prechange_result(
     reviewer_id: str | None = None,
     reviewer_model: str | None = None,
     per_citation_deduction: int = 10,
+    expected_host: str | None = None,
+    expected_baseline_sha256: str | None = None,
+    expected_proposed_sha256: str | None = None,
 ) -> AIReviewReport:
-    """Adapt a Stage 8 `PrechangeReviewResult` into a subtract-only `AIReviewReport`."""
+    """Adapt a Stage 8 `PrechangeReviewResult` into a subtract-only `AIReviewReport`.
+
+    When `expected_host` / `expected_baseline_sha256` / `expected_proposed_sha256` are
+    supplied (always supplied by `score_goal_diff`), verifies the review's identity
+    bindings against the current diff and fails closed with `status='error'`
+    (`error_code='review_binding_mismatch'`) on any stale or unbound success result.
+    Preserves validated `flagged_hunks` citations even on `PAUSE_ROLLOUT` while applying
+    the independent failed-check cap.
+    """
     if not isinstance(result, PrechangeReviewResult):
         raise RiskScoreError("invalid_ai_review", "expected PrechangeReviewResult instance")
     if not _is_exact_int(per_citation_deduction) or per_citation_deduction < 0:
@@ -1838,45 +1902,100 @@ def ai_review_from_prechange_result(
 
     eff_model = reviewer_model if reviewer_model is not None else result.reviewer_family
     eff_id = reviewer_id if reviewer_id is not None else f"prechange:{result.reviewer_family}"
+    if not isinstance(eff_id, str) or not eff_id.strip() or _has_control_chars(eff_id):
+        raise RiskScoreError("invalid_ai_review", "prechange_review.reviewer_id must be non-empty single-line str")
+    if not isinstance(eff_model, str) or not eff_model.strip() or _has_control_chars(eff_model):
+        raise RiskScoreError("invalid_ai_review", "prechange_review.model must be non-empty single-line str")
     resolved_family = _resolve_family(result.reviewer_family, eff_model, label="prechange_review")
+
+    is_affirmative = not result.inconclusive and result.verdict in (
+        PrechangeVerdict.PROCEED_TO_OWNER_CONSENT,
+        PrechangeVerdict.FLAG_HUNKS,
+    )
+    binding_mismatch = False
+    if expected_host is not None:
+        if result.host is not None:
+            if not isinstance(result.host, str) or result.host != expected_host:
+                binding_mismatch = True
+        elif is_affirmative:
+            binding_mismatch = True
+    if expected_baseline_sha256 is not None:
+        if result.baseline_sha256 is not None:
+            if not isinstance(result.baseline_sha256, str) or not hmac.compare_digest(
+                result.baseline_sha256, expected_baseline_sha256
+            ):
+                binding_mismatch = True
+        elif is_affirmative:
+            binding_mismatch = True
+    if expected_proposed_sha256 is not None:
+        if result.proposed_sha256 is not None:
+            if not isinstance(result.proposed_sha256, str) or not hmac.compare_digest(
+                result.proposed_sha256, expected_proposed_sha256
+            ):
+                binding_mismatch = True
+        elif is_affirmative:
+            binding_mismatch = True
+
+    if binding_mismatch:
+        return AIReviewReport(
+            reviewer_id=eff_id.strip(),
+            model=eff_model.strip(),
+            family=resolved_family,
+            status="error",
+            findings=(),
+            overall_tier=None,
+            error_code="review_binding_mismatch",
+        )
+
+    def _adapt_citations(tier_label: str) -> tuple[AIFinding, ...]:
+        adapted: list[AIFinding] = []
+        for c_idx, c in enumerate(result.flagged_hunks):
+            adapted.append(
+                _normalize_ai_finding(
+                    AIFinding(
+                        key_path=c.key_path,
+                        deduction=per_citation_deduction,
+                        reason=c.reason,
+                        reviewer_id=eff_id.strip(),
+                        model=eff_model.strip(),
+                        family=resolved_family,
+                        tier=tier_label,
+                    ),
+                    label=f"prechange_review.flagged_hunks[{c_idx}]",
+                    default_reviewer_id=eff_id.strip(),
+                    default_model=eff_model.strip(),
+                    default_family=resolved_family,
+                    enforced_family=resolved_family,
+                )
+            )
+        return tuple(adapted)
 
     if result.inconclusive or result.verdict is PrechangeVerdict.PAUSE_ROLLOUT:
         status = "pause-rollout" if result.error_code is None else "error"
+        findings = _adapt_citations("danger") if result.flagged_hunks else ()
         return AIReviewReport(
-            reviewer_id=eff_id,
-            model=eff_model,
+            reviewer_id=eff_id.strip(),
+            model=eff_model.strip(),
             family=resolved_family,
             status=status,
-            findings=(),
+            findings=findings,
             overall_tier=None,
             error_code=result.error_code or "pause_rollout",
         )
 
     if result.verdict is PrechangeVerdict.FLAG_HUNKS:
-        findings = tuple(
-            AIFinding(
-                key_path=c.key_path,
-                deduction=per_citation_deduction,
-                reason=c.reason,
-                reviewer_id=eff_id,
-                model=eff_model,
-                family=resolved_family,
-                tier="caution",
-            )
-            for c in result.flagged_hunks
-        )
         return AIReviewReport(
-            reviewer_id=eff_id,
-            model=eff_model,
+            reviewer_id=eff_id.strip(),
+            model=eff_model.strip(),
             family=resolved_family,
             status="ok",
-            findings=findings,
+            findings=_adapt_citations("caution"),
             overall_tier="caution",
         )
 
     return AIReviewReport(
-        reviewer_id=eff_id,
-        model=eff_model,
+        reviewer_id=eff_id.strip(),
+        model=eff_model.strip(),
         family=resolved_family,
         status="ok",
         findings=(),
@@ -1886,6 +2005,10 @@ def ai_review_from_prechange_result(
 
 def _normalize_ai_reviews(
     ai_reviews: Sequence[AIReviewReport | PrechangeReviewResult | Mapping[str, Any]] | None,
+    *,
+    expected_host: str | None = None,
+    expected_baseline_sha256: str | None = None,
+    expected_proposed_sha256: str | None = None,
 ) -> list[AIReviewReport]:
     if ai_reviews is None:
         return []
@@ -1898,7 +2021,14 @@ def _normalize_ai_reviews(
     for idx, item in enumerate(ai_reviews):
         label = f"ai_reviews[{idx}]"
         if isinstance(item, PrechangeReviewResult):
-            out.append(ai_review_from_prechange_result(item))
+            out.append(
+                ai_review_from_prechange_result(
+                    item,
+                    expected_host=expected_host,
+                    expected_baseline_sha256=expected_baseline_sha256,
+                    expected_proposed_sha256=expected_proposed_sha256,
+                )
+            )
             continue
         if isinstance(item, AIReviewReport):
             reviewer_id = item.reviewer_id
@@ -1916,15 +2046,15 @@ def _normalize_ai_reviews(
                     "invalid_ai_review",
                     f"{label} contains forbidden or unknown keys: {sorted(extra)}",
                 )
-            if "reviewer_id" not in item or "model" not in item:
+            if "reviewer_id" not in item or "model" not in item or "status" not in item:
                 raise RiskScoreError(
                     "invalid_ai_review",
-                    f"{label} requires 'reviewer_id' and 'model'",
+                    f"{label} requires 'reviewer_id', 'model', and 'status'",
                 )
             reviewer_id = item["reviewer_id"]
             model = item["model"]
             raw_family = item.get("family")
-            status = item.get("status", "ok")
+            status = item["status"]
             raw_findings = item.get("findings", ())
             overall_tier = item.get("overall_tier")
             error_code = item.get("error_code")
@@ -1952,6 +2082,11 @@ def _normalize_ai_reviews(
             not isinstance(error_code, str) or not error_code.strip() or _has_control_chars(error_code)
         ):
             raise RiskScoreError("invalid_ai_review", f"{label}.error_code must be non-empty single-line str")
+        if status == "ok" and error_code is not None:
+            raise RiskScoreError(
+                "invalid_ai_review",
+                f"{label} cannot combine status='ok' with error_code={error_code!r}",
+            )
         if isinstance(raw_findings, (str, bytes, Mapping)) or not isinstance(raw_findings, Sequence):
             raise RiskScoreError("invalid_ai_review", f"{label}.findings must be a sequence")
 
@@ -2427,7 +2562,7 @@ def _evaluate_interlock_hunk(
         return findings
 
     if (
-        old_pa.get("expect_exit") != new_pa.get("expect_exit")
+        not _jcs_equal(old_pa.get("expect_exit"), new_pa.get("expect_exit"))
         or old_entry.get("bundle") != new_entry.get("bundle")
         or old_entry.get("defines_class") != new_entry.get("defines_class")
     ):
@@ -2727,7 +2862,12 @@ def score_goal_diff(
     norm_checks = _normalize_checks(checks)
     norm_integrity = _normalize_integrity_flags(integrity_flags)
     norm_dom_cov = _normalize_domain_coverage(domain_coverage)
-    norm_reviews = _normalize_ai_reviews(ai_reviews)
+    norm_reviews = _normalize_ai_reviews(
+        ai_reviews,
+        expected_host=validated_diff["host"],
+        expected_baseline_sha256=validated_diff["baseline_sha256"],
+        expected_proposed_sha256=validated_diff["proposed_sha256"],
+    )
 
     if ai_findings is not None:
         if isinstance(ai_findings, (str, bytes, Mapping)) or not isinstance(ai_findings, Sequence):
@@ -2919,11 +3059,16 @@ def score_goal_diff(
             if rev.overall_tier is not None:
                 family_overall_tiers.setdefault(fam, set()).add(rev.overall_tier)
             elif rev.status == "ok":
-                has_valid_finding_tier = any(
-                    f.tier is not None and bool(f.key_path) and f.key_path in valid_key_paths
+                valid_finding_tiers = [
+                    f.tier
                     for f in rev.findings
-                )
-                if not has_valid_finding_tier:
+                    if f.tier is not None and bool(f.key_path) and f.key_path in valid_key_paths
+                ]
+                if valid_finding_tiers:
+                    family_overall_tiers.setdefault(fam, set()).add(
+                        max(valid_finding_tiers, key=lambda t: TIER_RANK[t])
+                    )
+                else:
                     family_overall_tiers.setdefault(fam, set()).add("plain")
         all_ai_findings.extend(rev.findings)
 
@@ -2968,27 +3113,33 @@ def score_goal_diff(
         )
         if f.family != "unknown" and f.tier is not None:
             family_keypath_tiers.setdefault(f.key_path, {}).setdefault(f.family, set()).add(f.tier)
-            family_overall_tiers.setdefault(f.family, set()).add(f.tier)
 
-    # Detect cross-family AI tier disagreement (CAP_AI_FAMILY_DISAGREEMENT = 70).
+    # Detect cross-family AI tier disagreement monotonically (CAP_AI_FAMILY_DISAGREEMENT = 70).
+    # Distinct families disagree on an axis iff any tier emitted by fam_a differs from any tier
+    # emitted by fam_b (equivalently: not both singletons with the same tier). Because tier sets
+    # only grow, adding evidence can NEVER erase an existing cross-family disagreement.
+    def _has_cross_family_conflict(fam_map: Mapping[str, set[str]]) -> bool:
+        items = [(fam, ts) for fam, ts in fam_map.items() if ts]
+        for idx_a, (fam_a, tiers_a) in enumerate(items):
+            for fam_b, tiers_b in items[idx_a + 1 :]:
+                if fam_a == fam_b:
+                    continue
+                if len(tiers_a) > 1 or len(tiers_b) > 1 or tiers_a != tiers_b:
+                    return True
+        return False
+
     ai_disagreement_triggers: set[str] = set()
     for kp, fam_map in sorted(family_keypath_tiers.items()):
-        if len(fam_map) >= 2:
-            highest_by_fam = {
-                fam: max(tiers_set, key=lambda t: TIER_RANK[t]) for fam, tiers_set in fam_map.items()
-            }
-            if len(set(highest_by_fam.values())) >= 2:
-                ai_disagreement_triggers.add(kp)
-    if len(family_overall_tiers) >= 2:
-        highest_overall_by_fam = {
-            fam: max(tiers_set, key=lambda t: TIER_RANK[t])
-            for fam, tiers_set in family_overall_tiers.items()
-        }
-        if len(set(highest_overall_by_fam.values())) >= 2:
-            ai_disagreement_triggers.add(
-                "overall:"
-                + ",".join(f"{fam}={tier}" for fam, tier in sorted(highest_overall_by_fam.items()))
+        if _has_cross_family_conflict(fam_map):
+            ai_disagreement_triggers.add(kp)
+    if _has_cross_family_conflict(family_overall_tiers):
+        ai_disagreement_triggers.add(
+            "overall:"
+            + ",".join(
+                f"{fam}={'/'.join(sorted(tiers_set, key=lambda t: TIER_RANK[t]))}"
+                for fam, tiers_set in sorted(family_overall_tiers.items())
             )
+        )
 
     # 5. Compute hard ceilings (caps)
     caps_applied: list[CapApplied] = []
@@ -3068,12 +3219,30 @@ def score_goal_diff(
     sorted_ignored_ai = tuple(
         sorted(
             ignored_ai,
-            key=lambda f: (f.key_path or "", f.family, f.reviewer_id, f.model, f.deduction, f.ignore_reason),
+            key=lambda f: (
+                0 if f.key_path is None else 1,
+                f.key_path or "",
+                f.family,
+                f.reviewer_id,
+                f.model,
+                f.deduction,
+                f.ignore_reason,
+            ),
         )
     )
 
     mechanical_penalty = sum(d.points for d in sorted_deductions)
+    if mechanical_penalty > MAX_SAFE_INT:
+        raise RiskScoreError(
+            "integer_out_of_range",
+            f"aggregate mechanical_penalty ({mechanical_penalty}) exceeds RFC 8785 safe integer range",
+        )
     raw_ai_deduction = sum(f.deduction for f in sorted_applied_ai)
+    if raw_ai_deduction > MAX_SAFE_INT:
+        raise RiskScoreError(
+            "integer_out_of_range",
+            f"aggregate raw_ai_deduction ({raw_ai_deduction}) exceeds RFC 8785 safe integer range",
+        )
     ai_deduction = min(raw_ai_deduction, MAX_AI_AGGREGATE_DEDUCTION)
     ai_deduction_capped = raw_ai_deduction > MAX_AI_AGGREGATE_DEDUCTION
 
@@ -3325,15 +3494,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             proposed_goal=proposed_goal,
             auto_refuse_floor=args.auto_refuse_floor,
         )
+        if args.format == "plain":
+            rendered = format_plain(result)
+        else:
+            rendered = result.to_canonical_json().decode("utf-8") + "\n"
     except RiskScoreError as exc:
         print(f"risk-score error [{exc.code}]: {exc.message}", file=sys.stderr)
         return EXIT_ERROR
 
-    if args.format == "plain":
-        sys.stdout.write(format_plain(result))
-    else:
-        sys.stdout.write(result.to_canonical_json().decode("utf-8") + "\n")
-
+    sys.stdout.write(rendered)
     return EXIT_AUTO_REFUSED if result.auto_refused else EXIT_OK
 
 
