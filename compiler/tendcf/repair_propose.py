@@ -1,4 +1,4 @@
-"""Phase 3 Stage 11-12 deterministic `repair-propose` behind the `V1`-`V4` non-weakening gate.
+"""Phase 3 Stage 11-12 deterministic `repair-propose` behind the `V1`-`V4` non-weakening pre-check.
 
 Turns an observed read-only `doctor` report (plus an optional bounded, non-privileged
 goal-file defect specification) into either:
@@ -9,19 +9,21 @@ goal-file defect specification) into either:
   - `"halt-operator-required"` -- fail-closed refusal on `integrity`, `needs-owner`,
                                  `needs-release`, CLI refusal, or malformed/contradictory
                                  `doctor` report; ZERO edits
-  - `"refused"`               -- hard refusal of a weakening/privileged/over-budget
-                                 proposal, or suppression when the mandatory `V1`-`V4`
-                                 verifier returns `FAILED` / `INCONCLUSIVE` (or is
-                                 unavailable / incomplete / errors); ZERO candidate emitted
+  - `"refused"`               -- hard refusal of a weakening/privileged/wildcard/over-budget
+                                 proposal, or suppression when the `V1`-`V4` pre-check
+                                 returns `FAILED` / `INCONCLUSIVE` (or is unavailable /
+                                 incomplete / errors); ZERO candidate emitted
   - `"propose-patch"`         -- deterministic, non-privileged, non-weakening candidate
-                                 that passed ALL `V1`-`V4` gates (`Verdict.VERIFIED`) and
-                                 cryptographically bound its verified digests/host key to
-                                 the exact emitted Goal-File; emitted strictly as an UNSIGNED
-                                 proposal carrying explicit provenance metadata
-                                 (`origin: "repair-propose"`, `unsigned: True`,
-                                 `covered_signer_used: False`,
-                                 `owner_consent_required: True`,
-                                 `standing_grants_allowed: False`).
+                                 that passed ALL `V1`-`V4` pre-check gates (`Verdict.VERIFIED`)
+                                 with matching baseline/candidate Goal-File digests and host
+                                 key; emitted strictly as an UNSIGNED proposal carrying
+                                 explicit provenance metadata (`origin: "repair-propose"`,
+                                 `unsigned: True`, `covered_signer_used: False`,
+                                 `self_approved: False`, `owner_consent_required: True`,
+                                 `standing_grants_allowed: False`,
+                                 `verifier_custody: "proposer-self-check"`,
+                                 `l5_release_evidence: False`,
+                                 `release_verifier_receipt_required: True`).
   - `"propose-patch-unsynced"` -- verified proposal atomically replaced the `--out-proposal`
                                  file, but parent directory `fsync` failed so crash
                                  durability is unconfirmed (distinct from pre-replace
@@ -30,29 +32,39 @@ goal-file defect specification) into either:
 Architectural invariants enforced fail-closed:
   - `L1` (re-converge-first): live drift is NEVER adopted into the Goal-File; any
     `needs-reconverge` or `self-clearing` report emits `"reconverge-first"` with zero
-    goal-file mutations.
-  - `L3` / `L4` / `AGENTS.md` hold `(b)` / `E4`: proposals are strictly unsigned, never
-    invoke a covered signer or self-approval, and always require fresh per-change owner
-    consent (standing grants forbidden).
-  - `L5` (`V1`-`V4` + `max_retries <= 2`): every emitted candidate MUST pass an explicit
-    verification callback / `verify_patch.py` gate returning `Verdict.VERIFIED` with
-    exactly one `VERIFIED` record for each of `V1`-`V4` and matching baseline/candidate
-    Goal-File digests and host identity. `FAILED` and `INCONCLUSIVE` both fail closed and
-    suppress candidate emission.
+    goal-file mutations. When `baseline_goal` (and optional `expected_host_id`) are
+    provided, `doctor_report.schema_version` and `doctor_report.host_id` are bound to
+    the baseline (`E_SCHEMA_OR_HOST_MISMATCH` on mismatch); callers without an
+    `ed25519:` `host_id` should supply `expected_host_id` (automatic under
+    `--verify-config`) so L1 freshness is host-bound.
+  - `L3` / `L4` / `AGENTS.md` hold `(b)` / Design A (`E4`): proposals are strictly
+    unsigned, never invoke a covered signer or self-approval, and carry deliberate
+    informational tightening (`owner_consent_required: True`,
+    `standing_grants_allowed: False`); downstream release and device enforcement
+    remain governed by `SafeguardPolicy` and owner-enrolled keys.
+  - Honest custody boundary (`hold (a)` / `L5`): this module performs a **proposer-side
+    pre-check** (`verifier_custody: "proposer-self-check"`, `l5_release_evidence: False`).
+    The caller-supplied `--attempt` counter (`<= 2`) is not a durable ledger, and the
+    built-in standalone `goal-entry-state` oracle is a non-independent self-check (not
+    independent V2 evidence; `registered` oracles are library-only). True `L5` release-gate
+    evidence requires an external `run_trusted_verify_patch()` run with
+    `TrustedVerifyPatchCustody`, durable `VerifyAttemptLedger`, pinned independent oracle
+    (e.g. disposable-VM snapshot oracle), and signed verifier receipt.
   - `E3` / `E9`: hard-refuses coverage retreat (or any automated coverage change),
     interlock removal or modification, any `device-trust` mutation, any `E9` privileged
     home path or validator-state path mutation, `conflict_policy: "overwrite"`, root
-    service mutations, and entry deletions (`stale-tombstone-cleanup` is deferred
-    fail-closed until `verify_patch.py` V2 defines a cleanup-specific contract).
+    service mutations, wildcard writer keys (`*`) in automated `extra-entry-*` proposals,
+    and entry deletions (`stale-tombstone-cleanup` is deferred fail-closed until
+    `verify_patch.py` V2 defines a cleanup-specific contract).
   - `L6`: diagnostics and CLI stdout reports emit ONLY closed public enums, SHA-256
     digests, and `opaque:<sha256[:16]>` tokens -- raw host file contents, candidate
     Goal-Files, raw operation coordinates, secrets, doctor `detail` text, and exception
     messages never reach stdout. Full candidate Goal-Files are written ONLY to an
     explicit mode-0600 `--out-proposal` file on `VERIFIED`.
 
-Standalone CLI entrypoint:
+Standalone CLI entrypoint (not wired into `tendcf` CLI):
     python -m tendcf.repair_propose --doctor-report <path> [options]
-    (pass `--verify-config <path>` for standalone V1-V4 verification + `--out-proposal`;
+    (pass `--verify-config <path>` for standalone V1-V4 proposer pre-check + `--out-proposal`;
     omitting `--verify-config` stays triage-only and fails closed with `E_VERIFIER_UNAVAILABLE`.)
 """
 
@@ -218,12 +230,28 @@ _DOCTOR_REPORT_ALLOWED_KEYS: frozenset[str] = frozenset(
         "findings",
         "backup_count",
         "backups",
+        "safeguard_policy",
     }
 )
 _DOCTOR_CLI_REFUSAL_ALLOWED_KEYS: frozenset[str] = frozenset(
     {"status", "code", "error", "halt_status", "details"}
 )
 _DOCTOR_BACKUP_KEYS: frozenset[str] = frozenset({"name", "path"})
+_DOCTOR_SAFEGUARD_POLICY_KEYS: frozenset[str] = frozenset(
+    {
+        "enforced",
+        "opt_out_active",
+        "disabled_categories",
+        "max_changed_entries",
+        "max_changed_domains",
+        "r9_disclosure_active",
+        "indicator",
+    }
+)
+
+_ORACLE_INDEPENDENCE_VALUES: frozenset[str] = frozenset(
+    {"caller-supplied", "non-independent-goal-entry-check", "registered-library-oracle"}
+)
 
 # Exact parity with tools/v11_contract.py privileged home path floor (E9 / D6).
 HOME_PRIVILEGED_RELPATHS_FOLDED: tuple[str, ...] = (
@@ -522,11 +550,14 @@ class RepairDiagnostic:
 
 @dataclass(frozen=True)
 class ProposalProvenance:
-    """Immutable provenance contract for every emitted candidate proposal (`AGENTS.md` hold `(b)`, `E4`, `L3`/`L4`).
+    """Immutable provenance contract for every emitted candidate proposal (`AGENTS.md` hold `(a)`/`(b)`, Design A).
 
     Every field is pinned to its sole legal value so a caller or bug can never mark a
-    repaired proposal as signed, covered-signer-approved, self-approved, or eligible for
-    standing grants.
+    repaired proposal as signed, covered-signer-approved, self-approved, or eligible to
+    substitute for a trusted `run_trusted_verify_patch` L5 release receipt. Note:
+    `owner_consent_required: True` and `standing_grants_allowed: False` represent
+    deliberate informational tightening on unsigned repair proposals; downstream Design A
+    enforcement remains governed by device `SafeguardPolicy` and owner-enrolled keys.
     """
 
     origin: str = REPAIR_ORIGIN
@@ -535,6 +566,9 @@ class ProposalProvenance:
     self_approved: bool = False
     owner_consent_required: bool = True
     standing_grants_allowed: bool = False
+    verifier_custody: str = "proposer-self-check"
+    l5_release_evidence: bool = False
+    release_verifier_receipt_required: bool = True
 
     def __post_init__(self) -> None:
         if self.origin != REPAIR_ORIGIN:
@@ -548,7 +582,13 @@ class ProposalProvenance:
         if self.owner_consent_required is not True:
             raise ValueError("repair-propose MUST ALWAYS require owner consent")
         if self.standing_grants_allowed is not False:
-            raise ValueError("repair-propose MUST NEVER allow standing grants (E4)")
+            raise ValueError("repair-propose MUST NEVER allow standing grants (informational tightening)")
+        if self.verifier_custody != "proposer-self-check":
+            raise ValueError("repair-propose verifier_custody MUST be 'proposer-self-check'")
+        if self.l5_release_evidence is not False:
+            raise ValueError("repair-propose MUST NOT assert l5_release_evidence without trusted custody")
+        if self.release_verifier_receipt_required is not True:
+            raise ValueError("repair-propose MUST ALWAYS require a separate trusted release verifier receipt")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -558,6 +598,9 @@ class ProposalProvenance:
             "self_approved": self.self_approved,
             "owner_consent_required": self.owner_consent_required,
             "standing_grants_allowed": self.standing_grants_allowed,
+            "verifier_custody": self.verifier_custody,
+            "l5_release_evidence": self.l5_release_evidence,
+            "release_verifier_receipt_required": self.release_verifier_receipt_required,
         }
 
 
@@ -656,7 +699,7 @@ VerifyCallback = Callable[[VerifyContext], VerifyPatchResult]
 
 @dataclass(frozen=True)
 class CandidateProposal:
-    """Verified, strictly unsigned repair candidate emitted ONLY after `Verdict.VERIFIED`."""
+    """Pre-checked, strictly unsigned repair candidate emitted ONLY after `Verdict.VERIFIED`."""
 
     repair_class: RepairClass
     baseline_goal_sha256: str
@@ -666,6 +709,7 @@ class CandidateProposal:
     candidate_goal: Mapping[str, Any]
     provenance: ProposalProvenance = field(default_factory=ProposalProvenance)
     verifier_digests: Mapping[str, Any] = field(default_factory=dict)
+    oracle_independence: str = "caller-supplied"
 
     def __post_init__(self) -> None:
         if not isinstance(self.provenance, ProposalProvenance):
@@ -675,6 +719,8 @@ class CandidateProposal:
                 raise ValueError("proposal digest must be sha256:<64 hex>")
         if not self.operations:
             raise ValueError("candidate proposal must carry at least one operation")
+        if self.oracle_independence not in _ORACLE_INDEPENDENCE_VALUES:
+            raise ValueError("invalid oracle_independence classification")
 
     def candidate_goal_json_bytes(self) -> bytes:
         return rfc8785.dumps(self.candidate_goal)
@@ -684,6 +730,7 @@ class CandidateProposal:
     ) -> dict[str, Any]:
         out: dict[str, Any] = {
             "provenance": self.provenance.to_dict(),
+            "oracle_independence": self.oracle_independence,
             "repair_class": self.repair_class.value,
             "baseline_goal_sha256": self.baseline_goal_sha256,
             "candidate_goal_sha256": self.candidate_goal_sha256,
@@ -1055,6 +1102,24 @@ def _triage_doctor_report(report: Any) -> _DoctorTriage:
                 return _DoctorTriage(False, False, "integrity", "E_DOCTOR_REPORT_MALFORMED")
         if "backup_count" in report and report["backup_count"] != len(backups):
             return _DoctorTriage(False, False, "integrity", "E_DOCTOR_REPORT_MALFORMED")
+    if "safeguard_policy" in report:
+        sp = report["safeguard_policy"]
+        if (
+            not isinstance(sp, Mapping)
+            or set(sp) != _DOCTOR_SAFEGUARD_POLICY_KEYS
+            or not isinstance(sp.get("enforced"), bool)
+            or not isinstance(sp.get("opt_out_active"), bool)
+            or not isinstance(sp.get("r9_disclosure_active"), bool)
+            or not isinstance(sp.get("disabled_categories"), list)
+            or not all(isinstance(c, str) for c in sp["disabled_categories"])
+            or not _is_exact_int(sp.get("max_changed_entries"))
+            or sp["max_changed_entries"] < 1
+            or not _is_exact_int(sp.get("max_changed_domains"))
+            or sp["max_changed_domains"] < 1
+            or not isinstance(sp.get("indicator"), str)
+            or not sp["indicator"]
+        ):
+            return _DoctorTriage(False, False, "integrity", "E_DOCTOR_REPORT_MALFORMED")
 
     finding_count = report["finding_count"]
     findings = report["findings"]
@@ -1168,14 +1233,16 @@ def _unit_writers_overlap(supervisor: str, k1: str, k2: str) -> bool:
 def _validate_unit_writer_key_for_supervisor(supervisor: str, key: str, writer: str) -> bool:
     if writer not in _SAFE_UNIT_WRITERS:
         return False
+    # F5: automated extra-entry burn-down MUST NOT emit wildcard writer prefixes (`*`),
+    # which would silently suppress extra-entry detection across arbitrary unobserved labels.
+    if "*" in key:
+        return False
     if supervisor == "launchd":
         if not _LAUNCHD_UNIT_WRITER_ID_RE.match(key):
             return False
         return True
     if supervisor == "systemd":
         if not _SYSTEMD_UNIT_WRITER_ID_RE.match(key):
-            return False
-        if key.endswith("*") and writer != "cfengine":
             return False
         return True
     if supervisor == "runit":
@@ -1474,6 +1541,10 @@ def validate_candidate_non_weakening(
                         diags.append(
                             _make_diag("E_REPAIR_UNSUPPORTED_SUPERVISOR", domain=dom, kind=kind, entry_id=eid)
                         )
+                    if "*" in eid:
+                        diags.append(
+                            _make_diag("E_PRIVILEGED_MUTATION_FORBIDDEN", domain=dom, kind=kind, entry_id=eid)
+                        )
                     if is_privileged_link_writer_key(
                         eid,
                         owner=explicit_owner,
@@ -1676,6 +1747,8 @@ def _synthesize_candidate_goal(
             extra_state_dirs=extra_state_dirs,
         ):
             return None, rc, [RepairDiagnostic(code="E_PRIVILEGED_PATH_FORBIDDEN", domain=domain, kind="link-writer", entry_id=entry_id)]
+        if "*" in entry_id:
+            return None, rc, [RepairDiagnostic(code="E_PRIVILEGED_MUTATION_FORBIDDEN", domain=domain, kind="link-writer", entry_id=entry_id)]
         lw_map = cand_entries.setdefault("link-writer", {})
         if not isinstance(lw_map, dict):
             return None, rc, [RepairDiagnostic(code="E_BASELINE_GOAL_INVALID", domain=domain, kind="link-writer")]
@@ -1831,8 +1904,11 @@ def _run_verifier_gate(
 
 @dataclass(frozen=True)
 class VerifyPatchBinding:
-    """Explicit custody inputs for bridging `repair_propose` directly into `tendcf.verify_patch.verify_patch()`.
+    """Proposer-side pre-check inputs for bridging `repair_propose` into `tendcf.verify_patch.verify_patch()`.
 
+    Note (`hold (a)` / `L5`): this runs under proposer-supplied custody (`proposer-self-check`),
+    not `TrustedVerifyPatchCustody` / `VerifyAttemptLedger`. Release gating still requires an
+    independent `run_trusted_verify_patch()` invocation with a signed verifier receipt.
     Adapters (`candidate_site_builder` and `oracle`) MUST enforce their own execution deadlines
     and raise `TimeoutError` upon expiry so `_run_verifier_gate` can fail closed with `E_VERIFIER_TIMEOUT`.
     """
@@ -1856,15 +1932,17 @@ class VerifyPatchBinding:
     pw_dir_resolver: Callable[[str], str | None] | None = None
     pw_dir_resolvers: Mapping[str, Callable[[str], str | None]] | None = None
     extra_state_dirs: Mapping[str, Collection[str]] | Collection[str] | None = None
+    oracle_independence: str = "caller-supplied"
 
 
 def make_verify_patch_callback(binding: VerifyPatchBinding) -> VerifyCallback:
-    """Build a `VerifyCallback` that delegates to `tendcf.verify_patch.verify_patch()` and binds evidence to `ctx`.
+    """Build a proposer-side `VerifyCallback` delegating to `tendcf.verify_patch.verify_patch()`.
 
     Refuses to return `Verdict.VERIFIED` unless the staged site compiles to the exact baseline
     and candidate Goal-File digests and host identity in `ctx`, and `binding.target` matches an
-    operation in `ctx.operations`. Callers supplying `candidate_site_builder` and `oracle` must
-    enforce their own deadlines and raise `TimeoutError` on expiry.
+    operation in `ctx.operations`. This is a proposer-side consistency pre-check (not trusted
+    L5 custody or a signed receipt). Callers supplying `candidate_site_builder` and `oracle`
+    must enforce their own deadlines and raise `TimeoutError` on expiry.
     """
 
     def _callback(ctx: VerifyContext) -> VerifyPatchResult:
@@ -1926,7 +2004,28 @@ def make_verify_patch_callback(binding: VerifyPatchBinding) -> VerifyCallback:
             )
         return vres
 
+    _callback._oracle_independence = binding.oracle_independence  # type: ignore[attr-defined]
     return _callback
+
+
+def _check_doctor_baseline_binding(
+    doctor_report: Mapping[str, Any],
+    baseline_goal: Mapping[str, Any],
+    *,
+    expected_host_id: str | None = None,
+) -> RepairDiagnostic | None:
+    """Bind a clean `doctor` report to the baseline Goal-File's schema_version and host identity (F4)."""
+    if "schema_version" in doctor_report:
+        if doctor_report["schema_version"] != baseline_goal.get("schema_version"):
+            return RepairDiagnostic(code="E_SCHEMA_OR_HOST_MISMATCH")
+    report_host_id = doctor_report.get("host_id")
+    if isinstance(report_host_id, str) and report_host_id.startswith("ed25519:"):
+        if report_host_id != baseline_goal.get("host"):
+            return RepairDiagnostic(code="E_SCHEMA_OR_HOST_MISMATCH")
+    if expected_host_id is not None:
+        if not isinstance(report_host_id, str) or report_host_id != expected_host_id:
+            return RepairDiagnostic(code="E_SCHEMA_OR_HOST_MISMATCH")
+    return None
 
 
 # --------------------------------------------------------------------------- public entry points
@@ -2033,6 +2132,9 @@ def _finalize_candidate(
         )
 
     vres_sha = _sha256_bytes(vres.to_json_bytes())
+    oracle_indep = getattr(verify_fn, "_oracle_independence", "caller-supplied")
+    if oracle_indep not in _ORACLE_INDEPENDENCE_VALUES:
+        oracle_indep = "caller-supplied"
     proposal = CandidateProposal(
         repair_class=repair_class,
         baseline_goal_sha256=base_sha,
@@ -2042,6 +2144,7 @@ def _finalize_candidate(
         candidate_goal=copy.deepcopy(cand_snap),
         provenance=ProposalProvenance(),
         verifier_digests=vres.to_dict()["digests"],
+        oracle_independence=oracle_indep,
     )
     return RepairProposeResult(
         action=RepairAction.PROPOSE_PATCH,
@@ -2061,6 +2164,7 @@ def propose_repair(
     baseline_goal: Mapping[str, Any] | None = None,
     defect: RepairDefect | Mapping[str, Any] | None = None,
     verify_fn: VerifyCallback | None = None,
+    expected_host_id: str | None = None,
     pw_dir_resolver: Callable[[str], str | None] | None = None,
     extra_state_dirs: Collection[str] = (),
     attempt: int = 0,
@@ -2151,6 +2255,19 @@ def propose_repair(
             diagnostics=(RepairDiagnostic(code="E_BASELINE_GOAL_INVALID"),),
         )
 
+    bind_diag = _check_doctor_baseline_binding(
+        doctor_report, base_snap, expected_host_id=expected_host_id
+    )
+    if bind_diag is not None:
+        return RepairProposeResult(
+            action=RepairAction.REFUSED,
+            verdict=Verdict.FAILED,
+            doctor_halt_status=None,
+            attempt=eff_attempt,
+            max_retries=eff_max,
+            diagnostics=(bind_diag,),
+        )
+
     # 4. Deterministic candidate synthesis (from the private baseline snapshot).
     candidate_goal, rc, synth_diags = _synthesize_candidate_goal(
         base_snap,
@@ -2191,6 +2308,7 @@ def evaluate_candidate_repair(
     candidate_goal: Mapping[str, Any],
     repair_class: RepairClass | str,
     verify_fn: VerifyCallback | None = None,
+    expected_host_id: str | None = None,
     owner: str | None = None,
     pw_dir_resolver: Callable[[str], str | None] | None = None,
     extra_state_dirs: Collection[str] = (),
@@ -2264,6 +2382,20 @@ def evaluate_candidate_repair(
             max_retries=eff_max,
             diagnostics=(RepairDiagnostic(code="E_REPAIR_CLASS_UNSUPPORTED"),),
         )
+
+    if isinstance(baseline_goal, Mapping):
+        bind_diag = _check_doctor_baseline_binding(
+            doctor_report, baseline_goal, expected_host_id=expected_host_id
+        )
+        if bind_diag is not None:
+            return RepairProposeResult(
+                action=RepairAction.REFUSED,
+                verdict=Verdict.FAILED,
+                doctor_halt_status=None,
+                attempt=eff_attempt,
+                max_retries=eff_max,
+                diagnostics=(bind_diag,),
+            )
 
     return _finalize_candidate(
         baseline_goal=baseline_goal,
@@ -2549,7 +2681,12 @@ def _make_home_resolver(mapping: Mapping[str, str]) -> Callable[[str], str | Non
 
 
 def _make_goal_entry_state_oracle(target: TargetDefectSpec, expected_entry: Mapping[str, Any]) -> OracleFn:
-    """Built-in deterministic V2 oracle (zero arbitrary code execution) for standalone CLI verification."""
+    """Built-in deterministic, non-independent goal-entry self-check oracle (zero arbitrary code execution).
+
+    WARNING (F3 / V2 independence): this oracle checks only whether the compiled candidate
+    Goal-File contains `expected_entry`. It is NOT an independent V2 oracle (such as a
+    disposable-VM snapshot oracle) and cannot satisfy L5 release-gate evidence on its own.
+    """
     expected_bytes = rfc8785.dumps(copy.deepcopy(dict(expected_entry)))
     tkey = target.key()
 
@@ -2635,7 +2772,8 @@ def load_verify_config_file(
         field=t_field,
     )
 
-    # oracle (closed declarative kinds only)
+    # oracle (closed declarative kinds only; `goal-entry-state` is a non-independent self-check
+    # and `registered` is library-only because fresh CLI subprocesses start with an empty registry)
     o_raw = raw.get("oracle")
     if not isinstance(o_raw, Mapping):
         raise ValueError("verify-config oracle must be an object")
@@ -2647,11 +2785,13 @@ def load_verify_config_file(
         if not isinstance(exp, Mapping) or not exp or not _check_nesting_and_nodes(exp):
             raise ValueError("goal-entry-state expected_entry must be a non-empty bounded object")
         oracle_fn: OracleFn = _make_goal_entry_state_oracle(target, exp)
+        oracle_independence = "non-independent-goal-entry-check"
     elif okind == "registered":
         if set(o_raw) != {"kind", "oracle_id"}:
             raise ValueError("registered oracle requires exact keys {kind, oracle_id}")
         oracle_id = _cfg_bounded_str(o_raw.get("oracle_id"), field_name="oracle.oracle_id")
         oracle_fn, _ = _pinned_oracle(oracle_id)
+        oracle_independence = "registered-library-oracle"
     else:
         raise ValueError("unsupported verify-config oracle kind")
 
@@ -2823,6 +2963,7 @@ def load_verify_config_file(
         pw_dir_resolver=pw_dir_resolver,
         pw_dir_resolvers=pw_dir_resolvers,
         extra_state_dirs=extra_state_dirs_binding,
+        oracle_independence=oracle_independence,
     )
     return binding, target_pw_resolver, target_extra_state_dirs
 
@@ -2876,8 +3017,17 @@ def _build_parser() -> argparse.ArgumentParser:
         "--verify-config",
         default=None,
         help=(
-            "path to declarative JSON/YAML V1-V4 verifier binding config "
-            "(required for standalone proposal emission; omit to fail closed with E_VERIFIER_UNAVAILABLE)"
+            "path to declarative JSON/YAML V1-V4 proposer pre-check config "
+            "(required for standalone proposal emission; note goal-entry-state is a "
+            "non-independent self-check and registered oracles are library-only)"
+        ),
+    )
+    parser.add_argument(
+        "--expected-host-id",
+        default=None,
+        help=(
+            "expected doctor_report.host_id bound to the baseline host "
+            "(defaults to verify-config target.host when --verify-config is set)"
         ),
     )
     parser.add_argument(
@@ -2990,6 +3140,7 @@ def main(
     eff_verify_fn = verify_fn
     eff_pw_resolver = pw_dir_resolver
     eff_extra_state_dirs: Collection[str] = extra_state_dirs
+    eff_expected_host_id: str | None = args.expected_host_id
 
     if args.verify_config is not None:
         if eff_verify_fn is not None:
@@ -3017,6 +3168,8 @@ def main(
             _write_stdout_l6(err_cfg)
             return EXIT_REFUSED
         eff_verify_fn = make_verify_patch_callback(binding)
+        if eff_expected_host_id is None:
+            eff_expected_host_id = binding.target.host
         if eff_pw_resolver is None and cfg_pw_resolver is not None:
             eff_pw_resolver = cfg_pw_resolver
         if not eff_extra_state_dirs and cfg_extra_state_dirs:
@@ -3027,6 +3180,7 @@ def main(
         baseline_goal=baseline_doc,
         defect=defect_doc,
         verify_fn=eff_verify_fn,
+        expected_host_id=eff_expected_host_id,
         pw_dir_resolver=eff_pw_resolver,
         extra_state_dirs=eff_extra_state_dirs,
         attempt=args.attempt,

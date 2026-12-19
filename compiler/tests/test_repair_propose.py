@@ -72,15 +72,23 @@ def _alice_resolver(user: str) -> str | None:
     return {"alice": ALICE_HOME, "djbclark": "/Users/djbclark"}.get(user)
 
 
-def _ok_doctor() -> dict[str, Any]:
-    return {
+def _ok_doctor(
+    *,
+    host_id: str = "mac-dev",
+    schema_version: int = 11,
+    safeguard_policy: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    doc: dict[str, Any] = {
         "status": "ok",
         "halt_status": None,
         "finding_count": 0,
         "findings": [],
-        "schema_version": 11,
-        "host_id": "mac-dev",
+        "schema_version": schema_version,
+        "host_id": host_id,
     }
+    if safeguard_policy is not None:
+        doc["safeguard_policy"] = safeguard_policy
+    return doc
 
 
 def _findings_doctor(halt_status: str, findings: list[dict[str, Any]], *, status: str = "findings") -> dict[str, Any]:
@@ -434,6 +442,9 @@ def test_valid_extra_entry_unit_writer_passes_verified_with_unsigned_provenance(
         "self_approved": False,
         "owner_consent_required": True,
         "standing_grants_allowed": False,
+        "verifier_custody": "proposer-self-check",
+        "l5_release_evidence": False,
+        "release_verifier_receipt_required": True,
     }
     for forbidden_key in ("signature", "signer", "sig_alg", "approval_record", "standing_grant"):
         assert forbidden_key not in p_doc
@@ -465,7 +476,7 @@ def test_valid_extra_entry_link_writer_passes_verified() -> None:
     defect = RepairDefect(
         repair_class=RepairClass.EXTRA_ENTRY_LINK_WRITER,
         domain="user-files",
-        entry_id=f"{ALICE_HOME}/.config/myapp/links*",
+        entry_id=f"{ALICE_HOME}/.config/myapp/links-bin",
         writer="mise",
         owner="alice",
     )
@@ -483,8 +494,11 @@ def test_valid_extra_entry_link_writer_passes_verified() -> None:
     assert res.proposal.provenance.covered_signer_used is False
     assert res.proposal.provenance.owner_consent_required is True
     assert res.proposal.provenance.standing_grants_allowed is False
+    assert res.proposal.provenance.verifier_custody == "proposer-self-check"
+    assert res.proposal.provenance.l5_release_evidence is False
+    assert res.proposal.provenance.release_verifier_receipt_required is True
     lw = res.proposal.candidate_goal["domains"]["user-files"]["entries"]["link-writer"]
-    assert lw[f"{ALICE_HOME}/.config/myapp/links*"] == {"state": "present", "writer": "mise"}
+    assert lw[f"{ALICE_HOME}/.config/myapp/links-bin"] == {"state": "present", "writer": "mise"}
 
 
 def test_stale_tombstone_cleanup_deferred_fail_closed() -> None:
@@ -1024,7 +1038,7 @@ def test_privilege_escalations_writer_conflicts_and_present_deletion_refused() -
         defect=RepairDefect(
             repair_class=RepairClass.EXTRA_ENTRY_LINK_WRITER,
             domain="user-files",
-            entry_id=f"{ALICE_HOME}/.local/libexec/ade/mcp*",
+            entry_id=f"{ALICE_HOME}/.local/libexec/ade/mcp-lazy",
             writer="mise",
             owner="alice",
         ),
@@ -1415,11 +1429,12 @@ def test_real_verify_patch_v1_v4_integration(tmp_path: Path, monkeypatch: pytest
 
 def _run_cli_subprocess(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, "-m", "tendcf.repair_propose", *args],
+        [sys.executable, "-B", "-m", "tendcf.repair_propose", *args],
         cwd=str(REPO / "compiler"),
         capture_output=True,
         text=True,
         check=False,
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
     )
 
 
@@ -1783,7 +1798,7 @@ def test_cross_domain_link_writer_and_unit_writer_conflicts_refused_in_pre_gate(
         defect=RepairDefect(
             repair_class=RepairClass.EXTRA_ENTRY_LINK_WRITER,
             domain="other-user-domain",
-            entry_id=f"{ALICE_HOME}/.local/libexec/ade/mcp*",
+            entry_id=f"{ALICE_HOME}/.local/libexec/ade/mcp-lazy",
             writer="mise",
             owner="alice",
         ),
@@ -1800,7 +1815,7 @@ def test_cross_domain_link_writer_and_unit_writer_conflicts_refused_in_pre_gate(
         defect=RepairDefect(
             repair_class=RepairClass.EXTRA_ENTRY_LINK_WRITER,
             domain="other-user-domain",
-            entry_id=f"{ALICE_HOME}/.config/existing-app/links-sub*",
+            entry_id=f"{ALICE_HOME}/.config/existing-app/links-sub",
             writer="mise",
             owner="alice",
         ),
@@ -2385,9 +2400,9 @@ def test_real_verify_patch_binding_refuses_mismatched_staged_goal_and_cli_verify
     assert res_wrong_host.proposal is None
 
     # 3. Codex P2 / CodeRabbit Major #17: real standalone CLI subprocess with `--verify-config` succeeds
-    # through real V1-V4, writes mode-0600 unsigned `--out-proposal`, and keeps stdout strictly L6-redacted!
+    # through real V1-V4 proposer pre-check, writes mode-0600 unsigned `--out-proposal`, and keeps stdout strictly L6-redacted!
     doc_ok = tmp_path / "ok.json"
-    doc_ok.write_text(json.dumps(_ok_doctor()), encoding="utf-8")
+    doc_ok.write_text(json.dumps(_ok_doctor(host_id="host-a")), encoding="utf-8")
     defect_file = tmp_path / "defect.json"
     defect_file.write_text(
         json.dumps(
@@ -2469,10 +2484,34 @@ def test_real_verify_patch_binding_refuses_mismatched_staged_goal_and_cli_verify
     assert prop_doc["provenance"]["covered_signer_used"] is False
     assert prop_doc["provenance"]["owner_consent_required"] is True
     assert prop_doc["provenance"]["standing_grants_allowed"] is False
+    assert prop_doc["provenance"]["verifier_custody"] == "proposer-self-check"
+    assert prop_doc["provenance"]["l5_release_evidence"] is False
+    assert prop_doc["provenance"]["release_verifier_receipt_required"] is True
+    assert prop_doc["oracle_independence"] == "non-independent-goal-entry-check"
     assert prop_doc["candidate_goal"]["domains"]["supervision"]["entries"]["unit-writer"][extra_label] == {
         "state": "present",
         "writer": "homebrew",
     }
+
+    # 3b. F4: mismatched doctor host_id against verify-config target.host fails closed!
+    doc_other_host = tmp_path / "other-host.json"
+    doc_other_host.write_text(json.dumps(_ok_doctor(host_id="wrong-host")), encoding="utf-8")
+    out_other = tmp_path / "other-host-proposal.json"
+    cp_other = _run_cli_subprocess(
+        "--doctor-report",
+        str(doc_other_host),
+        "--baseline-goal",
+        str(base_goal_a_path),
+        "--defect-json",
+        str(defect_file),
+        "--verify-config",
+        str(verify_cfg),
+        "--out-proposal",
+        str(out_other),
+    )
+    assert cp_other.returncode == EXIT_REFUSED
+    assert not out_other.exists()
+    assert [d["code"] for d in json.loads(cp_other.stdout)["diagnostics"]] == ["E_SCHEMA_OR_HOST_MISMATCH"]
 
     # 4. Standalone CLI subprocess with malformed `--verify-config` fails closed (E_VERIFIER_ERROR, exit 1)
     bad_cfg = tmp_path / "bad-verify-config.json"
@@ -2521,3 +2560,187 @@ def test_real_verify_patch_binding_refuses_mismatched_staged_goal_and_cli_verify
     assert cp_wrong.returncode == EXIT_REFUSED
     assert not out_wrong.exists()
     assert json.loads(cp_wrong.stdout)["action"] == "refused"
+
+
+# ---------------------------------------------------------------------------
+# Regression tests: R1 review findings (F1–F6)
+# ---------------------------------------------------------------------------
+
+
+def test_f1_design_a_doctor_report_with_safeguard_policy_accepted_and_validated() -> None:
+    """Post-Design-A (#248/#249) doctor reports carrying schema-valid `safeguard_policy` are accepted."""
+    valid_sp = {
+        "enforced": True,
+        "opt_out_active": False,
+        "disabled_categories": [],
+        "max_changed_entries": 25,
+        "max_changed_domains": 3,
+        "r9_disclosure_active": False,
+        "indicator": "defaults-active",
+    }
+    action, halt, diag = classify_doctor_report(_ok_doctor(safeguard_policy=valid_sp))
+    assert action is RepairAction.NOOP
+    assert halt is None
+    assert diag is None
+
+    # End-to-end propose_repair with a master-shaped Design A report passes L1 and verifies.
+    base = _baseline_goal()
+    defect = RepairDefect(
+        repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER,
+        domain="supervision",
+        entry_id="homebrew.mxcl.redis",
+        writer="homebrew",
+    )
+    res = propose_repair(
+        doctor_report=_ok_doctor(safeguard_policy=valid_sp),
+        baseline_goal=base,
+        defect=defect,
+        verify_fn=_always_verified,
+    )
+    assert res.action is RepairAction.PROPOSE_PATCH
+    assert res.verdict is Verdict.VERIFIED
+
+    # Malformed safeguard_policy (missing key, bool-as-int, max_changed_entries < 1, empty indicator) -> malformed!
+    bad_variants = [
+        {**valid_sp, "extra": 1},
+        {k: v for k, v in valid_sp.items() if k != "indicator"},
+        {**valid_sp, "enforced": "yes"},
+        {**valid_sp, "max_changed_entries": True},
+        {**valid_sp, "max_changed_entries": 0},
+        {**valid_sp, "max_changed_domains": 0},
+        {**valid_sp, "disabled_categories": [123]},
+        {**valid_sp, "indicator": ""},
+    ]
+    for bad_sp in bad_variants:
+        act, h, d = classify_doctor_report(_ok_doctor(safeguard_policy=bad_sp))
+        assert act is RepairAction.HALT_OPERATOR_REQUIRED
+        assert h == "integrity"
+        assert d is not None and d.code == "E_DOCTOR_REPORT_MALFORMED"
+
+
+def test_f2_f3_provenance_custody_pins_prevent_silent_l5_evidence_claim() -> None:
+    """ProposalProvenance refuses any override of proposer-self-check custody or L5 receipt flags."""
+    with pytest.raises(ValueError):
+        ProposalProvenance(verifier_custody="trusted-custody")
+    with pytest.raises(ValueError):
+        ProposalProvenance(l5_release_evidence=True)
+    with pytest.raises(ValueError):
+        ProposalProvenance(release_verifier_receipt_required=False)
+
+    p = ProposalProvenance().to_dict()
+    assert p["verifier_custody"] == "proposer-self-check"
+    assert p["l5_release_evidence"] is False
+    assert p["release_verifier_receipt_required"] is True
+
+
+def test_f4_doctor_report_bound_to_baseline_schema_version_and_host_id() -> None:
+    """Stale schema_version or mismatched host_id / ed25519 key refuses before verifier runs."""
+    base = _baseline_goal()
+    defect = RepairDefect(
+        repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER,
+        domain="supervision",
+        entry_id="homebrew.mxcl.redis",
+        writer="homebrew",
+    )
+    called = False
+
+    def spy(ctx: VerifyContext) -> VerifyPatchResult:
+        nonlocal called
+        called = True
+        return _verified_result(ctx)
+
+    # 1. Stale schema_version (3 != 11) -> refused
+    res_sv = propose_repair(
+        doctor_report=_ok_doctor(schema_version=3),
+        baseline_goal=base,
+        defect=defect,
+        verify_fn=spy,
+    )
+    assert res_sv.action is RepairAction.REFUSED
+    assert _diag_codes(res_sv) == {"E_SCHEMA_OR_HOST_MISMATCH"}
+
+    # 2. Mismatched expected_host_id -> refused
+    res_host = propose_repair(
+        doctor_report=_ok_doctor(host_id="some-other-host"),
+        baseline_goal=base,
+        defect=defect,
+        expected_host_id="mac-dev",
+        verify_fn=spy,
+    )
+    assert res_host.action is RepairAction.REFUSED
+    assert _diag_codes(res_host) == {"E_SCHEMA_OR_HOST_MISMATCH"}
+
+    # 3. Mismatched ed25519 host key in doctor report -> refused even without expected_host_id
+    res_key = propose_repair(
+        doctor_report=_ok_doctor(host_id="ed25519:" + "ff" * 32),
+        baseline_goal=base,
+        defect=defect,
+        verify_fn=spy,
+    )
+    assert res_key.action is RepairAction.REFUSED
+    assert _diag_codes(res_key) == {"E_SCHEMA_OR_HOST_MISMATCH"}
+    assert called is False
+
+    # 4. Matching ed25519 host key or matching expected_host_id succeeds
+    res_ok = propose_repair(
+        doctor_report=_ok_doctor(host_id="mac-dev"),
+        baseline_goal=base,
+        defect=defect,
+        expected_host_id="mac-dev",
+        verify_fn=_always_verified,
+    )
+    assert res_ok.action is RepairAction.PROPOSE_PATCH
+
+
+@pytest.mark.parametrize(
+    ("repair_class", "domain", "entry_id", "writer"),
+    [
+        (RepairClass.EXTRA_ENTRY_UNIT_WRITER, "supervision", "com.apple.*", "third-party"),
+        (RepairClass.EXTRA_ENTRY_UNIT_WRITER, "supervision", "com.apple.*", "apple"),
+        (RepairClass.EXTRA_ENTRY_UNIT_WRITER, "supervision", "a.b.*", "homebrew"),
+        (RepairClass.EXTRA_ENTRY_LINK_WRITER, "user-files", f"{ALICE_HOME}/.config/myapp/links*", "mise"),
+    ],
+)
+def test_f5_broad_wildcard_writer_keys_refused_for_automated_burndown(
+    repair_class: RepairClass,
+    domain: str,
+    entry_id: str,
+    writer: str,
+) -> None:
+    """Automated extra-entry burn-down accepts exact keys only and refuses wildcard `*` keys."""
+    base = _baseline_goal()
+    defect = RepairDefect(
+        repair_class=repair_class,
+        domain=domain,
+        entry_id=entry_id,
+        writer=writer,
+        owner="alice" if repair_class is RepairClass.EXTRA_ENTRY_LINK_WRITER else None,
+    )
+    res = propose_repair(
+        doctor_report=_ok_doctor(),
+        baseline_goal=base,
+        defect=defect,
+        verify_fn=_always_verified,
+        pw_dir_resolver=_alice_resolver,
+    )
+    assert res.action is RepairAction.REFUSED
+    assert res.proposal is None
+
+    # Also refused via evaluate_candidate_repair direct path!
+    cand = copy.deepcopy(base)
+    kind = "unit-writer" if repair_class is RepairClass.EXTRA_ENTRY_UNIT_WRITER else "link-writer"
+    cand["domains"][domain]["entries"].setdefault(kind, {})[entry_id] = {
+        "state": "present",
+        "writer": writer,
+    }
+    res_eval = evaluate_candidate_repair(
+        doctor_report=_ok_doctor(),
+        baseline_goal=base,
+        candidate_goal=cand,
+        repair_class=repair_class,
+        verify_fn=_always_verified,
+        owner="alice" if kind == "link-writer" else None,
+        pw_dir_resolver=_alice_resolver,
+    )
+    assert res_eval.action is RepairAction.REFUSED
+    assert res_eval.proposal is None
