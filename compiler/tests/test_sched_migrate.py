@@ -158,14 +158,14 @@ def _sample_systemd_timer() -> str:
     )
 
 
-def _sample_systemd_service() -> str:
+def _sample_systemd_service(*, service_type: str = "simple") -> str:
     return textwrap.dedent(
-        """\
+        f"""\
         [Unit]
         Description=Synthetic nightly cleanup service
 
         [Service]
-        Type=oneshot
+        Type={service_type}
         WorkingDirectory=/home/bob/.local/state/synthetic-cleanup
         Environment=LOG_LEVEL=info "SYNTHETIC_API_KEY=secretspec:SYNTHETIC_API_KEY"
         ExecStart=/usr/local/bin/synthetic-cleanup --prune --days 14
@@ -184,15 +184,11 @@ def _sample_systemd_service() -> str:
 
 def test_launchd_plist_migration_full_schema_and_name_only_env() -> None:
     target = _darwin_target()
+    # Resident / RunAtLoad launchd user agent whose triggers Schema v11 executes faithfully.
     plist = _plist_bytes(
         {
             "Label": "com.example.synthetic.backup",
             "ProgramArguments": ["/usr/local/bin/synthetic-backup", "--mode", "incremental"],
-            "StartInterval": 900,
-            "StartCalendarInterval": [
-                {"Hour": 4, "Minute": 30},
-                {"Weekday": 0, "Hour": 2, "Minute": 0},
-            ],
             "WorkingDirectory": "/Users/alice/.local/state/synthetic-backup",
             "EnvironmentVariables": {
                 "LOG_LEVEL": "info",
@@ -231,8 +227,7 @@ def test_launchd_plist_migration_full_schema_and_name_only_env() -> None:
     assert desc["launchd_domain"] == "user-gui"
     assert desc["run_at_load"] is True
     assert desc["keep_alive"] is False
-    assert desc["schedule"]["start_interval_seconds"] == 900
-    assert len(desc["schedule"]["start_calendar_intervals"]) == 2
+    assert desc["schedule"] == {}
     assert desc["env_var_names"] == ["LOG_LEVEL", "SYNTHETIC_WEBHOOK_TOKEN", "TZ"]
     assert desc["standard_out_path"] == "/Users/alice/Library/Logs/synthetic-backup.out.log"
     assert desc["standard_error_path"] == "/Users/alice/Library/Logs/synthetic-backup.err.log"
@@ -277,6 +272,7 @@ def test_launchd_plist_migration_full_schema_and_name_only_env() -> None:
     assert schemas.errors("goal-file.schema.json", goal_doc) == []
 
     # Verify 3-stage handback checklist and separate retirement tombstones.
+    # Adopted service identity MUST NOT be tombstoned; only distinct legacy unmanaged files are retired.
     step_ids = [s["id"] for s in plan.legacy_handback_checklist]
     assert step_ids[:5] == [
         "freeze_legacy_writer",
@@ -286,12 +282,13 @@ def test_launchd_plist_migration_full_schema_and_name_only_env() -> None:
         "issue_separate_retirement_tombstones",
     ]
     assert plan.retirement_tombstones["separate_signed_release_required"] is True
-    assert plan.retirement_tombstones["entries"]["service"] == {
-        "com.example.synthetic.backup": {"state": "absent"}
-    }
+    assert "service" not in plan.retirement_tombstones["entries"]
     assert plan.retirement_tombstones["entries"]["file"] == {
         "/Users/alice/.config/legacy-sched/backup.state": {"state": "absent"}
     }
+    assert plan.legacy_handback_checklist[4]["targets"] == [
+        "/Users/alice/.config/legacy-sched/backup.state"
+    ]
 
     # Validate retirement tombstones inside a separate Goal File against schema/goal-file.schema.json.
     retire_goal = _wrap_goal_file(
@@ -302,12 +299,6 @@ def test_launchd_plist_migration_full_schema_and_name_only_env() -> None:
                 "coverage": "not-yet-migrated",
                 "entries": {
                     "file": plan.retirement_tombstones["entries"]["file"],
-                },
-            },
-            "supervision": {
-                "coverage": "not-yet-migrated",
-                "entries": {
-                    "service": plan.retirement_tombstones["entries"]["service"],
                 },
             },
         },
@@ -345,15 +336,60 @@ def test_launchd_unsupported_features_routed_to_not_migrated() -> None:
 
 def test_systemd_user_timer_and_service_migration() -> None:
     target = _linux_target()
-    plan = plan_schedule_migration(
+
+    # Timer + service pair parses cleanly in the read-only parser...
+    parsed_timer = parse_systemd_user_units(
+        unit_name="synthetic-cleanup.timer",
+        timer_text=_sample_systemd_timer(),
+        service_text=_sample_systemd_service(service_type="oneshot"),
+        timer_source_path="/home/bob/.config/systemd/user/synthetic-cleanup.timer",
+        service_source_path="/home/bob/.config/systemd/user/synthetic-cleanup.service",
+        target=target,
+    )
+    assert parsed_timer.timer_unit == "synthetic-cleanup.timer"
+    assert parsed_timer.service_unit == "synthetic-cleanup.service"
+    assert parsed_timer.on_calendar == ("*-*-* 03:15:00",)
+    assert parsed_timer.on_unit_active_sec == "6h"
+    assert parsed_timer.persistent is True
+    assert parsed_timer.env_var_names == ("LOG_LEVEL", "SYNTHETIC_API_KEY")
+
+    # ...and the planner routes timer-triggered jobs to `not_migrated` so schedule triggers
+    # are never silently dropped into a plain `.service` unit.
+    timer_plan = plan_schedule_migration(
         [
             LegacyScheduleInput(
                 kind="systemd",
                 unit_name="synthetic-cleanup.timer",
                 timer_text=_sample_systemd_timer(),
-                service_text=_sample_systemd_service(),
+                service_text=_sample_systemd_service(service_type="oneshot"),
                 timer_source_path="/home/bob/.config/systemd/user/synthetic-cleanup.timer",
                 service_source_path="/home/bob/.config/systemd/user/synthetic-cleanup.service",
+            )
+        ],
+        target,
+    )
+    assert timer_plan.adopt_entries["service_goal_entries"] == {}
+    assert timer_plan.retirement_tombstones["entries"] == {}
+    assert len(timer_plan.not_migrated) == 1
+    assert timer_plan.not_migrated[0]["job_id"] == "synthetic-cleanup.timer"
+    assert timer_plan.not_migrated[0]["unsupported_reason"] == "uncompilable_schedule_trigger"
+    assert timer_plan.not_migrated[0]["unsupported_features"] == [
+        "uncompilable_schedule_trigger:OnCalendar",
+        "uncompilable_schedule_trigger:OnUnitActiveSec",
+        "uncompilable_schedule_trigger:systemd_timer",
+    ]
+
+    # Service-only systemd user unit (no timer trigger) migrates cleanly into Schema v11,
+    # excludes its adopted service identity from retirement_tombstones, and retires only
+    # distinct legacy unmanaged files.
+    plan = plan_schedule_migration(
+        [
+            LegacyScheduleInput(
+                kind="systemd",
+                unit_name="synthetic-cleanup.service",
+                service_text=_sample_systemd_service(service_type="simple"),
+                service_source_path="/home/bob/.config/systemd/user/synthetic-cleanup.service",
+                legacy_unmanaged_files=("/home/bob/.config/legacy-sched/cleanup.state",),
             )
         ],
         target,
@@ -364,30 +400,25 @@ def test_systemd_user_timer_and_service_migration() -> None:
 
     desc_entry = plan.adopt_entries["unit_descriptors"]["synthetic-cleanup.service"]
     desc = desc_entry["descriptor"]
-    assert desc["timer_unit"] == "synthetic-cleanup.timer"
     assert desc["service_unit"] == "synthetic-cleanup.service"
     assert desc["description"] == "Synthetic nightly cleanup service"
     assert desc["command"] == ["/usr/local/bin/synthetic-cleanup", "--prune", "--days", "14"]
-    assert desc["schedule"] == {
-        "on_calendar": ["*-*-* 03:15:00"],
-        "on_unit_active_sec": "6h",
-        "persistent": True,
-    }
+    assert desc["schedule"] == {"persistent": False}
     assert desc["env_var_names"] == ["LOG_LEVEL", "SYNTHETIC_API_KEY"]
 
     svc_goal = plan.adopt_entries["service_goal_entries"]["synthetic-cleanup.service"]
     assert svc_goal["unit"] == {
-        "systemd": {"enabled": True, "restart": "on-failure", "wanted_by": "timers.target"}
+        "systemd": {"enabled": True, "restart": "on-failure", "wanted_by": "default.target"}
     }
     assert svc_goal["env"] == {
         "LOG_LEVEL": "LOG_LEVEL",
         "SYNTHETIC_API_KEY": "SYNTHETIC_API_KEY",
     }
 
-    # Both timer and service units get canonical state: "absent" tombstones.
-    assert plan.retirement_tombstones["entries"]["service"] == {
-        "synthetic-cleanup.service": {"state": "absent"},
-        "synthetic-cleanup.timer": {"state": "absent"},
+    # Adopted service identity MUST NOT be tombstoned; distinct legacy file IS tombstoned.
+    assert "service" not in plan.retirement_tombstones["entries"]
+    assert plan.retirement_tombstones["entries"]["file"] == {
+        "/home/bob/.config/legacy-sched/cleanup.state": {"state": "absent"}
     }
 
     # Validate emitted Site Models and Linux systemd Goal File against real schemas.
@@ -459,27 +490,35 @@ def test_crontab_simple_and_complex_entries_never_silently_mangled() -> None:
         """
     )
 
+    # Parser accurately separates the 1 portable 5-field direct command from the 6 complex lines.
+    parsed = parse_crontab(cron_text, job_id_prefix="ops", target=target)
+    portable = [e for e in parsed if e.unsupported_reason is None]
+    assert len(portable) == 1
+    assert portable[0].command_argv == ("/usr/local/bin/synthetic-compact", "--quiet")
+    assert portable[0].schedule_expr == "15 2 * * *"
+    assert portable[0].env_var_names == ("LOG_LEVEL", "TZ")
+
+    # Planner routes ALL 7 crontab entries to `not_migrated` (never emitting trigger-less services
+    # or retirement instructions for working cron schedules).
     plan = plan_schedule_migration(
         [LegacyScheduleInput(kind="crontab", crontab_text=cron_text, job_id_prefix="ops")],
         target,
     )
 
-    # Exactly the 1 portable direct command migrates cleanly.
-    assert len(plan.adopt_entries["unit_descriptors"]) == 1
-    only_desc = next(iter(plan.adopt_entries["unit_descriptors"].values()))["descriptor"]
-    assert only_desc["command"] == ["/usr/local/bin/synthetic-compact", "--quiet"]
-    assert only_desc["schedule"] == {"cron_5field": "15 2 * * *"}
-    assert only_desc["env_var_names"] == ["LOG_LEVEL", "TZ"]
-    assert len(plan.retirement_tombstones["manual_retirements"]) == 1
+    assert plan.adopt_entries["unit_descriptors"] == {}
+    assert plan.adopt_entries["service_goal_entries"] == {}
+    assert plan.retirement_tombstones["manual_retirements"] == []
+    assert plan.retirement_tombstones["entries"] == {}
 
-    # All 6 complex/non-portable entries are preserved in not_migrated with explicit reasons.
-    assert len(plan.not_migrated) == 6
+    assert len(plan.not_migrated) == 7
     reasons = {item["unsupported_reason"] for item in plan.not_migrated}
+    assert "uncompilable_schedule_trigger" in reasons
     assert "shell_metacharacters_require_manual_conversion" in reasons
     assert "non_portable_cron_extension" in reasons
     assert "shell_wrapper_requires_manual_conversion" in reasons
 
     all_features = {f for item in plan.not_migrated for f in item["unsupported_features"]}
+    assert "uncompilable_schedule_trigger:cron_5field" in all_features
     assert "shell_pipe" in all_features
     assert "shell_redirect" in all_features
     assert "shell_and_chain" in all_features
@@ -857,6 +896,15 @@ def test_platform_mismatch_refused() -> None:
 
 def test_deterministic_byte_identical_plan_across_input_orderings() -> None:
     target = _darwin_target()
+    plist_migratable = _plist_bytes(
+        {
+            "Label": "com.example.synthetic.resident",
+            "ProgramArguments": ["/usr/local/bin/synthetic-resident", "--serve"],
+            "RunAtLoad": True,
+            "KeepAlive": True,
+            "EnvironmentVariables": {"Z_VAR": "one", "A_VAR": "two"},
+        }
+    )
     plist_a = _plist_bytes(
         {
             "Label": "com.example.synthetic.alpha",
@@ -884,6 +932,11 @@ def test_deterministic_byte_identical_plan_across_input_orderings() -> None:
         job_id_prefix="cron",
     )
     batch = [
+        LegacyScheduleInput(
+            kind="launchd",
+            plist_bytes=plist_migratable,
+            legacy_unmanaged_files=("/Users/alice/.config/legacy-sched/resident.state",),
+        ),
         LegacyScheduleInput(kind="launchd", plist_bytes=plist_a),
         LegacyScheduleInput(kind="launchd", plist_bytes=plist_b),
         cron_in,
@@ -892,6 +945,8 @@ def test_deterministic_byte_identical_plan_across_input_orderings() -> None:
     baseline_plan = plan_schedule_migration(batch, target)
     baseline_bytes = baseline_plan.canonical_json_bytes()
     assert baseline_bytes == bytes(rfc8785.dumps(baseline_plan.to_dict()))
+    assert list(baseline_plan.adopt_entries["unit_descriptors"]) == ["com.example.synthetic.resident"]
+    assert len(baseline_plan.not_migrated) == 4
 
     rng = random.Random(20261218)
     for _ in range(10):
@@ -916,6 +971,11 @@ def test_deterministic_byte_identical_plan_across_input_orderings() -> None:
             cron_reversed,
             LegacyScheduleInput(kind="launchd", plist_bytes=plist_b),
             LegacyScheduleInput(kind="launchd", plist_bytes=plist_a),
+            LegacyScheduleInput(
+                kind="launchd",
+                plist_bytes=plist_migratable,
+                legacy_unmanaged_files=("/Users/alice/.config/legacy-sched/resident.state",),
+            ),
         ],
         target,
     )
@@ -934,7 +994,8 @@ def test_cli_round_trip_launchd_and_out_dir(tmp_path: Path, capsys: pytest.Captu
             {
                 "Label": "com.example.synthetic.cli",
                 "ProgramArguments": ["/usr/local/bin/synthetic-cli", "--check"],
-                "StartInterval": 600,
+                "RunAtLoad": True,
+                "KeepAlive": True,
                 "EnvironmentVariables": {"LOG_LEVEL": "info"},
             }
         )
@@ -971,6 +1032,7 @@ def test_cli_round_trip_launchd_and_out_dir(tmp_path: Path, capsys: pytest.Captu
     plan_obj = json.loads(captured.out)
     assert plan_obj["target"]["host_id"] == "workstation.example.invalid"
     assert "com.example.synthetic.cli" in plan_obj["adopt_entries"]["unit_descriptors"]
+    assert "service" not in plan_obj["retirement_tombstones"]["entries"]
 
     # Check emitted out_dir files and blob SHA-256 parity.
     assert (out_dir / "migration-plan.json").is_file()
@@ -987,7 +1049,7 @@ def test_cli_systemd_pair_and_manifest_round_trip(tmp_path: Path) -> None:
     timer_file = tmp_path / "synthetic-cleanup.timer"
     service_file = tmp_path / "synthetic-cleanup.service"
     timer_file.write_text(_sample_systemd_timer(), encoding="utf-8")
-    service_file.write_text(_sample_systemd_service(), encoding="utf-8")
+    service_file.write_text(_sample_systemd_service(service_type="oneshot"), encoding="utf-8")
 
     proc = subprocess.run(
         [
@@ -1019,11 +1081,11 @@ def test_cli_systemd_pair_and_manifest_round_trip(tmp_path: Path) -> None:
     )
     assert proc.returncode == 0, proc.stderr
     doc = json.loads(proc.stdout)
-    assert "synthetic-cleanup.service" in doc["adopt_entries"]["service_goal_entries"]
-    assert set(doc["retirement_tombstones"]["entries"]["service"]) == {
-        "synthetic-cleanup.service",
-        "synthetic-cleanup.timer",
-    }
+    assert doc["adopt_entries"]["service_goal_entries"] == {}
+    assert doc["retirement_tombstones"]["entries"] == {}
+    assert len(doc["not_migrated"]) == 1
+    assert doc["not_migrated"][0]["job_id"] == "synthetic-cleanup.timer"
+    assert doc["not_migrated"][0]["unsupported_reason"] == "uncompilable_schedule_trigger"
 
     # Manifest round-trip produces identical plan_sha256.
     manifest_file = tmp_path / "batch.json"
@@ -1035,7 +1097,7 @@ def test_cli_systemd_pair_and_manifest_round_trip(tmp_path: Path) -> None:
                         "kind": "systemd",
                         "unit_name": "synthetic-cleanup.timer",
                         "timer_text": _sample_systemd_timer(),
-                        "service_text": _sample_systemd_service(),
+                        "service_text": _sample_systemd_service(service_type="oneshot"),
                     }
                 ]
             }
@@ -1073,6 +1135,59 @@ def test_cli_systemd_pair_and_manifest_round_trip(tmp_path: Path) -> None:
     assert proc_m.returncode == 0, proc_m.stderr
     doc_m = json.loads(proc_m.stdout)
     assert doc_m["plan_sha256"] == doc["plan_sha256"]
+
+    # Service-only systemd manifest migrates cleanly without tombstoning the adopted service identity.
+    svc_manifest = tmp_path / "svc-only.json"
+    svc_manifest.write_text(
+        json.dumps(
+            {
+                "jobs": [
+                    {
+                        "kind": "systemd",
+                        "unit_name": "synthetic-cleanup.service",
+                        "service_text": _sample_systemd_service(service_type="simple"),
+                        "legacy_unmanaged_files": ["/home/bob/.config/legacy-sched/old.state"],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    proc_svc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "tendcf.sched_migrate",
+            "plan",
+            "--host-id",
+            "server.example.invalid",
+            "--platform",
+            "linux",
+            "--domain",
+            "sched-ops",
+            "--user-home-rel-root",
+            ".config/tendcf-schedules",
+            "--owner",
+            "bob",
+            "--group",
+            "users",
+            "--user-home",
+            "/home/bob",
+            "--manifest",
+            str(svc_manifest),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ, "PYTHONPATH": str(REPO_ROOT / "compiler")},
+    )
+    assert proc_svc.returncode == 0, proc_svc.stderr
+    doc_svc = json.loads(proc_svc.stdout)
+    assert "synthetic-cleanup.service" in doc_svc["adopt_entries"]["service_goal_entries"]
+    assert "service" not in doc_svc["retirement_tombstones"]["entries"]
+    assert doc_svc["retirement_tombstones"]["entries"]["file"] == {
+        "/home/bob/.config/legacy-sched/old.state": {"state": "absent"}
+    }
 
 
 def test_cli_refuses_symlinks_and_never_echoes_secret_on_stderr(
@@ -1165,9 +1280,18 @@ def test_launchd_single_dict_calendar_and_bool_int_trap_refused() -> None:
             "StartCalendarInterval": {"Hour": 5, "Minute": 0},
         }
     )
+    parsed = parse_launchd_plist(plist_single, target=target)
+    assert parsed.start_calendar_intervals == ({"Hour": 5, "Minute": 0},)
+
     plan = plan_schedule_migration([LegacyScheduleInput(kind="launchd", plist_bytes=plist_single)], target)
-    desc = plan.adopt_entries["unit_descriptors"]["com.example.synthetic.daily"]["descriptor"]
-    assert desc["schedule"]["start_calendar_intervals"] == [{"Hour": 5, "Minute": 0}]
+    assert plan.adopt_entries["unit_descriptors"] == {}
+    assert plan.retirement_tombstones["entries"] == {}
+    assert len(plan.not_migrated) == 1
+    assert plan.not_migrated[0]["job_id"] == "com.example.synthetic.daily"
+    assert plan.not_migrated[0]["unsupported_reason"] == "uncompilable_schedule_trigger"
+    assert plan.not_migrated[0]["unsupported_features"] == [
+        "uncompilable_schedule_trigger:StartCalendarInterval"
+    ]
 
     # Python bool is a subclass of int; StartInterval=True and Hour=True must fail closed.
     plist_bool_interval = _plist_bytes(
@@ -1207,13 +1331,28 @@ def test_systemd_multi_on_calendar_sorted_and_service_only() -> None:
         OnCalendar=*-*-* 18:00:00
         """
     )
+    parsed_a = parse_systemd_user_units(
+        unit_name="synthetic-multi.timer",
+        timer_text=timer_a,
+        service_text=_sample_systemd_service(service_type="oneshot"),
+        target=target,
+    )
+    parsed_b = parse_systemd_user_units(
+        unit_name="synthetic-multi.timer",
+        timer_text=timer_b,
+        service_text=_sample_systemd_service(service_type="oneshot"),
+        target=target,
+    )
+    assert parsed_a.on_calendar == ("*-*-* 06:00:00", "*-*-* 18:00:00")
+    assert parsed_b.on_calendar == ("*-*-* 06:00:00", "*-*-* 18:00:00")
+
     plan_a = plan_schedule_migration(
         [
             LegacyScheduleInput(
                 kind="systemd",
                 unit_name="synthetic-multi.timer",
                 timer_text=timer_a,
-                service_text=_sample_systemd_service(),
+                service_text=_sample_systemd_service(service_type="oneshot"),
             )
         ],
         target,
@@ -1224,29 +1363,34 @@ def test_systemd_multi_on_calendar_sorted_and_service_only() -> None:
                 kind="systemd",
                 unit_name="synthetic-multi.timer",
                 timer_text=timer_b,
-                service_text=_sample_systemd_service(),
+                service_text=_sample_systemd_service(service_type="oneshot"),
             )
         ],
         target,
     )
     assert plan_a.canonical_json_bytes() == plan_b.canonical_json_bytes()
-    desc = plan_a.adopt_entries["unit_descriptors"]["synthetic-multi.service"]["descriptor"]
-    assert desc["schedule"]["on_calendar"] == ["*-*-* 06:00:00", "*-*-* 18:00:00"]
+    assert plan_a.adopt_entries["unit_descriptors"] == {}
+    assert plan_a.retirement_tombstones["entries"] == {}
+    assert len(plan_a.not_migrated) == 1
+    assert plan_a.not_migrated[0]["unsupported_reason"] == "uncompilable_schedule_trigger"
+    assert plan_a.not_migrated[0]["unsupported_features"] == [
+        "uncompilable_schedule_trigger:OnCalendar",
+        "uncompilable_schedule_trigger:systemd_timer",
+    ]
 
-    # Service-only unit (no timer) migrates cleanly and tombstones only the .service unit.
+    # Service-only unit (no timer) migrates cleanly and NEVER tombstones its own adopted identity.
     plan_svc = plan_schedule_migration(
         [
             LegacyScheduleInput(
                 kind="systemd",
                 unit_name="synthetic-worker.service",
-                service_text=_sample_systemd_service(),
+                service_text=_sample_systemd_service(service_type="simple"),
             )
         ],
         target,
     )
-    assert plan_svc.retirement_tombstones["entries"]["service"] == {
-        "synthetic-worker.service": {"state": "absent"}
-    }
+    assert "synthetic-worker.service" in plan_svc.adopt_entries["service_goal_entries"]
+    assert plan_svc.retirement_tombstones["entries"] == {}
 
 
 def test_crontab_non_portable_extensions_and_root_spool_refusal() -> None:
@@ -1311,8 +1455,11 @@ def test_cli_crontab_round_trip_and_symlink_out_dir_refused(
     out = capsys.readouterr()
     assert rc == 0, out.err
     doc = json.loads(out.out)
-    assert len(doc["adopt_entries"]["unit_descriptors"]) == 1
-    assert len(doc["retirement_tombstones"]["manual_retirements"]) == 1
+    assert doc["adopt_entries"]["unit_descriptors"] == {}
+    assert doc["retirement_tombstones"]["manual_retirements"] == []
+    assert doc["retirement_tombstones"]["entries"] == {}
+    assert len(doc["not_migrated"]) == 1
+    assert doc["not_migrated"][0]["unsupported_reason"] == "uncompilable_schedule_trigger"
 
     # Symlink --out-dir must be refused fail-closed.
     real_out = tmp_path / "real_out"
@@ -1346,3 +1493,331 @@ def test_cli_crontab_round_trip_and_symlink_out_dir_refused(
     err_out = capsys.readouterr()
     assert rc_out == 2
     assert "ERROR" in err_out.err
+
+
+# ---------------------------------------------------------------------------
+# 7. P1 regression tests: trigger fidelity, tombstone identity exclusion,
+#    and migration-gated legacy file retirement
+# ---------------------------------------------------------------------------
+
+
+def test_p1_periodic_schedule_triggers_never_silently_dropped() -> None:
+    mac_target = _darwin_target()
+
+    # 1. Launchd StartInterval=900 with no RunAtLoad/KeepAlive -> not_migrated, never trigger-less service.
+    plist_interval_only = _plist_bytes(
+        {
+            "Label": "com.example.synthetic.intervalonly",
+            "ProgramArguments": ["/usr/local/bin/synthetic-poll"],
+            "StartInterval": 900,
+        }
+    )
+    # 2. Launchd StartInterval=900 WITH RunAtLoad=True -> STILL not_migrated so StartInterval is never dropped.
+    plist_interval_and_run = _plist_bytes(
+        {
+            "Label": "com.example.synthetic.intervalrun",
+            "ProgramArguments": ["/usr/local/bin/synthetic-poll", "--boot"],
+            "StartInterval": 900,
+            "RunAtLoad": True,
+        }
+    )
+    # 3. Launchd StartInterval + WatchPaths -> reports BOTH unsupported plist key and uncompilable trigger.
+    plist_both = _plist_bytes(
+        {
+            "Label": "com.example.synthetic.both",
+            "ProgramArguments": ["/usr/local/bin/synthetic-poll", "--watch"],
+            "StartInterval": 60,
+            "WatchPaths": ["/Users/alice/.local/state/watch-dir"],
+        }
+    )
+    # 4. Launchd StartCalendarInterval -> not_migrated.
+    plist_calendar = _plist_bytes(
+        {
+            "Label": "com.example.synthetic.cal",
+            "ProgramArguments": ["/usr/local/bin/synthetic-cal"],
+            "StartCalendarInterval": [{"Hour": 4, "Minute": 30}],
+        }
+    )
+
+    plan_mac = plan_schedule_migration(
+        [
+            LegacyScheduleInput(kind="launchd", plist_bytes=plist_interval_only),
+            LegacyScheduleInput(kind="launchd", plist_bytes=plist_interval_and_run),
+            LegacyScheduleInput(kind="launchd", plist_bytes=plist_both),
+            LegacyScheduleInput(kind="launchd", plist_bytes=plist_calendar),
+        ],
+        mac_target,
+    )
+    assert plan_mac.adopt_entries["service_goal_entries"] == {}
+    assert plan_mac.adopt_entries["unit_descriptors"] == {}
+    assert plan_mac.retirement_tombstones["entries"] == {}
+    by_id = {item["job_id"]: item for item in plan_mac.not_migrated}
+    assert set(by_id) == {
+        "com.example.synthetic.intervalonly",
+        "com.example.synthetic.intervalrun",
+        "com.example.synthetic.both",
+        "com.example.synthetic.cal",
+    }
+    assert by_id["com.example.synthetic.intervalonly"]["unsupported_reason"] == "uncompilable_schedule_trigger"
+    assert by_id["com.example.synthetic.intervalonly"]["unsupported_features"] == [
+        "uncompilable_schedule_trigger:StartInterval"
+    ]
+    assert by_id["com.example.synthetic.intervalrun"]["unsupported_reason"] == "uncompilable_schedule_trigger"
+    assert by_id["com.example.synthetic.both"]["unsupported_reason"] == "unsupported_launchd_features"
+    assert by_id["com.example.synthetic.both"]["unsupported_features"] == [
+        "uncompilable_schedule_trigger:StartInterval",
+        "unsupported_plist_key:WatchPaths",
+    ]
+    assert by_id["com.example.synthetic.cal"]["unsupported_features"] == [
+        "uncompilable_schedule_trigger:StartCalendarInterval"
+    ]
+
+    # Comprehensive coverage MUST fail closed when a periodic launchd job cannot be compiled.
+    with pytest.raises(TargetConfigError, match="comprehensive"):
+        plan_schedule_migration(
+            [LegacyScheduleInput(kind="launchd", plist_bytes=plist_interval_only)],
+            _darwin_target(coverage="comprehensive"),
+        )
+
+    # 5. Crontab portable 5-field entries on both darwin and linux -> not_migrated, never trigger-less services.
+    for tgt in (_darwin_target(), _linux_target()):
+        plan_cron = plan_schedule_migration(
+            [
+                LegacyScheduleInput(
+                    kind="crontab",
+                    crontab_text="*/15 * * * * /usr/local/bin/synthetic-heartbeat --ping\n",
+                )
+            ],
+            tgt,
+        )
+        assert plan_cron.adopt_entries["service_goal_entries"] == {}
+        assert plan_cron.retirement_tombstones["manual_retirements"] == []
+        assert len(plan_cron.not_migrated) == 1
+        assert plan_cron.not_migrated[0]["unsupported_reason"] == "uncompilable_schedule_trigger"
+        assert plan_cron.not_migrated[0]["unsupported_features"] == [
+            "uncompilable_schedule_trigger:cron_5field"
+        ]
+
+    # 6. Systemd timer with OnUnitActiveSec only -> not_migrated, never dropped into a plain service.
+    timer_interval_only = "[Timer]\nOnUnitActiveSec=15m\n"
+    plan_lin = plan_schedule_migration(
+        [
+            LegacyScheduleInput(
+                kind="systemd",
+                unit_name="synthetic-poll.timer",
+                timer_text=timer_interval_only,
+                service_text=_sample_systemd_service(service_type="oneshot"),
+            )
+        ],
+        _linux_target(),
+    )
+    assert plan_lin.adopt_entries["service_goal_entries"] == {}
+    assert plan_lin.retirement_tombstones["entries"] == {}
+    assert len(plan_lin.not_migrated) == 1
+    assert plan_lin.not_migrated[0]["unsupported_features"] == [
+        "uncompilable_schedule_trigger:OnUnitActiveSec",
+        "uncompilable_schedule_trigger:systemd_timer",
+    ]
+
+
+def test_p1_adopted_service_identities_excluded_from_retirement_tombstones() -> None:
+    # Darwin launchd in-place adoption preserves the adopted label and excludes it from tombstones.
+    mac_target = _darwin_target()
+    plist_resident = _plist_bytes(
+        {
+            "Label": "com.example.synthetic.daemon",
+            "ProgramArguments": ["/usr/local/bin/synthetic-daemon"],
+            "RunAtLoad": True,
+            "KeepAlive": True,
+        }
+    )
+    plan_mac_no_files = plan_schedule_migration(
+        [LegacyScheduleInput(kind="launchd", plist_bytes=plist_resident)],
+        mac_target,
+    )
+    assert "com.example.synthetic.daemon" in plan_mac_no_files.adopt_entries["service_goal_entries"]
+    assert plan_mac_no_files.retirement_tombstones["entries"] == {}
+    assert plan_mac_no_files.legacy_handback_checklist[4]["targets"] == []
+
+    # With a distinct legacy unmanaged file, ONLY that file is tombstoned (never the service label).
+    plan_mac_with_file = plan_schedule_migration(
+        [
+            LegacyScheduleInput(
+                kind="launchd",
+                plist_bytes=plist_resident,
+                legacy_unmanaged_files=("/Users/alice/.config/legacy-sched/daemon.state",),
+            )
+        ],
+        mac_target,
+    )
+    assert "com.example.synthetic.daemon" in plan_mac_with_file.adopt_entries["service_goal_entries"]
+    assert "service" not in plan_mac_with_file.retirement_tombstones["entries"]
+    assert plan_mac_with_file.retirement_tombstones["entries"]["file"] == {
+        "/Users/alice/.config/legacy-sched/daemon.state": {"state": "absent"}
+    }
+    assert "com.example.synthetic.daemon" not in plan_mac_with_file.legacy_handback_checklist[4]["targets"]
+
+    # Linux systemd service-only in-place adoption excludes the adopted unit from tombstones.
+    lin_target = _linux_target()
+    plan_lin = plan_schedule_migration(
+        [
+            LegacyScheduleInput(
+                kind="systemd",
+                unit_name="synthetic-daemon.service",
+                service_text=_sample_systemd_service(service_type="simple"),
+                legacy_unmanaged_files=("/home/bob/.config/legacy-sched/daemon.state",),
+            )
+        ],
+        lin_target,
+    )
+    assert "synthetic-daemon.service" in plan_lin.adopt_entries["service_goal_entries"]
+    assert "service" not in plan_lin.retirement_tombstones["entries"]
+    assert plan_lin.retirement_tombstones["entries"]["file"] == {
+        "/home/bob/.config/legacy-sched/daemon.state": {"state": "absent"}
+    }
+    assert "synthetic-daemon.service" not in plan_lin.legacy_handback_checklist[4]["targets"]
+
+    # Adopted descriptor destination colliding with legacy_unmanaged_files must fail closed.
+    descriptor_dest = f"{mac_target.dest_root_abs}/com.example.synthetic.daemon.schedule.json"
+    with pytest.raises(DuplicateScheduleError, match="collides"):
+        plan_schedule_migration(
+            [
+                LegacyScheduleInput(
+                    kind="launchd",
+                    plist_bytes=plist_resident,
+                    legacy_unmanaged_files=(descriptor_dest,),
+                )
+            ],
+            mac_target,
+        )
+
+
+def test_p1_legacy_file_retirement_gated_on_successful_migration() -> None:
+    mac_target = _darwin_target()
+    plist_ok = _plist_bytes(
+        {
+            "Label": "com.example.synthetic.good",
+            "ProgramArguments": ["/usr/local/bin/synthetic-good"],
+            "RunAtLoad": True,
+        }
+    )
+    plist_unsupported = _plist_bytes(
+        {
+            "Label": "com.example.synthetic.badwatch",
+            "ProgramArguments": ["/usr/local/bin/synthetic-badwatch"],
+            "WatchPaths": ["/Users/alice/.local/state/watch-dir"],
+        }
+    )
+    plist_periodic = _plist_bytes(
+        {
+            "Label": "com.example.synthetic.periodic",
+            "ProgramArguments": ["/usr/local/bin/synthetic-periodic"],
+            "StartInterval": 300,
+        }
+    )
+
+    # 1. Unmigrated launchd inputs (unsupported feature OR periodic trigger) MUST NOT emit file tombstones.
+    plan_unmigrated_mac = plan_schedule_migration(
+        [
+            LegacyScheduleInput(
+                kind="launchd",
+                plist_bytes=plist_unsupported,
+                legacy_unmanaged_files=("/Users/alice/.config/legacy-sched/badwatch.state",),
+            ),
+            LegacyScheduleInput(
+                kind="launchd",
+                plist_bytes=plist_periodic,
+                legacy_unmanaged_files=("/Users/alice/.config/legacy-sched/periodic.state",),
+            ),
+            LegacyScheduleInput(
+                kind="crontab",
+                crontab_text="0 3 * * * /usr/local/bin/synthetic-cron\n",
+                legacy_unmanaged_files=("/Users/alice/.config/legacy-sched/user.crontab",),
+            ),
+        ],
+        mac_target,
+    )
+    assert plan_unmigrated_mac.adopt_entries["service_goal_entries"] == {}
+    assert plan_unmigrated_mac.retirement_tombstones["entries"] == {}
+    assert plan_unmigrated_mac.legacy_handback_checklist[4]["targets"] == []
+
+    # 2. Mixed macOS batch: only the migrated job's exclusive legacy file is tombstoned;
+    # the unmigrated job's file AND any shared file referenced by both jobs are retained
+    # regardless of input ordering.
+    in_good = LegacyScheduleInput(
+        kind="launchd",
+        plist_bytes=plist_ok,
+        legacy_unmanaged_files=(
+            "/Users/alice/.config/legacy-sched/good-only.state",
+            "/Users/alice/.config/legacy-sched/shared.conf",
+        ),
+    )
+    in_bad = LegacyScheduleInput(
+        kind="launchd",
+        plist_bytes=plist_unsupported,
+        legacy_unmanaged_files=(
+            "/Users/alice/.config/legacy-sched/bad-only.state",
+            "/Users/alice/.config/legacy-sched/shared.conf",
+        ),
+    )
+    plan_mix_a = plan_schedule_migration([in_good, in_bad], mac_target)
+    plan_mix_b = plan_schedule_migration([in_bad, in_good], mac_target)
+    assert plan_mix_a.canonical_json_bytes() == plan_mix_b.canonical_json_bytes()
+    assert list(plan_mix_a.adopt_entries["service_goal_entries"]) == ["com.example.synthetic.good"]
+    assert plan_mix_a.retirement_tombstones["entries"] == {
+        "file": {"/Users/alice/.config/legacy-sched/good-only.state": {"state": "absent"}}
+    }
+    assert plan_mix_a.legacy_handback_checklist[4]["targets"] == [
+        "/Users/alice/.config/legacy-sched/good-only.state"
+    ]
+
+    # 3. Mixed Linux batch (systemd service + systemd timer + crontab): only migrated service's
+    # exclusive file is tombstoned; timer, crontab, and shared files are never tombstoned.
+    lin_target = _linux_target()
+    lin_good = LegacyScheduleInput(
+        kind="systemd",
+        unit_name="synthetic-good.service",
+        service_text=_sample_systemd_service(service_type="simple"),
+        legacy_unmanaged_files=(
+            "/home/bob/.config/legacy-sched/good-only.state",
+            "/home/bob/.config/legacy-sched/shared.env",
+        ),
+    )
+    lin_timer = LegacyScheduleInput(
+        kind="systemd",
+        unit_name="synthetic-timer.timer",
+        timer_text=_sample_systemd_timer(),
+        service_text=_sample_systemd_service(service_type="oneshot"),
+        legacy_unmanaged_files=(
+            "/home/bob/.config/legacy-sched/timer-only.state",
+            "/home/bob/.config/legacy-sched/shared.env",
+        ),
+    )
+    lin_cron = LegacyScheduleInput(
+        kind="crontab",
+        crontab_text=(
+            "15 2 * * * /usr/local/bin/synthetic-a\n"
+            "0 4 * * * /usr/local/bin/synthetic-b | /usr/bin/cat\n"
+        ),
+        legacy_unmanaged_files=("/home/bob/.config/legacy-sched/shared.crontab",),
+    )
+    plan_lin_a = plan_schedule_migration([lin_good, lin_timer, lin_cron], lin_target)
+    plan_lin_b = plan_schedule_migration([lin_cron, lin_timer, lin_good], lin_target)
+    assert plan_lin_a.canonical_json_bytes() == plan_lin_b.canonical_json_bytes()
+    assert list(plan_lin_a.adopt_entries["service_goal_entries"]) == ["synthetic-good.service"]
+    assert plan_lin_a.retirement_tombstones["entries"] == {
+        "file": {"/home/bob/.config/legacy-sched/good-only.state": {"state": "absent"}}
+    }
+
+    # 4. E9 privileged destination validation STILL fails closed even on unmigrated inputs.
+    with pytest.raises(PrivilegedDestinationError):
+        plan_schedule_migration(
+            [
+                LegacyScheduleInput(
+                    kind="launchd",
+                    plist_bytes=plist_unsupported,
+                    legacy_unmanaged_files=("/Users/alice/.ssh/config",),
+                )
+            ],
+            mac_target,
+        )

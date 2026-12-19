@@ -8,14 +8,20 @@ single-writer `tendcf` Schema v11 migration plan:
 1. `adopt_entries`: canonical Schema v11-compatible `user-scope` and `service`
    Site Model declarations plus content-addressed unit descriptor blobs
    (`targets/blobs/sha256-<hex>`) with deterministic SHA-256 digests and sorted
-   keys, alongside an explicit `not_migrated` list for any unsupported features
-   (never silent drops).
+   keys for jobs whose runtime triggers Schema v11 can execute faithfully,
+   alongside an explicit `not_migrated` list for any unsupported features or
+   periodic schedule triggers (`StartInterval`, `StartCalendarInterval`,
+   `OnCalendar`, `OnUnitActiveSec`, and POSIX `crontab` 5-field schedules) that
+   Schema v11 `service` entries cannot actuate (never silent drops).
 2. `legacy_handback_checklist`: explicit `N5` / Stage 12 single-writer handback
    steps (freeze/disable legacy writer first, verify `doctor` clean, commit new
    capsule generation, verify legacy writer quiesced, then issue a separate
-   signed `state: "absent"` retirement release).
+   signed `state: "absent"` retirement release for distinct retired legacy
+   resources only).
 3. `retirement_tombstones`: canonical `state: "absent"` tombstone entries ready
-   for a separate signed retirement release once migration is verified.
+   for a separate signed retirement release once migration is verified,
+   strictly excluding in-place adopted service identities and gating legacy
+   unmanaged file retirement on successful migration.
 
 Security & correctness invariants enforced fail-closed:
 - Pure offline compiler planner: zero host command execution (`launchctl`,
@@ -1617,7 +1623,9 @@ def parse_crontab(
 ) -> list[ParsedCrontabEntry]:
     """Read-only parser for user POSIX crontab text.
 
-    Simple direct commands with portable 5-field schedules migrate cleanly;
+    Portable 5-field schedules with direct commands parse cleanly with
+    `unsupported_reason=None` (and are held in `not_migrated` by the Schema v11
+    planner until native periodic schedule triggers are supported);
     non-portable extensions (`@reboot`, `L`/`W`/`#`, `%` stdin) and shell
     metacharacters (`|`, `;`, `&&`, `` ` ``, `$(`, redirects, shell wrappers)
     are explicitly flagged with `unsupported_reason` instead of silently dropped.
@@ -1856,21 +1864,6 @@ def _derive_service_name(unit_id: str) -> str:
     return slug
 
 
-def _cron_target_unit_id(entry_id: str, target: MigrationTarget) -> str:
-    if target.platform == "darwin":
-        dom_alnum = (re.sub(r"[^a-z0-9]", "", target.domain.lower()) or "sched")[:32]
-        if not dom_alnum[0].isalpha():
-            dom_alnum = f"d{dom_alnum}"[:32]
-        safe_seg = (re.sub(r"[^A-Za-z0-9_-]+", "-", entry_id).strip("-") or "job")[:64].rstrip("-") or "job"
-        if not safe_seg[0].isalnum():
-            safe_seg = f"j{safe_seg}"[:64]
-        return f"migrated.{dom_alnum}.{safe_seg}"
-    safe_stem = (re.sub(r"[^A-Za-z0-9._-]+", "-", entry_id).strip("-") or "job")[:64].rstrip("-") or "job"
-    if not safe_stem[0].isalnum():
-        safe_stem = f"j{safe_stem}"[:64]
-    return f"{safe_stem}.service"
-
-
 def _descriptor_artifact_filename(unit_id: str) -> str:
     safe = re.sub(r"[^A-Za-z0-9._-]+", "-", unit_id).strip(".-") or "schedule"
     return f"{safe}.schedule.json"
@@ -1950,8 +1943,8 @@ def _build_handback_checklist(
             "gate": "E4",
             "description": (
                 "Issue a SEPARATE signed Schema v11 retirement release containing `retirement_tombstones` "
-                "(`state: \"absent\"`) with fresh per-change owner consent to remove retired legacy "
-                "unmanaged units/files."
+                "(`state: \"absent\"`) with fresh per-change owner consent to remove distinct retired legacy "
+                "unmanaged files/units (in-place adopted service identities are preserved and never tombstoned)."
                 + (
                     " Manually remove migrated legacy user crontab blocks once capsule execution is verified."
                     if has_crontab_migrations
@@ -2000,7 +1993,14 @@ def plan_schedule_migration(
 
     Refuses privileged/system schedules, E9 privileged destinations, duplicate
     labels/unit names, traversal/symlinks, embedded secret values, and malformed
-    inputs fail-closed. Output is byte-identical regardless of input ordering.
+    inputs fail-closed. Jobs with periodic schedule triggers that Schema v11
+    `service` entries cannot execute (`StartInterval`, `StartCalendarInterval`,
+    systemd `.timer`/`OnCalendar`/`OnUnitActiveSec`, and POSIX `crontab`
+    5-field schedules) are routed to `not_migrated` instead of silently dropping
+    their triggers. In-place adopted service identities are excluded from
+    `retirement_tombstones`, and legacy unmanaged files are retired only when
+    every job referencing them migrated cleanly. Output is byte-identical
+    regardless of input ordering.
     """
     if not isinstance(target, MigrationTarget):
         raise TargetConfigError("target must be a MigrationTarget instance")
@@ -2020,6 +2020,7 @@ def plan_schedule_migration(
     tombstone_services: dict[str, dict[str, str]] = {}
     tombstone_files: dict[str, dict[str, str]] = {}
     tombstone_files_folded: set[str] = set()
+    retained_legacy_files_folded: set[str] = set()
     manual_retirements: list[dict[str, Any]] = []
     has_crontab_migrations = False
 
@@ -2031,11 +2032,25 @@ def plan_schedule_migration(
             )
         seen_job_ids_folded.add(folded)
 
-    def _register_legacy_files(paths: Sequence[str], *, job_ref: str) -> None:
+    def _validate_legacy_files(paths: Sequence[str], *, job_ref: str) -> None:
+        local_seen: set[str] = set()
         for fp in paths:
             _validate_non_privileged_destination(
                 fp, target=target, label=f"legacy_unmanaged_file for {_opaque_token(job_ref)}"
             )
+            norm = darwin_norm_key(fp)
+            if norm in local_seen:
+                raise DuplicateScheduleError(
+                    f"duplicate legacy unmanaged retirement file path {fp!r}"
+                )
+            local_seen.add(norm)
+
+    def _retain_legacy_files(paths: Sequence[str]) -> None:
+        for fp in paths:
+            retained_legacy_files_folded.add(darwin_norm_key(fp))
+
+    def _register_legacy_files(paths: Sequence[str]) -> None:
+        for fp in paths:
             norm = darwin_norm_key(fp)
             if norm in tombstone_files_folded:
                 raise DuplicateScheduleError(
@@ -2059,26 +2074,37 @@ def plan_schedule_migration(
                 inp.plist_bytes, source_path=inp.source_path, target=target
             )
             _register_unique_id(parsed_l.label, context="launchd")
-            _register_legacy_files(inp.legacy_unmanaged_files, job_ref=parsed_l.label)
+            _validate_legacy_files(inp.legacy_unmanaged_files, job_ref=parsed_l.label)
 
-            if parsed_l.unsupported_features:
+            # Schema v11 `unit.launchd` renders only `domain`, `run_at_load`, and `keep_alive`.
+            # Any periodic schedule trigger (`StartInterval`, `StartCalendarInterval`) cannot be
+            # actuated by Schema v11 `service` entries and must be routed to `not_migrated`
+            # rather than silently dropped.
+            schedule_unsupported_l: list[str] = []
+            if parsed_l.start_interval is not None:
+                schedule_unsupported_l.append("uncompilable_schedule_trigger:StartInterval")
+            if parsed_l.start_calendar_intervals:
+                schedule_unsupported_l.append("uncompilable_schedule_trigger:StartCalendarInterval")
+            all_unsupported_l = sorted(set(parsed_l.unsupported_features) | set(schedule_unsupported_l))
+
+            if all_unsupported_l:
+                _retain_legacy_files(inp.legacy_unmanaged_files)
+                reason_l = (
+                    "unsupported_launchd_features"
+                    if parsed_l.unsupported_features
+                    else "uncompilable_schedule_trigger"
+                )
                 not_migrated_items.append(
                     {
                         "action_required": "manual_conversion",
                         "job_id": parsed_l.label,
                         "source_kind": "launchd",
                         "source_path": parsed_l.source_path,
-                        "unsupported_features": list(parsed_l.unsupported_features),
-                        "unsupported_reason": "unsupported_launchd_features",
+                        "unsupported_features": all_unsupported_l,
+                        "unsupported_reason": reason_l,
                     }
                 )
                 continue
-
-            schedule_spec: dict[str, Any] = {}
-            if parsed_l.start_interval is not None:
-                schedule_spec["start_interval_seconds"] = parsed_l.start_interval
-            if parsed_l.start_calendar_intervals:
-                schedule_spec["start_calendar_intervals"] = list(parsed_l.start_calendar_intervals)
 
             descriptor: dict[str, Any] = {
                 "command": list(parsed_l.program_arguments),
@@ -2089,7 +2115,7 @@ def plan_schedule_migration(
                 "launchd_domain": parsed_l.launchd_domain,
                 "platform": target.platform,
                 "run_at_load": parsed_l.run_at_load,
-                "schedule": schedule_spec,
+                "schedule": {},
                 "schema_version": GOAL_FILE_SCHEMA_VERSION,
                 "source_kind": "launchd",
                 "unit_id": parsed_l.label,
@@ -2142,7 +2168,9 @@ def plan_schedule_migration(
                 site_service["env"] = dict(parsed_l.env_secretspec_map)
                 goal_service["env"] = dict(parsed_l.env_secretspec_map)
 
-            tombstone_services[parsed_l.label] = {"state": "absent"}
+            # In-place adoption preserves `parsed_l.label` as the active service identity;
+            # never emit a `state: "absent"` service tombstone for an adopted service.
+            _register_legacy_files(inp.legacy_unmanaged_files)
             migrated_jobs.append(
                 {
                     "unit_id": parsed_l.label,
@@ -2173,26 +2201,38 @@ def plan_schedule_migration(
             _register_unique_id(parsed_s.service_unit, context="systemd-service")
             if parsed_s.timer_unit is not None:
                 _register_unique_id(parsed_s.timer_unit, context="systemd-timer")
-            _register_legacy_files(inp.legacy_unmanaged_files, job_ref=parsed_s.service_unit)
+            _validate_legacy_files(inp.legacy_unmanaged_files, job_ref=parsed_s.service_unit)
 
-            if parsed_s.unsupported_features:
+            # Schema v11 `unit.systemd` renders only a `.service` unit (`enabled`, `restart`,
+            # `wanted_by`). Timer units and periodic triggers (`OnCalendar`, `OnUnitActiveSec`)
+            # cannot be actuated by Schema v11 `service` entries and must be routed to `not_migrated`.
+            schedule_unsupported_s: list[str] = []
+            if parsed_s.timer_unit is not None:
+                schedule_unsupported_s.append("uncompilable_schedule_trigger:systemd_timer")
+            if parsed_s.on_calendar:
+                schedule_unsupported_s.append("uncompilable_schedule_trigger:OnCalendar")
+            if parsed_s.on_unit_active_sec is not None:
+                schedule_unsupported_s.append("uncompilable_schedule_trigger:OnUnitActiveSec")
+            all_unsupported_s = sorted(set(parsed_s.unsupported_features) | set(schedule_unsupported_s))
+
+            if all_unsupported_s:
+                _retain_legacy_files(inp.legacy_unmanaged_files)
+                reason_s = (
+                    "unsupported_systemd_features"
+                    if parsed_s.unsupported_features
+                    else "uncompilable_schedule_trigger"
+                )
                 not_migrated_items.append(
                     {
                         "action_required": "manual_conversion",
                         "job_id": parsed_s.timer_unit or parsed_s.service_unit,
                         "source_kind": "systemd",
                         "source_path": parsed_s.source_paths[0] if parsed_s.source_paths else None,
-                        "unsupported_features": list(parsed_s.unsupported_features),
-                        "unsupported_reason": "unsupported_systemd_features",
+                        "unsupported_features": all_unsupported_s,
+                        "unsupported_reason": reason_s,
                     }
                 )
                 continue
-
-            schedule_spec_s: dict[str, Any] = {"persistent": parsed_s.persistent}
-            if parsed_s.on_calendar:
-                schedule_spec_s["on_calendar"] = list(parsed_s.on_calendar)
-            if parsed_s.on_unit_active_sec is not None:
-                schedule_spec_s["on_unit_active_sec"] = parsed_s.on_unit_active_sec
 
             descriptor_s: dict[str, Any] = {
                 "command": list(parsed_s.exec_start),
@@ -2201,7 +2241,7 @@ def plan_schedule_migration(
                 "host_id": target.host_id,
                 "platform": target.platform,
                 "restart": parsed_s.restart,
-                "schedule": schedule_spec_s,
+                "schedule": {"persistent": parsed_s.persistent},
                 "schema_version": GOAL_FILE_SCHEMA_VERSION,
                 "service_unit": parsed_s.service_unit,
                 "source_kind": "systemd",
@@ -2209,8 +2249,6 @@ def plan_schedule_migration(
                 "wanted_by": parsed_s.wanted_by,
                 "working_dir": parsed_s.working_directory,
             }
-            if parsed_s.timer_unit is not None:
-                descriptor_s["timer_unit"] = parsed_s.timer_unit
             if parsed_s.description is not None:
                 descriptor_s["description"] = parsed_s.description
 
@@ -2253,10 +2291,9 @@ def plan_schedule_migration(
                 site_service_s["env"] = dict(parsed_s.env_secretspec_map)
                 goal_service_s["env"] = dict(parsed_s.env_secretspec_map)
 
-            tombstone_services[parsed_s.service_unit] = {"state": "absent"}
-            if parsed_s.timer_unit is not None:
-                tombstone_services[parsed_s.timer_unit] = {"state": "absent"}
-
+            # In-place adoption preserves `parsed_s.service_unit` as the active service identity;
+            # never emit a `state: "absent"` service tombstone for an adopted service.
+            _register_legacy_files(inp.legacy_unmanaged_files)
             migrated_jobs.append(
                 {
                     "unit_id": parsed_s.service_unit,
@@ -2278,7 +2315,13 @@ def plan_schedule_migration(
             )
             if not parsed_cron_list:
                 raise MalformedScheduleError(f"crontab input[{idx}] contains no schedule entries")
-            _register_legacy_files(inp.legacy_unmanaged_files, job_ref=inp.job_id_prefix or f"crontab-{idx}")
+            _validate_legacy_files(
+                inp.legacy_unmanaged_files, job_ref=inp.job_id_prefix or f"crontab-{idx}"
+            )
+            # Schema v11 `service` entries have no executable periodic cron trigger; retain every
+            # crontab entry in `not_migrated` and never retire legacy crontab files while any
+            # contained entry remains unmigrated.
+            _retain_legacy_files(inp.legacy_unmanaged_files)
 
             for centry in parsed_cron_list:
                 _register_unique_id(centry.entry_id, context="crontab")
@@ -2295,95 +2338,14 @@ def plan_schedule_migration(
                     )
                     continue
 
-                has_crontab_migrations = True
-                unit_id = _cron_target_unit_id(centry.entry_id, target)
-                _register_unique_id(unit_id, context="crontab-target-unit")
-
-                svc_name = _derive_service_name(centry.entry_id)
-                if svc_name in seen_service_names:
-                    raise DuplicateScheduleError(
-                        f"derived service name {svc_name!r} collides for crontab entry {centry.entry_id!r}"
-                    )
-                seen_service_names.add(svc_name)
-
-                descriptor_c: dict[str, Any] = {
-                    "command": list(centry.command_argv),
-                    "domain": target.domain,
-                    "env_var_names": list(centry.env_var_names),
-                    "host_id": target.host_id,
-                    "platform": target.platform,
-                    "schedule": {"cron_5field": centry.schedule_expr},
-                    "schema_version": GOAL_FILE_SCHEMA_VERSION,
-                    "source_kind": "crontab",
-                    "unit_id": unit_id,
-                    "working_dir": "/",
-                }
-
-                site_service_c: dict[str, Any] = {
-                    "bundle": target.effective_bundle,
-                    "command": list(centry.command_argv),
-                    "domain": target.domain,
-                    "hosts": [target.host_id],
-                    "managed_by": "cfengine",
-                    "name": svc_name,
-                    "platform": target.site_platform,
-                    "runs_as": target.owner,
-                    "working_dir": "/",
-                }
-                if target.platform == "darwin":
-                    site_service_c["launchd"] = {
-                        "domain": "user-background",
-                        "keep_alive": False,
-                        "label": unit_id,
-                        "run_at_load": False,
-                    }
-                    goal_unit: dict[str, Any] = {
-                        "launchd": {
-                            "domain": "user-background",
-                            "keep_alive": False,
-                            "run_at_load": False,
-                        }
-                    }
-                else:
-                    site_service_c["systemd"] = {"unit": unit_id}
-                    goal_unit = {
-                        "systemd": {
-                            "enabled": True,
-                            "restart": "no",
-                            "wanted_by": "timers.target",
-                        }
-                    }
-
-                goal_service_c: dict[str, Any] = {
-                    "bundle": target.effective_bundle,
-                    "command": list(centry.command_argv),
-                    "run_as": target.owner,
-                    "state": "present",
-                    "unit": goal_unit,
-                    "working_dir": "/",
-                }
-                if centry.env_secretspec_map:
-                    site_service_c["env"] = dict(centry.env_secretspec_map)
-                    goal_service_c["env"] = dict(centry.env_secretspec_map)
-
-                manual_retirements.append(
+                not_migrated_items.append(
                     {
+                        "action_required": "manual_conversion",
                         "job_id": centry.entry_id,
-                        "migrated_unit_id": unit_id,
-                        "reason": (
-                            "POSIX crontab entries are not Schema v11 file/service kinds; "
-                            "remove the legacy user crontab line after capsule verification"
-                        ),
                         "source_kind": "crontab",
-                    }
-                )
-                migrated_jobs.append(
-                    {
-                        "unit_id": unit_id,
-                        "service_name": svc_name,
-                        "descriptor": descriptor_c,
-                        "site_service": site_service_c,
-                        "goal_service": goal_service_c,
+                        "source_path": centry.source_path,
+                        "unsupported_features": ["uncompilable_schedule_trigger:cron_5field"],
+                        "unsupported_reason": "uncompilable_schedule_trigger",
                     }
                 )
         else:
@@ -2397,6 +2359,22 @@ def plan_schedule_migration(
             f"cannot declare coverage='comprehensive' for domain {target.domain!r} while "
             f"{len(not_migrated_items)} schedule(s) remain in not_migrated"
         )
+
+    # Order-independent retirement safety invariants:
+    # 1. Never tombstone any legacy file still referenced by any unmigrated job.
+    for fp in list(tombstone_files):
+        norm = darwin_norm_key(fp)
+        if norm in retained_legacy_files_folded:
+            del tombstone_files[fp]
+            tombstone_files_folded.discard(norm)
+
+    # 2. Never emit a `state: "absent"` service tombstone for an adopted service identity.
+    adopted_service_ids_folded = {canonical_casefold(item["unit_id"]) for item in migrated_jobs}
+    tombstone_services = {
+        unit_id: entry
+        for unit_id, entry in tombstone_services.items()
+        if canonical_casefold(unit_id) not in adopted_service_ids_folded
+    }
 
     # Canonical deterministic sorting across all migrated and unmigrated entries.
     migrated_jobs.sort(key=lambda item: item["unit_id"].encode("utf-8"))
@@ -2438,6 +2416,10 @@ def plan_schedule_migration(
         if norm_dest in seen_dest_paths_folded:
             raise DuplicateScheduleError(
                 f"duplicate destination path {artifact_abs!r} (case-folded collision)"
+            )
+        if norm_dest in tombstone_files_folded:
+            raise DuplicateScheduleError(
+                f"adopted descriptor destination {artifact_abs!r} collides with legacy_unmanaged_files tombstone"
             )
         seen_dest_paths_folded.add(norm_dest)
 
