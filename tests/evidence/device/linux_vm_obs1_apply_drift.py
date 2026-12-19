@@ -984,18 +984,40 @@ class LinuxSystemdHost:
                 return
             self.sleep_fn(0.2)
 
-    def reset_start_limit(self) -> None:
+    def reset_start_limit(self, *, best_effort: bool = False) -> None:
         """Reset systemd's per-unit StartLimitBurst counter (default 5 starts / 10s) without stopping the service."""
-        r = self.run_cmd(
-            sudo_argv(["/usr/bin/systemctl", "reset-failed", self.unit_name], timeout=30),
-            timeout=30,
-        )
-        if r.rc != 0:
-            raise StepFail(
-                f"systemctl reset-failed {self.unit_name} failed (rc {r.rc}): {clip(r.stderr or r.stdout, 200)}"
+        try:
+            r = self.run_cmd(
+                sudo_argv(["/usr/bin/systemctl", "reset-failed", self.unit_name], timeout=30),
+                timeout=30,
             )
+        except (StepFail, OSError) as exc:
+            if not best_effort:
+                raise
+            self.rec.step(
+                "HARNESS ACTION: reset systemd start-limit counter (StartLimitBurst=5/10s)",
+                best_effort=True,
+                error=clip(f"{type(exc).__name__}: {exc}", 200),
+                note="best-effort pre-scenario reset-failed did not complete; continuing scenario",
+            )
+            return
+        if r.rc != 0:
+            if not best_effort:
+                raise StepFail(
+                    f"systemctl reset-failed {self.unit_name} failed (rc {r.rc}): {clip(r.stderr or r.stdout, 200)}"
+                )
+            self.rec.step(
+                "HARNESS ACTION: reset systemd start-limit counter (StartLimitBurst=5/10s)",
+                best_effort=True,
+                exit_status=r.rc,
+                error=clip(r.stderr or r.stdout, 200),
+                note="best-effort pre-scenario reset-failed exited non-zero (e.g. unit not yet loaded); continuing scenario",
+            )
+            return
         self.rec.step(
             "HARNESS ACTION: reset systemd start-limit counter (StartLimitBurst=5/10s)",
+            best_effort=best_effort,
+            exit_status=0,
             note="rapid synthetic scenario cadence exceeds systemd default 5 starts per 10s; unit stays running",
         )
 
@@ -1060,6 +1082,7 @@ def scenarios(rec: lib.Recorder, host: LinuxSystemdHost) -> None:
 
     # 1. Start absent -> first apply
     rec.scenario("first-apply-from-absent", "real-linux-vm-systemd")
+    host.reset_start_limit(best_effort=True)
     rec.check("cf-agent is the pinned fork build", True, host.cf_agent_is_pinned)
     start = host.observe("starting state")
     host.last_systemd = start["systemd"]
@@ -1125,6 +1148,7 @@ def scenarios(rec: lib.Recorder, host: LinuxSystemdHost) -> None:
 
     # 2. Unchanged second apply
     rec.scenario("unchanged-second-apply", "real-linux-vm-systemd")
+    host.reset_start_limit(best_effort=True)
     second = host.apply("second apply, nothing changed")
     host.check_run(second, "no rewrite and no restart", sha=good, restarted=False)
     rec.check("file not rewritten (inode, mtime)", identity(first["unit"]), identity(second["unit"]))
@@ -1136,6 +1160,7 @@ def scenarios(rec: lib.Recorder, host: LinuxSystemdHost) -> None:
 
     # 3. Content drift + follow-up converge
     rec.scenario("content-drift", "real-linux-vm-systemd")
+    host.reset_start_limit(best_effort=True)
     host.drift_unit()
     drifted_obs = host.observe("HARNESS ACTION: edit the managed unit file")
     host.last_systemd = drifted_obs["systemd"]
@@ -1165,6 +1190,7 @@ def scenarios(rec: lib.Recorder, host: LinuxSystemdHost) -> None:
 
     # 4. Deleted file drift
     rec.scenario("deleted-file-drift", "real-linux-vm-systemd")
+    host.reset_start_limit(best_effort=True)
     host.unlink_unit()
     del_obs = host.observe("HARNESS ACTION: delete the managed unit file")
     host.last_systemd = del_obs["systemd"]
@@ -1176,6 +1202,7 @@ def scenarios(rec: lib.Recorder, host: LinuxSystemdHost) -> None:
 
     # 5. Service-state drift (systemctl stop while unit file stays intact)
     rec.scenario("service-state-drift", "real-linux-vm-systemd")
+    host.reset_start_limit(best_effort=True)
     host.stop_canary()
     stopped_obs = host.observe("HARNESS ACTION: stop service while keeping unit file")
     host.last_systemd = stopped_obs["systemd"]
@@ -1192,6 +1219,7 @@ def scenarios(rec: lib.Recorder, host: LinuxSystemdHost) -> None:
 
     # 6. Malformed inventory
     rec.scenario("unreadable-inventory-malformed", "real-linux-vm-systemd")
+    host.reset_start_limit(best_effort=True)
     host.drift_unit()
     host.write_inventory(b"{bad")
     mal_obs = host.observe("HARNESS ACTION: drift unit and write malformed host_specific.json")
@@ -1239,6 +1267,7 @@ def scenarios(rec: lib.Recorder, host: LinuxSystemdHost) -> None:
 
     # 8. Missing inventory: compare tendcf-install.sh run-once preflight vs direct cf-agent (locks ignored)
     rec.scenario("missing-inventory", "real-linux-vm-systemd")
+    host.reset_start_limit(best_effort=True)
     host.drift_unit()
     host.unlink_inventory()
     miss_obs = host.observe("HARNESS ACTION: drift unit and unlink host_specific.json")
@@ -1393,6 +1422,7 @@ def scenarios(rec: lib.Recorder, host: LinuxSystemdHost) -> None:
 
     # 10. Disable scheduled daemon, check no cf-execd/cf-agent processes remain (#127), then tombstone teardown
     rec.scenario("tombstone-teardown-and-disable", "real-linux-vm-systemd")
+    host.reset_start_limit(best_effort=True)
     execd_cg = ex_sd.get("control_group")
     execd_main_pid = ex_sd.get("main_pid")
     cg_pre_observed, pre_pids = snapshot_cgroup_pids(execd_cg, cgroup_root=host.cgroup_root)
