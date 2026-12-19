@@ -1,46 +1,58 @@
 #!/usr/bin/env python3
 """Pure-stdlib `mise --locked` device verifier and read-only `doctor` drift check (frdminc/tendcf#167).
 
-Runs under `python3 -I -S -W error` with zero third-party packages and zero imports
+Runs under `python3 -I -S -B -W error` with zero third-party packages and zero imports
 from `compiler/`, `plugins/`, or `contrib/` (D46 structural device boundary).
 
 Implements Issue #167 Acceptance Criteria 2, 3, and 4 on target hosts:
-  1. Strictly read-only `doctor` verification (`verify_toolchain_state`):
-     - Pins the toolchain root directory from `/` with `O_NOFOLLOW | O_DIRECTORY`
-       and reads `config.toml` / `mise.toml` and `mise.lock` via retained
-       `O_NOFOLLOW | O_NONBLOCK` regular-file descriptors with post-read identity,
-       metadata, and reread revalidation (zero writes, zero mutations).
+  1. Read-only `doctor` verification (`verify_toolchain_state`):
+     - Pins the toolchain root directory from `/` with `O_NOFOLLOW | O_DIRECTORY`,
+       enumerates the pinned directory FD to refuse any unverified sibling config,
+       hook, or version-override file (`mise.local.toml`, `.mise.toml`, `conf.d/`,
+       `.tool-versions`, etc.), and reads `config.toml` / `mise.toml` and `mise.lock`
+       via retained `O_NOFOLLOW | O_NONBLOCK` regular-file descriptors with post-read
+       identity, metadata, directory-inventory, and reread revalidation.
      - Refuses symlinks, FIFOs/devices/directories, hardlinked config/lock files,
-       world-writable files/directories/parents, special mode bits, oversized files
-       (>16 MiB), path traversal, unresolved Darwin aliases, and E9 privileged home
-       path floor intersections.
-     - Verifies exact SHA-256 content digests against expected signed Goal File
-       digests and parses both files with stdlib `tomllib` to enforce `[settings]`
-       `locked = true` & `lockfile = true`, allowed backends (`core:`, `aqua:`,
-       `github:`, `vfox:`), exact pinned versions (zero floating specs), canonical
-       lock keys, HTTPS-only FQDN URLs, and lowercase `sha256:<64-hex>` checksums.
-     - Optionally inspects live installed tools via read-only `mise ls --json`
-       with a clean allowlisted environment, isolated temporary state/cache/data
-       directories (zero writes to `$HOME`, reading operator installs/plugins),
-       and bounded timeout, detecting missing tools, version drift, inactive
-       tools, or unexpected extra tools, and failing closed on malformed or
-       non-zero `mise` output.
+       group/world-writable toolchain roots, world-writable files/parents, special
+       mode bits, oversized files (>16 MiB), path traversal, unresolved Darwin
+       aliases, and E9 privileged home path floor intersections.
+     - Verifies exact SHA-256 content digests (and optional `size_bytes`) against
+       caller-provided digests or a caller-verified Schema v11 Goal File (note:
+       this standalone verifier does NOT verify TUF/Ed25519 signatures on a
+       `--goal-file`; the caller must pass an already-verified Goal File) and parses
+       both files with stdlib `tomllib` to enforce `[settings]` `locked = true` &
+       `lockfile = true`, allowed backends (`core:`, `aqua:`, `github:`, `vfox:`),
+       exact pinned versions (zero floating specs), canonical lock keys, HTTPS-only
+       FQDN URLs, and lowercase `sha256:<64-hex>` checksums.
+     - Optionally inspects live installed tools via `mise ls --current --json`
+       with `MISE_OFFLINE=1`, a clean allowlisted environment, and an ephemeral
+       `0o700` scratch directory for writable state/cache/data/system-config/cwd
+       (no persistent writes outside the ephemeral scratch dir; read-only behavior
+       against the operator's `MISE_INSTALLS_DIR`/`MISE_PLUGINS_DIR` relies on
+       upstream `mise ls`; inspection verifies installed version strings and active
+       status, not installed binary content digests). Fails closed on missing
+       `installed`/`active` booleans, malformed JSON, or non-zero `mise` exit.
      - Emits a structured report with `status` in `{"clean", "needs-reconverge", "integrity"}`
        and `halt_status` aligned with `schema/doctor-report.schema.json` (`None` iff
        clean; else `"needs-reconverge"` or `"integrity"`), leaking zero host secrets.
   2. Locked convergence runner (`run_mise_install_locked`):
-     - Pre-verifies `mise.toml` + `mise.lock` digests/integrity AND validates the
-       explicit absolute `mise` executable before spawning anything (fails closed
-       with zero subprocess calls on any pre-check failure).
+     - Pre-verifies `mise.toml` + `mise.lock` digests/sizes/directory-inventory/integrity
+       AND validates the explicit absolute `mise` executable before spawning anything
+       (fails closed with zero subprocess calls on any pre-check failure).
      - Invokes exact `[mise_bin, "install", "--locked"]` (never `mise bootstrap`,
-       never `--yes`, never unlocking) in `cwd=<toolchain_root>` with a minimal
-       allowlisted environment (`MISE_LOCKED=1`, `MISE_TRUSTED_CONFIG_PATHS=<root>`,
-       explicit `HOME`/`PATH`, zero inherited host secrets) and bounded timeout
-       that kills the entire process group (`SIGKILL`) on timeout or output overflow.
+       never `--yes`, never unlocking) from an empty ephemeral scratch `cwd` with a
+       minimal allowlisted environment (`MISE_LOCKED=1`, `MISE_PARANOID=1`,
+       `MISE_GLOBAL_CONFIG_FILE=<cfg>`, `MISE_TRUSTED_CONFIG_PATHS=<cfg>`,
+       `MISE_CEILING_PATHS=<root>`, isolated empty `MISE_CONFIG_DIR` and
+       `MISE_SYSTEM_CONFIG_DIR`/`MISE_SYSTEM_CONFIG_FILE`, zero inherited host
+       secrets) and bounded timeout killing the process group (`SIGKILL`) on timeout
+       or output overflow. Note: because `mise` reopens the config by path, a
+       same-user swap-and-restore during execution is bounded by the same-user
+       threat model and caught by pre/post verification when persistent.
      - Supports `dry_run=True` (runs full pre-verification and reports planned
        command without spawning `mise` or mutating disk).
-     - Post-verifies `mise.toml` and `mise.lock` digests and integrity after
-       `mise install --locked`, failing closed on any post-install drift or tampering.
+     - Post-verifies `mise.toml` and `mise.lock` digests, sizes, directory inventory,
+       and integrity after `mise install --locked`, failing closed on any drift or tampering.
 """
 
 from __future__ import annotations
@@ -67,7 +79,7 @@ import unicodedata
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 from urllib.parse import urlsplit
 
 
@@ -751,10 +763,10 @@ def _stat_fingerprint(st: os.stat_result) -> tuple[int, int, int, int, int]:
 def _check_ancestor_dir_mode(st: os.stat_result, path_desc: str, *, is_leaf_root: bool) -> ToolchainFinding | None:
     mode = stat.S_IMODE(st.st_mode)
     if is_leaf_root:
-        if mode & 0o002:
+        if mode & 0o022:
             return _finding(
                 "unsafe_directory_mode",
-                f"toolchain root {path_desc!r} is world-writable (mode {oct(mode)})",
+                f"toolchain root {path_desc!r} is group- or world-writable (mode {oct(mode)})",
                 path=path_desc,
             )
         if mode & 0o6000:
@@ -825,7 +837,15 @@ def _open_pinned_dir_nofollow(
             open_fds.append(nxt_fd)
             cur_fd = nxt_fd
 
-            fst = os.fstat(cur_fd)
+            try:
+                fst = os.fstat(cur_fd)
+            except OSError as exc:
+                return (
+                    None,
+                    None,
+                    _finding("io_error", f"cannot stat directory {cur_path!r}: {exc}", path=cur_path),
+                    False,
+                )
             if not stat.S_ISDIR(fst.st_mode):
                 return (
                     None,
@@ -838,7 +858,15 @@ def _open_pinned_dir_nofollow(
             if mode_finding is not None:
                 return None, None, mode_finding, False
 
-        final_st = os.fstat(cur_fd)
+        try:
+            final_st = os.fstat(cur_fd)
+        except OSError as exc:
+            return (
+                None,
+                None,
+                _finding("io_error", f"cannot stat directory {abs_dir!r}: {exc}", path=abs_dir),
+                False,
+            )
         open_fds.pop()  # Transfer ownership of final dir_fd to caller.
         return cur_fd, (final_st.st_dev, final_st.st_ino), None, False
     finally:
@@ -1026,7 +1054,35 @@ def _read_pair_pinned_nofollow(
     cfg_fd: int | None = None
     lock_fd: int | None = None
     findings: list[ToolchainFinding] = []
+    allowed_names = frozenset({cfg_name, lock_name})
+
+    def _check_unexpected_entries(pinned_dfd: int) -> list[ToolchainFinding]:
+        extra_findings: list[ToolchainFinding] = []
+        try:
+            entries = sorted(os.listdir(pinned_dfd))
+        except OSError as exc:
+            return [
+                _finding(
+                    "io_error",
+                    f"cannot enumerate toolchain directory {toolchain_root!r}: {exc}",
+                    path=toolchain_root,
+                )
+            ]
+        for entry_name in entries:
+            if entry_name not in allowed_names:
+                extra_findings.append(
+                    _finding(
+                        "unexpected_toolchain_entry",
+                        f"unverified sibling entry {entry_name!r} in toolchain root {toolchain_root!r} "
+                        "(only the verified config and lock files are permitted)",
+                        path=f"{toolchain_root}/{entry_name}",
+                    )
+                )
+        return extra_findings
+
     try:
+        findings.extend(_check_unexpected_entries(dir_fd))
+
         cfg_fd, cfg_bytes, cfg_fp, cfg_finding = _open_and_read_regular_leaf_in_dir(
             dir_fd,
             cfg_name,
@@ -1124,6 +1180,8 @@ def _read_pair_pinned_nofollow(
                         path=toolchain_root,
                     )
                 )
+            elif re_fd is not None:
+                findings.extend(_check_unexpected_entries(re_fd))
         finally:
             if re_fd is not None:
                 try:
@@ -1265,7 +1323,7 @@ def verify_toml_and_lock_consistency(
 
     try:
         cfg_doc = tomllib.loads(config_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError, RecursionError, MemoryError, ValueError) as exc:
         findings.append(
             _finding("invalid_mise_toml", f"mise config is not valid UTF-8 TOML: {exc}", path=config_path)
         )
@@ -1273,7 +1331,7 @@ def verify_toml_and_lock_consistency(
 
     try:
         lock_doc = tomllib.loads(lock_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError, RecursionError, MemoryError, ValueError) as exc:
         findings.append(
             _finding("invalid_mise_lock", f"mise.lock is not valid UTF-8 TOML: {exc}", path=lock_path)
         )
@@ -1633,14 +1691,18 @@ def load_goal_file(goal_path: str | Path) -> dict[str, Any]:
     return parsed
 
 
-def extract_expected_digests_from_goal(
+def extract_expected_digests_and_sizes_from_goal(
     goal_doc: Mapping[str, Any],
     *,
     config_path: str,
     lock_path: str,
     domain: str = DEFAULT_DOMAIN,
-) -> tuple[str, str]:
-    """Extract `(expected_config_sha256, expected_lock_sha256)` from a Schema v11 Goal File."""
+) -> tuple[str, str, int | None, int | None]:
+    """Extract `(cfg_sha256, lock_sha256, cfg_size_bytes, lock_size_bytes)` from a caller-verified Goal File.
+
+    Note: this standalone helper does NOT verify TUF or Ed25519 signatures on `goal_doc`; the
+    caller MUST supply an already-verified Schema v11 Goal File.
+    """
     if not isinstance(goal_doc, Mapping):
         raise ToolchainCheckUsageError("goal_doc must be a mapping", code="invalid_goal_file")
     domains = goal_doc.get("domains")
@@ -1658,7 +1720,7 @@ def extract_expected_digests_from_goal(
             f"goal_doc domain {domain!r} missing 'entries.file' mapping", code="invalid_goal_file"
         )
 
-    def _extract_one(target_path: str, label: str) -> str:
+    def _extract_one(target_path: str, label: str) -> tuple[str, int | None]:
         entry = file_entries.get(target_path)
         if not isinstance(entry, Mapping):
             raise ToolchainCheckUsageError(
@@ -1688,9 +1750,26 @@ def extract_expected_digests_from_goal(
                 f"goal_doc file artifact {target_path!r} has invalid size_bytes {size_bytes!r}",
                 code="invalid_goal_artifact",
             )
-        return canonicalize_sha256(blob.get("sha256"), label=f"goal_doc[{target_path!r}].sha256")
+        sha = canonicalize_sha256(blob.get("sha256"), label=f"goal_doc[{target_path!r}].sha256")
+        return sha, size_bytes
 
-    return _extract_one(config_path, "config"), _extract_one(lock_path, "lock")
+    cfg_sha, cfg_size = _extract_one(config_path, "config")
+    lock_sha, lock_size = _extract_one(lock_path, "lock")
+    return cfg_sha, lock_sha, cfg_size, lock_size
+
+
+def extract_expected_digests_from_goal(
+    goal_doc: Mapping[str, Any],
+    *,
+    config_path: str,
+    lock_path: str,
+    domain: str = DEFAULT_DOMAIN,
+) -> tuple[str, str]:
+    """Extract `(expected_config_sha256, expected_lock_sha256)` from a caller-verified Schema v11 Goal File."""
+    cfg_sha, lock_sha, _cfg_size, _lock_size = extract_expected_digests_and_sizes_from_goal(
+        goal_doc, config_path=config_path, lock_path=lock_path, domain=domain
+    )
+    return cfg_sha, lock_sha
 
 
 # ---------------------------------------------------------------------------
@@ -1706,12 +1785,16 @@ def build_clean_mise_env(
     safe_path: str = DEFAULT_SAFE_PATH,
     extra_xdg: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    """Construct a minimal allowlisted environment for `mise` (zero inherited host secrets)."""
+    """Construct a minimal allowlisted environment for `mise` (zero inherited host secrets).
+
+    Trusts ONLY the single verified config file path (`MISE_TRUSTED_CONFIG_PATHS=config_path`)
+    and sets `MISE_CEILING_PATHS=toolchain_root` so mise's project walk never loads unverified
+    sibling files inside `toolchain_root`.
+    """
     home_str = _validate_abs_path_arg(home_dir, label="home_dir", enforce_privileged_floor=False)
     root_str = _validate_abs_path_arg(toolchain_root, label="toolchain_root", enforce_privileged_floor=False)
     cfg_str = _validate_abs_path_arg(config_path, label="config_path", enforce_privileged_floor=False)
     clean_path = _validate_safe_path_env(safe_path)
-    parent_dir = os.path.dirname(root_str)
     env: dict[str, str] = {
         "HOME": home_str,
         "PATH": clean_path,
@@ -1720,10 +1803,9 @@ def build_clean_mise_env(
         "MISE_LOCKED": "1",
         "MISE_LOCKFILE": "1",
         "MISE_PARANOID": "1",
-        "MISE_CONFIG_FILE": cfg_str,
         "MISE_GLOBAL_CONFIG_FILE": cfg_str,
-        "MISE_TRUSTED_CONFIG_PATHS": root_str,
-        "MISE_CEILING_PATHS": parent_dir,
+        "MISE_TRUSTED_CONFIG_PATHS": cfg_str,
+        "MISE_CEILING_PATHS": root_str,
         "MISE_YES": "0",
         "MISE_AUTO_INSTALL": "0",
         "MISE_NOT_FOUND_AUTO_INSTALL": "0",
@@ -1742,14 +1824,38 @@ def build_clean_mise_env(
 
 
 @contextlib.contextmanager
-def _readonly_mise_inspect_env(base_env: Mapping[str, str]) -> Iterator[dict[str, str]]:
-    """Overlay a private temporary workspace onto `base_env` for strictly read-only `mise ls`.
+def _isolated_mise_converge_env(base_env: Mapping[str, str]) -> Iterator[tuple[dict[str, str], str]]:
+    """Overlay empty ephemeral `MISE_CONFIG_DIR`, `MISE_SYSTEM_CONFIG_DIR`/`FILE`, and `cwd` for `converge`.
 
-    Preserves read access to the operator's installed tools (`MISE_INSTALLS_DIR`) and plugins
-    (`MISE_PLUGINS_DIR`) while redirecting all writable `mise` data/cache/state/config/temp
-    directories (and XDG fallbacks) into a `0o700` temporary directory that is always removed
-    on exit. Pre-seeds `MISE_DATA_DIR/migrations/runtime-symlink-dirs-v2` inside the scratch
-    data dir so `mise` startup migrations neither write to `$HOME` nor mutate `MISE_INSTALLS_DIR`.
+    Prevents `mise install --locked` from loading unverified `/etc/mise/*` system config or
+    project-walk sibling files while keeping `MISE_GLOBAL_CONFIG_FILE` pinned to the verified config.
+    """
+    with tempfile.TemporaryDirectory(prefix="tendcf-mise-converge-") as scratch_dir:
+        os.chmod(scratch_dir, 0o700)
+        scratch_config = os.path.join(scratch_dir, "config")
+        scratch_sys_config = os.path.join(scratch_dir, "sys-config")
+        scratch_cwd = os.path.join(scratch_dir, "cwd")
+        for subdir in (scratch_config, scratch_sys_config, scratch_cwd):
+            os.mkdir(subdir, 0o700)
+        isolated = dict(base_env)
+        isolated.update(
+            {
+                "MISE_CONFIG_DIR": scratch_config,
+                "MISE_SYSTEM_CONFIG_DIR": scratch_sys_config,
+                "MISE_SYSTEM_CONFIG_FILE": os.path.join(scratch_sys_config, "config.toml"),
+            }
+        )
+        yield isolated, scratch_cwd
+
+
+@contextlib.contextmanager
+def _readonly_mise_inspect_env(base_env: Mapping[str, str]) -> Iterator[tuple[dict[str, str], str]]:
+    """Overlay a private temporary workspace onto `base_env` for read-only offline `mise ls --current --json`.
+
+    Enforces `MISE_OFFLINE=1` (zero HTTP requests), isolates `MISE_CONFIG_DIR` /
+    `MISE_SYSTEM_CONFIG_DIR` / `MISE_SYSTEM_CONFIG_FILE` / `cwd` / writable data/cache/state/temp
+    dirs into an ephemeral `0o700` scratch directory removed on exit, and preserves read access to
+    the operator's `MISE_INSTALLS_DIR` and `MISE_PLUGINS_DIR`.
     """
     home_str = base_env["HOME"]
     operator_xdg_data = base_env.get("XDG_DATA_HOME") or os.path.join(home_str, ".local", "share")
@@ -1763,6 +1869,7 @@ def _readonly_mise_inspect_env(base_env: Mapping[str, str]) -> Iterator[dict[str
         scratch_state = os.path.join(scratch_dir, "state")
         scratch_config = os.path.join(scratch_dir, "config")
         scratch_sys_config = os.path.join(scratch_dir, "sys-config")
+        scratch_cwd = os.path.join(scratch_dir, "cwd")
         scratch_tmp = os.path.join(scratch_dir, "tmp")
         scratch_xdg_data = os.path.join(scratch_dir, "xdg-data")
         scratch_xdg_cache = os.path.join(scratch_dir, "xdg-cache")
@@ -1776,6 +1883,7 @@ def _readonly_mise_inspect_env(base_env: Mapping[str, str]) -> Iterator[dict[str
             scratch_state,
             scratch_config,
             scratch_sys_config,
+            scratch_cwd,
             scratch_tmp,
             scratch_xdg_data,
             scratch_xdg_cache,
@@ -1795,6 +1903,7 @@ def _readonly_mise_inspect_env(base_env: Mapping[str, str]) -> Iterator[dict[str
         isolated = dict(base_env)
         isolated.update(
             {
+                "MISE_OFFLINE": "1",
                 "MISE_INSTALLS_DIR": os.path.join(operator_data_dir, "installs"),
                 "MISE_PLUGINS_DIR": os.path.join(operator_data_dir, "plugins"),
                 "MISE_DATA_DIR": scratch_data,
@@ -1804,6 +1913,7 @@ def _readonly_mise_inspect_env(base_env: Mapping[str, str]) -> Iterator[dict[str
                 "MISE_STATE_DIR": scratch_state,
                 "MISE_CONFIG_DIR": scratch_config,
                 "MISE_SYSTEM_CONFIG_DIR": scratch_sys_config,
+                "MISE_SYSTEM_CONFIG_FILE": os.path.join(scratch_sys_config, "config.toml"),
                 "MISE_TMP_DIR": scratch_tmp,
                 "XDG_DATA_HOME": scratch_xdg_data,
                 "XDG_CACHE_HOME": scratch_xdg_cache,
@@ -1812,7 +1922,7 @@ def _readonly_mise_inspect_env(base_env: Mapping[str, str]) -> Iterator[dict[str
                 "TMPDIR": scratch_tmp,
             }
         )
-        yield isolated
+        yield isolated, scratch_cwd
 
 
 def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
@@ -1913,7 +2023,10 @@ def default_run_cmd(
                 proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
                 _kill_process_group(proc)
-                proc.wait(timeout=2.0)
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
         else:
             remaining = max(0.0, deadline - time.monotonic())
             try:
@@ -2046,20 +2159,20 @@ def _parse_and_compare_mise_ls_json(
             ver_rep_err = _check_safe_nfc_repertoire(ver, label=f"mise ls {raw_key}[{idx}].version")
             if ver_rep_err is not None:
                 return None, [_finding("mise_inspect_malformed", ver_rep_err, path=config_path, tool=raw_key)]
-            if "installed" in rec and not isinstance(rec["installed"], bool):
+            if "installed" not in rec or not isinstance(rec["installed"], bool):
                 return None, [
                     _finding(
                         "mise_inspect_malformed",
-                        f"mise ls JSON entry {raw_key}[{idx}] 'installed' must be boolean",
+                        f"mise ls JSON entry {raw_key}[{idx}] missing required boolean 'installed'",
                         path=config_path,
                         tool=raw_key,
                     )
                 ]
-            if "active" in rec and not isinstance(rec["active"], bool):
+            if "active" not in rec or not isinstance(rec["active"], bool):
                 return None, [
                     _finding(
                         "mise_inspect_malformed",
-                        f"mise ls JSON entry {raw_key}[{idx}] 'active' must be boolean",
+                        f"mise ls JSON entry {raw_key}[{idx}] missing required boolean 'active'",
                         path=config_path,
                         tool=raw_key,
                     )
@@ -2094,7 +2207,7 @@ def _parse_and_compare_mise_ls_json(
             continue
 
         installed_recs = [
-            r for r in recs if r.get("installed", True) is True and r.get("missing", False) is False
+            r for r in recs if r["installed"] is True and r.get("missing", False) is False
         ]
         installed_versions = tuple(sorted({str(r["version"]) for r in installed_recs}))
         observed_tools[spec] = installed_versions
@@ -2103,7 +2216,7 @@ def _parse_and_compare_mise_ls_json(
             findings.append(
                 _finding(
                     "tool_not_installed",
-                    f"locked tool {spec!r}@{expected_ver} is declared but not installed",
+                    f"locked tool {spec!r}@{expected_ver} is not installed",
                     path=config_path,
                     tool=spec,
                 )
@@ -2121,8 +2234,8 @@ def _parse_and_compare_mise_ls_json(
             )
             continue
 
-        # Exact version installed; ensure it is not explicitly marked inactive.
-        if all(r.get("active", True) is False for r in installed_recs):
+        # Exact version installed; ensure it is active in the current config.
+        if all(r["active"] is False for r in installed_recs):
             findings.append(
                 _finding(
                     "tool_not_active",
@@ -2132,12 +2245,12 @@ def _parse_and_compare_mise_ls_json(
                 )
             )
 
-    # Detect unexpected extra tools reported in this toolchain root that are absent from signed mise.lock.
+    # Detect unexpected extra active/requested tools outside signed mise.lock.
     for norm_key, recs in sorted(parsed_entries.items()):
         if norm_key in lock_key_to_spec:
             continue
         extra_installed = tuple(
-            sorted({str(r["version"]) for r in recs if r.get("installed", True) is True and r.get("missing", False) is False})
+            sorted({str(r["version"]) for r in recs if r["installed"] is True and r.get("missing", False) is False})
         )
         observed_tools[norm_key] = extra_installed
         findings.append(
@@ -2162,6 +2275,8 @@ def verify_toolchain_state(
     *,
     expected_config_sha256: str,
     expected_lock_sha256: str,
+    expected_config_size_bytes: int | None = None,
+    expected_lock_size_bytes: int | None = None,
     config_filename: str = DEFAULT_CONFIG_FILENAME,
     lock_filename: str = DEFAULT_LOCK_FILENAME,
     required_platform: str | None = None,
@@ -2174,13 +2289,33 @@ def verify_toolchain_state(
     run_cmd: RunCmdFn | None = None,
     max_file_bytes: int = MAX_FILE_BLOB_BYTES,
 ) -> ToolchainDoctorReport:
-    """Strictly read-only verification of a host's `mise` config, lockfile, and optional installed tools.
+    """Read-only verification of a host's `mise` config, lockfile, and optional installed tools.
 
-    Performs ZERO filesystem writes and ZERO `mise install` mutations. Never passes an
-    unverified `toolchain_root` to `MISE_TRUSTED_CONFIG_PATHS`.
+    Performs no persistent filesystem writes outside an ephemeral private `0o700` scratch
+    directory (created only when `inspect_installed=True` and removed on exit) and performs
+    ZERO `mise install` mutations. Never passes an unverified config path to
+    `MISE_TRUSTED_CONFIG_PATHS`.
     """
     exp_cfg = canonicalize_sha256(expected_config_sha256, label="expected_config_sha256")
     exp_lock = canonicalize_sha256(expected_lock_sha256, label="expected_lock_sha256")
+    if expected_config_size_bytes is not None and (
+        not _is_exact_int(expected_config_size_bytes)
+        or expected_config_size_bytes < 0
+        or expected_config_size_bytes > MAX_FILE_BLOB_BYTES
+    ):
+        raise ToolchainCheckUsageError(
+            f"expected_config_size_bytes must be an int in [0, {MAX_FILE_BLOB_BYTES}]",
+            code="invalid_arguments",
+        )
+    if expected_lock_size_bytes is not None and (
+        not _is_exact_int(expected_lock_size_bytes)
+        or expected_lock_size_bytes < 0
+        or expected_lock_size_bytes > MAX_FILE_BLOB_BYTES
+    ):
+        raise ToolchainCheckUsageError(
+            f"expected_lock_size_bytes must be an int in [0, {MAX_FILE_BLOB_BYTES}]",
+            code="invalid_arguments",
+        )
     root_str = _validate_abs_path_arg(toolchain_root, label="toolchain_root", enforce_privileged_floor=True)
     cfg_name = _validate_single_filename(config_filename, label="config_filename")
     lock_name = _validate_single_filename(lock_filename, label="lock_filename")
@@ -2230,6 +2365,8 @@ def verify_toolchain_state(
         assert obs_cfg_sha is not None and obs_lock_sha is not None
         cfg_digest_ok = hmac.compare_digest(obs_cfg_sha, exp_cfg)
         lock_digest_ok = hmac.compare_digest(obs_lock_sha, exp_lock)
+        cfg_size_ok = expected_config_size_bytes is None or len(cfg_bytes) == expected_config_size_bytes
+        lock_size_ok = expected_lock_size_bytes is None or len(lock_bytes) == expected_lock_size_bytes
         if not cfg_digest_ok:
             findings.append(
                 _finding(
@@ -2246,10 +2383,26 @@ def verify_toolchain_state(
                     path=lock_path,
                 )
             )
+        if not cfg_size_ok:
+            findings.append(
+                _finding(
+                    "config_size_mismatch",
+                    f"mise config size mismatch: observed {len(cfg_bytes)} bytes != expected {expected_config_size_bytes}",
+                    path=cfg_path,
+                )
+            )
+        if not lock_size_ok:
+            findings.append(
+                _finding(
+                    "lock_size_mismatch",
+                    f"mise.lock size mismatch: observed {len(lock_bytes)} bytes != expected {expected_lock_size_bytes}",
+                    path=lock_path,
+                )
+            )
 
         # Always run structural verification on readable bytes so tampering reasons
         # (floating versions, non-HTTPS URLs, bad checksums, etc.) are explicitly surfaced,
-        # but only expose expected_tools when digests match the signed Goal File.
+        # but only expose expected_tools when digests and sizes match the Goal File.
         parsed_tools, parsed_lock_map, struct_findings = verify_toml_and_lock_consistency(
             cfg_bytes,
             lock_bytes,
@@ -2257,7 +2410,7 @@ def verify_toolchain_state(
             lock_path=lock_path,
             required_platform=req_plat,
         )
-        if cfg_digest_ok and lock_digest_ok:
+        if cfg_digest_ok and lock_digest_ok and cfg_size_ok and lock_size_ok:
             expected_tools = parsed_tools
             lock_key_to_spec = parsed_lock_map
         findings.extend(struct_findings)
@@ -2288,17 +2441,17 @@ def verify_toolchain_state(
                     extra_xdg=extra_xdg,
                 )
                 runner = run_cmd if run_cmd is not None else default_run_cmd
-                inspect_argv = (valid_bin, "ls", "--json")
+                inspect_argv = (valid_bin, "ls", "--current", "--json")
                 cmd_res: CommandResult | None = None
                 try:
-                    with _readonly_mise_inspect_env(base_env) as inspect_env:
-                        cmd_res = runner(inspect_argv, root_str, inspect_env, timeout)
+                    with _readonly_mise_inspect_env(base_env) as (inspect_env, inspect_cwd):
+                        cmd_res = runner(inspect_argv, inspect_cwd, inspect_env, timeout)
                 except OSError as exc:
                     live_inspection = "failed"
                     findings.append(
                         _finding(
                             "mise_inspect_failed",
-                            f"read-only 'mise ls --json' scratch isolation failed: {exc}",
+                            f"read-only 'mise ls --current --json' scratch isolation failed: {exc}",
                             path=cfg_path,
                         )
                     )
@@ -2308,7 +2461,7 @@ def verify_toolchain_state(
                         findings.append(
                             _finding(
                                 "mise_inspect_timeout",
-                                f"read-only 'mise ls --json' timed out after {timeout}s",
+                                f"read-only 'mise ls --current --json' timed out after {timeout}s",
                                 path=cfg_path,
                             )
                         )
@@ -2317,7 +2470,7 @@ def verify_toolchain_state(
                         findings.append(
                             _finding(
                                 "mise_inspect_failed",
-                                f"read-only 'mise ls --json' failed: {cmd_res.error}",
+                                f"read-only 'mise ls --current --json' failed: {cmd_res.error}",
                                 path=cfg_path,
                             )
                         )
@@ -2326,7 +2479,7 @@ def verify_toolchain_state(
                         findings.append(
                             _finding(
                                 "mise_inspect_failed",
-                                f"read-only 'mise ls --json' exited with code {cmd_res.returncode}",
+                                f"read-only 'mise ls --current --json' exited with code {cmd_res.returncode}",
                                 path=cfg_path,
                             )
                         )
@@ -2375,6 +2528,8 @@ def run_mise_install_locked(
     *,
     expected_config_sha256: str,
     expected_lock_sha256: str,
+    expected_config_size_bytes: int | None = None,
+    expected_lock_size_bytes: int | None = None,
     mise_bin: str | Path,
     home_dir: str | Path,
     config_filename: str = DEFAULT_CONFIG_FILENAME,
@@ -2391,15 +2546,17 @@ def run_mise_install_locked(
     """Pre-verify signed `mise.toml` + `mise.lock`, execute `mise install --locked`, and post-verify.
 
     Invariants (Issue #167 criteria 2 & 3; D10 / D13 / R5):
-      - Pre-verifies `mise.toml` + `mise.lock` digests/structure AND `mise_bin` BEFORE
-        invoking any subprocess; fails closed with ZERO subprocess calls on any mismatch
-        or integrity violation.
+      - Pre-verifies `mise.toml` + `mise.lock` digests/sizes/directory-inventory/structure AND
+        `mise_bin` BEFORE invoking any subprocess; fails closed with ZERO subprocess calls on
+        any mismatch or integrity violation.
       - Never runs `mise bootstrap`, never passes `--yes`, never unlocks.
-      - Runs with minimal allowlisted env (`MISE_LOCKED=1`, `MISE_PARANOID=1`,
-        `MISE_TRUSTED_CONFIG_PATHS=<toolchain_root>`, explicit `HOME`/`PATH`, zero leaked
-        host secrets) and bounded timeout with process-group kill.
-      - Post-verifies after install that `mise.toml` and `mise.lock` digests and integrity
-        were NOT mutated during install (fails closed on post-install drift/tampering).
+      - Runs from an empty ephemeral scratch `cwd` with minimal allowlisted env (`MISE_LOCKED=1`,
+        `MISE_PARANOID=1`, `MISE_TRUSTED_CONFIG_PATHS=<config_path>`, `MISE_CEILING_PATHS=<root>`,
+        isolated empty `MISE_CONFIG_DIR`/`MISE_SYSTEM_CONFIG_DIR`/`MISE_SYSTEM_CONFIG_FILE`,
+        explicit `HOME`/`PATH`, zero leaked host secrets) and bounded timeout with process-group kill.
+      - Post-verifies after install that `mise.toml` and `mise.lock` digests, sizes, directory
+        inventory, and integrity were NOT mutated during install (fails closed on post-install
+        drift/tampering).
     """
     timeout = _validate_timeout(timeout_seconds, label="timeout_seconds")
     abs_bin_arg = _validate_abs_path_arg(mise_bin, label="mise_bin", enforce_privileged_floor=False)
@@ -2411,6 +2568,8 @@ def run_mise_install_locked(
         toolchain_root,
         expected_config_sha256=expected_config_sha256,
         expected_lock_sha256=expected_lock_sha256,
+        expected_config_size_bytes=expected_config_size_bytes,
+        expected_lock_size_bytes=expected_lock_size_bytes,
         config_filename=config_filename,
         lock_filename=lock_filename,
         required_platform=required_platform,
@@ -2471,7 +2630,8 @@ def run_mise_install_locked(
             findings=(),
         )
 
-    # 4. Invoke exact `mise install --locked` with clean allowlisted environment.
+    # 4. Invoke exact `mise install --locked` from an empty isolated scratch `cwd` with
+    #    clean allowlisted environment and empty `MISE_CONFIG_DIR`/`MISE_SYSTEM_CONFIG_DIR`/`FILE`.
     env = build_clean_mise_env(
         home_dir=home_dir,
         toolchain_root=pre_check.toolchain_root,
@@ -2480,33 +2640,47 @@ def run_mise_install_locked(
         extra_xdg=extra_xdg,
     )
     runner = run_cmd if run_cmd is not None else default_run_cmd
-    cmd_res = runner(planned_argv, pre_check.toolchain_root, env, timeout)
-
+    cmd_res: CommandResult | None = None
     cmd_findings: list[ToolchainFinding] = []
-    if cmd_res.timed_out:
-        cmd_findings.append(
-            _finding(
-                "mise_install_timeout",
-                f"'mise install --locked' timed out after {timeout}s",
-                path=pre_check.config_path,
-            )
-        )
-    elif cmd_res.error is not None:
+    invoked = False
+    try:
+        with _isolated_mise_converge_env(env) as (converge_env, converge_cwd):
+            invoked = True
+            cmd_res = runner(planned_argv, converge_cwd, converge_env, timeout)
+    except OSError as exc:
         cmd_findings.append(
             _finding(
                 "mise_install_failed",
-                f"'mise install --locked' failed: {cmd_res.error}",
+                f"'mise install --locked' scratch isolation failed: {exc}",
                 path=pre_check.config_path,
             )
         )
-    elif cmd_res.returncode != 0:
-        cmd_findings.append(
-            _finding(
-                "mise_install_failed",
-                f"'mise install --locked' exited with code {cmd_res.returncode}",
-                path=pre_check.config_path,
+
+    if cmd_res is not None:
+        if cmd_res.timed_out:
+            cmd_findings.append(
+                _finding(
+                    "mise_install_timeout",
+                    f"'mise install --locked' timed out after {timeout}s",
+                    path=pre_check.config_path,
+                )
             )
-        )
+        elif cmd_res.error is not None:
+            cmd_findings.append(
+                _finding(
+                    "mise_install_failed",
+                    f"'mise install --locked' failed: {cmd_res.error}",
+                    path=pre_check.config_path,
+                )
+            )
+        elif cmd_res.returncode != 0:
+            cmd_findings.append(
+                _finding(
+                    "mise_install_failed",
+                    f"'mise install --locked' exited with code {cmd_res.returncode}",
+                    path=pre_check.config_path,
+                )
+            )
 
     # 5. ALWAYS post-verify `mise.toml` + `mise.lock` after `mise` ran so any tampering
     #    or lockfile mutation during install is caught fail-closed even on non-zero exit.
@@ -2514,6 +2688,8 @@ def run_mise_install_locked(
         pre_check.toolchain_root,
         expected_config_sha256=expected_config_sha256,
         expected_lock_sha256=expected_lock_sha256,
+        expected_config_size_bytes=expected_config_size_bytes,
+        expected_lock_size_bytes=expected_lock_size_bytes,
         config_filename=config_filename,
         lock_filename=lock_filename,
         required_platform=required_platform,
@@ -2546,21 +2722,24 @@ def run_mise_install_locked(
             )
         all_findings.extend(post_check.findings)
 
+    cmd_rc = cmd_res.returncode if cmd_res is not None else None
+    cmd_timed_out = cmd_res.timed_out if cmd_res is not None else False
+
     if not all_findings:
         return ToolchainConvergeReport(
             status="converged",
             halt_status=None,
             ok=True,
             dry_run=False,
-            invoked=True,
+            invoked=invoked,
             planned_argv=planned_argv,
             toolchain_root=pre_check.toolchain_root,
             config_path=pre_check.config_path,
             lock_path=pre_check.lock_path,
             pre_check=pre_check,
             post_check=post_check,
-            command_returncode=cmd_res.returncode,
-            command_timed_out=cmd_res.timed_out,
+            command_returncode=cmd_rc,
+            command_timed_out=cmd_timed_out,
             findings=(),
         )
 
@@ -2574,15 +2753,15 @@ def run_mise_install_locked(
         halt_status=halt_status,
         ok=False,
         dry_run=False,
-        invoked=True,
+        invoked=invoked,
         planned_argv=planned_argv,
         toolchain_root=pre_check.toolchain_root,
         config_path=pre_check.config_path,
         lock_path=pre_check.lock_path,
         pre_check=pre_check,
         post_check=post_check,
-        command_returncode=cmd_res.returncode,
-        command_timed_out=cmd_res.timed_out,
+        command_returncode=cmd_rc,
+        command_timed_out=cmd_timed_out,
         findings=tuple(all_findings),
     )
 
@@ -2590,6 +2769,13 @@ def run_mise_install_locked(
 # ---------------------------------------------------------------------------
 # CLI (`python3 -I -S tools/toolchain_mise_check.py doctor|converge ...`)
 # ---------------------------------------------------------------------------
+
+
+class _SafeArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that raises `ToolchainCheckUsageError` so CLI usage errors emit JSON refusal."""
+
+    def error(self, message: str) -> NoReturn:
+        raise ToolchainCheckUsageError(message, code="invalid_arguments")
 
 
 class _StoreOnce(argparse.Action):
@@ -2626,7 +2812,9 @@ def _emit_cli_refusal(code: str, error: str) -> int:
     return 2
 
 
-def _resolve_root_and_digests(args: argparse.Namespace) -> tuple[str, str, str, str, str, str | None]:
+def _resolve_root_and_digests(
+    args: argparse.Namespace,
+) -> tuple[str, str, str, str, str, int | None, int | None, str | None]:
     cfg_name = _validate_single_filename(
         args.config_filename if args.config_filename is not None else DEFAULT_CONFIG_FILENAME,
         label="config_filename",
@@ -2676,10 +2864,12 @@ def _resolve_root_and_digests(args: argparse.Namespace) -> tuple[str, str, str, 
             "specify either --goal-file OR --expected-config-sha256/--expected-lock-sha256, not both",
             code="conflicting_arguments",
         )
+    exp_cfg_size: int | None = None
+    exp_lock_size: int | None = None
     if has_goal:
         goal_doc = load_goal_file(args.goal_file)
         domain = args.domain if args.domain is not None else DEFAULT_DOMAIN
-        exp_cfg, exp_lock = extract_expected_digests_from_goal(
+        exp_cfg, exp_lock, exp_cfg_size, exp_lock_size = extract_expected_digests_and_sizes_from_goal(
             goal_doc, config_path=cfg_path, lock_path=lock_path, domain=domain
         )
     elif args.expected_config_sha256 is not None and args.expected_lock_sha256 is not None:
@@ -2691,12 +2881,21 @@ def _resolve_root_and_digests(args: argparse.Namespace) -> tuple[str, str, str, 
             code="missing_expected_digests",
         )
 
-    return root_str, cfg_name, lock_name, exp_cfg, exp_lock, resolved_home
+    return root_str, cfg_name, lock_name, exp_cfg, exp_lock, exp_cfg_size, exp_lock_size, resolved_home
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
     try:
-        root_str, cfg_name, lock_name, exp_cfg, exp_lock, resolved_home = _resolve_root_and_digests(args)
+        (
+            root_str,
+            cfg_name,
+            lock_name,
+            exp_cfg,
+            exp_lock,
+            exp_cfg_size,
+            exp_lock_size,
+            resolved_home,
+        ) = _resolve_root_and_digests(args)
         timeout = _validate_timeout(
             args.timeout if args.timeout is not None else DEFAULT_INSPECT_TIMEOUT_SECONDS,
             label="--timeout",
@@ -2706,6 +2905,8 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             root_str,
             expected_config_sha256=exp_cfg,
             expected_lock_sha256=exp_lock,
+            expected_config_size_bytes=exp_cfg_size,
+            expected_lock_size_bytes=exp_lock_size,
             config_filename=cfg_name,
             lock_filename=lock_name,
             required_platform=args.required_platform,
@@ -2726,7 +2927,16 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 
 def _cmd_converge(args: argparse.Namespace) -> int:
     try:
-        root_str, cfg_name, lock_name, exp_cfg, exp_lock, resolved_home = _resolve_root_and_digests(args)
+        (
+            root_str,
+            cfg_name,
+            lock_name,
+            exp_cfg,
+            exp_lock,
+            exp_cfg_size,
+            exp_lock_size,
+            resolved_home,
+        ) = _resolve_root_and_digests(args)
         if args.mise_bin is None:
             raise ToolchainCheckUsageError("--mise-bin is required for converge", code="missing_mise_bin")
         if resolved_home is None:
@@ -2740,6 +2950,8 @@ def _cmd_converge(args: argparse.Namespace) -> int:
             root_str,
             expected_config_sha256=exp_cfg,
             expected_lock_sha256=exp_lock,
+            expected_config_size_bytes=exp_cfg_size,
+            expected_lock_size_bytes=exp_lock_size,
             mise_bin=args.mise_bin,
             home_dir=resolved_home,
             config_filename=cfg_name,
@@ -2800,21 +3012,24 @@ def _add_common_args(subparser: argparse.ArgumentParser) -> None:
         dest="expected_config_sha256",
         action=_StoreOnce,
         default=None,
-        help="expected SHA-256 digest of signed mise config file",
+        help="expected SHA-256 digest of verified mise config file",
     )
     subparser.add_argument(
         "--expected-lock-sha256",
         dest="expected_lock_sha256",
         action=_StoreOnce,
         default=None,
-        help="expected SHA-256 digest of signed mise.lock file",
+        help="expected SHA-256 digest of verified mise.lock file",
     )
     subparser.add_argument(
         "--goal-file",
         dest="goal_file",
         action=_StoreOnce,
         default=None,
-        help="path to signed Schema v11 Goal File JSON to extract expected file digests from",
+        help=(
+            "path to caller-verified Schema v11 Goal File JSON to extract expected file digests "
+            "and size_bytes from (signatures are NOT verified by this standalone tool)"
+        ),
     )
     subparser.add_argument(
         "--domain",
@@ -2855,19 +3070,22 @@ def _add_common_args(subparser: argparse.ArgumentParser) -> None:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _SafeArgumentParser(
         prog="toolchain_mise_check.py",
         description="Pure-stdlib mise --locked device verifier and read-only doctor drift check (#167).",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_doctor = sub.add_parser("doctor", help="strictly read-only lock & drift verification (zero mutation)")
+    p_doctor = sub.add_parser("doctor", help="read-only lock & drift verification (no persistent mutation)")
     _add_common_args(p_doctor)
     p_doctor.add_argument(
         "--inspect-installed",
         dest="inspect_installed",
         action="store_true",
-        help="also run read-only 'mise ls --json' (in isolated temp state/cache) to detect installed-tool drift",
+        help=(
+            "also run read-only offline 'mise ls --current --json' (MISE_OFFLINE=1, ephemeral "
+            "scratch state/cache/system-config/cwd) to detect installed-tool drift"
+        ),
     )
     p_doctor.set_defaults(func=_cmd_doctor)
 
@@ -2883,7 +3101,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--post-inspect",
         dest="post_inspect",
         action="store_true",
-        help="after locked install and post-digest check, run read-only 'mise ls --json'",
+        help="after locked install and post-digest check, run offline 'mise ls --current --json' (MISE_OFFLINE=1)",
     )
     p_converge.set_defaults(func=_cmd_converge)
 
@@ -2892,8 +3110,15 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
-    args = parser.parse_args(list(argv) if argv is not None else None)
-    return int(args.func(args))
+    try:
+        args = parser.parse_args(list(argv) if argv is not None else None)
+        return int(args.func(args))
+    except ToolchainCheckUsageError as exc:
+        return _emit_cli_refusal(exc.code, exc.detail)
+    except ToolchainCheckError as exc:
+        return _emit_cli_refusal(exc.code, exc.detail)
+    except Exception as exc:  # pragma: no cover - defensive top-level JSON refusal boundary
+        return _emit_cli_refusal("unexpected_error", f"{type(exc).__name__}: {exc}")
 
 
 if __name__ == "__main__":

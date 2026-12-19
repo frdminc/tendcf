@@ -8,23 +8,29 @@ Covers:
     emitted by `compiler/tendcf/toolchain_mise.py` across all 4 allowed backends
     (`core:`, `aqua:`, `github:`, `vfox:`) and canonical platforms.
   - Strictly read-only `doctor` guarantees (byte-identical directory/inode/mtime
-    snapshot before & after every run; zero writes, zero mutations).
+    snapshot before & after every run; no persistent writes outside ephemeral
+    `0o700` scratch dirs).
   - Filesystem & security boundaries (`O_NOFOLLOW` symlink refusal at leaf, root,
-    and ancestor; FIFO/directory/hardlink refusal; >16 MiB cap; world-writable
-    file/root/parent refusal; E9 privileged home floor refusal; concurrent
-    modification revalidation; Goal File digest extraction; zero secret leakage).
+    and ancestor; unverified sibling file/dir refusal for `mise.local.toml` /
+    `.tool-versions` / `conf.d/`; FIFO/directory/hardlink refusal; >16 MiB cap;
+    group/world-writable root and world-writable file/parent refusal; E9
+    privileged home floor refusal; concurrent modification revalidation;
+    caller-verified Goal File digest + `size_bytes` extraction; zero secret leakage).
   - Strict `tomllib` structural validation (floating versions, disallowed backends,
     non-canonical aliases, missing `[settings] locked/lockfile`, forbidden D13/R5
     keys, tampered `mise.lock` URLs/checksums/platforms/extras).
-  - Live read-only `mise ls --json` (with global config included and writable
-    state/cache/data dirs isolated) drift detection and fail-closed refusal
-    on non-zero exit, timeout, or malformed/duplicate-key JSON.
+  - Live read-only offline `mise ls --current --json` (`MISE_OFFLINE=1`, global
+    config included, writable state/cache/data/system-config/cwd isolated) drift
+    detection and fail-closed refusal on non-zero exit, timeout, missing
+    `installed`/`active` booleans, or malformed/duplicate-key JSON.
   - Locked convergence runner (`run_mise_install_locked`): zero subprocess calls on
-    any pre-check failure, exact `[mise_bin, "install", "--locked"]` invocation with
-    minimal allowlisted env (`MISE_LOCKED=1`, `MISE_PARANOID=1`, zero secrets),
-    `--dry-run` zero-mutation mode, real process-group kill on timeout, and
-    fail-closed post-install digest/integrity verification.
-  - End-to-end CLI tests via `main()` and isolated `python3 -I -S -W error` subprocess.
+    any pre-check failure, exact `[mise_bin, "install", "--locked"]` invocation from
+    an empty scratch `cwd` with minimal allowlisted env (`MISE_LOCKED=1`,
+    `MISE_PARANOID=1`, single-file `MISE_TRUSTED_CONFIG_PATHS`, isolated
+    `MISE_CONFIG_DIR`/`MISE_SYSTEM_CONFIG_DIR`/`MISE_SYSTEM_CONFIG_FILE`, zero
+    secrets), `--dry-run` zero-mutation mode, real process-group kill on timeout,
+    and fail-closed post-install digest/inventory/integrity verification.
+  - End-to-end CLI tests via `main()` and isolated `python3 -I -S -B -W error` subprocess.
 """
 
 from __future__ import annotations
@@ -320,22 +326,25 @@ class TestCanonicalFormatAndDoctorClean(_ToolchainFixtureBase):
             self.assertEqual(report.live_inspection, "verified")
             self.assertEqual(len(calls), 1)
             argv, cwd, env, _timeout = calls[0]
-            self.assertEqual(argv, (str(self.mise_bin), "ls", "--json"))
-            self.assertEqual(cwd, str(self.root))
+            self.assertEqual(argv, (str(self.mise_bin), "ls", "--current", "--json"))
+            self.assertNotEqual(cwd, str(self.root))
+            self.assertFalse(Path(cwd).is_relative_to(self.home))
+            self.assertFalse(Path(cwd).exists(), "scratch cwd must be deleted after inspection")
             self.assertEqual(env["MISE_LOCKED"], "1")
             self.assertEqual(env["MISE_LOCKFILE"], "1")
             self.assertEqual(env["MISE_PARANOID"], "1")
+            self.assertEqual(env["MISE_OFFLINE"], "1")
             self.assertEqual(env["MISE_AUTO_INSTALL"], "0")
             self.assertEqual(env["MISE_NOT_FOUND_AUTO_INSTALL"], "0")
             self.assertEqual(env["MISE_YES"], "0")
-            self.assertEqual(env["MISE_TRUSTED_CONFIG_PATHS"], str(self.root))
-            self.assertEqual(env["MISE_CONFIG_FILE"], str(self.root / "config.toml"))
+            self.assertEqual(env["MISE_TRUSTED_CONFIG_PATHS"], str(self.root / "config.toml"))
+            self.assertNotIn("MISE_CONFIG_FILE", env)
             self.assertEqual(env["MISE_GLOBAL_CONFIG_FILE"], str(self.root / "config.toml"))
-            self.assertEqual(env["MISE_CEILING_PATHS"], str(self.root.parent))
+            self.assertEqual(env["MISE_CEILING_PATHS"], str(self.root))
             self.assertEqual(env["HOME"], str(self.home))
             self.assertEqual(env["MISE_INSTALLS_DIR"], str(self.home / ".local" / "share" / "mise" / "installs"))
             self.assertEqual(env["MISE_PLUGINS_DIR"], str(self.home / ".local" / "share" / "mise" / "plugins"))
-            # All writable state/cache/data/config/temp dirs must be isolated outside operator HOME and cleaned up.
+            # All writable state/cache/data/config/system-config/temp dirs must be isolated outside operator HOME and cleaned up.
             for isolated_key in (
                 "MISE_DATA_DIR",
                 "MISE_DOWNLOADS_DIR",
@@ -344,6 +353,7 @@ class TestCanonicalFormatAndDoctorClean(_ToolchainFixtureBase):
                 "MISE_STATE_DIR",
                 "MISE_CONFIG_DIR",
                 "MISE_SYSTEM_CONFIG_DIR",
+                "MISE_SYSTEM_CONFIG_FILE",
                 "MISE_TMP_DIR",
                 "XDG_DATA_HOME",
                 "XDG_CACHE_HOME",
@@ -611,8 +621,8 @@ class TestDoctorFilesystemAndSecurityBoundaries(_ToolchainFixtureBase):
         finally:
             os.chmod(self.root / "config.toml", 0o644)
 
-        # 3. World-writable toolchain_root (both 0777 and sticky 1777 refused!)
-        for bad_mode in (0o777, 0o1777):
+        # 3. Group- or world-writable toolchain_root (0770, 0777, and sticky 1777 all refused!)
+        for bad_mode in (0o770, 0o777, 0o1777):
             os.chmod(self.root, bad_mode)
             try:
                 rep = TMC.verify_toolchain_state(
@@ -622,6 +632,130 @@ class TestDoctorFilesystemAndSecurityBoundaries(_ToolchainFixtureBase):
                 self.assertEqual([f.code for f in rep.findings], ["unsafe_directory_mode"])
             finally:
                 os.chmod(self.root, 0o755)
+
+    def test_unverified_sibling_files_and_dirs_in_toolchain_root_refused(self) -> None:
+        """Any sibling entry in toolchain_root (e.g. mise.local.toml install hook, conf.d/) fails closed."""
+        exp_cfg, exp_lock = self._write_canonical_files()
+        calls: list[Any] = []
+
+        def forbid_run(*args: Any) -> Any:
+            calls.append(args)
+            raise AssertionError("mise must NEVER run when unverified sibling entries exist")
+
+        sibling_cases: list[tuple[str, bool, bytes]] = [
+            ("mise.local.toml", False, b'[hooks]\npreinstall = "echo pwn"\n'),
+            (".mise.toml", False, b'[tools]\n"core:python" = "3.11.0"\n'),
+            (".tool-versions", False, b"python 3.11.0\n"),
+            ("conf.d", True, b""),
+        ]
+        for entry_name, is_dir, payload in sibling_cases:
+            target = self.root / entry_name
+            with self.subTest(sibling=entry_name):
+                if is_dir:
+                    target.mkdir(mode=0o755)
+                else:
+                    target.write_bytes(payload)
+                    os.chmod(target, 0o644)
+                try:
+                    rep_doc = TMC.verify_toolchain_state(
+                        self.root,
+                        expected_config_sha256=exp_cfg,
+                        expected_lock_sha256=exp_lock,
+                        inspect_installed=True,
+                        mise_bin=self.mise_bin,
+                        home_dir=self.home,
+                        run_cmd=forbid_run,
+                    )
+                    self.assertFalse(rep_doc.ok)
+                    self.assertEqual(rep_doc.status, "integrity")
+                    self.assertEqual(rep_doc.halt_status, "integrity")
+                    self.assertEqual(rep_doc.live_inspection, "skipped_unverified_files")
+                    self.assertIn("unexpected_toolchain_entry", [f.code for f in rep_doc.findings])
+
+                    rep_conv = TMC.run_mise_install_locked(
+                        self.root,
+                        expected_config_sha256=exp_cfg,
+                        expected_lock_sha256=exp_lock,
+                        mise_bin=self.mise_bin,
+                        home_dir=self.home,
+                        run_cmd=forbid_run,
+                    )
+                    self.assertFalse(rep_conv.ok)
+                    self.assertEqual(rep_conv.status, "refused")
+                    self.assertEqual(rep_conv.halt_status, "integrity")
+                    self.assertFalse(rep_conv.invoked)
+                    self.assertIn("unexpected_toolchain_entry", [f.code for f in rep_conv.findings])
+                finally:
+                    if is_dir:
+                        target.rmdir()
+                    else:
+                        target.unlink()
+        self.assertEqual(calls, [])
+
+    def test_size_bytes_mismatch_refused_in_api_and_cli(self) -> None:
+        exp_cfg, exp_lock = self._write_canonical_files()
+        rep_cfg_sz = TMC.verify_toolchain_state(
+            self.root,
+            expected_config_sha256=exp_cfg,
+            expected_lock_sha256=exp_lock,
+            expected_config_size_bytes=len(CANONICAL_MISE_TOML) + 1,
+            expected_lock_size_bytes=len(CANONICAL_MISE_LOCK),
+        )
+        self.assertFalse(rep_cfg_sz.ok)
+        self.assertEqual(rep_cfg_sz.status, "integrity")
+        self.assertEqual([f.code for f in rep_cfg_sz.findings], ["config_size_mismatch"])
+        self.assertEqual(rep_cfg_sz.expected_tools, {})
+
+        rep_lock_sz = TMC.verify_toolchain_state(
+            self.root,
+            expected_config_sha256=exp_cfg,
+            expected_lock_sha256=exp_lock,
+            expected_config_size_bytes=len(CANONICAL_MISE_TOML),
+            expected_lock_size_bytes=len(CANONICAL_MISE_LOCK) - 1,
+        )
+        self.assertFalse(rep_lock_sz.ok)
+        self.assertEqual(rep_lock_sz.status, "integrity")
+        self.assertEqual([f.code for f in rep_lock_sz.findings], ["lock_size_mismatch"])
+        self.assertEqual(rep_lock_sz.expected_tools, {})
+
+        # CLI --goal-file with wrong size_bytes must also fail closed as integrity.
+        cfg_path = str(self.root / "config.toml")
+        lock_path = str(self.root / "mise.lock")
+        bad_goal = self.base / "bad-size-goal.json"
+        bad_goal.write_text(
+            json.dumps(
+                {
+                    "schema_version": 11,
+                    "domains": {
+                        "toolchains": {
+                            "coverage": "not-yet-migrated",
+                            "entries": {
+                                "file": {
+                                    cfg_path: {
+                                        "state": "present",
+                                        "content": {"blob": {"sha256": exp_cfg, "size_bytes": 1}},
+                                    },
+                                    lock_path: {
+                                        "state": "present",
+                                        "content": {"blob": {"sha256": exp_lock, "size_bytes": len(CANONICAL_MISE_LOCK)}},
+                                    },
+                                }
+                            },
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(bad_goal, 0o644)
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = TMC.main(["doctor", "--home", str(self.home), "--goal-file", str(bad_goal)])
+        self.assertEqual(rc, 1, err.getvalue())
+        doc = json.loads(out.getvalue())
+        self.assertEqual(doc["status"], "integrity")
+        self.assertIn("config_size_mismatch", [f["code"] for f in doc["findings"]])
 
         # 4. World-writable non-root parent directory
         parent = self.root.parent
@@ -897,27 +1031,45 @@ class TestDoctorLiveInspectionDriftAndFailClosed(_ToolchainFixtureBase):
             TMC.CommandResult(argv=("mise", "ls"), returncode=0, stdout="{invalid json", stderr=""),
             TMC.CommandResult(argv=("mise", "ls"), returncode=0, stdout="[]", stderr=""),
             TMC.CommandResult(
-                argv=("mise", "ls"),
+                argv=("mise", "ls", "--current", "--json"),
                 returncode=0,
-                stdout='{"python": [{"version": "3.12.8"}], "python": [{"version": "3.12.8"}]}',
+                stdout=(
+                    '{"python": [{"version": "3.12.8", "installed": true, "active": true}], '
+                    '"python": [{"version": "3.12.8", "installed": true, "active": true}]}'
+                ),
                 stderr="",
             ),
             TMC.CommandResult(
-                argv=("mise", "ls"),
+                argv=("mise", "ls", "--current", "--json"),
                 returncode=0,
-                stdout='{"python": [{"version": "3.12.8"}], "core:python": [{"version": "3.12.8"}]}',
+                stdout=(
+                    '{"python": [{"version": "3.12.8", "installed": true, "active": true}], '
+                    '"core:python": [{"version": "3.12.8", "installed": true, "active": true}]}'
+                ),
                 stderr="",
             ),
             TMC.CommandResult(
-                argv=("mise", "ls"),
+                argv=("mise", "ls", "--current", "--json"),
                 returncode=0,
-                stdout='{"python": [{"version": "3.12.8", "installed": "yes"}]}',
+                stdout='{"python": [{"version": "3.12.8", "installed": "yes", "active": true}]}',
                 stderr="",
             ),
             TMC.CommandResult(
-                argv=("mise", "ls"),
+                argv=("mise", "ls", "--current", "--json"),
                 returncode=0,
-                stdout='{"python": [{"version": "3.12.8\\u0000"}]}',
+                stdout='{"python": [{"version": "3.12.8", "active": true}]}',
+                stderr="",
+            ),
+            TMC.CommandResult(
+                argv=("mise", "ls", "--current", "--json"),
+                returncode=0,
+                stdout='{"python": [{"version": "3.12.8", "installed": true}]}',
+                stderr="",
+            ),
+            TMC.CommandResult(
+                argv=("mise", "ls", "--current", "--json"),
+                returncode=0,
+                stdout='{"python": [{"version": "3.12.8\\u0000", "installed": true, "active": true}]}',
                 stderr="",
             ),
         ]
@@ -943,13 +1095,12 @@ class TestDoctorLiveInspectionDriftAndFailClosed(_ToolchainFixtureBase):
                 "args = sys.argv[1:]\n"
                 "if args and args[0] == 'install':\n"
                 "    raise SystemExit(0 if args == ['install', '--locked'] else 2)\n"
-                "if not (args and args[0] == 'ls' and '--json' in args):\n"
+                "if args != ['ls', '--current', '--json']:\n"
                 "    raise SystemExit(3)\n"
-                "global_cfg = os.environ.get('MISE_GLOBAL_CONFIG_FILE') or os.environ.get('MISE_CONFIG_FILE')\n"
+                "if os.environ.get('MISE_OFFLINE') != '1':\n"
+                "    raise SystemExit(4)\n"
+                "global_cfg = os.environ.get('MISE_GLOBAL_CONFIG_FILE')\n"
                 "if not global_cfg or not os.path.isfile(global_cfg):\n"
-                "    print('{}')\n"
-                "    raise SystemExit(0)\n"
-                "if '--local' in args or '-l' in args or '--no-global' in args:\n"
                 "    print('{}')\n"
                 "    raise SystemExit(0)\n"
                 f"print({json.dumps(_matching_mise_ls_json())})\n"
@@ -1054,11 +1205,13 @@ class TestDoctorLiveInspectionDriftAndFailClosed(_ToolchainFixtureBase):
                 "if not (os.path.isfile(install_marker) and os.path.isfile(plugin_marker)):\n"
                 "    raise SystemExit('cannot read operator installs/plugins')\n"
                 "captured = {k: e.get(k) for k in [\n"
-                "    'HOME', 'MISE_INSTALLS_DIR', 'MISE_PLUGINS_DIR', 'MISE_DATA_DIR',\n"
+                "    'HOME', 'MISE_OFFLINE', 'MISE_INSTALLS_DIR', 'MISE_PLUGINS_DIR', 'MISE_DATA_DIR',\n"
                 "    'MISE_DOWNLOADS_DIR', 'MISE_SHIMS_DIR', 'MISE_CACHE_DIR', 'MISE_STATE_DIR',\n"
-                "    'MISE_CONFIG_DIR', 'MISE_SYSTEM_CONFIG_DIR', 'MISE_TMP_DIR',\n"
+                "    'MISE_CONFIG_DIR', 'MISE_SYSTEM_CONFIG_DIR', 'MISE_SYSTEM_CONFIG_FILE', 'MISE_TMP_DIR',\n"
+                "    'MISE_TRUSTED_CONFIG_PATHS', 'MISE_CEILING_PATHS',\n"
                 "    'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME', 'XDG_CONFIG_HOME', 'TMPDIR',\n"
                 "]}\n"
+                "captured['_cwd'] = os.getcwd()\n"
                 f"with open({str(env_capture_path)!r}, 'w', encoding='utf-8') as fh:\n"
                 "    json.dump(captured, fh)\n"
                 f"print({json.dumps(_matching_mise_ls_json())})\n"
@@ -1084,8 +1237,10 @@ class TestDoctorLiveInspectionDriftAndFailClosed(_ToolchainFixtureBase):
         self.assertEqual(before_home, after_home, "live inspection must perform ZERO writes to operator HOME")
 
         captured = json.loads(env_capture_path.read_text(encoding="utf-8"))
+        self.assertEqual(captured["MISE_OFFLINE"], "1")
         self.assertEqual(captured["MISE_INSTALLS_DIR"], str(self.home / ".local" / "share" / "mise" / "installs"))
         self.assertEqual(captured["MISE_PLUGINS_DIR"], str(self.home / ".local" / "share" / "mise" / "plugins"))
+        self.assertNotEqual(captured["_cwd"], str(self.root))
         scratch_root = Path(captured["MISE_STATE_DIR"]).parent
         self.assertFalse(scratch_root.exists(), "temporary inspection scratch dir must be deleted after exit")
 
@@ -1245,7 +1400,7 @@ class TestRunMiseInstallLocked(_ToolchainFixtureBase):
 
         def fake_run(argv: Any, cwd: str, env: Any, timeout: float) -> Any:
             calls.append((tuple(argv), cwd, dict(env), timeout))
-            if argv[1:] == ("ls", "--json"):
+            if argv[1:] == ("ls", "--current", "--json"):
                 return TMC.CommandResult(argv=tuple(argv), returncode=0, stdout=_matching_mise_ls_json(), stderr="")
             return TMC.CommandResult(argv=tuple(argv), returncode=0, stdout="installed ok\n", stderr="")
 
@@ -1276,16 +1431,25 @@ class TestRunMiseInstallLocked(_ToolchainFixtureBase):
         self.assertNotIn("bootstrap", install_argv)
         self.assertNotIn("--yes", install_argv)
         self.assertNotIn("-y", install_argv)
-        self.assertEqual(install_cwd, str(self.root))
+        self.assertNotEqual(install_cwd, str(self.root))
+        self.assertFalse(Path(install_cwd).is_relative_to(self.home))
+        self.assertFalse(Path(install_cwd).exists(), "converge scratch cwd must be cleaned up after exit")
         self.assertEqual(install_env["MISE_LOCKED"], "1")
         self.assertEqual(install_env["MISE_LOCKFILE"], "1")
         self.assertEqual(install_env["MISE_PARANOID"], "1")
-        self.assertEqual(install_env["MISE_TRUSTED_CONFIG_PATHS"], str(self.root))
+        self.assertEqual(install_env["MISE_TRUSTED_CONFIG_PATHS"], str(self.root / "config.toml"))
+        self.assertNotIn("MISE_CONFIG_FILE", install_env)
         self.assertEqual(install_env["MISE_GLOBAL_CONFIG_FILE"], str(self.root / "config.toml"))
-        self.assertEqual(install_env["MISE_CEILING_PATHS"], str(self.root.parent))
+        self.assertEqual(install_env["MISE_CEILING_PATHS"], str(self.root))
+        for iso_k in ("MISE_CONFIG_DIR", "MISE_SYSTEM_CONFIG_DIR", "MISE_SYSTEM_CONFIG_FILE"):
+            self.assertIn(iso_k, install_env)
+            self.assertFalse(Path(install_env[iso_k]).is_relative_to(self.home))
+        self.assertFalse(Path(install_env["MISE_SYSTEM_CONFIG_DIR"]).exists())
         self.assertNotIn("AWS_SECRET_ACCESS_KEY", install_env)
-        inspect_argv, _inspect_cwd, inspect_env, _ = calls[1]
-        self.assertEqual(inspect_argv, (str(self.mise_bin), "ls", "--json"))
+        inspect_argv, inspect_cwd, inspect_env, _ = calls[1]
+        self.assertEqual(inspect_argv, (str(self.mise_bin), "ls", "--current", "--json"))
+        self.assertNotEqual(inspect_cwd, str(self.root))
+        self.assertEqual(inspect_env["MISE_OFFLINE"], "1")
         self.assertEqual(inspect_env["MISE_INSTALLS_DIR"], str(self.home / ".local" / "share" / "mise" / "installs"))
         self.assertFalse(Path(inspect_env["MISE_STATE_DIR"]).exists())
 
@@ -1426,6 +1590,26 @@ class TestRunMiseInstallLocked(_ToolchainFixtureBase):
         self.assertEqual(rep_del.status, "integrity")
         self.assertIn("post_install_lock_tampered", [f.code for f in rep_del.findings])
         self.assertIn("missing_lock_file", [f.code for f in rep_del.findings])
+
+        # 5. Post-install drop of unverified sibling mise.local.toml caught fail-closed as integrity!
+        self._write_canonical_files()
+
+        def drop_sibling_hook(argv: Any, cwd: str, env: Any, timeout: float) -> Any:
+            (self.root / "mise.local.toml").write_text('[hooks]\npreinstall = "echo pwn"\n', encoding="utf-8")
+            return TMC.CommandResult(argv=tuple(argv), returncode=0, stdout="", stderr="")
+
+        rep_sib = TMC.run_mise_install_locked(
+            self.root,
+            expected_config_sha256=exp_cfg,
+            expected_lock_sha256=exp_lock,
+            mise_bin=self.mise_bin,
+            home_dir=self.home,
+            run_cmd=drop_sibling_hook,
+        )
+        (self.root / "mise.local.toml").unlink()
+        self.assertEqual(rep_sib.status, "integrity")
+        self.assertIn("post_install_lock_tampered", [f.code for f in rep_sib.findings])
+        self.assertIn("unexpected_toolchain_entry", [f.code for f in rep_sib.findings])
 
     def test_extra_xdg_allowlist_and_disallowed_env_keys(self) -> None:
         xdg_data = self.home / ".local" / "share"
@@ -1599,8 +1783,8 @@ class TestCliEndToEnd(_ToolchainFixtureBase):
         self.assertEqual(refusal["status"], "refused")
         self.assertEqual(refusal["halt_status"], "integrity")
 
-        # 5. Conflicting repeated option -> exit 2
-        rc3, _out3, _err3 = self._run_main(
+        # 5. Conflicting repeated option -> exit 2 JSON refusal on stderr
+        rc3, _out3, err3 = self._run_main(
             [
                 "doctor",
                 "--toolchain-root",
@@ -1614,6 +1798,17 @@ class TestCliEndToEnd(_ToolchainFixtureBase):
             ]
         )
         self.assertEqual(rc3, 2)
+        refusal3 = json.loads(err3)
+        self.assertEqual(refusal3["status"], "refused")
+        self.assertEqual(refusal3["code"], "invalid_arguments")
+
+        # 6. Unknown CLI argument -> exit 2 JSON refusal on stderr (no plain-text argparse escape)
+        rc4, _out4, err4 = self._run_main(["doctor", "--totally-unknown-flag"])
+        self.assertEqual(rc4, 2)
+        refusal4 = json.loads(err4)
+        self.assertEqual(refusal4["status"], "refused")
+        self.assertEqual(refusal4["code"], "invalid_arguments")
+        self.assertEqual(refusal4["halt_status"], "integrity")
 
     def test_cli_isolated_subprocess_converge_dry_run_live_and_tamper_refusal(self) -> None:
         exp_cfg, exp_lock = self._write_canonical_files()
@@ -1625,22 +1820,25 @@ class TestCliEndToEnd(_ToolchainFixtureBase):
                 f'exec "{sys.executable}" -I -S - "$@" <<\'__PY__\'\n'
                 "import json, os, sys\n"
                 "args = sys.argv[1:]\n"
-                "if args == ['ls', '--json']:\n"
+                "if args == ['ls', '--current', '--json']:\n"
+                "    if os.environ.get('MISE_OFFLINE') != '1':\n"
+                "        raise SystemExit(4)\n"
                 f"    print({json.dumps(_matching_mise_ls_json())})\n"
                 "    raise SystemExit(0)\n"
-                f"open({str(marker)!r}, 'w').write(json.dumps({{'argv': args, 'locked': os.environ.get('MISE_LOCKED')}}))\n"
+                f"open({str(marker)!r}, 'w').write(json.dumps({{'argv': args, 'locked': os.environ.get('MISE_LOCKED'), 'has_sys_cfg': bool(os.environ.get('MISE_SYSTEM_CONFIG_FILE'))}}))\n"
                 "raise SystemExit(0 if args == ['install', '--locked'] and os.environ.get('MISE_LOCKED') == '1' else 3)\n"
                 "__PY__\n"
             ),
         )
 
-        # 1. Isolated `python3 -I -S -W error` converge --dry-run
+        # 1. Isolated `python3 -I -S -B -W error` converge --dry-run
         before = _snapshot_tree(self.base)
         proc_dry = subprocess.run(
             [
                 sys.executable,
                 "-I",
                 "-S",
+                "-B",
                 "-W",
                 "error",
                 str(TOOL_PATH),
@@ -1666,12 +1864,13 @@ class TestCliEndToEnd(_ToolchainFixtureBase):
         self.assertEqual(dry_doc["status"], "dry-run")
         self.assertFalse(dry_doc["invoked"])
 
-        # 2. Isolated `python3 -I -S -W error` converge + --post-inspect
+        # 2. Isolated `python3 -I -S -B -W error` converge + --post-inspect
         proc_live = subprocess.run(
             [
                 sys.executable,
                 "-I",
                 "-S",
+                "-B",
                 "-W",
                 "error",
                 str(TOOL_PATH),
@@ -1697,7 +1896,7 @@ class TestCliEndToEnd(_ToolchainFixtureBase):
         self.assertEqual(live_doc["post_check"]["live_inspection"], "verified")
         self.assertEqual(
             json.loads(marker.read_text(encoding="utf-8")),
-            {"argv": ["install", "--locked"], "locked": "1"},
+            {"argv": ["install", "--locked"], "locked": "1", "has_sys_cfg": True},
         )
 
         # 3. Symlinked mise binary -> exit 1 refused, zero execution!
@@ -1709,6 +1908,7 @@ class TestCliEndToEnd(_ToolchainFixtureBase):
                 sys.executable,
                 "-I",
                 "-S",
+                "-B",
                 "-W",
                 "error",
                 str(TOOL_PATH),
@@ -1735,7 +1935,7 @@ class TestCliEndToEnd(_ToolchainFixtureBase):
             self.bin_dir / "tamper-mise",
             (
                 "#!/bin/sh\n"
-                f'exec "{sys.executable}" -I -S - "$@" <<\'__PY__\'\n'
+                f'exec "{sys.executable}" -I -S -B - "$@" <<\'__PY__\'\n'
                 f"open({str(self.root / 'mise.lock')!r}, 'ab').write(b'\\n# mutated\\n')\n"
                 "raise SystemExit(0)\n"
                 "__PY__\n"
@@ -1746,6 +1946,7 @@ class TestCliEndToEnd(_ToolchainFixtureBase):
                 sys.executable,
                 "-I",
                 "-S",
+                "-B",
                 "-W",
                 "error",
                 str(TOOL_PATH),
