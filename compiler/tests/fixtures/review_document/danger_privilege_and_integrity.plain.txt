@@ -15,7 +15,7 @@ Display status:   COMPLETE (zero truncation)
 --- SAFETY SCORE (ADVISORY ONLY - NEVER AUTHORIZES) ---
 Score:              0/100 [DANGER 0-39] (base 95; never 100)
 Mechanical ceiling: 0/100
-AI deduction:       25 (cap note: aggregate-30 (PR 62 review Q7: per-reviewer vs aggregate cap deferred to schema design review))
+AI deduction:       25 (cap note: aggregate-30 across all AI reviewers (Operator Ruling 2026-12-18 Q7))
 Meaning:            0/100: how much of this change passed tendcf's named checks, weighted by what goes wrong if it is wrong. It is not the chance this change is safe.
 If this is wrong:   something gains root or elevated privilege; tendcf stops managing this or weakens trust/coverage
 Auto-refuse floor:  40/100 -> [AUTO-REFUSED] (score 0 < floor 40; owner may re-request and accept)
@@ -62,5 +62,5 @@ never authorize, never raise the score, and never lift caps or ceremony class.
       Untrusted advisory: I see root privilege escalation on backup-agent paired with removal of disk-full-guard and a coverage retreat; I recommend pausing until verified.
 
 ========================================================================
-Briefing SHA256: sha256:cb3563511f0cae33b0bcfe9310c30a662f61fb724c67e97e1d90a4191508ae8e
+Briefing SHA256: sha256:83a58297e15cc110ed78932f67094ef9dd7c003853984afdba2f78e40b578628
 ========================================================================

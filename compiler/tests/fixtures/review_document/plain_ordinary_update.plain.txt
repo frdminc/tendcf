@@ -15,7 +15,7 @@ Display status:   COMPLETE (zero truncation)
 --- SAFETY SCORE (ADVISORY ONLY - NEVER AUTHORIZES) ---
 Score:              92/100 [PLAIN 90-95] (base 95; never 100)
 Mechanical ceiling: 95/100
-AI deduction:       0 (cap note: aggregate-30 (PR 62 review Q7: per-reviewer vs aggregate cap deferred to schema design review))
+AI deduction:       0 (cap note: aggregate-30 across all AI reviewers (Operator Ruling 2026-12-18 Q7))
 Meaning:            92/100: how much of this change passed tendcf's named checks, weighted by what goes wrong if it is wrong. It is not the chance this change is safe.
 If this is wrong:   easily undone
 Auto-refuse floor:  off (default)
@@ -43,5 +43,5 @@ Deductions (1):
   (none)
 
 ========================================================================
-Briefing SHA256: sha256:9a231dddb0d3a51349e1c2121ba3a371b8fd3abcdf9ef5a94bb9ff88a2918493
+Briefing SHA256: sha256:6cbd74288d01437c746309634904f87c83c20786463b4eaa1899fef1a2ebc7c9
 ========================================================================

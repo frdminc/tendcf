@@ -15,7 +15,7 @@ Display status:   COMPLETE (zero truncation)
 --- SAFETY SCORE (ADVISORY ONLY - NEVER AUTHORIZES) ---
 Score:              55/100 [CAUTION 40-69] (base 95; never 100)
 Mechanical ceiling: 75/100
-AI deduction:       20 (cap note: aggregate-30 (PR 62 review Q7: per-reviewer vs aggregate cap deferred to schema design review))
+AI deduction:       20 (cap note: aggregate-30 across all AI reviewers (Operator Ruling 2026-12-18 Q7))
 Meaning:            55/100: how much of this change passed tendcf's named checks, weighted by what goes wrong if it is wrong. It is not the chance this change is safe.
 If this is wrong:   easily undone, but bare deletion leaves an unmanaged service behind
 Auto-refuse floor:  40/100 -> not triggered (score 55 >= floor 40)
@@ -58,5 +58,5 @@ never authorize, never raise the score, and never lift caps or ceremony class.
       Untrusted advisory: I am uncertain whether legacy-worker was meant to remain running unmanaged; consider an explicit state=absent tombstone if removal was intended.
 
 ========================================================================
-Briefing SHA256: sha256:3c8634b23c742b728c43bf28a44ed5a74393f79713fa07e5ada62d2bc0467535
+Briefing SHA256: sha256:e448a8b6aeb0295fcae10436de94a31ed530fc938ee9b6c301223ded70198c16
 ========================================================================

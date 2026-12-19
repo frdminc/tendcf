@@ -35,7 +35,6 @@ Standalone CLI entrypoint:
 from __future__ import annotations
 
 import argparse
-import copy
 import hashlib
 import hmac
 import json
@@ -45,6 +44,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import rfc8785
@@ -68,6 +68,7 @@ __all__ = [
     "MAX_AI_DEDUCTION",
     "MAX_INPUT_BYTES",
     "MAX_JSON_NESTING_DEPTH",
+    "MAX_SAFE_JSON_INT",
     "OPERATION_CALLOUTS",
     "REVIEW_DOCUMENT_FORMAT_VERSION",
     "SCORE_MAX",
@@ -113,10 +114,13 @@ REVIEW_DOCUMENT_FORMAT_VERSION = 1
 SCORE_MIN = 0
 SCORE_MAX = 95
 BASE_SCORE = 95
+# Operator Ruling 2026-12-18 Q7 (Issue #1 comment 7841874343, parity with risk_score.py):
+# aggregate 30-point cap across all AI reviewers combined.
 MAX_AI_DEDUCTION = 30
+MAX_SAFE_JSON_INT = (1 << 53) - 1
 
 DEFAULT_Q7_AI_DEDUCTION_NOTE = (
-    "aggregate-30 (PR 62 review Q7: per-reviewer vs aggregate cap deferred to schema design review)"
+    "aggregate-30 across all AI reviewers (Operator Ruling 2026-12-18 Q7)"
 )
 
 BAND_ORDER: tuple[str, ...] = ("danger", "caution", "notice", "plain")
@@ -243,9 +247,11 @@ class ReviewDocumentError(ValueError):
     """Fail-closed validation, integrity, or serialization error for R14 review documents."""
 
     def __init__(self, message: str, *, code: str = "review_document_invalid") -> None:
-        super().__init__(f"{code}: {message}")
-        self.code = code
-        self.detail = message
+        safe_code = _safe_diag(code)
+        safe_detail = _safe_diag(message)
+        super().__init__(f"{safe_code}: {safe_detail}")
+        self.code = safe_code
+        self.detail = safe_detail
 
 
 def _is_exact_int(value: Any) -> bool:
@@ -274,29 +280,66 @@ def _validate_identifier_str(value: Any, *, label: str) -> str:
     return s
 
 
+def _safe_diag(value: Any) -> str:
+    """Format untrusted diagnostic text as single-line printable ASCII."""
+    if isinstance(value, str):
+        try:
+            return sanitize_plain_text(value)
+        except ReviewDocumentError:
+            return sanitize_plain_text(repr(value))
+    return sanitize_plain_text(repr(value))
+
+
 def _validate_sha256(value: Any, *, label: str) -> str:
     s = _validate_utf8_str(value, label=label, allow_empty=False)
     if not SHA256_RE.match(s):
         raise ReviewDocumentError(
-            f"{label} must match '^sha256:[0-9a-f]{{64}}$', got {s!r}",
+            f"{label} must match '^sha256:[0-9a-f]{{64}}$', got '{s}'",
             code="invalid_sha256",
         )
     return s
 
 
+def _validate_jcs_number(value: int | float, *, label: str) -> int | float:
+    """Validate that an integer or float round-trips cleanly through RFC 8785 JCS and JSON decode."""
+    if type(value) is int:
+        if not (-MAX_SAFE_JSON_INT <= value <= MAX_SAFE_JSON_INT):
+            raise ReviewDocumentError(
+                f"{label} integer {value} outside RFC 8785 safe integer range "
+                f"[-{MAX_SAFE_JSON_INT}, {MAX_SAFE_JSON_INT}]",
+                code="invalid_number",
+            )
+        return value
+    if not math.isfinite(value):
+        raise ReviewDocumentError(f"{label} contains non-finite float {value!r}", code="invalid_number")
+    try:
+        encoded = bytes(rfc8785.dumps(value))
+    except (TypeError, ValueError) as exc:
+        raise ReviewDocumentError(
+            f"{label} float {value!r} cannot be JCS-serialized: {exc}",
+            code="invalid_number",
+        ) from exc
+    reparsed = json.loads(encoded.decode("utf-8"))
+    if type(reparsed) is int and not (-MAX_SAFE_JSON_INT <= reparsed <= MAX_SAFE_JSON_INT):
+        raise ReviewDocumentError(
+            f"{label} float {value!r} serializes to RFC 8785 integer token outside safe range "
+            f"[-{MAX_SAFE_JSON_INT}, {MAX_SAFE_JSON_INT}]",
+            code="invalid_number",
+        )
+    return value
+
+
 def _validate_json_value(value: Any, *, label: str, depth: int = 0) -> Any:
-    """Validate that an arbitrary structured value is finite, strict-UTF-8 JSON data."""
+    """Validate that an arbitrary structured value is finite, strict-UTF-8, JCS-round-trippable JSON data."""
     if depth > MAX_JSON_NESTING_DEPTH:
         raise ReviewDocumentError(
             f"{label} exceeds maximum JSON nesting depth ({MAX_JSON_NESTING_DEPTH})",
             code="nesting_depth_exceeded",
         )
-    if value is None or type(value) is bool or type(value) is int:
+    if value is None or type(value) is bool:
         return value
-    if type(value) is float:
-        if not math.isfinite(value):
-            raise ReviewDocumentError(f"{label} contains non-finite float {value!r}", code="invalid_number")
-        return value
+    if type(value) is int or type(value) is float:
+        return _validate_jcs_number(value, label=label)
     if isinstance(value, str):
         return _validate_utf8_str(value, label=label, allow_empty=True)
     if isinstance(value, (list, tuple)):
@@ -313,6 +356,50 @@ def _validate_json_value(value: Any, *, label: str, depth: int = 0) -> Any:
     )
 
 
+def _freeze_json_value(value: Any, *, label: str, depth: int = 0) -> Any:
+    """Recursively validate, detach, and deeply freeze JSON data (tuples + MappingProxyType)."""
+    if depth > MAX_JSON_NESTING_DEPTH:
+        raise ReviewDocumentError(
+            f"{label} exceeds maximum JSON nesting depth ({MAX_JSON_NESTING_DEPTH})",
+            code="nesting_depth_exceeded",
+        )
+    if value is None or type(value) is bool:
+        return value
+    if type(value) is int or type(value) is float:
+        return _validate_jcs_number(value, label=label)
+    if isinstance(value, str):
+        return _validate_utf8_str(value, label=label, allow_empty=True)
+    if isinstance(value, (list, tuple)):
+        return tuple(
+            _freeze_json_value(item, label=f"{label}[{idx}]", depth=depth + 1)
+            for idx, item in enumerate(value)
+        )
+    if isinstance(value, Mapping):
+        frozen_dict: dict[str, Any] = {}
+        for k, v in value.items():
+            ks = _validate_utf8_str(k, label=f"{label}.<key>", allow_empty=True)
+            frozen_dict[ks] = _freeze_json_value(v, label=f"{label}.{ks}", depth=depth + 1)
+        return MappingProxyType(frozen_dict)
+    raise ReviewDocumentError(
+        f"{label} contains unsupported JSON type {type(value).__name__}",
+        code="invalid_type",
+    )
+
+
+def _thaw_json_value(value: Any) -> Any:
+    """Export deeply frozen JSON data as detached plain dict/list/primitive containers."""
+    if value is None or type(value) is bool or type(value) is int or type(value) is float or isinstance(value, str):
+        return value
+    if isinstance(value, (tuple, list)):
+        return [_thaw_json_value(item) for item in value]
+    if isinstance(value, Mapping):
+        return {k: _thaw_json_value(v) for k, v in value.items()}
+    raise ReviewDocumentError(
+        f"cannot export unsupported JSON type {type(value).__name__}",
+        code="invalid_type",
+    )
+
+
 def _check_dict_keys(
     data: Any,
     *,
@@ -322,6 +409,8 @@ def _check_dict_keys(
 ) -> Mapping[str, Any]:
     if not isinstance(data, Mapping):
         raise ReviewDocumentError(f"{label} must be a JSON object", code="invalid_type")
+    if not all(isinstance(k, str) for k in data.keys()):
+        raise ReviewDocumentError(f"{label} keys must be strings", code="invalid_type")
     keys = set(data.keys())
     missing = required - keys
     if missing:
@@ -364,9 +453,9 @@ def default_score_meaning(score: int) -> str:
 
 def is_coverage_retreat(old_coverage: str, new_coverage: str) -> bool:
     """Return True iff a coverage transition leaves `comprehensive` or enters `deliberately-unmanaged` (§9.7)."""
-    if old_coverage not in COVERAGE_STATES:
+    if not isinstance(old_coverage, str) or old_coverage not in COVERAGE_STATES:
         raise ReviewDocumentError(f"invalid old_coverage {old_coverage!r}", code="invalid_coverage")
-    if new_coverage not in COVERAGE_STATES:
+    if not isinstance(new_coverage, str) or new_coverage not in COVERAGE_STATES:
         raise ReviewDocumentError(f"invalid new_coverage {new_coverage!r}", code="invalid_coverage")
     if old_coverage == "comprehensive" and new_coverage != "comprehensive":
         return True
@@ -405,7 +494,7 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     obj: dict[str, Any] = {}
     for k, v in pairs:
         if k in obj:
-            raise ReviewDocumentError(f"duplicate JSON object key {k!r}", code="duplicate_json_key")
+            raise ReviewDocumentError(f"duplicate JSON object key {k}", code="duplicate_json_key")
         obj[k] = v
     return obj
 
@@ -469,9 +558,12 @@ class ReviewMetadata:
             )
         if self.nonce is not None:
             _validate_identifier_str(self.nonce, label="metadata.nonce")
-        if self.ceremony_class is not None and self.ceremony_class not in CEREMONY_CLASSES:
+        if self.ceremony_class is not None and (
+            not isinstance(self.ceremony_class, str) or self.ceremony_class not in CEREMONY_CLASSES
+        ):
             raise ReviewDocumentError(
-                f"metadata.ceremony_class must be in {sorted(CEREMONY_CLASSES)}, got {self.ceremony_class!r}",
+                f"metadata.ceremony_class must be in {sorted(CEREMONY_CLASSES)}, "
+                f"got {self.ceremony_class!r}",
                 code="invalid_ceremony_class",
             )
         if self.rule_set_sha256 is not None:
@@ -559,25 +651,28 @@ class ReviewHunk:
                     f"hunk.key_path {kp!r} does not match canonical {expected_kp!r}",
                     code="key_path_mismatch",
                 )
-        if self.operation not in HUNK_OPERATIONS:
+        if not isinstance(self.operation, str) or self.operation not in HUNK_OPERATIONS:
             raise ReviewDocumentError(
                 f"hunk.operation must be in {sorted(HUNK_OPERATIONS)}, got {self.operation!r}",
                 code="invalid_operation",
             )
-        if self.tier not in TIER_RANK:
+        if not isinstance(self.tier, str) or self.tier not in TIER_RANK:
             raise ReviewDocumentError(
                 f"hunk.tier must be in {list(TIER_ORDER)}, got {self.tier!r}",
                 code="invalid_tier",
             )
-        if self.severity not in SEVERITY_RANK:
+        if not isinstance(self.severity, str) or self.severity not in SEVERITY_RANK:
             raise ReviewDocumentError(
                 f"hunk.severity must be in {list(SEVERITY_ORDER)}, got {self.severity!r}",
                 code="invalid_severity",
             )
         _validate_utf8_str(self.summary, label="hunk.summary", allow_empty=False)
-        if self.ceremony_class is not None and self.ceremony_class not in CEREMONY_CLASSES:
+        if self.ceremony_class is not None and (
+            not isinstance(self.ceremony_class, str) or self.ceremony_class not in CEREMONY_CLASSES
+        ):
             raise ReviewDocumentError(
-                f"hunk.ceremony_class must be in {sorted(CEREMONY_CLASSES)}, got {self.ceremony_class!r}",
+                f"hunk.ceremony_class must be in {sorted(CEREMONY_CLASSES)}, "
+                f"got {self.ceremony_class!r}",
                 code="invalid_ceremony_class",
             )
         if not isinstance(self.rule_ids, tuple):
@@ -587,9 +682,17 @@ class ReviewHunk:
         if list(self.rule_ids) != sorted(set(self.rule_ids)):
             raise ReviewDocumentError("hunk.rule_ids must be sorted and unique", code="non_canonical_order")
         if self.old_value is not None:
-            _validate_json_value(self.old_value, label="hunk.old_value")
+            object.__setattr__(
+                self,
+                "old_value",
+                _freeze_json_value(self.old_value, label="hunk.old_value"),
+            )
         if self.new_value is not None:
-            _validate_json_value(self.new_value, label="hunk.new_value")
+            object.__setattr__(
+                self,
+                "new_value",
+                _freeze_json_value(self.new_value, label="hunk.new_value"),
+            )
         if self.operation == "add" and self.old_value is not None:
             raise ReviewDocumentError("add hunk must not carry old_value", code="operation_value_mismatch")
         if self.operation in ("bare_delete", "tombstone_drop", "sweep_remove", "guard_remove") and self.new_value is not None:
@@ -638,9 +741,9 @@ class ReviewHunk:
         if self.ceremony_class is not None:
             out["ceremony_class"] = self.ceremony_class
         if self.old_value is not None:
-            out["old_value"] = copy.deepcopy(self.old_value)
+            out["old_value"] = _thaw_json_value(self.old_value)
         if self.new_value is not None:
-            out["new_value"] = copy.deepcopy(self.new_value)
+            out["new_value"] = _thaw_json_value(self.new_value)
         return out
 
     @classmethod
@@ -685,8 +788,8 @@ class ReviewHunk:
             summary=m["summary"],
             ceremony_class=m.get("ceremony_class"),
             rule_ids=rule_ids,
-            old_value=copy.deepcopy(m.get("old_value")),
-            new_value=copy.deepcopy(m.get("new_value")),
+            old_value=m.get("old_value"),
+            new_value=m.get("new_value"),
             diff_lines=diff_lines,
             labels=labels,
         )
@@ -705,14 +808,16 @@ class DomainCoverage:
         dom = _validate_identifier_str(self.domain, label="coverage.domain")
         if "/" in dom:
             raise ReviewDocumentError("coverage.domain must not contain '/'", code="invalid_identifier")
-        if self.old_coverage not in COVERAGE_STATES:
+        if not isinstance(self.old_coverage, str) or self.old_coverage not in COVERAGE_STATES:
             raise ReviewDocumentError(
-                f"coverage.old_coverage must be in {sorted(COVERAGE_STATES)}, got {self.old_coverage!r}",
+                f"coverage.old_coverage must be in {sorted(COVERAGE_STATES)}, "
+                f"got {self.old_coverage!r}",
                 code="invalid_coverage",
             )
-        if self.new_coverage not in COVERAGE_STATES:
+        if not isinstance(self.new_coverage, str) or self.new_coverage not in COVERAGE_STATES:
             raise ReviewDocumentError(
-                f"coverage.new_coverage must be in {sorted(COVERAGE_STATES)}, got {self.new_coverage!r}",
+                f"coverage.new_coverage must be in {sorted(COVERAGE_STATES)}, "
+                f"got {self.new_coverage!r}",
                 code="invalid_coverage",
             )
         if type(self.retreat) is not bool:
@@ -739,18 +844,14 @@ class DomainCoverage:
             return data
         m = _check_dict_keys(
             data,
-            required=frozenset({"domain", "old_coverage", "new_coverage"}),
-            optional=frozenset({"retreat"}),
+            required=frozenset({"domain", "old_coverage", "new_coverage", "retreat"}),
             label="coverage",
         )
-        old_cov = m["old_coverage"]
-        new_cov = m["new_coverage"]
-        retreat = m["retreat"] if "retreat" in m else is_coverage_retreat(old_cov, new_cov)
         return cls(
             domain=m["domain"],
-            old_coverage=old_cov,
-            new_coverage=new_cov,
-            retreat=retreat,
+            old_coverage=m["old_coverage"],
+            new_coverage=m["new_coverage"],
+            retreat=m["retreat"],
         )
 
 
@@ -766,7 +867,7 @@ class ScoreDeduction:
     reason: str
 
     def __post_init__(self) -> None:
-        if self.source not in DEDUCTION_SOURCES:
+        if not isinstance(self.source, str) or self.source not in DEDUCTION_SOURCES:
             raise ReviewDocumentError(
                 f"deduction.source must be in {sorted(DEDUCTION_SOURCES)}, got {self.source!r}",
                 code="invalid_deduction_source",
@@ -778,7 +879,7 @@ class ScoreDeduction:
                 f"deduction.points must be an integer in [0, {max_pts}] for source {self.source!r}, got {self.points!r}",
                 code="invalid_deduction_points",
             )
-        if self.severity not in SEVERITY_RANK:
+        if not isinstance(self.severity, str) or self.severity not in SEVERITY_RANK:
             raise ReviewDocumentError(
                 f"deduction.severity must be in {list(SEVERITY_ORDER)}, got {self.severity!r}",
                 code="invalid_severity",
@@ -788,8 +889,15 @@ class ScoreDeduction:
             raise ReviewDocumentError("deduction.key_path must not contain NUL bytes", code="invalid_value")
         _validate_utf8_str(self.reason, label="deduction.reason", allow_empty=False)
 
-    def sort_key(self) -> tuple[int, int, str, str, str]:
-        return (_SOURCE_RANK[self.source], -self.points, self.rule_id, self.key_path, self.reason)
+    def sort_key(self) -> tuple[int, int, str, str, str, int]:
+        return (
+            _SOURCE_RANK[self.source],
+            -self.points,
+            self.rule_id,
+            self.key_path,
+            self.reason,
+            SEVERITY_RANK[self.severity],
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -873,7 +981,7 @@ class SafetyScore:
     advisory_only: bool = True
     base_score: int = BASE_SCORE
     auto_refuse_floor: int | None = None
-    auto_refused: bool = False
+    auto_refused: bool | None = None
     ai_deduction_cap_note: str = DEFAULT_Q7_AI_DEDUCTION_NOTE
     score_meaning: str = ""
 
@@ -945,6 +1053,11 @@ class SafetyScore:
                     f"got {self.auto_refuse_floor!r}",
                     code="invalid_auto_refuse_floor",
                 )
+        if self.auto_refused is None:
+            raise ReviewDocumentError(
+                "safety_score.auto_refused is required (cannot synthesize refusal status without evidence)",
+                code="missing_required_field",
+            )
         if type(self.auto_refused) is not bool:
             raise ReviewDocumentError("safety_score.auto_refused must be a boolean", code="invalid_type")
         expected_auto_refused = self.auto_refuse_floor is not None and self.score < self.auto_refuse_floor
@@ -999,13 +1112,13 @@ class SafetyScore:
                     "caps_applied",
                     "if_wrong_summary",
                     "advisory_only",
+                    "auto_refused",
                 }
             ),
             optional=frozenset(
                 {
                     "base_score",
                     "auto_refuse_floor",
-                    "auto_refused",
                     "ai_deduction_cap_note",
                     "score_meaning",
                 }
@@ -1026,17 +1139,6 @@ class SafetyScore:
         if normalize:
             caps_list.sort(key=lambda c: c.sort_key())
 
-        floor = m.get("auto_refuse_floor")
-        if "auto_refused" in m:
-            auto_refused = m["auto_refused"]
-        else:
-            auto_refused = (
-                floor is not None
-                and _is_exact_int(floor)
-                and _is_exact_int(m["score"])
-                and m["score"] < floor
-            )
-
         return cls(
             score=m["score"],
             band=m["band"],
@@ -1047,8 +1149,8 @@ class SafetyScore:
             if_wrong_summary=m["if_wrong_summary"],
             advisory_only=m["advisory_only"],
             base_score=m.get("base_score", BASE_SCORE),
-            auto_refuse_floor=floor,
-            auto_refused=auto_refused,
+            auto_refuse_floor=m.get("auto_refuse_floor"),
+            auto_refused=m["auto_refused"],
             ai_deduction_cap_note=m.get("ai_deduction_cap_note", DEFAULT_Q7_AI_DEDUCTION_NOTE),
             score_meaning=m.get("score_meaning", ""),
         )
@@ -1063,12 +1165,12 @@ class DisplayGap:
     count: int
 
     def __post_init__(self) -> None:
-        if self.code not in DISPLAY_GAP_CODES:
+        if not isinstance(self.code, str) or self.code not in DISPLAY_GAP_CODES:
             raise ReviewDocumentError(
                 f"display_gap.code must be in {sorted(DISPLAY_GAP_CODES)}, got {self.code!r}",
                 code="invalid_display_gap",
             )
-        if self.scope not in DISPLAY_GAP_SCOPES:
+        if not isinstance(self.scope, str) or self.scope not in DISPLAY_GAP_SCOPES:
             raise ReviewDocumentError(
                 f"display_gap.scope must be in {sorted(DISPLAY_GAP_SCOPES)}, got {self.scope!r}",
                 code="invalid_display_gap",
@@ -1134,11 +1236,10 @@ class DisplayCompleteness:
             return data
         m = _check_dict_keys(
             data,
-            required=frozenset({"display_complete"}),
-            optional=frozenset({"reasons"}),
+            required=frozenset({"display_complete", "reasons"}),
             label="display_completeness",
         )
-        raw_reasons = m.get("reasons", ())
+        raw_reasons = m["reasons"]
         if not isinstance(raw_reasons, (list, tuple)):
             raise ReviewDocumentError("display_completeness.reasons must be a list", code="invalid_type")
         gaps = [DisplayGap.from_dict(g) for g in raw_reasons]
@@ -1164,7 +1265,7 @@ class AIAdvisoryFinding:
     def __post_init__(self) -> None:
         _validate_identifier_str(self.model, label="ai_advisory.model")
         _validate_identifier_str(self.family, label="ai_advisory.family")
-        if self.verdict not in AI_VERDICTS:
+        if not isinstance(self.verdict, str) or self.verdict not in AI_VERDICTS:
             raise ReviewDocumentError(
                 f"ai_advisory.verdict must be in {sorted(AI_VERDICTS)}, got {self.verdict!r}",
                 code="invalid_ai_verdict",
@@ -1205,8 +1306,16 @@ class AIAdvisoryFinding:
         if type(self.cross_family_warning) is not bool:
             raise ReviewDocumentError("ai_advisory.cross_family_warning must be a boolean", code="invalid_type")
 
-    def sort_key(self) -> tuple[str, str, int, tuple[str, ...], str]:
-        return (self.family, self.model, -self.deduction_points, self.cited_key_paths, self.summary)
+    def sort_key(self) -> tuple[str, str, int, tuple[str, ...], str, str, bool]:
+        return (
+            self.family,
+            self.model,
+            -self.deduction_points,
+            self.cited_key_paths,
+            self.summary,
+            self.verdict,
+            self.cross_family_warning,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1315,6 +1424,19 @@ class ReviewDocument:
                     f"AI score deduction cites key_path {ded.key_path!r} not present in review document hunks/coverage",
                     code="ai_invalid_citation",
                 )
+        if self.safety_score.ai_deduction > 0:
+            has_cited_ai_deduction = any(
+                ded.source == "ai" and ded.points > 0 for ded in self.safety_score.deductions
+            )
+            has_cited_ai_advisory = any(
+                adv.deduction_points > 0 and bool(adv.cited_key_paths)
+                for adv in self.ai_advisories
+            )
+            if not (has_cited_ai_deduction or has_cited_ai_advisory):
+                raise ReviewDocumentError(
+                    "safety_score.ai_deduction > 0 requires cited AI deduction or positive cited AI advisory evidence (B8 sub 1)",
+                    code="ai_missing_citation",
+                )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1382,7 +1504,7 @@ def build_review_document(
     hunks: Sequence[ReviewHunk | Mapping[str, Any]],
     coverage: Sequence[DomainCoverage | Mapping[str, Any]],
     safety_score: SafetyScore | Mapping[str, Any],
-    display_completeness: DisplayCompleteness | Mapping[str, Any] | None = None,
+    display_completeness: DisplayCompleteness | Mapping[str, Any],
     ai_advisories: Sequence[AIAdvisoryFinding | Mapping[str, Any]] = (),
     format_version: int = REVIEW_DOCUMENT_FORMAT_VERSION,
 ) -> ReviewDocument:
@@ -1391,6 +1513,11 @@ def build_review_document(
     Normalizes list ordering deterministically across arbitrary input orderings while
     performing zero score, cap, or diff computation.
     """
+    if display_completeness is None:
+        raise ReviewDocumentError(
+            "display_completeness is required (cannot default to COMPLETE without evidence)",
+            code="missing_required_field",
+        )
     meta_obj = ReviewMetadata.from_dict(metadata)
     hunk_objs = sorted(
         (ReviewHunk.from_dict(h, normalize=True) for h in hunks),
@@ -1401,10 +1528,7 @@ def build_review_document(
         key=lambda c: c.domain,
     )
     score_obj = SafetyScore.from_dict(safety_score, normalize=True)
-    if display_completeness is None:
-        disp_obj = DisplayCompleteness(display_complete=True, reasons=())
-    else:
-        disp_obj = DisplayCompleteness.from_dict(display_completeness, normalize=True)
+    disp_obj = DisplayCompleteness.from_dict(display_completeness, normalize=True)
     ai_objs = sorted(
         (AIAdvisoryFinding.from_dict(a, normalize=True) for a in ai_advisories),
         key=lambda a: a.sort_key(),
@@ -1534,7 +1658,7 @@ def render_json(doc: ReviewDocument) -> str:
 
 
 def _format_jcs_plain(value: Any) -> str:
-    return sanitize_plain_text(bytes(rfc8785.dumps(value)).decode("utf-8"))
+    return sanitize_plain_text(bytes(rfc8785.dumps(_thaw_json_value(value))).decode("utf-8"))
 
 
 def render_plain(doc: ReviewDocument) -> str:
@@ -1731,7 +1855,7 @@ def _read_bounded_input(input_arg: str) -> bytes:
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m tendcf.review_document",
-        description="Render and verify Stage 8 R14 canonical review documents (--plain / --json).",
+        description="Render and verify Stage 8 R14 canonical review documents (--format plain|json, or --plain / --json).",
     )
     parser.add_argument(
         "--input",
@@ -1743,8 +1867,18 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--format",
         "-f",
         choices=("plain", "json"),
-        default="plain",
-        help="Output format: 'plain' (ASCII-safe text) or 'json' (RFC 8785 JCS envelope).",
+        default=None,
+        help="Output format: 'plain' (ASCII-safe text, default) or 'json' (RFC 8785 JCS envelope).",
+    )
+    parser.add_argument(
+        "--plain",
+        action="store_true",
+        help="Alias for --format plain.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Alias for --format json.",
     )
     parser.add_argument(
         "--verify-briefing-sha256",
@@ -1760,6 +1894,34 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _resolve_cli_format(args: argparse.Namespace) -> str:
+    chosen: list[str] = []
+    if args.format is not None:
+        chosen.append(args.format)
+    if args.plain:
+        chosen.append("plain")
+    if args.json:
+        chosen.append("json")
+    unique = set(chosen)
+    if len(unique) > 1:
+        raise ValueError("conflicting format flags specified (choose one of --format plain|json, --plain, or --json)")
+    return next(iter(unique)) if unique else "plain"
+
+
+def _write_stderr_line(line: str) -> None:
+    msg = f"{line}\n"
+    buf = getattr(sys.stderr, "buffer", None)
+    if buf is not None:
+        buf.write(msg.encode("utf-8"))
+        buf.flush()
+    else:
+        sys.stderr.write(msg)
+
+
+def _write_stderr_safe(prefix: str, detail: str) -> None:
+    _write_stderr_line(f"{prefix}{_safe_diag(detail)}")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_arg_parser()
     try:
@@ -1768,12 +1930,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         return int(exc.code) if isinstance(exc.code, int) else EXIT_USAGE_ERROR
 
     try:
+        output_format = _resolve_cli_format(args)
+    except ValueError as exc:
+        _write_stderr_safe("review_document: usage error: ", str(exc))
+        return EXIT_USAGE_ERROR
+
+    try:
         raw = _read_bounded_input(args.input)
     except OSError as exc:
-        print(f"review_document: IO error: {exc}", file=sys.stderr)
+        _write_stderr_safe("review_document: IO error: ", str(exc))
         return EXIT_USAGE_ERROR
     except ReviewDocumentError as exc:
-        print(f"review_document: REFUSED: {exc}", file=sys.stderr)
+        _write_stderr_line(f"review_document: REFUSED: {exc}")
         return EXIT_VALIDATION_ERROR
 
     try:
@@ -1781,19 +1949,25 @@ def main(argv: Sequence[str] | None = None) -> int:
             raw,
             expected_briefing_sha256=args.verify_briefing_sha256,
         )
-        rendered = render_json(doc) if args.format == "json" else render_plain(doc)
+        rendered = render_json(doc) if output_format == "json" else render_plain(doc)
     except ReviewDocumentError as exc:
-        print(f"review_document: REFUSED: {exc}", file=sys.stderr)
+        _write_stderr_line(f"review_document: REFUSED: {exc}")
         return EXIT_VALIDATION_ERROR
 
+    rendered_bytes = rendered.encode("utf-8")
     if args.output is not None:
         try:
-            Path(args.output).write_text(rendered, encoding="utf-8", newline="\n")
+            Path(args.output).write_bytes(rendered_bytes)
         except OSError as exc:
-            print(f"review_document: IO error writing output: {exc}", file=sys.stderr)
+            _write_stderr_safe("review_document: IO error writing output: ", str(exc))
             return EXIT_USAGE_ERROR
     else:
-        sys.stdout.write(rendered)
+        buf = getattr(sys.stdout, "buffer", None)
+        if buf is not None:
+            buf.write(rendered_bytes)
+            buf.flush()
+        else:
+            sys.stdout.write(rendered)
     return EXIT_OK
 
 

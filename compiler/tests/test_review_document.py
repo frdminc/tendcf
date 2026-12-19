@@ -16,9 +16,11 @@ from tendcf.review_document import (
     BAND_MARKERS,
     BAND_ORDER,
     BASE_SCORE,
+    DEFAULT_Q7_AI_DEDUCTION_NOTE,
     EXIT_OK,
     EXIT_USAGE_ERROR,
     EXIT_VALIDATION_ERROR,
+    MAX_SAFE_JSON_INT,
     SEVERITY_BADGES,
     SEVERITY_ORDER,
     AIAdvisoryFinding,
@@ -111,6 +113,29 @@ def _sample_score(**overrides: Any) -> dict[str, Any]:
     return base
 
 
+def _sample_display_completeness(**overrides: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "display_complete": True,
+        "reasons": [],
+    }
+    base.update(overrides)
+    return base
+
+
+def _sample_coverage(
+    domain: str = "supervision",
+    old_coverage: str = "comprehensive",
+    new_coverage: str = "comprehensive",
+    retreat: bool = False,
+) -> dict[str, Any]:
+    return {
+        "domain": domain,
+        "old_coverage": old_coverage,
+        "new_coverage": new_coverage,
+        "retreat": retreat,
+    }
+
+
 # ---------------------------------------------------------------------------
 # 1. Paired Golden Fixture Verification (Byte-for-Byte)
 # ---------------------------------------------------------------------------
@@ -124,7 +149,7 @@ def test_golden_fixtures_match_byte_for_byte(scenario: str) -> None:
     assert plain_path.is_file(), f"missing golden plain fixture: {plain_path}"
 
     raw_json_bytes = json_path.read_bytes()
-    expected_plain = plain_path.read_text(encoding="utf-8")
+    expected_plain_bytes = plain_path.read_bytes()
 
     # 1. Golden JSON is exact RFC 8785 JCS (idempotent, no trailing newline).
     parsed_env = json.loads(raw_json_bytes.decode("utf-8"))
@@ -137,11 +162,11 @@ def test_golden_fixtures_match_byte_for_byte(scenario: str) -> None:
     assert briefing_sha == compute_briefing_sha256(doc)
     assert verify_briefing_sha256(raw_json_bytes, briefing_sha) == briefing_sha
 
-    # 3. Byte-for-byte parity for both dumb renderers.
+    # 3. Byte-for-byte parity for both dumb renderers (including exact LF line endings).
     actual_json = render_json(doc)
     actual_plain = render_plain(doc)
     assert actual_json.encode("utf-8") == raw_json_bytes
-    assert actual_plain == expected_plain
+    assert actual_plain.encode("utf-8") == expected_plain_bytes
 
     # 4. Exact same briefing_sha256 appears in the --plain footer.
     assert f"Briefing SHA256: {briefing_sha}\n" in actual_plain
@@ -216,7 +241,7 @@ def test_all_severity_badges_and_operations_render() -> None:
     doc = build_review_document(
         metadata=_sample_metadata(baseline_sha256=None, nonce=None),
         hunks=hunks,
-        coverage=[{"domain": "supervision", "old_coverage": "undeclared", "new_coverage": "comprehensive"}],
+        coverage=[_sample_coverage(old_coverage="undeclared", new_coverage="comprehensive", retreat=False)],
         safety_score=_sample_score(
             score=75,
             band="notice",
@@ -224,6 +249,7 @@ def test_all_severity_badges_and_operations_render() -> None:
             deductions=[],
             caps_applied=[{"cap_id": "cap-demo", "ceiling": 80, "reason": "Demo notice band"}],
         ),
+        display_completeness=_sample_display_completeness(),
     )
     plain = render_plain(doc)
     assert "Baseline SHA256:  none (first adoption)" in plain
@@ -244,7 +270,7 @@ def test_display_incomplete_n6_e10_loud_banner() -> None:
     doc = build_review_document(
         metadata=_sample_metadata(),
         hunks=[_sample_hunk()],
-        coverage=[{"domain": "supervision", "old_coverage": "comprehensive", "new_coverage": "comprehensive"}],
+        coverage=[_sample_coverage()],
         safety_score=_sample_score(),
         display_completeness=DisplayCompleteness(
             display_complete=False,
@@ -278,8 +304,9 @@ def test_zero_truncation_large_hunk_list() -> None:
     doc = build_review_document(
         metadata=_sample_metadata(),
         hunks=hunks,
-        coverage=[{"domain": "supervision", "old_coverage": "comprehensive", "new_coverage": "comprehensive"}],
+        coverage=[_sample_coverage()],
         safety_score=_sample_score(deductions=[]),
+        display_completeness=_sample_display_completeness(),
     )
     plain = render_plain(doc)
     assert f"AUTHORITATIVE STRUCTURAL DIFF HUNKS ({total_hunks})" in plain
@@ -294,7 +321,7 @@ def test_dumb_renderer_does_not_recompute_score() -> None:
     doc = build_review_document(
         metadata=_sample_metadata(),
         hunks=[_sample_hunk()],
-        coverage=[{"domain": "supervision", "old_coverage": "comprehensive", "new_coverage": "comprehensive"}],
+        coverage=[_sample_coverage()],
         # Pre-computed score=61 with zero itemized deductions (e.g. external rule engine output):
         # a computing renderer would change 61 to 95; a dumb renderer keeps 61 verbatim.
         safety_score=_sample_score(
@@ -305,6 +332,7 @@ def test_dumb_renderer_does_not_recompute_score() -> None:
             deductions=[],
             caps_applied=[],
         ),
+        display_completeness=_sample_display_completeness(),
     )
     plain = render_plain(doc)
     assert "Score:              61/100 [CAUTION 40-69]" in plain
@@ -359,7 +387,7 @@ def test_render_plain_neutralizes_hostile_diff_and_ai_injection() -> None:
                 labels=["\x1b[1mSPOOFED\x1b[0m"],
             )
         ],
-        coverage=[{"domain": "supervision", "old_coverage": "comprehensive", "new_coverage": "comprehensive"}],
+        coverage=[_sample_coverage()],
         safety_score=_sample_score(
             score=35,
             band="danger",
@@ -384,6 +412,7 @@ def test_render_plain_neutralizes_hostile_diff_and_ai_injection() -> None:
             ],
             if_wrong_summary="privilege \x1b[5mblink\x1b[0m",
         ),
+        display_completeness=_sample_display_completeness(),
         ai_advisories=[
             {
                 "model": "gpt-6-astra",
@@ -526,8 +555,9 @@ def test_render_plain_distinguishes_literal_backslash_escapes_in_hunks_and_diffs
                 new_value={"path": r"a\nb"},
             ),
         ],
-        coverage=[{"domain": "supervision", "old_coverage": "comprehensive", "new_coverage": "comprehensive"}],
+        coverage=[_sample_coverage()],
         safety_score=_sample_score(deductions=[]),
+        display_completeness=_sample_display_completeness(),
     )
     plain_both = render_plain(doc_both)
     assert all(ch == "\n" or (0x20 <= ord(ch) <= 0x7E) for ch in plain_both)
@@ -547,14 +577,16 @@ def test_render_plain_distinguishes_literal_backslash_escapes_in_hunks_and_diffs
     doc_real = build_review_document(
         metadata=_sample_metadata(),
         hunks=[_sample_hunk(entry_id="café", diff_lines=["+ \x1b[0m"])],
-        coverage=[{"domain": "supervision", "old_coverage": "comprehensive", "new_coverage": "comprehensive"}],
+        coverage=[_sample_coverage()],
         safety_score=_sample_score(deductions=[]),
+        display_completeness=_sample_display_completeness(),
     )
     doc_lit = build_review_document(
         metadata=_sample_metadata(),
         hunks=[_sample_hunk(entry_id=r"caf\xe9", diff_lines=[r"+ \x1b[0m"])],
-        coverage=[{"domain": "supervision", "old_coverage": "comprehensive", "new_coverage": "comprehensive"}],
+        coverage=[_sample_coverage()],
         safety_score=_sample_score(deductions=[]),
+        display_completeness=_sample_display_completeness(),
     )
     body_real = [ln for ln in render_plain(doc_real).splitlines() if not ln.startswith("Briefing SHA256: ")]
     body_lit = [ln for ln in render_plain(doc_lit).splitlines() if not ln.startswith("Briefing SHA256: ")]
@@ -574,6 +606,7 @@ def test_fail_closed_invalid_score_values(bad_score: Any) -> None:
             hunks=[_sample_hunk()],
             coverage=[],
             safety_score=_sample_score(score=bad_score, band="plain"),
+            display_completeness=_sample_display_completeness(),
         )
 
 
@@ -584,6 +617,7 @@ def test_fail_closed_band_score_mismatch() -> None:
             hunks=[_sample_hunk()],
             coverage=[],
             safety_score=_sample_score(score=35, band="plain"),
+            display_completeness=_sample_display_completeness(),
         )
     assert exc_info.value.code == "band_score_mismatch"
 
@@ -595,6 +629,7 @@ def test_fail_closed_score_above_mechanical_ceiling_or_cap() -> None:
             hunks=[_sample_hunk()],
             coverage=[],
             safety_score=_sample_score(score=85, band="notice", mechanical_ceiling=80),
+            display_completeness=_sample_display_completeness(),
         )
     assert exc_info.value.code == "score_exceeds_ceiling"
 
@@ -609,6 +644,7 @@ def test_fail_closed_score_above_mechanical_ceiling_or_cap() -> None:
                 mechanical_ceiling=80,
                 caps_applied=[{"cap_id": "cap-uncovered", "ceiling": 70, "reason": "Uncovered kind"}],
             ),
+            display_completeness=_sample_display_completeness(),
         )
     assert exc_info2.value.code == "score_exceeds_cap"
 
@@ -620,6 +656,7 @@ def test_fail_closed_advisory_only_base_score_ai_deduction_auto_refuse() -> None
             hunks=[_sample_hunk()],
             coverage=[],
             safety_score=_sample_score(advisory_only=False),
+            display_completeness=_sample_display_completeness(),
         )
     assert exc_info.value.code == "advisory_only_required"
 
@@ -629,6 +666,7 @@ def test_fail_closed_advisory_only_base_score_ai_deduction_auto_refuse() -> None
             hunks=[_sample_hunk()],
             coverage=[],
             safety_score=_sample_score(base_score=100),
+            display_completeness=_sample_display_completeness(),
         )
     assert exc_info2.value.code == "invalid_base_score"
 
@@ -638,6 +676,7 @@ def test_fail_closed_advisory_only_base_score_ai_deduction_auto_refuse() -> None
             hunks=[_sample_hunk()],
             coverage=[],
             safety_score=_sample_score(ai_deduction=31, score=60, band="caution"),
+            display_completeness=_sample_display_completeness(),
         )
     assert exc_info3.value.code == "invalid_ai_deduction"
 
@@ -647,6 +686,7 @@ def test_fail_closed_advisory_only_base_score_ai_deduction_auto_refuse() -> None
             hunks=[_sample_hunk()],
             coverage=[],
             safety_score=_sample_score(score=35, band="danger", auto_refuse_floor=40, auto_refused=False),
+            display_completeness=_sample_display_completeness(),
         )
     assert exc_info4.value.code == "auto_refused_mismatch"
 
@@ -656,8 +696,13 @@ def test_fail_closed_advisory_only_base_score_ai_deduction_auto_refuse() -> None
             hunks=[_sample_hunk()],
             coverage=[],
             safety_score=_sample_score(auto_refuse_floor=None, auto_refused=True),
+            display_completeness=_sample_display_completeness(),
         )
     assert exc_info5.value.code == "auto_refused_mismatch"
+
+    # Settled Q7 ruling note check (Operator Ruling 2026-12-18, parity with risk_score.py).
+    assert "aggregate-30" in DEFAULT_Q7_AI_DEDUCTION_NOTE
+    assert "deferred" not in DEFAULT_Q7_AI_DEDUCTION_NOTE.lower()
 
 
 def test_fail_closed_display_completeness_and_coverage_retreat_inconsistencies() -> None:
@@ -693,6 +738,7 @@ def test_fail_closed_ai_advisory_invariants() -> None:
             hunks=[_sample_hunk()],
             coverage=[],
             safety_score=_sample_score(),
+            display_completeness=_sample_display_completeness(),
             ai_advisories=[
                 {
                     "model": "gpt-6-astra",
@@ -712,6 +758,7 @@ def test_fail_closed_ai_advisory_invariants() -> None:
             hunks=[_sample_hunk()],
             coverage=[],
             safety_score=_sample_score(),
+            display_completeness=_sample_display_completeness(),
             ai_advisories=[
                 {
                     "model": "gpt-6-astra",
@@ -824,6 +871,7 @@ def test_fail_closed_operation_value_and_json_integrity() -> None:
             hunks=[_sample_hunk(entry_id="dup"), _sample_hunk(entry_id="dup")],
             coverage=[],
             safety_score=_sample_score(deductions=[]),
+            display_completeness=_sample_display_completeness(),
         )
     assert exc_info8.value.code == "duplicate_hunk"
 
@@ -839,6 +887,7 @@ def test_fail_closed_operation_value_and_json_integrity() -> None:
                 ScoreCap(cap_id="cap-same", ceiling=40, reason="Second"),
             ),
             if_wrong_summary="privilege",
+            auto_refused=False,
         )
     assert exc_info9.value.code == "duplicate_cap"
 
@@ -863,6 +912,7 @@ def test_fail_closed_operation_value_and_json_integrity() -> None:
             hunks=[_sample_hunk()],
             coverage=[],
             safety_score=_sample_score(),
+            display_completeness=_sample_display_completeness(),
         ),
         ReviewDocument,
     )
@@ -930,8 +980,8 @@ def test_determinism_across_input_key_and_list_order() -> None:
         "rule_ids": ["R-del-1"],
         "labels": [],
     }
-    cov_a = {"domain": "supervision", "old_coverage": "comprehensive", "new_coverage": "comprehensive"}
-    cov_b = {"new_coverage": "not-yet-migrated", "old_coverage": "not-yet-migrated", "domain": "files"}
+    cov_a = {"domain": "supervision", "old_coverage": "comprehensive", "new_coverage": "comprehensive", "retreat": False}
+    cov_b = {"new_coverage": "not-yet-migrated", "old_coverage": "not-yet-migrated", "domain": "files", "retreat": False}
     ded_a = {
         "source": "mechanical",
         "rule_id": "R-del-1",
@@ -979,6 +1029,7 @@ def test_determinism_across_input_key_and_list_order() -> None:
             deductions=[ded_a, ded_b],
             caps_applied=[cap_a, cap_b],
         ),
+        display_completeness=_sample_display_completeness(),
         ai_advisories=[ai_a, ai_b],
     )
     doc2 = build_review_document(
@@ -993,6 +1044,7 @@ def test_determinism_across_input_key_and_list_order() -> None:
             deductions=[ded_b, ded_a],
             caps_applied=[cap_b, cap_a],
         ),
+        display_completeness=_sample_display_completeness(),
         ai_advisories=[ai_b, ai_a],
     )
 
@@ -1087,3 +1139,446 @@ def test_cli_subprocess_module_invocation_and_stdin() -> None:
     )
     assert proc2.returncode == EXIT_OK, proc2.stderr.decode("utf-8", errors="replace")
     assert proc2.stdout == raw_bytes
+
+
+# ---------------------------------------------------------------------------
+# 7. Round 2 Hardening Regressions (Evidence, Total Order, Freeze, CLI, JCS)
+# ---------------------------------------------------------------------------
+
+
+def test_fail_closed_omitted_authoritative_status_flags() -> None:
+    # 1. build_review_document requires display_completeness (cannot default to COMPLETE).
+    with pytest.raises(TypeError):
+        build_review_document(  # type: ignore[call-arg]
+            metadata=_sample_metadata(),
+            hunks=[_sample_hunk()],
+            coverage=[],
+            safety_score=_sample_score(),
+        )
+    with pytest.raises(ReviewDocumentError) as exc_none_disp:
+        build_review_document(
+            metadata=_sample_metadata(),
+            hunks=[_sample_hunk()],
+            coverage=[],
+            safety_score=_sample_score(),
+            display_completeness=None,  # type: ignore[arg-type]
+        )
+    assert exc_none_disp.value.code == "missing_required_field"
+
+    # 2. SafetyScore dataclass rejects omitted auto_refused.
+    with pytest.raises(ReviewDocumentError) as exc_dc_ar:
+        SafetyScore(
+            score=92,
+            band="plain",
+            mechanical_ceiling=95,
+            ai_deduction=0,
+            deductions=(),
+            caps_applied=(),
+            if_wrong_summary="easily undone",
+        )
+    assert exc_dc_ar.value.code == "missing_required_field"
+
+    # 3. Bare JSON omitting display_completeness, display_completeness.reasons,
+    #    safety_score.auto_refused (even when score < floor), or coverage[].retreat fails closed.
+    base_raw = json.loads((FIXTURES_DIR / "plain_ordinary_update.json").read_text(encoding="utf-8"))["document"]
+
+    no_disp = copy.deepcopy(base_raw)
+    del no_disp["display_completeness"]
+    with pytest.raises(ReviewDocumentError) as exc_bare_disp:
+        parse_review_json_bytes(bytes(rfc8785.dumps(no_disp)))
+    assert exc_bare_disp.value.code == "missing_required_field"
+
+    no_reasons = copy.deepcopy(base_raw)
+    del no_reasons["display_completeness"]["reasons"]
+    with pytest.raises(ReviewDocumentError) as exc_bare_reasons:
+        parse_review_json_bytes(bytes(rfc8785.dumps(no_reasons)))
+    assert exc_bare_reasons.value.code == "missing_required_field"
+
+    no_auto_refused = copy.deepcopy(base_raw)
+    no_auto_refused["safety_score"]["score"] = 35
+    no_auto_refused["safety_score"]["band"] = "danger"
+    no_auto_refused["safety_score"]["score_meaning"] = (
+        "35/100: how much of this change passed tendcf's named checks, "
+        "weighted by what goes wrong if it is wrong. It is not the chance this change is safe."
+    )
+    no_auto_refused["safety_score"]["auto_refuse_floor"] = 40
+    del no_auto_refused["safety_score"]["auto_refused"]
+    with pytest.raises(ReviewDocumentError) as exc_bare_ar:
+        parse_review_json_bytes(bytes(rfc8785.dumps(no_auto_refused)))
+    assert exc_bare_ar.value.code == "missing_required_field"
+
+    no_retreat = copy.deepcopy(base_raw)
+    del no_retreat["coverage"][0]["retreat"]
+    with pytest.raises(ReviewDocumentError) as exc_bare_retreat:
+        parse_review_json_bytes(bytes(rfc8785.dumps(no_retreat)))
+    assert exc_bare_retreat.value.code == "missing_required_field"
+
+
+def test_fail_closed_unexplained_positive_ai_deduction() -> None:
+    # Bare ordinary document with ai_deduction=5, matching score/band/meaning, only mechanical
+    # deduction, and no AI advisories must fail closed without recomputing score.
+    base_doc = json.loads((FIXTURES_DIR / "plain_ordinary_update.json").read_text(encoding="utf-8"))["document"]
+    unexplained = copy.deepcopy(base_doc)
+    unexplained["safety_score"]["score"] = 87
+    unexplained["safety_score"]["band"] = "notice"
+    unexplained["safety_score"]["ai_deduction"] = 5
+    unexplained["safety_score"]["score_meaning"] = (
+        "87/100: how much of this change passed tendcf's named checks, "
+        "weighted by what goes wrong if it is wrong. It is not the chance this change is safe."
+    )
+    unexplained["ai_advisories"] = []
+    with pytest.raises(ReviewDocumentError) as exc_info:
+        parse_review_json_bytes(bytes(rfc8785.dumps(unexplained)))
+    assert exc_info.value.code == "ai_missing_citation"
+
+    # A zero-point advisory alone still does not justify a positive ai_deduction.
+    zero_adv = copy.deepcopy(unexplained)
+    zero_adv["ai_advisories"] = [
+        {
+            "model": "gpt-6-astra",
+            "family": "openai",
+            "verdict": "advisory",
+            "summary": "Zero-point note",
+            "cited_key_paths": ["supervision/service/metrics-exporter"],
+            "deduction_points": 0,
+            "untrusted": True,
+            "subtract_only": True,
+            "cross_family_warning": False,
+        }
+    ]
+    with pytest.raises(ReviewDocumentError) as exc_info2:
+        parse_review_json_bytes(bytes(rfc8785.dumps(zero_adv)))
+    assert exc_info2.value.code == "ai_missing_citation"
+
+
+def test_total_ordering_breaks_ties_on_severity_verdict_and_cross_family_warning() -> None:
+    ded_priv = {
+        "source": "mechanical",
+        "rule_id": "R-same",
+        "points": 10,
+        "severity": "privilege",
+        "key_path": "supervision/service/demo-svc",
+        "reason": "Identical reason",
+    }
+    ded_rev = {
+        "source": "mechanical",
+        "rule_id": "R-same",
+        "points": 10,
+        "severity": "reversible",
+        "key_path": "supervision/service/demo-svc",
+        "reason": "Identical reason",
+    }
+    adv_a = {
+        "model": "gpt-6-astra",
+        "family": "openai",
+        "verdict": "flag-hunks",
+        "summary": "Same summary",
+        "cited_key_paths": ["supervision/service/demo-svc"],
+        "deduction_points": 5,
+        "cross_family_warning": False,
+    }
+    adv_b = {
+        "model": "gpt-6-astra",
+        "family": "openai",
+        "verdict": "pause-rollout",
+        "summary": "Same summary",
+        "cited_key_paths": ["supervision/service/demo-svc"],
+        "deduction_points": 5,
+        "cross_family_warning": False,
+    }
+    adv_c = {
+        "model": "gpt-6-astra",
+        "family": "openai",
+        "verdict": "flag-hunks",
+        "summary": "Same summary",
+        "cited_key_paths": ["supervision/service/demo-svc"],
+        "deduction_points": 5,
+        "cross_family_warning": True,
+    }
+
+    doc1 = build_review_document(
+        metadata=_sample_metadata(),
+        hunks=[_sample_hunk()],
+        coverage=[_sample_coverage()],
+        safety_score=_sample_score(
+            score=70,
+            band="notice",
+            mechanical_ceiling=80,
+            ai_deduction=5,
+            deductions=[ded_priv, ded_rev],
+        ),
+        display_completeness=_sample_display_completeness(),
+        ai_advisories=[adv_a, adv_b, adv_c],
+    )
+    doc2 = build_review_document(
+        metadata=_sample_metadata(),
+        hunks=[_sample_hunk()],
+        coverage=[_sample_coverage()],
+        safety_score=_sample_score(
+            score=70,
+            band="notice",
+            mechanical_ceiling=80,
+            ai_deduction=5,
+            deductions=[ded_rev, ded_priv],
+        ),
+        display_completeness=_sample_display_completeness(),
+        ai_advisories=[adv_b, adv_c, adv_a],
+    )
+
+    assert doc1 == doc2
+    assert canonical_document_bytes(doc1) == canonical_document_bytes(doc2)
+    assert compute_briefing_sha256(doc1) == compute_briefing_sha256(doc2)
+    assert render_json(doc1) == render_json(doc2)
+    assert render_plain(doc1) == render_plain(doc2)
+    assert [d.severity for d in doc1.safety_score.deductions] == ["privilege", "reversible"]
+    assert [(a.verdict, a.cross_family_warning) for a in doc1.ai_advisories] == [
+        ("flag-hunks", False),
+        ("flag-hunks", True),
+        ("pause-rollout", False),
+    ]
+
+    # Strict envelope validation rejects reversed tied pairs.
+    env = to_envelope(doc1)
+    bad_deds_env = copy.deepcopy(env)
+    bad_deds_env["document"]["safety_score"]["deductions"].reverse()
+    with pytest.raises(ReviewDocumentError) as exc_deds:
+        parse_review_json_bytes(bytes(rfc8785.dumps(bad_deds_env)))
+    assert exc_deds.value.code == "non_canonical_order"
+
+    bad_advs_env = copy.deepcopy(env)
+    bad_advs_env["document"]["ai_advisories"].reverse()
+    with pytest.raises(ReviewDocumentError) as exc_advs:
+        parse_review_json_bytes(bytes(rfc8785.dumps(bad_advs_env)))
+    assert exc_advs.value.code == "non_canonical_order"
+
+
+def test_nested_hunk_values_are_deeply_frozen_and_detached() -> None:
+    # 1. Parsed golden fixture forbids in-place mutation of nested mapping/list values.
+    raw = (FIXTURES_DIR / "plain_ordinary_update.json").read_bytes()
+    parsed_doc, orig_sha = parse_review_json_bytes(raw)
+    with pytest.raises(TypeError):
+        parsed_doc.hunks[0].new_value["restart"] = "never"
+    assert compute_briefing_sha256(parsed_doc) == orig_sha
+
+    # 2. Caller mutation of nested dict/list passed into ReviewHunk / build_review_document
+    #    cannot alter the constructed frozen document or its digest.
+    caller_old = {"cmd": ["/bin/echo", "old"], "nested": {"flag": True}}
+    caller_new = {"cmd": ["/bin/echo", "new"], "nested": {"flag": False}}
+    typed_hunk = ReviewHunk(
+        domain="supervision",
+        kind="service",
+        entry_id="demo-svc",
+        operation="modify",
+        tier="plain",
+        severity="notice",
+        summary="Deep freeze test",
+        old_value=caller_old,
+        new_value=caller_new,
+    )
+    doc = build_review_document(
+        metadata=_sample_metadata(),
+        hunks=[typed_hunk],
+        coverage=[_sample_coverage()],
+        safety_score=_sample_score(),
+        display_completeness=_sample_display_completeness(),
+    )
+    sha_before = compute_briefing_sha256(doc)
+    json_before = render_json(doc)
+
+    # Mutate caller-owned containers aggressively.
+    caller_old["cmd"].append("--tampered")
+    caller_old["nested"]["flag"] = False
+    caller_new["extra"] = "injected"
+
+    assert compute_briefing_sha256(doc) == sha_before
+    assert render_json(doc) == json_before
+    with pytest.raises(TypeError):
+        doc.hunks[0].new_value["nested"]["flag"] = True
+
+    # Mutating exported to_dict() containers does not affect the frozen document.
+    exported = doc.to_dict()
+    exported["hunks"][0]["new_value"]["cmd"].append("--mutated-export")
+    assert compute_briefing_sha256(doc) == sha_before
+
+
+def test_malformed_enum_types_and_unsafe_diagnostics_fail_closed_safely() -> None:
+    base_doc = json.loads((FIXTURES_DIR / "plain_ordinary_update.json").read_text(encoding="utf-8"))["document"]
+
+    # 1. JSON array in hunk.tier -> coded ReviewDocumentError (never uncaught TypeError)
+    #    and clean CLI refusal via stdin with empty stdout and no Python traceback.
+    bad_tier = copy.deepcopy(base_doc)
+    bad_tier["hunks"][0]["tier"] = ["danger"]
+    bad_tier_bytes = bytes(rfc8785.dumps(bad_tier))
+
+    with pytest.raises(ReviewDocumentError) as exc_tier:
+        parse_review_json_bytes(bad_tier_bytes)
+    assert exc_tier.value.code == "invalid_tier"
+
+    proc_tier = subprocess.run(
+        [sys.executable, "-m", "tendcf.review_document", "--input", "-", "--plain"],
+        input=bad_tier_bytes,
+        capture_output=True,
+        check=False,
+    )
+    assert proc_tier.returncode == EXIT_VALIDATION_ERROR
+    assert proc_tier.stdout == b""
+    stderr_tier = proc_tier.stderr.decode("utf-8")
+    assert "Traceback" not in stderr_tier
+    assert "review_document: REFUSED: invalid_tier:" in stderr_tier
+    assert len(stderr_tier.splitlines()) == 1
+
+    # 2. Additional non-string enum types (unhashable list/dict) stay on ReviewDocumentError path.
+    for mutator, expected_code in (
+        (lambda d: d["hunks"][0].__setitem__("operation", ["modify"]), "invalid_operation"),
+        (lambda d: d["hunks"][0].__setitem__("severity", {"bad": 1}), "invalid_severity"),
+        (lambda d: d["metadata"].__setitem__("ceremony_class", ["ordinary"]), "invalid_ceremony_class"),
+        (lambda d: d["coverage"][0].__setitem__("old_coverage", ["comprehensive"]), "invalid_coverage"),
+        (lambda d: d["safety_score"]["deductions"][0].__setitem__("source", ["mechanical"]), "invalid_deduction_source"),
+    ):
+        cand = copy.deepcopy(base_doc)
+        mutator(cand)
+        with pytest.raises(ReviewDocumentError) as exc_enum:
+            parse_review_json_bytes(bytes(rfc8785.dumps(cand)))
+        assert exc_enum.value.code == expected_code
+
+    # 3. Unexpected field name containing ESC and newline must be escaped in stderr (single safe line).
+    bad_key = copy.deepcopy(base_doc)
+    bad_key["evil\x1b[31m\nFAKE"] = 1
+    bad_key_bytes = bytes(rfc8785.dumps(bad_key))
+    proc_key = subprocess.run(
+        [sys.executable, "-m", "tendcf.review_document", "--input", "-", "--json"],
+        input=bad_key_bytes,
+        capture_output=True,
+        check=False,
+    )
+    assert proc_key.returncode == EXIT_VALIDATION_ERROR
+    assert proc_key.stdout == b""
+    stderr_key = proc_key.stderr.decode("utf-8")
+    assert "\x1b" not in stderr_key
+    assert len(stderr_key.splitlines()) == 1
+    assert all(ch == "\n" or (0x20 <= ord(ch) <= 0x7E) for ch in stderr_key)
+    assert "review_document: REFUSED: unexpected_field:" in stderr_key
+    assert "\\x1b[31m\\x0aFAKE" in stderr_key
+
+
+def test_cli_json_stdout_canonical_utf8_under_latin1_and_format_aliases(tmp_path: Path) -> None:
+    doc = build_review_document(
+        metadata=_sample_metadata(),
+        hunks=[_sample_hunk(summary="Update café metrics exporter")],
+        coverage=[_sample_coverage()],
+        safety_score=_sample_score(),
+        display_completeness=_sample_display_completeness(),
+    )
+    input_bytes = render_json(doc).encode("utf-8")
+    expected_sha = compute_briefing_sha256(doc)
+    out_file = tmp_path / "canonical.json"
+
+    import os
+
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "latin-1"
+
+    proc_stdout = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "tendcf.review_document",
+            "--input",
+            "-",
+            "--json",
+            "--verify-briefing-sha256",
+            expected_sha,
+        ],
+        input=input_bytes,
+        capture_output=True,
+        env=env,
+        check=False,
+    )
+    assert proc_stdout.returncode == EXIT_OK, proc_stdout.stderr.decode("utf-8", errors="replace")
+
+    proc_file = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "tendcf.review_document",
+            "--input",
+            "-",
+            "--format",
+            "json",
+            "--output",
+            str(out_file),
+        ],
+        input=input_bytes,
+        capture_output=True,
+        env=env,
+        check=False,
+    )
+    assert proc_file.returncode == EXIT_OK, proc_file.stderr.decode("utf-8", errors="replace")
+    assert proc_stdout.stdout == out_file.read_bytes()
+    assert proc_stdout.stdout == input_bytes
+    assert "café".encode("utf-8") in proc_stdout.stdout
+    parsed_doc, parsed_sha = parse_review_json_bytes(proc_stdout.stdout, expected_briefing_sha256=expected_sha)
+    assert parsed_doc == doc
+    assert parsed_sha == expected_sha
+
+    # --plain alias matches --format plain; conflicting flags fail closed with EXIT_USAGE_ERROR.
+    proc_plain = subprocess.run(
+        [sys.executable, "-m", "tendcf.review_document", "--input", "-", "--plain"],
+        input=input_bytes,
+        capture_output=True,
+        env=env,
+        check=False,
+    )
+    assert proc_plain.returncode == EXIT_OK
+    assert proc_plain.stdout == render_plain(doc).encode("utf-8")
+
+    proc_conflict = subprocess.run(
+        [sys.executable, "-m", "tendcf.review_document", "--input", "-", "--plain", "--json"],
+        input=input_bytes,
+        capture_output=True,
+        check=False,
+    )
+    assert proc_conflict.returncode == EXIT_USAGE_ERROR
+    assert proc_conflict.stdout == b""
+
+
+@pytest.mark.parametrize("bad_num", [1e20, -1e20, float(2**53), 2**53, -(2**53)])
+def test_fail_closed_non_roundtrippable_jcs_numbers(bad_num: int | float) -> None:
+    with pytest.raises(ReviewDocumentError) as exc_build:
+        build_review_document(
+            metadata=_sample_metadata(),
+            hunks=[_sample_hunk(new_value={"val": bad_num})],
+            coverage=[_sample_coverage()],
+            safety_score=_sample_score(),
+            display_completeness=_sample_display_completeness(),
+        )
+    assert exc_build.value.code == "invalid_number"
+
+    base_doc = json.loads((FIXTURES_DIR / "plain_ordinary_update.json").read_text(encoding="utf-8"))["document"]
+    base_doc["hunks"][0]["new_value"] = {"val": bad_num}
+    with pytest.raises(ReviewDocumentError) as exc_parse:
+        parse_review_json_bytes(json.dumps(base_doc).encode("utf-8"))
+    assert exc_parse.value.code == "invalid_number"
+
+
+def test_supported_jcs_numbers_roundtrip_parse_render_parse() -> None:
+    good_values = {
+        "zero": 0,
+        "max_safe": MAX_SAFE_JSON_INT,
+        "min_safe": -MAX_SAFE_JSON_INT,
+        "frac": 3.5,
+        "sci_float": 1e21,
+    }
+    doc = build_review_document(
+        metadata=_sample_metadata(),
+        hunks=[_sample_hunk(new_value=good_values)],
+        coverage=[_sample_coverage()],
+        safety_score=_sample_score(),
+        display_completeness=_sample_display_completeness(),
+    )
+    first_json = render_json(doc).encode("utf-8")
+    parsed_doc, sha1 = parse_review_json_bytes(first_json)
+    second_json = render_json(parsed_doc).encode("utf-8")
+    _, sha2 = parse_review_json_bytes(second_json, expected_briefing_sha256=sha1)
+    assert first_json == second_json
+    assert sha1 == sha2
