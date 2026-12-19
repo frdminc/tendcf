@@ -204,11 +204,12 @@ def _scrubbed_env(ws_root: Path, *, extra: Mapping[str, str] | None = None) -> d
 
 @contextlib.contextmanager
 def _isolated_validator_env(ws_root: Path) -> Iterator[None]:
-    """Run in-process validator and Job B'/Job B helpers under a strict allowlisted environment."""
+    """Run in-process validator and Job B'/Job B helpers under a strict allowlisted env and pinned temp dir."""
     nonexistent_locator = ws_root / "nonexistent-host-locator" / "rollback-anchor.path"
     allowlisted = _scrubbed_env(ws_root)
     with (
         mock.patch.dict(os.environ, allowlisted, clear=True),
+        mock.patch.object(tempfile, "tempdir", allowlisted["TMPDIR"]),
         mock.patch.object(_DV, "DEFAULT_ANCHOR_LOCATOR_FILE", nonexistent_locator),
     ):
         yield
@@ -510,24 +511,39 @@ def _assert_only_allowed_state_bookkeeping(
     before: dict[str, tuple[Any, ...]],
     after: dict[str, tuple[Any, ...]],
     *,
-    allowed_added_exact: frozenset[str] = frozenset(),
-    allowed_added_prefixes: tuple[str, ...] = (),
+    allowed_added_exact: Mapping[str, str] | None = None,
+    allowed_added_prefixes: tuple[tuple[str, str], ...] = (),
     allowed_dir_mtime_only: frozenset[str] = frozenset(),
 ) -> list[str]:
-    """Assert `after` has zero removals, zero unexpected additions, and zero committed-file mutations.
+    """Assert `after` has zero removals, zero unexpected additions (with exact entry kinds), and zero committed mutations.
 
+    `allowed_added_exact` maps relative path -> expected snapshot kind (`"file"` or `"dir"`).
+    `allowed_added_prefixes` is a tuple of `(prefix, expected_kind)` pairs.
     Returns the sorted list of newly added relative paths under `state_dir`.
     """
+    exact_map = {} if allowed_added_exact is None else dict(allowed_added_exact)
     removed = sorted(set(before) - set(after))
     test_case.assertEqual(removed, [], f"unexpected removed state entries: {removed}")
 
     added = sorted(set(after) - set(before))
-    unexpected_added = [
-        p
-        for p in added
-        if p not in allowed_added_exact and not any(p.startswith(pref) for pref in allowed_added_prefixes)
-    ]
-    test_case.assertEqual(unexpected_added, [], f"unexpected added state entries: {unexpected_added}")
+    for rel in added:
+        actual_kind = after[rel][0]
+        if rel in exact_map:
+            test_case.assertEqual(
+                actual_kind,
+                exact_map[rel],
+                f"unexpected kind for allowed entry {rel!r}: got {actual_kind!r}, want {exact_map[rel]!r}",
+            )
+            continue
+        matched_kinds = [kind for pref, kind in allowed_added_prefixes if rel.startswith(pref)]
+        if matched_kinds:
+            test_case.assertIn(
+                actual_kind,
+                matched_kinds,
+                f"unexpected kind for allowed prefix entry {rel!r}: got {actual_kind!r}, want one of {matched_kinds!r}",
+            )
+            continue
+        test_case.fail(f"unexpected added state entry {rel!r} (kind={actual_kind!r})")
 
     for key in sorted(set(before) & set(after)):
         if before[key] == after[key]:
@@ -1030,25 +1046,67 @@ def _clean_link_target(raw_target: str) -> str:
     return target
 
 
-def _extract_markdown_link_targets(markdown_text: str) -> list[tuple[int, str]]:
-    """Extract relative file paths and `#fragment` anchors from inline and reference-style Markdown links."""
+def _normalize_ref_label(label: str) -> str:
+    return re.sub(r"\s+", " ", label.strip()).lower()
+
+
+def _extract_markdown_links_and_refs(
+    markdown_text: str,
+) -> tuple[list[tuple[int, str]], set[str], list[tuple[int, str]]]:
+    """Extract inline/reference link targets, defined reference labels, and explicit `[text][ref]` usages.
+
+    Supports both single-line `[label]: target` and multi-line indented `[label]:\\n    target` definitions.
+    """
     targets: list[tuple[int, str]] = []
-    ref_def_re = re.compile(r"^\s{0,3}\[[^\]]+\]:\s*(\S+)")
+    defined_labels: set[str] = set()
+    ref_usages: list[tuple[int, str]] = []
+
+    ref_def_inline_re = re.compile(r"^\s{0,3}\[([^\]]+)\]:\s*(\S+)")
+    ref_def_header_re = re.compile(r"^\s{0,3}\[([^\]]+)\]:\s*$")
     inline_re = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
-    for lineno, line in _iter_non_fenced_lines(markdown_text):
-        ref_m = ref_def_re.match(line)
-        if ref_m:
-            cleaned = _clean_link_target(ref_m.group(1))
+    ref_use_re = re.compile(r"(?<!!)\[([^\]]+)\]\[([^\]]*)\]")
+
+    non_fenced = list(_iter_non_fenced_lines(markdown_text))
+    i = 0
+    while i < len(non_fenced):
+        lineno, line = non_fenced[i]
+        m_inline_def = ref_def_inline_re.match(line)
+        if m_inline_def:
+            defined_labels.add(_normalize_ref_label(m_inline_def.group(1)))
+            cleaned = _clean_link_target(m_inline_def.group(2))
             if cleaned and not cleaned.startswith(("http://", "https://", "mailto:", "file://", "data:", "javascript:")):
                 targets.append((lineno, cleaned))
+            i += 1
             continue
+
+        m_hdr_def = ref_def_header_re.match(line)
+        if m_hdr_def and i + 1 < len(non_fenced):
+            next_lineno, next_line = non_fenced[i + 1]
+            m_dest = re.match(r"^\s+(\S+)", next_line)
+            if m_dest and next_lineno == lineno + 1:
+                defined_labels.add(_normalize_ref_label(m_hdr_def.group(1)))
+                cleaned = _clean_link_target(m_dest.group(1))
+                if cleaned and not cleaned.startswith(
+                    ("http://", "https://", "mailto:", "file://", "data:", "javascript:")
+                ):
+                    targets.append((next_lineno, cleaned))
+                i += 2
+                continue
+
         scrubbed_line = _strip_inline_code_spans(line)
         for m in inline_re.finditer(scrubbed_line):
             cleaned = _clean_link_target(m.group(1))
             if not cleaned or cleaned.startswith(("http://", "https://", "mailto:", "file://", "data:", "javascript:")):
                 continue
             targets.append((lineno, cleaned))
-    return targets
+        for m in ref_use_re.finditer(scrubbed_line):
+            raw_label = m.group(2) if m.group(2).strip() else m.group(1)
+            norm = _normalize_ref_label(raw_label)
+            if norm:
+                ref_usages.append((lineno, norm))
+        i += 1
+
+    return targets, defined_labels, ref_usages
 
 
 def _validate_markdown_links(
@@ -1058,35 +1116,46 @@ def _validate_markdown_links(
     repo_root: Path,
     slug_cache: dict[Path, set[str]] | None = None,
 ) -> list[str]:
-    """Validate relative paths, repo confinement, and same-page / cross-file heading fragments."""
+    """Validate relative paths, repo confinement, fragments, and reference labels without echoing link target text."""
     cache = {} if slug_cache is None else slug_cache
     resolved_root = repo_root.resolve()
     resolved_doc = doc_path.resolve()
+    try:
+        doc_label = os.fspath(resolved_doc.relative_to(resolved_root))
+    except ValueError:
+        doc_label = doc_path.name
     if resolved_doc not in cache:
         cache[resolved_doc] = _markdown_heading_slugs(text)
 
+    targets, defined_labels, ref_usages = _extract_markdown_links_and_refs(text)
     errors: list[str] = []
-    for lineno, raw_target in _extract_markdown_link_targets(text):
+    for lineno, norm_label in ref_usages:
+        if norm_label not in defined_labels:
+            errors.append(f"{doc_label}:{lineno}: undefined markdown reference label")
+
+    for lineno, raw_target in targets:
         if raw_target.startswith("#"):
             frag = raw_target[1:].strip().lower()
             if not frag or frag not in cache[resolved_doc]:
-                errors.append(f"{doc_path}:{lineno}: dangling same-page anchor {raw_target!r}")
+                errors.append(f"{doc_label}:{lineno}: dangling same-page anchor")
             continue
         path_part, _, frag_part = raw_target.partition("#")
-        resolved = (doc_path.parent / path_part).resolve()
+        # Strip query string if present before filesystem lookup (never echo query parameters in diagnostics).
+        path_no_query = path_part.split("?", 1)[0]
+        resolved = (doc_path.parent / path_no_query).resolve()
         try:
             resolved.relative_to(resolved_root)
         except ValueError:
-            errors.append(f"{doc_path}:{lineno}: relative link {raw_target!r} escapes repo root")
+            errors.append(f"{doc_label}:{lineno}: relative link escapes repo root")
             continue
         if not resolved.exists():
-            errors.append(f"{doc_path}:{lineno}: dangling relative link {raw_target!r}")
+            errors.append(f"{doc_label}:{lineno}: dangling relative link target")
             continue
         if frag_part and resolved.is_file() and resolved.suffix.lower() == ".md":
             if resolved not in cache:
                 cache[resolved] = _markdown_heading_slugs(resolved.read_text(encoding="utf-8"))
             if frag_part.strip().lower() not in cache[resolved]:
-                errors.append(f"{doc_path}:{lineno}: dangling cross-file anchor {raw_target!r}")
+                errors.append(f"{doc_label}:{lineno}: dangling cross-file heading anchor")
     return errors
 
 
@@ -1140,32 +1209,48 @@ class TestPublicDocsCompletenessAndReachability(unittest.TestCase):
             good_md.write_text(
                 "# Good Doc\n\n"
                 "## Local Section\n\n"
-                "See [local](#local-section), [cross](target.md#13-build-order), and [ref][r1].\n\n"
-                "[r1]: target.md#target-doc\n",
+                "See [local](#local-section), [cross](target.md#13-build-order), [ref][r1], and [multi][r2].\n\n"
+                "[r1]: target.md#target-doc\n"
+                "[r2]:\n"
+                "    target.md#13-build-order\n",
                 encoding="utf-8",
             )
             self.assertEqual(_validate_markdown_links(good_md, good_md.read_text(encoding="utf-8"), repo_root=ws), [])
 
+            ghp_secret = "ghp_" + ("AbCdEfGhIjKlMnOpQrSt" * 1)
             bad_md = ws / "bad.md"
             bad_md.write_text(
                 "# Bad Doc\n\n"
-                "1. [missing file](./nope.md)\n"
+                f"1. [missing file](./nope.md?token={ghp_secret})\n"
                 "2. [bad cross anchor](target.md#nonexistent-heading)\n"
                 "3. [bad local anchor](#no-such-local-heading)\n"
                 "4. [dangling ref][dead]\n"
-                "5. [bad ref anchor][dead-frag]\n\n"
+                "5. [bad ref anchor][dead-frag]\n"
+                "6. [multi-line ref][dead-multi]\n"
+                "7. [manual][undefined-ref-label]\n\n"
                 "[dead]: ./missing-ref-target.md\n"
-                "[dead-frag]: target.md#missing-ref-anchor\n",
+                "[dead-frag]: target.md#missing-ref-anchor\n"
+                "[dead-multi]:\n"
+                "    ./missing-multiline-target.md\n",
                 encoding="utf-8",
             )
-            errs = _validate_markdown_links(bad_md, bad_md.read_text(encoding="utf-8"), repo_root=ws)
-            self.assertEqual(len(errs), 5, errs)
+            bad_text = bad_md.read_text(encoding="utf-8")
+            errs = _validate_markdown_links(bad_md, bad_text, repo_root=ws)
+            self.assertEqual(len(errs), 7, errs)
             joined = "\n".join(errs)
-            self.assertIn("./nope.md", joined)
-            self.assertIn("target.md#nonexistent-heading", joined)
-            self.assertIn("#no-such-local-heading", joined)
-            self.assertIn("./missing-ref-target.md", joined)
-            self.assertIn("target.md#missing-ref-anchor", joined)
+            self.assertIn("bad.md:3: dangling relative link target", joined)
+            self.assertIn("bad.md:4: dangling cross-file heading anchor", joined)
+            self.assertIn("bad.md:5: dangling same-page anchor", joined)
+            self.assertIn("bad.md:9: undefined markdown reference label", joined)
+            self.assertIn("bad.md:11: dangling relative link target", joined)
+            self.assertIn("bad.md:12: dangling cross-file heading anchor", joined)
+            self.assertIn("bad.md:14: dangling relative link target", joined)
+            # Combined redaction check: neither the link check nor the leakage scan may echo the secret token.
+            self.assertNotIn(ghp_secret, joined)
+            combined_leak_hits = _scan_doc_for_private_leakage("bad.md", bad_text)
+            self.assertEqual(len(combined_leak_hits), 1, combined_leak_hits)
+            self.assertIn("bad.md:3", combined_leak_hits[0])
+            self.assertNotIn(ghp_secret, combined_leak_hits[0])
 
             bearer_secret = "SYNTHETIC-BEARER-TOKEN-991827"
             leaky_text = (
@@ -1184,13 +1269,14 @@ class TestPublicDocsCompletenessAndReachability(unittest.TestCase):
             self.assertNotIn(bearer_secret, leak_joined)
 
     def test_isolated_validator_env_strips_ambient_credentials_in_process_and_children(self) -> None:
-        """Verify `_isolated_validator_env` drops ambient secrets both in-process and in child subprocesses."""
+        """Verify `_isolated_validator_env` drops ambient secrets and pins `tempfile` inside `ws`."""
         with _rehearsal_tempdir("tendcf-b13-env-") as ws:
             synthetic_vars = {
                 "TENDCF_SYNTHETIC_CANARY": "canary-tendcf-value",
                 "GITHUB_TOKEN": "ghp_syntheticCanaryToken0123456789",
                 "AWS_SECRET_ACCESS_KEY": "synthetic-aws-secret-value",
             }
+            orig_tempdir = tempfile.tempdir
             with mock.patch.dict(os.environ, synthetic_vars, clear=False):
                 with _isolated_validator_env(ws):
                     for key in synthetic_vars:
@@ -1198,6 +1284,13 @@ class TestPublicDocsCompletenessAndReachability(unittest.TestCase):
                     self.assertEqual(os.environ.get("PYTHONDONTWRITEBYTECODE"), "1")
                     self.assertTrue(Path(os.environ["HOME"]).resolve().is_relative_to(ws))
                     self.assertTrue(Path(os.environ["TMPDIR"]).resolve().is_relative_to(ws))
+                    self.assertTrue(Path(tempfile.gettempdir()).resolve().is_relative_to(ws))
+                    fd, probe_tmp = tempfile.mkstemp(prefix="iso-probe-")
+                    os.close(fd)
+                    try:
+                        self.assertTrue(Path(probe_tmp).resolve().is_relative_to(ws))
+                    finally:
+                        os.unlink(probe_tmp)
                     child = subprocess.run(
                         [
                             sys.executable,
@@ -1205,9 +1298,9 @@ class TestPublicDocsCompletenessAndReachability(unittest.TestCase):
                             "-S",
                             "-B",
                             "-c",
-                            "import json, os; print(json.dumps({k: os.environ.get(k) for k in "
+                            "import json, os, tempfile; print(json.dumps({k: os.environ.get(k) for k in "
                             "('TENDCF_SYNTHETIC_CANARY','GITHUB_TOKEN','AWS_SECRET_ACCESS_KEY',"
-                            "'PYTHONDONTWRITEBYTECODE','HOME','TMPDIR')}))",
+                            "'PYTHONDONTWRITEBYTECODE','HOME','TMPDIR')} | {'gettempdir': tempfile.gettempdir()}))",
                         ],
                         capture_output=True,
                         text=True,
@@ -1220,6 +1313,8 @@ class TestPublicDocsCompletenessAndReachability(unittest.TestCase):
                     self.assertEqual(seen["PYTHONDONTWRITEBYTECODE"], "1")
                     self.assertTrue(Path(seen["HOME"]).resolve().is_relative_to(ws))
                     self.assertTrue(Path(seen["TMPDIR"]).resolve().is_relative_to(ws))
+                    self.assertTrue(Path(seen["gettempdir"]).resolve().is_relative_to(ws))
+            self.assertEqual(tempfile.tempdir, orig_tempdir)
 
     def test_public_example_site_compiles_unaided_in_scrubbed_env(self) -> None:
         """The public `compiler/examples/site/` compiles cleanly from scratch in a scrubbed environment."""
@@ -1473,10 +1568,11 @@ class TestCleanMachineEndToEndLifecycle(unittest.TestCase):
                     now=NOW,
                 )
 
-                # 6. Non-persisting Step-9 preview (zero writes to state_dir or anchor_dir).
+                # 6. Non-persisting Step-9 preview (zero observed writes to state_dir, anchor_dir, or sandbox_home).
                 confirmed_domains = ("device-trust", "rehearsal-files", "supervision")
                 before_preview_state = _snapshot_fs(state_dir)
                 before_preview_anchor = _snapshot_fs(anchor_dir)
+                before_preview_home = _snapshot_fs(sandbox_home)
                 preview1 = _DV.preview_release(
                     state_dir,
                     release_source=rel1_dir,
@@ -1490,8 +1586,10 @@ class TestCleanMachineEndToEndLifecycle(unittest.TestCase):
                 self.assertTrue(preview1["is_first_adoption"])
                 self.assertEqual(_snapshot_fs(state_dir), before_preview_state)
                 self.assertEqual(_snapshot_fs(anchor_dir), before_preview_anchor)
+                self.assertEqual(_snapshot_fs(sandbox_home), before_preview_home)
 
-                # 7. Non-persisting CLI dry-run preview + consented push-only refusal + direct projector check.
+                # 7. Non-persisting CLI dry-run preview (isolating host `/etc/tendcf/rollback-anchor.path` in the test
+                # child while preserving production R5 H3 locator checks) + consented push-only refusal + projector check.
                 cli_env = _scrubbed_env(
                     ws,
                     extra={
@@ -1499,13 +1597,26 @@ class TestCleanMachineEndToEndLifecycle(unittest.TestCase):
                         "TENDCF_ALLOW_TEST_CLOCK": "1",
                     },
                 )
+                cli_nonexistent_locator = ws / "nonexistent-cli-locator" / "rollback-anchor.path"
+                cli_bootstrap = (
+                    "import importlib.util, pathlib, sys; "
+                    "spec = importlib.util.spec_from_file_location('_cli_dv', sys.argv[1]); "
+                    "mod = importlib.util.module_from_spec(spec); "
+                    "sys.modules['_cli_dv'] = mod; "
+                    "spec.loader.exec_module(mod); "
+                    "mod.DEFAULT_ANCHOR_LOCATOR_FILE = pathlib.Path(sys.argv[2]); "
+                    "raise SystemExit(mod.main(sys.argv[3:]))"
+                )
                 cli_prev = subprocess.run(
                     [
                         sys.executable,
                         "-I",
                         "-S",
                         "-B",
+                        "-c",
+                        cli_bootstrap,
                         os.fspath(REPO / "tools" / "tendcf_validate.py"),
+                        os.fspath(cli_nonexistent_locator),
                         "preview",
                         "--state-dir",
                         os.fspath(state_dir),
@@ -1525,6 +1636,7 @@ class TestCleanMachineEndToEndLifecycle(unittest.TestCase):
                 self.assertEqual(json.loads(cli_prev.stdout), preview1)
                 self.assertEqual(_snapshot_fs(state_dir), before_preview_state)
                 self.assertEqual(_snapshot_fs(anchor_dir), before_preview_anchor)
+                self.assertEqual(_snapshot_fs(sandbox_home), before_preview_home)
 
                 # Step 6 push-only dry-run MUST still refuse a `consented` release fail-closed.
                 dry_state = ws / "dry-run-state"
@@ -2125,10 +2237,14 @@ class TestAdversarialFailClosedRehearsal(unittest.TestCase):
                         )
 
                 # Next prove `propose_release` also refuses every tampered release with zero committed state,
-                # HWM, approval, anchor, or host-home mutation (allowing only lock & empty quarantine scaffolding).
-                allowed_propose_entries = frozenset(
-                    {"lock", "staging/.coord.lock", "quarantine", "quarantine/blobs", "quarantine/trees"}
-                )
+                # HWM, approval, anchor, or host-home mutation (allowing only lock files & empty quarantine dirs).
+                allowed_propose_entries = {
+                    "lock": "file",
+                    "staging/.coord.lock": "file",
+                    "quarantine": "dir",
+                    "quarantine/blobs": "dir",
+                    "quarantine/trees": "dir",
+                }
                 for label, bad_rel, expected_code, expected_terms in cases:
                     with self.subTest(propose_tamper=label):
                         with self.assertRaises(_DV.DeviceValidateError) as prop_cm:
@@ -2179,8 +2295,18 @@ class TestAdversarialFailClosedRehearsal(unittest.TestCase):
                     self,
                     before_state,
                     _snapshot_fs(state_dir),
-                    allowed_added_exact=frozenset({"lock", "staging/.coord.lock", "quarantine"}),
-                    allowed_added_prefixes=("quarantine/", "rejects/reject-"),
+                    allowed_added_exact={
+                        "lock": "file",
+                        "staging/.coord.lock": "file",
+                        "quarantine": "dir",
+                        "quarantine/blobs": "dir",
+                        "quarantine/trees": "dir",
+                    },
+                    allowed_added_prefixes=(
+                        ("quarantine/blobs/", "file"),
+                        ("quarantine/trees/", "file"),
+                        ("rejects/reject-", "file"),
+                    ),
                     allowed_dir_mtime_only=frozenset({"__root__", "staging", "rejects"}),
                 )
                 self.assertTrue(any(p.startswith("rejects/reject-") for p in added_unconsented))
@@ -2665,11 +2791,34 @@ class TestCleanMachineReproducibility(unittest.TestCase):
                     actual_disk_files: set[str] = set()
                     for dirpath, dirnames, filenames in os.walk(ja_out, onerror=_raise_walk_err):
                         dirnames.sort()
+                        for dname in dirnames:
+                            dpath = Path(dirpath) / dname
+                            self.assertFalse(dpath.is_symlink(), f"unexpected dir symlink in Job A output: {dpath}")
                         for fname in sorted(filenames):
                             fpath = Path(dirpath) / fname
                             self.assertFalse(fpath.is_symlink(), f"unexpected symlink in Job A output: {fpath}")
                             actual_disk_files.add(fpath.relative_to(ja_out).as_posix())
                     self.assertEqual(actual_disk_files, {"job-a-manifest.json"} | expected_artifacts)
+
+                    # Independently verify the emitted artifact-tree tar digest and exact fixture members.
+                    tree_tar_bytes = (ja_out / expected_tree_rel).read_bytes()
+                    self.assertEqual(_TUF.sha256_prefixed(tree_tar_bytes), expected_tree_sha)
+                    self.assertEqual(manifest["artifacts"][expected_tree_rel]["sha256"], expected_tree_sha)
+                    with tarfile.open(fileobj=io.BytesIO(tree_tar_bytes), mode="r:") as tf:
+                        tar_files: dict[str, bytes] = {}
+                        for member in tf.getmembers():
+                            if member.isfile():
+                                extracted = tf.extractfile(member)
+                                self.assertIsNotNone(extracted)
+                                assert extracted is not None
+                                tar_files[member.name.lstrip("./")] = extracted.read()
+                    self.assertEqual(
+                        tar_files,
+                        {
+                            "bin/check.sh": b"#!/bin/sh\necho rehearsal-ok\n",
+                            "skills/demo/SKILL.md": b"# Rehearsal Skill v1\n",
+                        },
+                    )
 
                     proj_bytes = _project_v11_goal(goal_doc, staged_root="/var/db/tendcf")
                     self.assertEqual(_PROJECTOR.validate_projection(proj_bytes, schema_version=11), [])
