@@ -416,6 +416,7 @@ def test_valid_extra_entry_unit_writer_passes_verified_with_unsigned_provenance(
         doctor_report=_ok_doctor(),
         baseline_goal=base,
         defect=defect,
+        expected_host_id="mac-dev",
         verify_fn=_always_verified,
         pw_dir_resolver=_alice_resolver,
     )
@@ -465,6 +466,7 @@ def test_valid_extra_entry_unit_writer_passes_verified_with_unsigned_provenance(
         doctor_report=_ok_doctor(),
         baseline_goal=base,
         defect=defect,
+        expected_host_id="mac-dev",
         verify_fn=_always_verified,
         pw_dir_resolver=_alice_resolver,
     )
@@ -484,6 +486,7 @@ def test_valid_extra_entry_link_writer_passes_verified() -> None:
         doctor_report=_ok_doctor(),
         baseline_goal=base,
         defect=defect,
+        expected_host_id="mac-dev",
         verify_fn=_always_verified,
         pw_dir_resolver=_alice_resolver,
     )
@@ -526,6 +529,7 @@ def test_stale_tombstone_cleanup_deferred_fail_closed() -> None:
                 entry_id=eid,
                 owner=owner,
             ),
+            expected_host_id="mac-dev",
             verify_fn=spy,
             pw_dir_resolver=_alice_resolver,
         )
@@ -542,6 +546,7 @@ def test_stale_tombstone_cleanup_deferred_fail_closed() -> None:
         baseline_goal=base,
         candidate_goal=cand,
         repair_class=RepairClass.STALE_TOMBSTONE_CLEANUP,
+        expected_host_id="mac-dev",
         owner="alice",
         verify_fn=spy,
         pw_dir_resolver=_alice_resolver,
@@ -555,6 +560,7 @@ def test_stale_tombstone_cleanup_deferred_fail_closed() -> None:
         baseline_goal=base,
         candidate_goal=cand,
         repair_class=RepairClass.EXTRA_ENTRY_LINK_WRITER,
+        expected_host_id="mac-dev",
         owner="alice",
         verify_fn=spy,
         pw_dir_resolver=_alice_resolver,
@@ -596,6 +602,7 @@ def test_verifier_failed_and_inconclusive_suppress_candidate_emission() -> None:
         doctor_report=_ok_doctor(),
         baseline_goal=base,
         defect=defect,
+        expected_host_id="mac-dev",
         verify_fn=lambda ctx: _failed_result(ctx.attempt),
     )
     assert res_fail.action is RepairAction.REFUSED
@@ -608,6 +615,7 @@ def test_verifier_failed_and_inconclusive_suppress_candidate_emission() -> None:
         doctor_report=_ok_doctor(),
         baseline_goal=base,
         defect=defect,
+        expected_host_id="mac-dev",
         verify_fn=lambda ctx: _inconclusive_result(ctx.attempt),
     )
     assert res_inc.action is RepairAction.REFUSED
@@ -627,7 +635,9 @@ def test_verifier_missing_incomplete_timeout_or_error_all_fail_closed() -> None:
     )
 
     # Missing verifier
-    res_none = propose_repair(doctor_report=_ok_doctor(), baseline_goal=base, defect=defect, verify_fn=None)
+    res_none = propose_repair(
+        doctor_report=_ok_doctor(), baseline_goal=base, defect=defect, expected_host_id="mac-dev", verify_fn=None
+    )
     assert res_none.action is RepairAction.REFUSED
     assert res_none.verdict is Verdict.INCONCLUSIVE
     assert res_none.proposal is None
@@ -639,7 +649,11 @@ def test_verifier_missing_incomplete_timeout_or_error_all_fail_closed() -> None:
         gates=tuple(GateResult(g, Verdict.VERIFIED, ()) for g in ("V1", "V2", "V3")),
     )
     res_partial = propose_repair(
-        doctor_report=_ok_doctor(), baseline_goal=base, defect=defect, verify_fn=lambda _ctx: partial
+        doctor_report=_ok_doctor(),
+        baseline_goal=base,
+        defect=defect,
+        expected_host_id="mac-dev",
+        verify_fn=lambda _ctx: partial,
     )
     assert res_partial.action is RepairAction.REFUSED
     assert res_partial.verdict is Verdict.INCONCLUSIVE
@@ -650,7 +664,13 @@ def test_verifier_missing_incomplete_timeout_or_error_all_fail_closed() -> None:
     def raises_timeout(_ctx: VerifyContext) -> VerifyPatchResult:
         raise TimeoutError(f"timed out reading {SENTINEL_SECRET}")
 
-    res_to = propose_repair(doctor_report=_ok_doctor(), baseline_goal=base, defect=defect, verify_fn=raises_timeout)
+    res_to = propose_repair(
+        doctor_report=_ok_doctor(),
+        baseline_goal=base,
+        defect=defect,
+        expected_host_id="mac-dev",
+        verify_fn=raises_timeout,
+    )
     assert res_to.action is RepairAction.REFUSED
     assert res_to.verdict is Verdict.INCONCLUSIVE
     assert res_to.proposal is None
@@ -661,7 +681,13 @@ def test_verifier_missing_incomplete_timeout_or_error_all_fail_closed() -> None:
     def raises_boom(_ctx: VerifyContext) -> VerifyPatchResult:
         raise RuntimeError(f"boom {PRIVATE_PATH_SECRET}")
 
-    res_err = propose_repair(doctor_report=_ok_doctor(), baseline_goal=base, defect=defect, verify_fn=raises_boom)
+    res_err = propose_repair(
+        doctor_report=_ok_doctor(),
+        baseline_goal=base,
+        defect=defect,
+        expected_host_id="mac-dev",
+        verify_fn=raises_boom,
+    )
     assert res_err.action is RepairAction.REFUSED
     assert res_err.verdict is Verdict.INCONCLUSIVE
     assert res_err.proposal is None
@@ -672,6 +698,7 @@ def test_verifier_missing_incomplete_timeout_or_error_all_fail_closed() -> None:
         doctor_report=_ok_doctor(),
         baseline_goal=base,
         defect=defect,
+        expected_host_id="mac-dev",
         verify_fn=lambda _ctx: "VERIFIED",  # type: ignore[arg-type, return-value]
     )
     assert res_bad_ret.action is RepairAction.REFUSED
@@ -702,6 +729,7 @@ def test_coverage_retreat_is_hard_refused(new_cov: str) -> None:
         baseline_goal=base,
         candidate_goal=cand,
         repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER,
+        expected_host_id="mac-dev",
         verify_fn=spy,
     )
     assert res.action is RepairAction.REFUSED
@@ -720,6 +748,7 @@ def test_domain_removal_and_emptying_domain_refused_as_coverage_retreat() -> Non
         baseline_goal=base,
         candidate_goal=cand_drop_dom,
         repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER,
+        expected_host_id="mac-dev",
         verify_fn=_always_verified,
     )
     assert res1.action is RepairAction.REFUSED
@@ -738,6 +767,7 @@ def test_domain_removal_and_emptying_domain_refused_as_coverage_retreat() -> Non
         baseline_goal=sole_base,
         candidate_goal=sole_cand,
         repair_class=RepairClass.EXTRA_ENTRY_LINK_WRITER,
+        expected_host_id="mac-dev",
         owner="alice",
         verify_fn=_always_verified,
         pw_dir_resolver=_alice_resolver,
@@ -765,6 +795,7 @@ def test_interlock_drop_or_weakening_is_hard_refused() -> None:
         baseline_goal=base,
         candidate_goal=cand_drop,
         repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER,
+        expected_host_id="mac-dev",
         verify_fn=spy,
     )
     assert res_drop.action is RepairAction.REFUSED
@@ -781,6 +812,7 @@ def test_interlock_drop_or_weakening_is_hard_refused() -> None:
         baseline_goal=base,
         candidate_goal=cand_weak,
         repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER,
+        expected_host_id="mac-dev",
         verify_fn=spy,
     )
     assert res_weak.action is RepairAction.REFUSED
@@ -797,6 +829,7 @@ def test_interlock_drop_or_weakening_is_hard_refused() -> None:
             kind="interlock",
             entry_id="caddy-config-valid",
         ),
+        expected_host_id="mac-dev",
         verify_fn=spy,
     )
     assert res_il_defect.action is RepairAction.REFUSED
@@ -823,6 +856,7 @@ def test_device_trust_mutation_is_hard_refused() -> None:
             entry_id="com.evil.unit",
             writer="homebrew",
         ),
+        expected_host_id="mac-dev",
         verify_fn=spy,
     )
     assert res_def.action is RepairAction.REFUSED
@@ -837,6 +871,7 @@ def test_device_trust_mutation_is_hard_refused() -> None:
         baseline_goal=base,
         candidate_goal=cand,
         repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER,
+        expected_host_id="mac-dev",
         verify_fn=spy,
     )
     assert res_cand.action is RepairAction.REFUSED
@@ -853,6 +888,7 @@ def test_e9_privileged_home_path_parity_with_v11_contract() -> None:
     spec.loader.exec_module(v11)
     assert rp.HOME_PRIVILEGED_RELPATHS_FOLDED == v11.HOME_PRIVILEGED_RELPATHS_FOLDED
     assert rp.SYSTEM_VALIDATOR_STATE_PATHS_FOLDED == v11.SYSTEM_VALIDATOR_STATE_PATHS_FOLDED
+    assert rp._HOST_ID_RE.pattern == v11.PILOT_HOST_ID_RE.pattern
 
 
 @pytest.mark.parametrize(
@@ -905,6 +941,7 @@ def test_e9_privileged_home_paths_are_hard_refused(priv_path: str) -> None:
             writer="paseo",
             owner="alice",
         ),
+        expected_host_id="mac-dev",
         verify_fn=spy,
         pw_dir_resolver=_alice_resolver,
     )
@@ -933,6 +970,7 @@ def test_e9_privileged_home_paths_are_hard_refused(priv_path: str) -> None:
         baseline_goal=base,
         candidate_goal=cand,
         repair_class=RepairClass.EXTRA_ENTRY_LINK_WRITER,
+        expected_host_id="mac-dev",
         owner="alice",
         verify_fn=spy,
         pw_dir_resolver=_alice_resolver,
@@ -956,11 +994,32 @@ def test_e9_wildcard_link_writer_and_privileged_or_ownerless_paths_refused() -> 
             writer="paseo",
             owner="alice",
         ),
+        expected_host_id="mac-dev",
         verify_fn=_always_verified,
         pw_dir_resolver=_alice_resolver,
     )
     assert res_wild.action is RepairAction.REFUSED
     assert _diag_codes(res_wild) == {"E_PRIVILEGED_PATH_FORBIDDEN"}
+
+    # Prebuilt candidate with E9 privileged wildcard also keeps E_PRIVILEGED_PATH_FORBIDDEN (not E_WILDCARD_WRITER_FORBIDDEN)
+    cand_wild = copy.deepcopy(base)
+    cand_wild["domains"]["user-files"]["entries"]["link-writer"][f"{ALICE_HOME}/.config/g*"] = {
+        "state": "present",
+        "writer": "paseo",
+    }
+    res_wild_eval = evaluate_candidate_repair(
+        doctor_report=_ok_doctor(),
+        baseline_goal=base,
+        candidate_goal=cand_wild,
+        repair_class=RepairClass.EXTRA_ENTRY_LINK_WRITER,
+        expected_host_id="mac-dev",
+        owner="alice",
+        verify_fn=_always_verified,
+        pw_dir_resolver=_alice_resolver,
+    )
+    assert res_wild_eval.action is RepairAction.REFUSED
+    assert _diag_codes(res_wild_eval) == {"E_PRIVILEGED_PATH_FORBIDDEN", "E_WRITER_CONFLICT"}
+    assert "E_WILDCARD_WRITER_FORBIDDEN" not in _diag_codes(res_wild_eval)
 
     # E9 path `~/.config/gh/hosts.yml` refused for link-writer even with owner="alice"
     res_e9_lw = propose_repair(
@@ -973,6 +1032,7 @@ def test_e9_wildcard_link_writer_and_privileged_or_ownerless_paths_refused() -> 
             writer="paseo",
             owner="alice",
         ),
+        expected_host_id="mac-dev",
         verify_fn=_always_verified,
         pw_dir_resolver=_alice_resolver,
     )
@@ -990,6 +1050,7 @@ def test_e9_wildcard_link_writer_and_privileged_or_ownerless_paths_refused() -> 
         baseline_goal=base,
         candidate_goal=cand_ownerless,
         repair_class=RepairClass.EXTRA_ENTRY_LINK_WRITER,
+        expected_host_id="mac-dev",
         owner=None,
         verify_fn=_always_verified,
         pw_dir_resolver=_alice_resolver,
@@ -1011,6 +1072,7 @@ def test_privilege_escalations_writer_conflicts_and_present_deletion_refused() -
             entry_id="org.tendcf.execd",
             writer="tendcf-install",
         ),
+        expected_host_id="mac-dev",
         verify_fn=_always_verified,
     )
     assert res_inst.action is RepairAction.REFUSED
@@ -1026,6 +1088,7 @@ def test_privilege_escalations_writer_conflicts_and_present_deletion_refused() -
             entry_id="com.tendcf.caddy.main",
             writer="third-party",
         ),
+        expected_host_id="mac-dev",
         verify_fn=_always_verified,
     )
     assert res_uw_conflict.action is RepairAction.REFUSED
@@ -1042,6 +1105,7 @@ def test_privilege_escalations_writer_conflicts_and_present_deletion_refused() -
             writer="mise",
             owner="alice",
         ),
+        expected_host_id="mac-dev",
         verify_fn=_always_verified,
         pw_dir_resolver=_alice_resolver,
     )
@@ -1058,6 +1122,7 @@ def test_privilege_escalations_writer_conflicts_and_present_deletion_refused() -
         baseline_goal=base,
         candidate_goal=cand_demote,
         repair_class=RepairClass.EXTRA_ENTRY_LINK_WRITER,
+        expected_host_id="mac-dev",
         owner="alice",
         verify_fn=_always_verified,
         pw_dir_resolver=_alice_resolver,
@@ -1075,6 +1140,7 @@ def test_privilege_escalations_writer_conflicts_and_present_deletion_refused() -
         baseline_goal=base,
         candidate_goal=cand_ow,
         repair_class=RepairClass.EXTRA_ENTRY_LINK_WRITER,
+        expected_host_id="mac-dev",
         owner="alice",
         verify_fn=_always_verified,
         pw_dir_resolver=_alice_resolver,
@@ -1097,6 +1163,7 @@ def test_retry_budget_admits_attempts_0_through_2(attempt: int) -> None:
             entry_id="homebrew.mxcl.redis",
             writer="homebrew",
         ),
+        expected_host_id="mac-dev",
         verify_fn=_always_verified,
         attempt=attempt,
     )
@@ -1132,6 +1199,7 @@ def test_retry_budget_exceeded_or_loosened_is_hard_refused(attempt: Any, max_ret
             entry_id="homebrew.mxcl.redis",
             writer="homebrew",
         ),
+        expected_host_id="mac-dev",
         verify_fn=spy,
         attempt=attempt,
         max_retries=max_retries,
@@ -1175,6 +1243,7 @@ def test_l6_no_secret_or_raw_host_content_leaks_in_diagnostics() -> None:
             writer="paseo",
             owner="alice",
         ),
+        expected_host_id="mac-dev",
         verify_fn=_always_verified,
         pw_dir_resolver=_alice_resolver,
     )
@@ -1378,6 +1447,7 @@ def test_real_verify_patch_v1_v4_integration(tmp_path: Path, monkeypatch: pytest
         doctor_report=_ok_doctor(),
         baseline_goal=base_goal_a,
         defect=defect,
+        expected_host_id="mac-dev",
         verify_fn=make_verify_patch_callback(binding_ok),
         pw_dir_resolver=_alice_resolver,
     )
@@ -1415,6 +1485,7 @@ def test_real_verify_patch_v1_v4_integration(tmp_path: Path, monkeypatch: pytest
         doctor_report=_ok_doctor(),
         baseline_goal=base_goal_a,
         defect=defect,
+        expected_host_id="mac-dev",
         verify_fn=make_verify_patch_callback(binding_inc),
         pw_dir_resolver=_alice_resolver,
     )
@@ -1513,6 +1584,8 @@ def test_cli_subprocess_reconverge_halt_noop_and_fail_closed(tmp_path: Path) -> 
         str(base_file),
         "--defect-json",
         str(defect_file),
+        "--expected-host-id",
+        "mac-dev",
         "--out-proposal",
         str(out_prop),
     )
@@ -1531,6 +1604,8 @@ def test_cli_subprocess_reconverge_halt_noop_and_fail_closed(tmp_path: Path) -> 
         str(base_file),
         "--defect-json",
         str(defect_file),
+        "--expected-host-id",
+        "mac-dev",
         "--attempt",
         "3",
     )
@@ -1569,6 +1644,8 @@ def test_cli_main_writes_verified_unsigned_proposal_atomically_and_refuses_symli
             str(base_file),
             "--defect-json",
             str(defect_file),
+            "--expected-host-id",
+            "mac-dev",
             "--out-proposal",
             str(out_prop),
         ],
@@ -1615,6 +1692,8 @@ def test_cli_main_writes_verified_unsigned_proposal_atomically_and_refuses_symli
             str(base_file),
             "--defect-json",
             str(defect_file),
+            "--expected-host-id",
+            "mac-dev",
             "--out-proposal",
             str(sym_out),
         ],
@@ -1700,6 +1779,7 @@ def test_systemd_template_unit_writer_matches_present_instance_service() -> None
             entry_id="getty@.service",
             writer="third-party",
         ),
+        expected_host_id="mac-dev",
         verify_fn=spy,
         schema_check=False,
     )
@@ -1724,6 +1804,7 @@ def test_unhashable_nested_goal_fields_return_typed_refusal_without_type_error()
             entry_id="homebrew.mxcl.redis",
             writer="homebrew",
         ),
+        expected_host_id="mac-dev",
         verify_fn=_always_verified,
         schema_check=False,
     )
@@ -1738,6 +1819,7 @@ def test_unhashable_nested_goal_fields_return_typed_refusal_without_type_error()
         baseline_goal=base,
         candidate_goal=bad_cand_cov,
         repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER,
+        expected_host_id="mac-dev",
         verify_fn=_always_verified,
         schema_check=False,
     )
@@ -1752,6 +1834,7 @@ def test_unhashable_nested_goal_fields_return_typed_refusal_without_type_error()
         baseline_goal=base,
         candidate_goal=bad_run_as,
         repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER,
+        expected_host_id="mac-dev",
         verify_fn=_always_verified,
         schema_check=False,
     )
@@ -1766,6 +1849,7 @@ def test_unhashable_nested_goal_fields_return_typed_refusal_without_type_error()
         baseline_goal=bad_base_ra,
         candidate_goal=base,
         repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER,
+        expected_host_id="mac-dev",
         verify_fn=_always_verified,
         schema_check=False,
     )
@@ -1802,6 +1886,7 @@ def test_cross_domain_link_writer_and_unit_writer_conflicts_refused_in_pre_gate(
             writer="mise",
             owner="alice",
         ),
+        expected_host_id="mac-dev",
         verify_fn=spy,
         pw_dir_resolver=_alice_resolver,
     )
@@ -1819,6 +1904,7 @@ def test_cross_domain_link_writer_and_unit_writer_conflicts_refused_in_pre_gate(
             writer="mise",
             owner="alice",
         ),
+        expected_host_id="mac-dev",
         verify_fn=spy,
         pw_dir_resolver=_alice_resolver,
     )
@@ -1835,6 +1921,7 @@ def test_cross_domain_link_writer_and_unit_writer_conflicts_refused_in_pre_gate(
             entry_id="com.tendcf.caddy.main",
             writer="third-party",
         ),
+        expected_host_id="mac-dev",
         verify_fn=spy,
     )
     assert res_uw_cross.action is RepairAction.REFUSED
@@ -1868,6 +1955,7 @@ def test_evaluate_candidate_repair_enforces_diff_matches_repair_class() -> None:
         baseline_goal=base,
         candidate_goal=cand_file,
         repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER,
+        expected_host_id="mac-dev",
         owner="alice",
         verify_fn=spy,
         pw_dir_resolver=_alice_resolver,
@@ -1890,6 +1978,7 @@ def test_evaluate_candidate_repair_enforces_diff_matches_repair_class() -> None:
         baseline_goal=base,
         candidate_goal=cand_two,
         repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER,
+        expected_host_id="mac-dev",
         verify_fn=spy,
     )
     assert res_two.action is RepairAction.REFUSED
@@ -1907,6 +1996,7 @@ def test_evaluate_candidate_repair_enforces_diff_matches_repair_class() -> None:
         baseline_goal=base,
         candidate_goal=cand_ok,
         repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER,
+        expected_host_id="mac-dev",
         verify_fn=_always_verified,
     )
     assert res_ok.action is RepairAction.PROPOSE_PATCH
@@ -1925,7 +2015,13 @@ def test_oversized_defect_and_goal_coordinates_return_refusal_not_value_error() 
         RepairDefect(repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER, domain="supervision", entry_id="homebrew.mxcl.redis", writer=huge),
         RepairDefect(repair_class=RepairClass.EXTRA_ENTRY_LINK_WRITER, domain="user-files", entry_id=f"{ALICE_HOME}/.config/a/b", writer="mise", owner=huge),
     ):
-        res = propose_repair(doctor_report=_ok_doctor(), baseline_goal=base, defect=defect, verify_fn=_always_verified)
+        res = propose_repair(
+            doctor_report=_ok_doctor(),
+            baseline_goal=base,
+            defect=defect,
+            expected_host_id="mac-dev",
+            verify_fn=_always_verified,
+        )
         assert res.action is RepairAction.REFUSED
         assert _diag_codes(res) == {"E_DEFECT_SPEC_INVALID"}
         assert json.loads(res.to_json_bytes().decode("utf-8"))["action"] == "refused"
@@ -1940,6 +2036,7 @@ def test_oversized_defect_and_goal_coordinates_return_refusal_not_value_error() 
             "entry_id": huge,
             "writer": "homebrew",
         },
+        expected_host_id="mac-dev",
         verify_fn=_always_verified,
     )
     assert res_map.action is RepairAction.REFUSED
@@ -1981,7 +2078,9 @@ def test_verifier_gate_rejects_duplicate_extra_malformed_and_unbound_results() -
             candidate_host_keys=ok.candidate_host_keys,
         )
 
-    res_dup = propose_repair(doctor_report=_ok_doctor(), baseline_goal=base, defect=defect, verify_fn=dup_v2)
+    res_dup = propose_repair(
+        doctor_report=_ok_doctor(), baseline_goal=base, defect=defect, expected_host_id="mac-dev", verify_fn=dup_v2
+    )
     assert res_dup.action is RepairAction.REFUSED
     assert res_dup.verdict is Verdict.INCONCLUSIVE
     assert _diag_codes(res_dup) == {"E_VERIFIER_INCOMPLETE_GATES"}
@@ -1997,7 +2096,9 @@ def test_verifier_gate_rejects_duplicate_extra_malformed_and_unbound_results() -
             candidate_host_keys=ok.candidate_host_keys,
         )
 
-    res_extra = propose_repair(doctor_report=_ok_doctor(), baseline_goal=base, defect=defect, verify_fn=extra_gate)
+    res_extra = propose_repair(
+        doctor_report=_ok_doctor(), baseline_goal=base, defect=defect, expected_host_id="mac-dev", verify_fn=extra_gate
+    )
     assert res_extra.action is RepairAction.REFUSED
     assert _diag_codes(res_extra) == {"E_VERIFIER_INCOMPLETE_GATES"}
 
@@ -2029,7 +2130,13 @@ def test_verifier_gate_rejects_duplicate_extra_malformed_and_unbound_results() -
         )
 
     for bad_fn in (bad_gate_str, bad_top_str, bad_gate_obj):
-        res_mal = propose_repair(doctor_report=_ok_doctor(), baseline_goal=base, defect=defect, verify_fn=bad_fn)
+        res_mal = propose_repair(
+            doctor_report=_ok_doctor(),
+            baseline_goal=base,
+            defect=defect,
+            expected_host_id="mac-dev",
+            verify_fn=bad_fn,
+        )
         assert res_mal.action is RepairAction.REFUSED
         assert res_mal.verdict is Verdict.INCONCLUSIVE
         assert res_mal.verifier_result is None
@@ -2044,6 +2151,7 @@ def test_verifier_gate_rejects_duplicate_extra_malformed_and_unbound_results() -
         doctor_report=_ok_doctor(),
         baseline_goal=base,
         defect=defect,
+        expected_host_id="mac-dev",
         verify_fn=lambda ctx: _verified_result(None, attempt=ctx.attempt),
     )
     assert res_unbound.action is RepairAction.REFUSED
@@ -2063,7 +2171,13 @@ def test_verifier_gate_rejects_duplicate_extra_malformed_and_unbound_results() -
             candidate_host_keys=ok.candidate_host_keys,
         )
 
-    res_wrong = propose_repair(doctor_report=_ok_doctor(), baseline_goal=base, defect=defect, verify_fn=wrong_cand_digest)
+    res_wrong = propose_repair(
+        doctor_report=_ok_doctor(),
+        baseline_goal=base,
+        defect=defect,
+        expected_host_id="mac-dev",
+        verify_fn=wrong_cand_digest,
+    )
     assert res_wrong.action is RepairAction.REFUSED
     assert res_wrong.verdict is Verdict.FAILED
     assert _diag_codes(res_wrong) == {"E_VERIFIER_BINDING_MISMATCH"}
@@ -2091,6 +2205,7 @@ def test_evaluate_candidate_repair_emits_verified_snapshot_even_if_caller_mutate
         baseline_goal=base,
         candidate_goal=cand,
         repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER,
+        expected_host_id="mac-dev",
         verify_fn=mutating_verifier,
     )
     assert res.action is RepairAction.PROPOSE_PATCH
@@ -2177,6 +2292,8 @@ def test_post_replace_dir_fsync_failure_reports_unsynced_status_distinct_from_wr
             str(base_file),
             "--defect-json",
             str(defect_file),
+            "--expected-host-id",
+            "mac-dev",
             "--out-proposal",
             str(out_prop),
         ],
@@ -2362,6 +2479,7 @@ def test_real_verify_patch_binding_refuses_mismatched_staged_goal_and_cli_verify
         doctor_report=_ok_doctor(),
         baseline_goal=base_goal_a,
         defect=defect,
+        expected_host_id="mac-dev",
         verify_fn=make_verify_patch_callback(binding_wrong),
         pw_dir_resolver=_alice_resolver,
     )
@@ -2392,6 +2510,7 @@ def test_real_verify_patch_binding_refuses_mismatched_staged_goal_and_cli_verify
         doctor_report=_ok_doctor(),
         baseline_goal=base_goal_b,
         defect=defect,
+        expected_host_id="mac-dev",
         verify_fn=make_verify_patch_callback(binding_host_a),
         pw_dir_resolver=_alice_resolver,
     )
@@ -2513,6 +2632,47 @@ def test_real_verify_patch_binding_refuses_mismatched_staged_goal_and_cli_verify
     assert not out_other.exists()
     assert [d["code"] for d in json.loads(cp_other.stdout)["diagnostics"]] == ["E_SCHEMA_OR_HOST_MISMATCH"]
 
+    # 3c. N1: explicit --expected-host-id disagreeing with verify-config target.host fails closed,
+    # even when doctor_report.host_id matches the disagreeing flag!
+    out_disagree = tmp_path / "disagree-host-proposal.json"
+    cp_disagree = _run_cli_subprocess(
+        "--doctor-report",
+        str(doc_other_host),
+        "--baseline-goal",
+        str(base_goal_a_path),
+        "--defect-json",
+        str(defect_file),
+        "--verify-config",
+        str(verify_cfg),
+        "--expected-host-id",
+        "wrong-host",
+        "--out-proposal",
+        str(out_disagree),
+    )
+    assert cp_disagree.returncode == EXIT_REFUSED
+    assert not out_disagree.exists()
+    assert [d["code"] for d in json.loads(cp_disagree.stdout)["diagnostics"]] == ["E_SCHEMA_OR_HOST_MISMATCH"]
+
+    # 3d. N1: explicit --expected-host-id agreeing with verify-config target.host succeeds!
+    out_agree = tmp_path / "agree-host-proposal.json"
+    cp_agree = _run_cli_subprocess(
+        "--doctor-report",
+        str(doc_ok),
+        "--baseline-goal",
+        str(base_goal_a_path),
+        "--defect-json",
+        str(defect_file),
+        "--verify-config",
+        str(verify_cfg),
+        "--expected-host-id",
+        "host-a",
+        "--out-proposal",
+        str(out_agree),
+    )
+    assert cp_agree.returncode == EXIT_OK, cp_agree.stdout + cp_agree.stderr
+    assert json.loads(cp_agree.stdout)["action"] == "propose-patch"
+    assert out_agree.is_file()
+
     # 4. Standalone CLI subprocess with malformed `--verify-config` fails closed (E_VERIFIER_ERROR, exit 1)
     bad_cfg = tmp_path / "bad-verify-config.json"
     bad_cfg.write_text(json.dumps({"unexpected_key": True}), encoding="utf-8")
@@ -2563,7 +2723,7 @@ def test_real_verify_patch_binding_refuses_mismatched_staged_goal_and_cli_verify
 
 
 # ---------------------------------------------------------------------------
-# Regression tests: R1 review findings (F1–F6)
+# Regression tests: R1 review findings (F1–F6) and R2 follow-ups (N1–N3)
 # ---------------------------------------------------------------------------
 
 
@@ -2595,6 +2755,7 @@ def test_f1_design_a_doctor_report_with_safeguard_policy_accepted_and_validated(
         doctor_report=_ok_doctor(safeguard_policy=valid_sp),
         baseline_goal=base,
         defect=defect,
+        expected_host_id="mac-dev",
         verify_fn=_always_verified,
     )
     assert res.action is RepairAction.PROPOSE_PATCH
@@ -2634,7 +2795,7 @@ def test_f2_f3_provenance_custody_pins_prevent_silent_l5_evidence_claim() -> Non
 
 
 def test_f4_doctor_report_bound_to_baseline_schema_version_and_host_id() -> None:
-    """Stale schema_version or mismatched host_id / ed25519 key refuses before verifier runs."""
+    """Missing/stale schema_version, missing/invalid/mismatched host_id slug, or missing expected_host_id refuses fail-closed (F4/N1)."""
     base = _baseline_goal()
     defect = RepairDefect(
         repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER,
@@ -2654,12 +2815,70 @@ def test_f4_doctor_report_bound_to_baseline_schema_version_and_host_id() -> None
         doctor_report=_ok_doctor(schema_version=3),
         baseline_goal=base,
         defect=defect,
+        expected_host_id="mac-dev",
         verify_fn=spy,
     )
     assert res_sv.action is RepairAction.REFUSED
     assert _diag_codes(res_sv) == {"E_SCHEMA_OR_HOST_MISMATCH"}
 
-    # 2. Mismatched expected_host_id -> refused
+    # 2. Missing schema_version or missing host_id in doctor_report -> refused (N1)
+    no_sv = {k: v for k, v in _ok_doctor().items() if k != "schema_version"}
+    res_no_sv = propose_repair(
+        doctor_report=no_sv,
+        baseline_goal=base,
+        defect=defect,
+        expected_host_id="mac-dev",
+        verify_fn=spy,
+    )
+    assert res_no_sv.action is RepairAction.REFUSED
+    assert _diag_codes(res_no_sv) == {"E_SCHEMA_OR_HOST_MISMATCH"}
+
+    no_host = {k: v for k, v in _ok_doctor().items() if k != "host_id"}
+    res_no_host = propose_repair(
+        doctor_report=no_host,
+        baseline_goal=base,
+        defect=defect,
+        expected_host_id="mac-dev",
+        verify_fn=spy,
+    )
+    assert res_no_host.action is RepairAction.REFUSED
+    assert _diag_codes(res_no_host) == {"E_SCHEMA_OR_HOST_MISMATCH"}
+
+    # 3. Missing expected_host_id whenever baseline_goal is supplied -> refused on both entry points (N1)
+    res_missing_exp = propose_repair(
+        doctor_report=_ok_doctor(),
+        baseline_goal=base,
+        defect=defect,
+        verify_fn=spy,
+    )
+    assert res_missing_exp.action is RepairAction.REFUSED
+    assert _diag_codes(res_missing_exp) == {"E_SCHEMA_OR_HOST_MISMATCH"}
+
+    res_missing_exp_noop = propose_repair(
+        doctor_report=_ok_doctor(),
+        baseline_goal=base,
+        defect=None,
+        verify_fn=spy,
+    )
+    assert res_missing_exp_noop.action is RepairAction.REFUSED
+    assert _diag_codes(res_missing_exp_noop) == {"E_SCHEMA_OR_HOST_MISMATCH"}
+
+    cand = copy.deepcopy(base)
+    cand["domains"]["supervision"]["entries"]["unit-writer"]["homebrew.mxcl.redis"] = {
+        "state": "present",
+        "writer": "homebrew",
+    }
+    res_eval_missing_exp = evaluate_candidate_repair(
+        doctor_report=_ok_doctor(),
+        baseline_goal=base,
+        candidate_goal=cand,
+        repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER,
+        verify_fn=spy,
+    )
+    assert res_eval_missing_exp.action is RepairAction.REFUSED
+    assert _diag_codes(res_eval_missing_exp) == {"E_SCHEMA_OR_HOST_MISMATCH"}
+
+    # 4. Mismatched expected_host_id -> refused
     res_host = propose_repair(
         doctor_report=_ok_doctor(host_id="some-other-host"),
         baseline_goal=base,
@@ -2670,18 +2889,34 @@ def test_f4_doctor_report_bound_to_baseline_schema_version_and_host_id() -> None
     assert res_host.action is RepairAction.REFUSED
     assert _diag_codes(res_host) == {"E_SCHEMA_OR_HOST_MISMATCH"}
 
-    # 3. Mismatched ed25519 host key in doctor report -> refused even without expected_host_id
-    res_key = propose_repair(
-        doctor_report=_ok_doctor(host_id="ed25519:" + "ff" * 32),
-        baseline_goal=base,
-        defect=defect,
-        verify_fn=spy,
-    )
-    assert res_key.action is RepairAction.REFUSED
-    assert _diag_codes(res_key) == {"E_SCHEMA_OR_HOST_MISMATCH"}
+    # 5. ed25519: host_id is not a valid HOST_ID_RE slug -> refused even if expected_host_id matches or is omitted (N1)
+    ed_key = "ed25519:" + "ff" * 32
+    for exp_arg in (None, ed_key, str(base["host"])):
+        res_key = propose_repair(
+            doctor_report=_ok_doctor(host_id=ed_key),
+            baseline_goal=base,
+            defect=defect,
+            expected_host_id=exp_arg,
+            verify_fn=spy,
+        )
+        assert res_key.action is RepairAction.REFUSED
+        assert _diag_codes(res_key) == {"E_SCHEMA_OR_HOST_MISMATCH"}
+
+    # 6. Invalid expected_host_id slugs -> refused (N1)
+    for bad_slug in ("", ".", "..", "bad host"):
+        res_bad_slug = propose_repair(
+            doctor_report=_ok_doctor(host_id="mac-dev"),
+            baseline_goal=base,
+            defect=defect,
+            expected_host_id=bad_slug,
+            verify_fn=spy,
+        )
+        assert res_bad_slug.action is RepairAction.REFUSED
+        assert _diag_codes(res_bad_slug) == {"E_SCHEMA_OR_HOST_MISMATCH"}
+
     assert called is False
 
-    # 4. Matching ed25519 host key or matching expected_host_id succeeds
+    # 7. Matching schema_version + matching host_id slug + matching expected_host_id succeeds
     res_ok = propose_repair(
         doctor_report=_ok_doctor(host_id="mac-dev"),
         baseline_goal=base,
@@ -2690,6 +2925,15 @@ def test_f4_doctor_report_bound_to_baseline_schema_version_and_host_id() -> None
         verify_fn=_always_verified,
     )
     assert res_ok.action is RepairAction.PROPOSE_PATCH
+
+    res_noop = propose_repair(
+        doctor_report=_ok_doctor(host_id="mac-dev"),
+        baseline_goal=base,
+        defect=None,
+        expected_host_id="mac-dev",
+        verify_fn=_always_verified,
+    )
+    assert res_noop.action is RepairAction.NOOP
 
 
 @pytest.mark.parametrize(
@@ -2707,7 +2951,7 @@ def test_f5_broad_wildcard_writer_keys_refused_for_automated_burndown(
     entry_id: str,
     writer: str,
 ) -> None:
-    """Automated extra-entry burn-down accepts exact keys only and refuses wildcard `*` keys."""
+    """Automated extra-entry burn-down accepts exact keys only and refuses wildcard `*` keys with E_WILDCARD_WRITER_FORBIDDEN."""
     base = _baseline_goal()
     defect = RepairDefect(
         repair_class=repair_class,
@@ -2720,11 +2964,13 @@ def test_f5_broad_wildcard_writer_keys_refused_for_automated_burndown(
         doctor_report=_ok_doctor(),
         baseline_goal=base,
         defect=defect,
+        expected_host_id="mac-dev",
         verify_fn=_always_verified,
         pw_dir_resolver=_alice_resolver,
     )
     assert res.action is RepairAction.REFUSED
     assert res.proposal is None
+    assert _diag_codes(res) == {"E_WILDCARD_WRITER_FORBIDDEN"}
 
     # Also refused via evaluate_candidate_repair direct path!
     cand = copy.deepcopy(base)
@@ -2738,9 +2984,132 @@ def test_f5_broad_wildcard_writer_keys_refused_for_automated_burndown(
         baseline_goal=base,
         candidate_goal=cand,
         repair_class=repair_class,
+        expected_host_id="mac-dev",
         verify_fn=_always_verified,
         owner="alice" if kind == "link-writer" else None,
         pw_dir_resolver=_alice_resolver,
     )
     assert res_eval.action is RepairAction.REFUSED
     assert res_eval.proposal is None
+    assert _diag_codes(res_eval) == {"E_WILDCARD_WRITER_FORBIDDEN"}
+
+
+def test_n3_runit_prefix_only_and_privileged_writer_wildcard_diagnostics() -> None:
+    """`runit` prefix-only unit-writer keys refuse with E_WILDCARD_WRITER_FORBIDDEN; tendcf-install keeps E_PRIVILEGED_MUTATION_FORBIDDEN."""
+    runit_base = _baseline_goal(with_user_domain=False)
+    runit_base["domains"]["device-trust"]["entries"]["supervisor"]["host"] = {"name": "runit"}
+    runit_base["domains"]["supervision"]["entries"] = {
+        "unit-writer": {
+            "com.existing.*": {"state": "present", "writer": "cfengine"},
+        }
+    }
+    res_runit = propose_repair(
+        doctor_report=_ok_doctor(),
+        baseline_goal=runit_base,
+        defect=RepairDefect(
+            repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER,
+            domain="supervision",
+            entry_id="com.example.*",
+            writer="third-party",
+        ),
+        expected_host_id="mac-dev",
+        verify_fn=_always_verified,
+        schema_check=False,
+    )
+    assert res_runit.action is RepairAction.REFUSED
+    assert _diag_codes(res_runit) == {"E_WILDCARD_WRITER_FORBIDDEN"}
+
+    runit_cand = copy.deepcopy(runit_base)
+    runit_cand["domains"]["supervision"]["entries"]["unit-writer"]["com.example.*"] = {
+        "state": "present",
+        "writer": "third-party",
+    }
+    res_runit_eval = evaluate_candidate_repair(
+        doctor_report=_ok_doctor(),
+        baseline_goal=runit_base,
+        candidate_goal=runit_cand,
+        repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER,
+        expected_host_id="mac-dev",
+        verify_fn=_always_verified,
+        schema_check=False,
+    )
+    assert res_runit_eval.action is RepairAction.REFUSED
+    assert _diag_codes(res_runit_eval) == {"E_WILDCARD_WRITER_FORBIDDEN"}
+
+    # Disallowed writer `tendcf-install` with wildcard retains E_PRIVILEGED_MUTATION_FORBIDDEN
+    base = _baseline_goal()
+    res_priv = propose_repair(
+        doctor_report=_ok_doctor(),
+        baseline_goal=base,
+        defect=RepairDefect(
+            repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER,
+            domain="supervision",
+            entry_id="org.tendcf.*",
+            writer="tendcf-install",
+        ),
+        expected_host_id="mac-dev",
+        verify_fn=_always_verified,
+    )
+    assert res_priv.action is RepairAction.REFUSED
+    assert _diag_codes(res_priv) == {"E_PRIVILEGED_MUTATION_FORBIDDEN"}
+
+    cand_priv = copy.deepcopy(base)
+    cand_priv["domains"]["supervision"]["entries"]["unit-writer"]["org.tendcf.*"] = {
+        "state": "present",
+        "writer": "tendcf-install",
+    }
+    res_priv_eval = evaluate_candidate_repair(
+        doctor_report=_ok_doctor(),
+        baseline_goal=base,
+        candidate_goal=cand_priv,
+        repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER,
+        expected_host_id="mac-dev",
+        verify_fn=_always_verified,
+    )
+    assert res_priv_eval.action is RepairAction.REFUSED
+    assert _diag_codes(res_priv_eval) == {"E_PRIVILEGED_MUTATION_FORBIDDEN"}
+
+
+def test_n3_master_shaped_doctor_report_with_real_safeguard_policy_summary() -> None:
+    """Full master-shaped `doctor_report` using real `tools.v11_contract.SafeguardPolicy().doctor_summary()` passes schema, L1, and proposal."""
+    spec = importlib.util.spec_from_file_location("_test_v11_contract", REPO / "tools" / "v11_contract.py")
+    assert spec is not None and spec.loader is not None
+    v11 = importlib.util.module_from_spec(spec)
+    sys.modules["_test_v11_contract"] = v11
+    spec.loader.exec_module(v11)
+
+    report = {
+        "state_dir": PRIVATE_PATH_SECRET,
+        "host_id": "mac-dev",
+        "generation": "gen-0001",
+        "schema_version": 11,
+        "status": "ok",
+        "halt_status": None,
+        "finding_count": 0,
+        "findings": [],
+        "safeguard_policy": v11.SafeguardPolicy().doctor_summary(),
+    }
+
+    schemas = rp.Schemas(REPO / "schema")
+    assert schemas.errors("doctor-report.schema.json", report) == []
+
+    action, halt, diag = classify_doctor_report(report)
+    assert (action, halt, diag) == (RepairAction.NOOP, None, None)
+
+    base = _baseline_goal()
+    defect = RepairDefect(
+        repair_class=RepairClass.EXTRA_ENTRY_UNIT_WRITER,
+        domain="supervision",
+        entry_id="homebrew.mxcl.redis",
+        writer="homebrew",
+    )
+    res = propose_repair(
+        doctor_report=report,
+        baseline_goal=base,
+        defect=defect,
+        expected_host_id="mac-dev",
+        verify_fn=_always_verified,
+    )
+    assert res.action is RepairAction.PROPOSE_PATCH
+    assert res.verdict is Verdict.VERIFIED
+    assert PRIVATE_PATH_SECRET not in res.to_json_bytes().decode("utf-8")

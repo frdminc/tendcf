@@ -32,11 +32,11 @@ goal-file defect specification) into either:
 Architectural invariants enforced fail-closed:
   - `L1` (re-converge-first): live drift is NEVER adopted into the Goal-File; any
     `needs-reconverge` or `self-clearing` report emits `"reconverge-first"` with zero
-    goal-file mutations. When `baseline_goal` (and optional `expected_host_id`) are
-    provided, `doctor_report.schema_version` and `doctor_report.host_id` are bound to
-    the baseline (`E_SCHEMA_OR_HOST_MISMATCH` on mismatch); callers without an
-    `ed25519:` `host_id` should supply `expected_host_id` (automatic under
-    `--verify-config`) so L1 freshness is host-bound.
+    goal-file mutations. Whenever `baseline_goal` is provided on a clean `doctor`
+    report, `doctor_report.schema_version`, `doctor_report.host_id` (slug matching
+    `HOST_ID_RE`), and `expected_host_id` (automatic from `target.host` under
+    `--verify-config`) are all required and bound fail-closed
+    (`E_SCHEMA_OR_HOST_MISMATCH` when missing or mismatched).
   - `L3` / `L4` / `AGENTS.md` hold `(b)` / Design A (`E4`): proposals are strictly
     unsigned, never invoke a covered signer or self-approval, and carry deliberate
     informational tightening (`owner_consent_required: True`,
@@ -318,6 +318,7 @@ HOME_ROOT_ANCESTORS_FOLDED: frozenset[str] = frozenset(
 
 _HOME_USER_RE = re.compile(r"^/(?:users|home)/([^/]+)(?:/(.*))?\Z")
 _KEY_ID_RE = re.compile(r"^ed25519:[0-9a-f]{64}\Z")
+_HOST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")
 
 # Supervisor unit-writer grammars (exact parity with tools/v11_contract.py and schema/goal-file.schema.json).
@@ -374,6 +375,7 @@ ERROR_CODES: frozenset[str] = frozenset(
         "E_DEVICE_TRUST_FORBIDDEN",
         "E_PRIVILEGED_PATH_FORBIDDEN",
         "E_PRIVILEGED_MUTATION_FORBIDDEN",
+        "E_WILDCARD_WRITER_FORBIDDEN",
         "E_ENTRY_DELETION_FORBIDDEN",
         "E_SCHEMA_OR_HOST_MISMATCH",
         "E_CANDIDATE_SCHEMA_INVALID",
@@ -1231,6 +1233,7 @@ def _unit_writers_overlap(supervisor: str, k1: str, k2: str) -> bool:
 
 
 def _validate_unit_writer_key_for_supervisor(supervisor: str, key: str, writer: str) -> bool:
+    """Validate an exact unit-writer key for `supervisor`; `runit` prefix-only unit-writer keys are refused for automated burn-down (fail-closed)."""
     if writer not in _SAFE_UNIT_WRITERS:
         return False
     # F5: automated extra-entry burn-down MUST NOT emit wildcard writer prefixes (`*`),
@@ -1541,10 +1544,6 @@ def validate_candidate_non_weakening(
                         diags.append(
                             _make_diag("E_REPAIR_UNSUPPORTED_SUPERVISOR", domain=dom, kind=kind, entry_id=eid)
                         )
-                    if "*" in eid:
-                        diags.append(
-                            _make_diag("E_PRIVILEGED_MUTATION_FORBIDDEN", domain=dom, kind=kind, entry_id=eid)
-                        )
                     if is_privileged_link_writer_key(
                         eid,
                         owner=explicit_owner,
@@ -1552,6 +1551,10 @@ def validate_candidate_non_weakening(
                         extra_state_dirs=extra_state_dirs,
                     ):
                         diags.append(_make_diag("E_PRIVILEGED_PATH_FORBIDDEN", domain=dom, kind=kind, entry_id=eid))
+                    elif "*" in eid:
+                        diags.append(
+                            _make_diag("E_WILDCARD_WRITER_FORBIDDEN", domain=dom, kind=kind, entry_id=eid)
+                        )
                     if (
                         isinstance(old, Mapping)
                         and old.get("state") == "present"
@@ -1571,7 +1574,11 @@ def validate_candidate_non_weakening(
 
                 elif kind == "unit-writer":
                     writer = new.get("writer") if isinstance(new, Mapping) else None
-                    if not isinstance(writer, str) or not _validate_unit_writer_key_for_supervisor(
+                    if isinstance(writer, str) and writer in _SAFE_UNIT_WRITERS and "*" in eid:
+                        diags.append(
+                            _make_diag("E_WILDCARD_WRITER_FORBIDDEN", domain=dom, kind=kind, entry_id=eid)
+                        )
+                    elif not isinstance(writer, str) or not _validate_unit_writer_key_for_supervisor(
                         supervisor, eid, writer
                     ):
                         diags.append(
@@ -1719,6 +1726,8 @@ def _synthesize_candidate_goal(
         if not isinstance(writer, str) or writer not in _SAFE_UNIT_WRITERS:
             code = "E_PRIVILEGED_MUTATION_FORBIDDEN" if writer == "tendcf-install" else "E_DEFECT_SPEC_INVALID"
             return None, rc, [RepairDiagnostic(code=code, domain=domain, kind="unit-writer", entry_id=entry_id)]
+        if "*" in entry_id:
+            return None, rc, [RepairDiagnostic(code="E_WILDCARD_WRITER_FORBIDDEN", domain=domain, kind="unit-writer", entry_id=entry_id)]
         if not _validate_unit_writer_key_for_supervisor(supervisor, entry_id, writer):
             return None, rc, [RepairDiagnostic(code="E_DEFECT_SPEC_INVALID", domain=domain, kind="unit-writer", entry_id=entry_id)]
         uw_map = cand_entries.setdefault("unit-writer", {})
@@ -1748,7 +1757,7 @@ def _synthesize_candidate_goal(
         ):
             return None, rc, [RepairDiagnostic(code="E_PRIVILEGED_PATH_FORBIDDEN", domain=domain, kind="link-writer", entry_id=entry_id)]
         if "*" in entry_id:
-            return None, rc, [RepairDiagnostic(code="E_PRIVILEGED_MUTATION_FORBIDDEN", domain=domain, kind="link-writer", entry_id=entry_id)]
+            return None, rc, [RepairDiagnostic(code="E_WILDCARD_WRITER_FORBIDDEN", domain=domain, kind="link-writer", entry_id=entry_id)]
         lw_map = cand_entries.setdefault("link-writer", {})
         if not isinstance(lw_map, dict):
             return None, rc, [RepairDiagnostic(code="E_BASELINE_GOAL_INVALID", domain=domain, kind="link-writer")]
@@ -1803,7 +1812,7 @@ def _validate_verifier_evidence_binding(
     target_host: str | None = None,
     target_coord: tuple[str, str, str] | None = None,
 ) -> bool:
-    """Confirm `vres` cryptographically binds host identity and baseline/candidate Goal-File digests to `ctx`."""
+    """Check consistency binding of host identity and baseline/candidate Goal-File digests between `vres` and `ctx`."""
     ctx_host_key = ctx.candidate_goal.get("host")
     if not isinstance(ctx_host_key, str) or ctx_host_key != ctx.baseline_goal.get("host"):
         return False
@@ -1894,7 +1903,7 @@ def _run_verifier_gate(
     ):
         return Verdict.INCONCLUSIVE, vres, [RepairDiagnostic(code="E_VERIFIER_INCOMPLETE_GATES")]
 
-    # Cryptographic evidence binding: refuse VERIFIED unless the verifier proved the exact
+    # Evidence consistency binding: refuse VERIFIED unless the verifier reported the exact
     # host identity and baseline/candidate Goal-File digests matching `ctx`.
     if not _validate_verifier_evidence_binding(ctx, vres):
         return Verdict.FAILED, vres, [RepairDiagnostic(code="E_VERIFIER_BINDING_MISMATCH")]
@@ -2014,17 +2023,31 @@ def _check_doctor_baseline_binding(
     *,
     expected_host_id: str | None = None,
 ) -> RepairDiagnostic | None:
-    """Bind a clean `doctor` report to the baseline Goal-File's schema_version and host identity (F4)."""
-    if "schema_version" in doctor_report:
-        if doctor_report["schema_version"] != baseline_goal.get("schema_version"):
-            return RepairDiagnostic(code="E_SCHEMA_OR_HOST_MISMATCH")
+    """Bind a clean `doctor` report to the baseline Goal-File's `schema_version` and expected `host_id` slug (F4/N1)."""
+    report_sv = doctor_report.get("schema_version")
+    baseline_sv = baseline_goal.get("schema_version")
+    if (
+        "schema_version" not in doctor_report
+        or not _is_exact_int(report_sv)
+        or not _is_exact_int(baseline_sv)
+        or report_sv != baseline_sv
+    ):
+        return RepairDiagnostic(code="E_SCHEMA_OR_HOST_MISMATCH")
+    if (
+        not isinstance(expected_host_id, str)
+        or expected_host_id in (".", "..")
+        or not _HOST_ID_RE.match(expected_host_id)
+    ):
+        return RepairDiagnostic(code="E_SCHEMA_OR_HOST_MISMATCH")
     report_host_id = doctor_report.get("host_id")
-    if isinstance(report_host_id, str) and report_host_id.startswith("ed25519:"):
-        if report_host_id != baseline_goal.get("host"):
-            return RepairDiagnostic(code="E_SCHEMA_OR_HOST_MISMATCH")
-    if expected_host_id is not None:
-        if not isinstance(report_host_id, str) or report_host_id != expected_host_id:
-            return RepairDiagnostic(code="E_SCHEMA_OR_HOST_MISMATCH")
+    if (
+        "host_id" not in doctor_report
+        or not isinstance(report_host_id, str)
+        or report_host_id in (".", "..")
+        or not _HOST_ID_RE.match(report_host_id)
+        or report_host_id != expected_host_id
+    ):
+        return RepairDiagnostic(code="E_SCHEMA_OR_HOST_MISMATCH")
     return None
 
 
@@ -2210,7 +2233,33 @@ def propose_repair(
             diagnostics=(RepairDiagnostic(code="E_RETRY_BUDGET_EXCEEDED"),),
         )
 
-    # 3. Clean doctor report with no goal-file defect -> noop.
+    # 3. Whenever baseline_goal is supplied, bind doctor_report schema_version and host_id fail-closed (F4/N1).
+    base_snap: dict[str, Any] | None = None
+    if baseline_goal is not None:
+        base_snap = _snapshot_goal_mapping(baseline_goal)
+        if base_snap is None:
+            return RepairProposeResult(
+                action=RepairAction.REFUSED,
+                verdict=Verdict.FAILED,
+                doctor_halt_status=None,
+                attempt=eff_attempt,
+                max_retries=eff_max,
+                diagnostics=(RepairDiagnostic(code="E_BASELINE_GOAL_INVALID"),),
+            )
+        bind_diag = _check_doctor_baseline_binding(
+            doctor_report, base_snap, expected_host_id=expected_host_id
+        )
+        if bind_diag is not None:
+            return RepairProposeResult(
+                action=RepairAction.REFUSED,
+                verdict=Verdict.FAILED,
+                doctor_halt_status=None,
+                attempt=eff_attempt,
+                max_retries=eff_max,
+                diagnostics=(bind_diag,),
+            )
+
+    # 4. Clean doctor report with no goal-file defect -> noop.
     if defect is None:
         return RepairProposeResult(
             action=RepairAction.NOOP,
@@ -2244,7 +2293,6 @@ def propose_repair(
             diagnostics=(RepairDiagnostic(code="E_DEFECT_SPEC_INVALID"),),
         )
 
-    base_snap = _snapshot_goal_mapping(baseline_goal)
     if base_snap is None:
         return RepairProposeResult(
             action=RepairAction.REFUSED,
@@ -2255,20 +2303,7 @@ def propose_repair(
             diagnostics=(RepairDiagnostic(code="E_BASELINE_GOAL_INVALID"),),
         )
 
-    bind_diag = _check_doctor_baseline_binding(
-        doctor_report, base_snap, expected_host_id=expected_host_id
-    )
-    if bind_diag is not None:
-        return RepairProposeResult(
-            action=RepairAction.REFUSED,
-            verdict=Verdict.FAILED,
-            doctor_halt_status=None,
-            attempt=eff_attempt,
-            max_retries=eff_max,
-            diagnostics=(bind_diag,),
-        )
-
-    # 4. Deterministic candidate synthesis (from the private baseline snapshot).
+    # 5. Deterministic candidate synthesis (from the private baseline snapshot).
     candidate_goal, rc, synth_diags = _synthesize_candidate_goal(
         base_snap,
         parsed_defect,
@@ -2285,7 +2320,7 @@ def propose_repair(
             diagnostics=tuple(synth_diags) or (RepairDiagnostic(code="E_DEFECT_SPEC_INVALID"),),
         )
 
-    # 5. Non-weakening defense-in-depth + mandatory V1-V4 verifier gate.
+    # 6. Non-weakening defense-in-depth + mandatory V1-V4 verifier gate.
     return _finalize_candidate(
         baseline_goal=base_snap,
         candidate_goal=candidate_goal,
@@ -2383,22 +2418,31 @@ def evaluate_candidate_repair(
             diagnostics=(RepairDiagnostic(code="E_REPAIR_CLASS_UNSUPPORTED"),),
         )
 
-    if isinstance(baseline_goal, Mapping):
-        bind_diag = _check_doctor_baseline_binding(
-            doctor_report, baseline_goal, expected_host_id=expected_host_id
+    base_snap = _snapshot_goal_mapping(baseline_goal)
+    if base_snap is None:
+        return RepairProposeResult(
+            action=RepairAction.REFUSED,
+            verdict=Verdict.FAILED,
+            doctor_halt_status=None,
+            attempt=eff_attempt,
+            max_retries=eff_max,
+            diagnostics=(RepairDiagnostic(code="E_BASELINE_GOAL_INVALID"),),
         )
-        if bind_diag is not None:
-            return RepairProposeResult(
-                action=RepairAction.REFUSED,
-                verdict=Verdict.FAILED,
-                doctor_halt_status=None,
-                attempt=eff_attempt,
-                max_retries=eff_max,
-                diagnostics=(bind_diag,),
-            )
+    bind_diag = _check_doctor_baseline_binding(
+        doctor_report, base_snap, expected_host_id=expected_host_id
+    )
+    if bind_diag is not None:
+        return RepairProposeResult(
+            action=RepairAction.REFUSED,
+            verdict=Verdict.FAILED,
+            doctor_halt_status=None,
+            attempt=eff_attempt,
+            max_retries=eff_max,
+            diagnostics=(bind_diag,),
+        )
 
     return _finalize_candidate(
-        baseline_goal=baseline_goal,
+        baseline_goal=base_snap,
         candidate_goal=candidate_goal,
         repair_class=rc,
         explicit_owner=owner,
@@ -3026,8 +3070,9 @@ def _build_parser() -> argparse.ArgumentParser:
         "--expected-host-id",
         default=None,
         help=(
-            "expected doctor_report.host_id bound to the baseline host "
-            "(defaults to verify-config target.host when --verify-config is set)"
+            "expected doctor_report.host_id slug bound to the baseline host "
+            "(required whenever --baseline-goal is supplied without --verify-config; "
+            "defaults to and must match verify-config target.host when --verify-config is set)"
         ),
     )
     parser.add_argument(
@@ -3167,9 +3212,20 @@ def main(
             )
             _write_stdout_l6(err_cfg)
             return EXIT_REFUSED
-        eff_verify_fn = make_verify_patch_callback(binding)
         if eff_expected_host_id is None:
             eff_expected_host_id = binding.target.host
+        elif eff_expected_host_id != binding.target.host:
+            err_host = RepairProposeResult(
+                action=RepairAction.REFUSED,
+                verdict=Verdict.FAILED,
+                doctor_halt_status=None,
+                attempt=0,
+                max_retries=MAX_RETRIES,
+                diagnostics=(RepairDiagnostic(code="E_SCHEMA_OR_HOST_MISMATCH"),),
+            )
+            _write_stdout_l6(err_host)
+            return EXIT_REFUSED
+        eff_verify_fn = make_verify_patch_callback(binding)
         if eff_pw_resolver is None and cfg_pw_resolver is not None:
             eff_pw_resolver = cfg_pw_resolver
         if not eff_extra_state_dirs and cfg_extra_state_dirs:
