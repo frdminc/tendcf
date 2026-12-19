@@ -1,29 +1,42 @@
 """Phase 4 State 3 Prep: Redacted key-name ``adopt`` candidate emitter (Refs #1).
 
-Implements ``master-implementation-plan-2026-12-10.md`` §3 Phase 4.2 and
-``L1``/``L2`` safety rails for host observation / drift export adoption:
+Prepares a standalone candidate emitter toward
+``master-implementation-plan-2026-12-10.md`` §3 Phase 4.2 and ``L1``/``L2``
+safety rails for host observation / drift export adoption.
+
+Scope note: this module is standalone Phase 4 prep (``python -m
+tendcf.adopt_redacted`` plus a library API). It is NOT wired into
+``tendcf.cli`` or ``fiefd adopt``, does NOT run non-weakening ``V1``–``V4``
+checks, and does NOT perform device consent gating; §3 Phase 4.2 remains open.
+
+Safety rails enforced here:
 
 - **Private-overlay-only target rule (fail-closed):** refuses targeting any
   ``tendcf-public-*`` / public repository path (raw, case-folded, nested, or
   via symlink) and refuses any path outside a real non-symlink
   ``tendcf-private-<slug>`` site directory (matching ``tendcf.workspace``
-  site-slug grammar).
+  site-slug grammar). File writes are restricted to
+  ``tendcf-private-<slug>/adopt-candidates/``, refuse ``SITE_MODEL_FILENAMES``,
+  ``site.lock``, and ``site/``, and enforce atomic no-clobber by default.
 - **Key-names and structural skeleton ONLY by default:** parses a host
   observation / drift export JSON snapshot (services, user-scope files and
   symlinks, config keys, drift families, or domain maps) and emits a redacted
   Site Model / overlay candidate containing key names, JSON types, safe
   user-scope paths, and structural skeleton ONLY. Every scalar leaf value is
-  replaced by a deterministic domain-separated redaction placeholder
-  (``"<REDACTED:sha256-...>"`` + ``redacted: true``), NEVER echoing raw host
-  values by default.
+  replaced by a zero-oracle redaction placeholder
+  (``{"redacted": true, "value_type": ...}``) with NO value hash and NO
+  unredacted snapshot digest, NEVER echoing raw host values by default.
+  (Inherent limitation of key-name mode: structural map keys that do not match
+  secret/private-path patterns are preserved as identifiers.)
 - **Explicit human-picked value inclusion behind secret scan:** scalar leaf
   values may be included ONLY for explicitly allowlisted leaf key paths
   (``include_value_paths``; wildcards and containers are refused) AND ONLY
-  after passing a strict secret and sensitive/private-path scanner (blocking
-  PEM headers, API tokens, passwords, private keys, JWTs, Bearer/Basic auth,
-  credential URLs, ``/etc/shadow``, ``/var/db/sudo-ask``, credential dotfiles,
-  secret key names, and E9 privileged paths). Any match hard-refuses inclusion
-  and NEVER echoes the secret value (L6 discipline).
+  after passing a strict secret, control/BiDi-character, and sensitive/private-
+  path scanner (blocking PEM headers, API tokens, passwords, private keys,
+  JWTs, Bearer/Basic auth, credential URLs, ``/etc/shadow``,
+  ``/var/db/sudo-ask``, credential dotfiles, secret key names, and E9
+  privileged paths). Any match hard-refuses inclusion and NEVER echoes the
+  secret value (L6 discipline).
 - **Mandatory provenance & safety fences:**
   - Stamps every emitted candidate with:
     ``briefing_mark = "host-originated, unreviewed"``,
@@ -37,7 +50,8 @@ Implements ``master-implementation-plan-2026-12-10.md`` §3 Phase 4.2 and
     ``supervisor``).
   - Hard-refuses any ``root`` / UID-0 / setuid / setgid / capabilities /
     system-domain launchd / ``sudo`` / ``link-writer`` /
-    ``conflict_policy: "overwrite"`` privilege escalation.
+    ``conflict_policy: "overwrite"`` privilege escalation (including nested
+    maps under services and user-scope entries).
   - Hard-refuses any ``E9`` privileged home path matching
     ``tools/v11_contract.py``'s exact ``HOME_PRIVILEGED_RELPATHS_FOLDED`` set
     under full Unicode canonical caseless closure (APFS / Darwin parity),
@@ -54,6 +68,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import stat
@@ -77,6 +92,7 @@ from .lockfile import (
 from .workspace import (
     PRIVATE_PREFIX,
     PUBLIC_PREFIX,
+    SITE_MODEL_FILENAMES,
     WorkspaceError,
     validate_site_slug,
 )
@@ -85,6 +101,7 @@ __all__ = [
     "ADOPT_CANDIDATE_SCHEMA_VERSION",
     "BRIEFING_MARK",
     "CANDIDATE_COVERAGE",
+    "CANDIDATE_SUBDIR",
     "DARWIN_UNRESOLVED_ALIAS_PREFIXES",
     "ERROR_CODES",
     "EXIT_OK",
@@ -95,6 +112,7 @@ __all__ = [
     "HOME_ROOT_ANCESTORS_FOLDED",
     "MAX_JSON_DEPTH",
     "MAX_JSON_NODES",
+    "MAX_SAFE_JSON_INT",
     "MAX_SNAPSHOT_BYTES",
     "SYSTEM_VALIDATOR_STATE_PATHS_FOLDED",
     "TRUST_DOMAIN_KINDS",
@@ -122,6 +140,7 @@ __all__ = [
 ADOPT_CANDIDATE_SCHEMA_VERSION = 1
 BRIEFING_MARK = "host-originated, unreviewed"
 CANDIDATE_COVERAGE = "not-yet-migrated"
+CANDIDATE_SUBDIR = "adopt-candidates"
 
 EXIT_OK = 0
 EXIT_REFUSED = 1
@@ -130,8 +149,7 @@ EXIT_USAGE_ERROR = 2
 MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024  # 2 MiB ceiling
 MAX_JSON_DEPTH = 32
 MAX_JSON_NODES = 50_000
-
-_REDACTION_DOMAIN_SEP = b"tendcf-adopt-redacted-v1\x00"
+MAX_SAFE_JSON_INT = (1 << 53) - 1  # RFC 8785 JCS safe integer ceiling (2^53 - 1)
 
 # Exact parity with `tools/v11_contract.py` privileged home path floor (E9 / D6 / L2).
 HOME_PRIVILEGED_RELPATHS_FOLDED: tuple[str, ...] = (
@@ -186,6 +204,9 @@ _EXTRA_CREDENTIAL_HOME_RELPATHS_FOLDED: tuple[str, ...] = (
     ".git-credentials",
     ".pypirc",
     ".docker/config.json",
+    ".zshrc.d",
+    ".config/gcloud",
+    ".config/op",
     "library/keychains",
     "keychains",
 )
@@ -309,7 +330,10 @@ ERROR_CODES: frozenset[str] = frozenset(
         "include_path_container_refused",
         "include_path_invalid",
         "include_path_not_found",
+        "internal_error",
         "non_private_target_refused",
+        "output_exists_refused",
+        "output_write_failed",
         "privileged_escalation_refused",
         "privileged_kind_refused",
         "public_target_refused",
@@ -476,6 +500,7 @@ class PrivateOverlayTarget:
     site_slug: str
     private_root: Path
     target_path: Path
+    relative_parts: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, str]:
         return {
@@ -491,7 +516,6 @@ class AdoptCandidateResult:
 
     document: dict[str, Any]
     candidate_sha256: str
-    source_snapshot_sha256: str
     target_site_slug: str
     briefing_mark: str = BRIEFING_MARK
     coverage: str = CANDIDATE_COVERAGE
@@ -509,20 +533,36 @@ class AdoptCandidateResult:
         if self.owner_consent_required is not True:
             raise ValueError("owner_consent_required must always be True")
 
+    def _assert_document_invariants(self) -> None:
+        if not isinstance(self.document, Mapping):
+            raise ValueError("document must be a mapping")
+        if self.document.get("briefing_mark") != BRIEFING_MARK:
+            raise ValueError(f"document briefing_mark must always be {BRIEFING_MARK!r}")
+        if self.document.get("coverage") != CANDIDATE_COVERAGE:
+            raise ValueError(f"document coverage must always be {CANDIDATE_COVERAGE!r}")
+        if self.document.get("unsigned") is not True:
+            raise ValueError("document unsigned must always be True")
+        if self.document.get("owner_consent_required") is not True:
+            raise ValueError("document owner_consent_required must always be True")
+
     @property
     def redaction_mode(self) -> str:
         return "selective-allowlist" if self.included_value_paths else "key-names-only"
 
     def to_dict(self) -> dict[str, Any]:
+        self._assert_document_invariants()
         return json.loads(json.dumps(self.document))
 
     def to_jcs_bytes(self) -> bytes:
+        self._assert_document_invariants()
         return rfc8785.dumps(self.document)
 
     def to_json(self) -> str:
+        self._assert_document_invariants()
         return json.dumps(self.document, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
 
     def to_yaml(self) -> str:
+        self._assert_document_invariants()
         return yaml.safe_dump(
             self.document,
             sort_keys=True,
@@ -539,7 +579,10 @@ class AdoptCandidateResult:
 def _has_control_chars(text: str) -> bool:
     for ch in text:
         cp = ord(ch)
-        if cp < 0x20 or cp == 0x7F or cp in (0xFFFE, 0xFFFF):
+        if cp < 0x20 or (0x7F <= cp <= 0x9F) or cp in (0xFFFE, 0xFFFF):
+            return True
+        cat = unicodedata.category(ch)
+        if cat.startswith("C") or cat in ("Zl", "Zp"):
             return True
     return False
 
@@ -649,6 +692,9 @@ def _extract_home_rel_folded(path: str) -> tuple[bool, str]:
         rel = norm[len("${home}/") :]
         return (not rel, rel)
     if norm in ("$home", "${home}"):
+        return (True, "")
+    # Refuse any other environment-variable anchor (e.g. $XDG_CONFIG_HOME/...) fail-closed.
+    if norm.startswith("$"):
         return (True, "")
 
     if norm.startswith("/"):
@@ -899,7 +945,39 @@ def validate_private_overlay_target(target_path: Path | str) -> PrivateOverlayTa
         site_slug=private_slug,
         private_root=resolved_private_root,
         target_path=p,
+        relative_parts=tuple(rel_parts),
     )
+
+
+_FORBIDDEN_OUTPUT_FILENAMES_FOLDED: frozenset[str] = frozenset(
+    {canonical_casefold(name) for name in SITE_MODEL_FILENAMES}
+    | {"site.lock", "device-trust.json", "user-scope.yml", "user-scope.yaml"}
+)
+
+
+def _validate_candidate_output_path(out_target: PrivateOverlayTarget) -> None:
+    """Restrict candidate file writes strictly to ``<private_root>/adopt-candidates/<...>``."""
+    rel_parts = out_target.relative_parts
+    if not rel_parts:
+        raise PublicTargetRefusedError(
+            "target_path_invalid",
+            "output path must name a candidate file inside "
+            f"tendcf-private-<slug>/{CANDIDATE_SUBDIR}/",
+        )
+    first_folded = canonical_casefold(rel_parts[0])
+    leaf_folded = canonical_casefold(rel_parts[-1])
+    if first_folded == "site" or leaf_folded in _FORBIDDEN_OUTPUT_FILENAMES_FOLDED:
+        raise PublicTargetRefusedError(
+            "target_path_invalid",
+            "adopt refuses writing to Site Model, site.lock, or site/ paths; "
+            f"use tendcf-private-<slug>/{CANDIDATE_SUBDIR}/",
+        )
+    if rel_parts[0] != CANDIDATE_SUBDIR or len(rel_parts) < 2:
+        raise PublicTargetRefusedError(
+            "target_path_invalid",
+            "adopt candidate file writes are restricted to "
+            f"tendcf-private-<slug>/{CANDIDATE_SUBDIR}/<file>",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1069,7 +1147,20 @@ def _check_depth_and_nodes(value: Any) -> None:
                 "snapshot_invalid",
                 f"snapshot exceeds maximum node count ({MAX_JSON_NODES})",
             )
-        if isinstance(cur, Mapping):
+        if isinstance(cur, float):
+            if not math.isfinite(cur):
+                raise SnapshotValidationError(
+                    "snapshot_invalid",
+                    "snapshot contains a non-finite floating-point value (refused; value omitted)",
+                )
+        elif isinstance(cur, int) and not isinstance(cur, bool):
+            if abs(cur) > MAX_SAFE_JSON_INT:
+                raise SnapshotValidationError(
+                    "snapshot_invalid",
+                    "snapshot contains an integer outside the RFC 8785 safe domain "
+                    "(refused; value omitted)",
+                )
+        elif isinstance(cur, Mapping):
             nd = depth + 1
             for k, v in cur.items():
                 stack.append((k, nd))
@@ -1166,16 +1257,41 @@ def _is_truthy_privilege_flag(val: Any) -> bool:
     return bool(val)
 
 
+_PLAIN_ACCOUNT_NAME_RE = re.compile(r"^[a-z][a-z0-9._-]{0,63}\Z")
+_POSITIVE_UID_RE = re.compile(r"^[1-9][0-9]*\Z")
+_NUMERIC_ACCOUNT_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)\Z")
+_LS_SYMBOLIC_MODE_RE = re.compile(r"^[-dlcbps]([r-][w-][xsStT-]){3}[@+.]?\Z")
+
+
 def _is_forbidden_account(account: Any) -> bool:
-    if isinstance(account, int) and not isinstance(account, bool):
-        return account == 0
+    if isinstance(account, bool):
+        return False
+    if isinstance(account, int):
+        return account <= 0
+    if isinstance(account, float):
+        return (not math.isfinite(account)) or account <= 0.0
     if isinstance(account, str):
-        folded = canonical_casefold(account.strip())
-        return (
+        if _has_control_chars(account):
+            return True
+        stripped = account.strip()
+        if not stripped:
+            return True
+        folded = canonical_casefold(stripped)
+        if (
             folded in FORBIDDEN_HOME_USER_NAMES_FOLDED
-            or folded == "0"
+            or folded == "wheel"
             or folded.startswith("_")
-        )
+        ):
+            return True
+        if _NUMERIC_ACCOUNT_RE.match(folded):
+            try:
+                num = float(folded)
+            except ValueError:
+                return True
+            if (not math.isfinite(num)) or num <= 0.0:
+                return True
+            return not bool(_POSITIVE_UID_RE.match(folded))
+        return not bool(_PLAIN_ACCOUNT_NAME_RE.match(folded))
     return False
 
 
@@ -1183,12 +1299,22 @@ def _mode_is_privileged(mode: Any) -> bool:
     """Return True if a file/service mode sets setuid (0o4000), setgid (0o2000), or world-write (0o002)."""
     mode_int: int | None = None
     if isinstance(mode, int) and not isinstance(mode, bool):
+        if mode < 0:
+            return True
         mode_int = mode
     elif isinstance(mode, str):
         cleaned = mode.strip()
         if _OCTAL_MODE_RE.match(cleaned):
             mode_int = int(cleaned, 8)
-        elif re.search(r"[ug]\+s|\+s|4[0-7]{3}|2[0-7]{3}|6[0-7]{3}", cleaned):
+        elif _LS_SYMBOLIC_MODE_RE.match(cleaned):
+            user_exec = cleaned[3]
+            group_exec = cleaned[6]
+            other_write = cleaned[8]
+            return user_exec in ("s", "S") or group_exec in ("s", "S") or other_write == "w"
+        elif re.search(
+            r"[ugoa,]*[+=][rwxXst]*s|o[+=][rwxXst]*w|\+s|4[0-7]{3}|2[0-7]{3}|6[0-7]{3}|7[0-7]{3}",
+            cleaned,
+        ):
             return True
     if mode_int is None:
         return False
@@ -1429,10 +1555,10 @@ def _validate_privilege_fields(
                         "privileged_escalation_refused",
                         f"{context}: target hits privileged system or validator path and is refused",
                     )
-                if _token_hits_e9_path(val):
+                if _token_hits_e9_path(val) or val.startswith("$"):
                     raise PrivilegedAdoptionRefusedError(
                         "e9_privileged_path_refused",
-                        f"{context}: target hits E9 privileged home path and is refused",
+                        f"{context}: target hits E9 privileged home path or unexpanded env anchor and is refused",
                     )
             elif isinstance(val, Mapping):
                 for tkey in ("dev_path", "path", "relpath"):
@@ -1443,10 +1569,10 @@ def _validate_privilege_fields(
                                 "privileged_escalation_refused",
                                 f"{context}: target.{tkey} hits privileged system or validator path",
                             )
-                        if _token_hits_e9_path(tval):
+                        if _token_hits_e9_path(tval) or tval.startswith("$"):
                             raise PrivilegedAdoptionRefusedError(
                                 "e9_privileged_path_refused",
-                                f"{context}: target.{tkey} hits E9 privileged home path",
+                                f"{context}: target.{tkey} hits E9 privileged home path or unexpanded env anchor",
                             )
         if k in _COMMAND_FIELDS_FOLDED:
             _check_command_no_escalation(val, context=context)
@@ -1473,7 +1599,7 @@ def _validate_service_safety(service_id: str, entry: Mapping[str, Any]) -> None:
     _scan_emitted_key_name(service_id)
     _check_domain_not_device_trust(service_id)
     _check_kind_not_privileged(service_id)
-    _validate_privilege_fields(entry, context="service entry", check_nested=False)
+    _validate_privilege_fields(entry, context="service entry", check_nested=True)
 
 
 def _validate_user_scope_path_entry(
@@ -1491,7 +1617,7 @@ def _validate_user_scope_path_entry(
     # Apply sensitive private-path scanning (e.g. Documents/, /credentials) after E9
     # so E9 paths retain their exact `e9_privileged_path_refused` code.
     _scan_emitted_key_name(entry_path, allow_safe_user_path=False)
-    _validate_privilege_fields(entry, context=f"{kind} entry", check_nested=False)
+    _validate_privilege_fields(entry, context=f"{kind} entry", check_nested=True)
 
 
 def _validate_family_entry_safety(
@@ -1926,14 +2052,8 @@ def _json_type_name(val: Any) -> str:
     )
 
 
-def _redacted_placeholder(key_segments: Sequence[str], val: Any) -> dict[str, Any]:
-    pointer = _escape_json_pointer(key_segments)
-    canonical_val = rfc8785.dumps(val)
-    digest = hashlib.sha256(
-        _REDACTION_DOMAIN_SEP + pointer.encode("utf-8") + b"\x00" + canonical_val
-    ).hexdigest()
+def _redacted_placeholder(val: Any) -> dict[str, Any]:
     return {
-        "placeholder": f"<REDACTED:sha256-{digest[:16]}>",
         "redacted": True,
         "value_type": _json_type_name(val),
     }
@@ -2000,6 +2120,12 @@ def _redact_node(
                 "explicitly requested value failed secret/private-path scan "
                 "(inclusion refused; value omitted)",
             )
+        if isinstance(node, str) and _has_control_chars(node):
+            raise SnapshotValidationError(
+                "snapshot_invalid",
+                "explicitly requested value contains control or bidirectional formatting "
+                "characters (inclusion refused; value omitted)",
+            )
         return {
             "explicitly_included": True,
             "redacted": False,
@@ -2007,7 +2133,7 @@ def _redact_node(
             "value_type": _json_type_name(node),
         }
 
-    return _redacted_placeholder(key_segments, node)
+    return _redacted_placeholder(node)
 
 
 # ---------------------------------------------------------------------------
@@ -2063,7 +2189,6 @@ def emit_redacted_adopt_candidate(
             "include_value_paths entry did not match any scalar leaf in snapshot",
         )
 
-    source_sha = "sha256:" + hashlib.sha256(rfc8785.dumps(normalized)).hexdigest()
     included_pointers = tuple(sorted(_escape_json_pointer(s) for s in matched_allowlist))
     redaction_mode = "selective-allowlist" if included_pointers else "key-names-only"
 
@@ -2077,16 +2202,21 @@ def emit_redacted_adopt_candidate(
         "target_site_slug": target.site_slug,
         "redaction_mode": redaction_mode,
         "included_value_paths": list(included_pointers),
-        "source_snapshot_sha256": source_sha,
         "candidate": redacted_body,
     }
-    candidate_sha = "sha256:" + hashlib.sha256(rfc8785.dumps(doc_without_digest)).hexdigest()
+    try:
+        jcs_bytes = rfc8785.dumps(doc_without_digest)
+    except (ValueError, TypeError):
+        raise SnapshotValidationError(
+            "snapshot_invalid",
+            "candidate document could not be serialized to RFC 8785 JCS (refused; values omitted)",
+        ) from None
+    candidate_sha = "sha256:" + hashlib.sha256(jcs_bytes).hexdigest()
     full_doc = {**doc_without_digest, "candidate_sha256": candidate_sha}
 
     return AdoptCandidateResult(
         document=full_doc,
         candidate_sha256=candidate_sha,
-        source_snapshot_sha256=source_sha,
         target_site_slug=target.site_slug,
         briefing_mark=BRIEFING_MARK,
         coverage=CANDIDATE_COVERAGE,
@@ -2096,22 +2226,112 @@ def emit_redacted_adopt_candidate(
     )
 
 
-def _atomic_write_private_file(output_path: Path, content: str) -> None:
-    """Write ``content`` atomically with mode 0600 inside an already-validated private overlay."""
-    parent = output_path.parent
-    parent.mkdir(parents=True, exist_ok=True)
-    # Re-verify parent & target after mkdir (fail closed against symlink races).
-    validate_private_overlay_target(output_path)
+def _atomic_write_private_file(
+    output_path: Path,
+    content: str,
+    *,
+    allow_replace: bool = False,
+) -> None:
+    """Write ``content`` atomically with mode 0600 inside ``adopt-candidates/`` (no-clobber default)."""
+    out_target = validate_private_overlay_target(output_path)
+    _validate_candidate_output_path(out_target)
 
-    fd, tmp_name = tempfile.mkstemp(prefix=".adopt-redacted-", suffix=".tmp", dir=str(parent))
+    parent = output_path.parent
+    try:
+        parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        raise SnapshotValidationError(
+            "output_write_failed",
+            "failed to create adopt-candidates output directory safely",
+        ) from None
+
+    # Re-verify parent & target after mkdir (fail closed against symlink races).
+    rechecked = validate_private_overlay_target(output_path)
+    _validate_candidate_output_path(rechecked)
+
+    try:
+        st_existing = os.lstat(output_path)
+    except FileNotFoundError:
+        st_existing = None
+    except OSError:
+        raise SnapshotValidationError(
+            "output_write_failed",
+            "failed to inspect adopt candidate output path",
+        ) from None
+
+    if st_existing is not None:
+        if stat.S_ISLNK(st_existing.st_mode):
+            raise PublicTargetRefusedError(
+                "public_target_refused",
+                "adopt refuses overwriting a symlink target",
+            )
+        if not stat.S_ISREG(st_existing.st_mode):
+            raise SnapshotValidationError(
+                "output_write_failed",
+                "adopt candidate output path exists and is not a regular file",
+            )
+        if not allow_replace:
+            raise SnapshotValidationError(
+                "output_exists_refused",
+                "adopt candidate output file already exists (pass --replace to overwrite an "
+                f"existing candidate inside {CANDIDATE_SUBDIR}/)",
+            )
+
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=".adopt-redacted-", suffix=".tmp", dir=str(parent))
+    except OSError:
+        raise SnapshotValidationError(
+            "output_write_failed",
+            "failed to create temporary file in adopt-candidates directory",
+        ) from None
+
     tmp_path = Path(tmp_name)
     try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(content)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, output_path)
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            os.close(fd)
+            raise SnapshotValidationError(
+                "output_write_failed",
+                "failed to set permissions on adopt candidate temporary file",
+            ) from None
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(content)
+                fh.flush()
+                os.fsync(fh.fileno())
+        except OSError:
+            raise SnapshotValidationError(
+                "output_write_failed",
+                "failed to write adopt candidate temporary file",
+            ) from None
+
+        if allow_replace:
+            try:
+                os.replace(tmp_path, output_path)
+            except OSError:
+                raise SnapshotValidationError(
+                    "output_write_failed",
+                    "failed to atomically replace adopt candidate output file",
+                ) from None
+        else:
+            try:
+                os.link(tmp_path, output_path)
+            except FileExistsError:
+                raise SnapshotValidationError(
+                    "output_exists_refused",
+                    "adopt candidate output file already exists (pass --replace to overwrite an "
+                    f"existing candidate inside {CANDIDATE_SUBDIR}/)",
+                ) from None
+            except OSError:
+                raise SnapshotValidationError(
+                    "output_write_failed",
+                    "failed to atomically create adopt candidate output file",
+                ) from None
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
     except BaseException:
         try:
             tmp_path.unlink(missing_ok=True)
@@ -2127,10 +2347,12 @@ def emit_redacted_adopt_file(
     target_site_path: Path | str | None = None,
     include_value_paths: Iterable[str] = (),
     output_format: str | None = None,
+    allow_replace: bool = False,
 ) -> AdoptCandidateResult:
     """Read ``snapshot_path``, validate private target containment, and write redacted candidate."""
     out_p = Path(output_path)
     out_target = validate_private_overlay_target(out_p)
+    _validate_candidate_output_path(out_target)
     if target_site_path is not None:
         site_target = validate_private_overlay_target(target_site_path)
         if site_target.site_slug != out_target.site_slug:
@@ -2161,7 +2383,7 @@ def emit_redacted_adopt_file(
         )
 
     rendered = result.to_yaml() if fmt == "yaml" else result.to_json()
-    _atomic_write_private_file(out_p, rendered)
+    _atomic_write_private_file(out_p, rendered, allow_replace=allow_replace)
     return result
 
 
@@ -2174,9 +2396,10 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m tendcf.adopt_redacted",
         description=(
-            "Phase 4 State 3 redacted key-name adopt candidate emitter (Refs #1). "
-            "Targets private site overlays (tendcf-private-<slug>) ONLY; emits key names "
-            "and structural skeleton by default; NEVER accepts --allow-privileged."
+            "Phase 4 State 3 prep: redacted key-name adopt candidate emitter (Refs #1). "
+            "Targets private site overlays (tendcf-private-<slug>) ONLY; restricts file "
+            "writes to adopt-candidates/ with no-clobber default; emits key names and "
+            "structural skeleton by default; NEVER accepts --allow-privileged."
         ),
     )
     parser.add_argument(
@@ -2196,7 +2419,19 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--output",
         type=Path,
         default=None,
-        help="Optional output file inside tendcf-private-<slug> (omit to print to stdout).",
+        help=(
+            f"Optional output file inside tendcf-private-<slug>/{CANDIDATE_SUBDIR}/ "
+            "(omit to print to stdout)."
+        ),
+    )
+    parser.add_argument(
+        "--replace",
+        action="store_true",
+        default=False,
+        help=(
+            f"Allow replacing an existing candidate regular file inside "
+            f"tendcf-private-<slug>/{CANDIDATE_SUBDIR}/ (default refuses overwrite)."
+        ),
     )
     parser.add_argument(
         "--format",
@@ -2247,7 +2482,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.target_site is None and args.output is None:
         print(
             "error [non_private_target_refused]: specify --target-site <tendcf-private-<slug>> "
-            "or --output <path inside tendcf-private-<slug>>",
+            f"or --output <path inside tendcf-private-<slug>/{CANDIDATE_SUBDIR}/>",
             file=sys.stderr,
         )
         return EXIT_REFUSED
@@ -2260,6 +2495,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 target_site_path=args.target_site,
                 include_value_paths=args.include_value_paths,
                 output_format=args.format,
+                allow_replace=args.replace,
             )
             summary = {
                 "briefing_mark": result.briefing_mark,
@@ -2285,6 +2521,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             sys.stdout.write(result.to_yaml() if fmt == "yaml" else result.to_json())
     except AdoptRedactedError as exc:
         print(f"error [{exc.code}]: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+    except Exception:  # noqa: BLE001 — L6 fail-closed catch-all: never leak raw values or tracebacks
+        print(
+            "error [internal_error]: unexpected error while emitting adopt candidate "
+            "(details omitted)",
+            file=sys.stderr,
+        )
         return EXIT_REFUSED
 
     return EXIT_OK

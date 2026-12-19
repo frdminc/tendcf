@@ -220,10 +220,14 @@ def test_default_mode_redacts_all_values_in_json_and_yaml(tmp_path: Path) -> Non
         "/Users/alice/.config/myapp/active-profile",
         "tab_width",
         "dock.autohide",
-        "<REDACTED:sha256-",
     ):
         assert expected_structural in json_text
         assert expected_structural in yaml_text
+
+    # No unkeyed value-oracle digest or unredacted source snapshot hash.
+    assert "source_snapshot_sha256" not in res.document
+    assert "<REDACTED:sha256-" not in json_text
+    assert "<REDACTED:sha256-" not in yaml_text
 
     # Raw host values MUST NEVER appear anywhere in emitted JSON or YAML.
     for raw_value in (
@@ -243,14 +247,14 @@ def test_default_mode_redacts_all_values_in_json_and_yaml(tmp_path: Path) -> Non
         assert raw_value not in json_text, f"Raw host value leaked in JSON: {raw_value!r}"
         assert raw_value not in yaml_text, f"Raw host value leaked in YAML: {raw_value!r}"
 
-    # Every leaf inside candidate must be redacted with type & deterministic placeholder.
+    # Every leaf inside candidate must be strictly {redacted: True, value_type} (zero-oracle).
     leaves = _collect_all_leaf_dicts(res.document["candidate"])
     assert len(leaves) >= 15
     for leaf in leaves:
+        assert set(leaf.keys()) == {"redacted", "value_type"}
         assert leaf["redacted"] is True
         assert "value" not in leaf
-        assert leaf["placeholder"].startswith("<REDACTED:sha256-")
-        assert leaf["placeholder"].endswith(">")
+        assert "placeholder" not in leaf
         assert leaf["value_type"] in ("string", "integer", "number", "boolean", "null")
 
     # Verify JSON type classification fidelity.
@@ -723,10 +727,11 @@ def test_allow_privileged_absent_from_api_and_hard_refused_in_cli(
         err = capsys.readouterr().err
         assert "allow_privileged_forbidden" in err
 
-    # Also prove via real `python -m tendcf.adopt_redacted` subprocess.
+    # Also prove via real `python -B -m tendcf.adopt_redacted` subprocess (zero .pyc writes).
     proc = subprocess.run(
         [
             sys.executable,
+            "-B",
             "-m",
             "tendcf.adopt_redacted",
             "--snapshot",
@@ -738,6 +743,7 @@ def test_allow_privileged_absent_from_api_and_hard_refused_in_cli(
         capture_output=True,
         text=True,
         check=False,
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
     )
     assert proc.returncode == EXIT_USAGE_ERROR
     assert "allow_privileged_forbidden" in proc.stderr
@@ -750,9 +756,13 @@ def test_allow_privileged_absent_from_api_and_hard_refused_in_cli(
 
 def test_provenance_dataclass_invariants_cannot_be_weakened() -> None:
     base = dict(
-        document={},
+        document={
+            "briefing_mark": BRIEFING_MARK,
+            "coverage": CANDIDATE_COVERAGE,
+            "unsigned": True,
+            "owner_consent_required": True,
+        },
         candidate_sha256="sha256:" + "0" * 64,
-        source_snapshot_sha256="sha256:" + "1" * 64,
         target_site_slug="acme",
     )
     with pytest.raises(ValueError, match="briefing_mark"):
@@ -763,6 +773,16 @@ def test_provenance_dataclass_invariants_cannot_be_weakened() -> None:
         AdoptCandidateResult(**base, unsigned=False)
     with pytest.raises(ValueError, match="owner_consent_required"):
         AdoptCandidateResult(**base, owner_consent_required=False)
+
+    # Mutating document provenance after construction must fail serialization.
+    res = AdoptCandidateResult(**base)
+    res.document["unsigned"] = False
+    with pytest.raises(ValueError, match="unsigned"):
+        res.to_json()
+    with pytest.raises(ValueError, match="unsigned"):
+        res.to_yaml()
+    with pytest.raises(ValueError, match="unsigned"):
+        res.to_jcs_bytes()
 
 
 def test_deterministic_canonical_output_regardless_of_input_ordering(tmp_path: Path) -> None:
@@ -823,7 +843,6 @@ def test_deterministic_canonical_output_regardless_of_input_ordering(tmp_path: P
     assert res_a.to_json() == res_b.to_json()
     assert res_a.to_yaml() == res_b.to_yaml()
     assert res_a.candidate_sha256 == res_b.candidate_sha256
-    assert res_a.source_snapshot_sha256 == res_b.source_snapshot_sha256
 
 
 def test_cli_writes_private_yaml_and_refuses_public_output(
@@ -836,13 +855,13 @@ def test_cli_writes_private_yaml_and_refuses_public_output(
     snap_file.write_text(json.dumps(_sample_snapshot()), encoding="utf-8")
 
     # Refuses public output target
-    rc_pub = main(["--snapshot", str(snap_file), "--output", str(pub / "candidate.yml")])
+    rc_pub = main(["--snapshot", str(snap_file), "--output", str(pub / "adopt-candidates" / "candidate.yml")])
     assert rc_pub == EXIT_REFUSED
     assert "public_target_refused" in capsys.readouterr().err
-    assert not (pub / "candidate.yml").exists()
+    assert not (pub / "adopt-candidates" / "candidate.yml").exists()
 
-    # Succeeds into private overlay with mode 0600 and mandatory provenance
-    out_file = priv / "adopt" / "candidate.yml"
+    # Succeeds into private overlay adopt-candidates/ with mode 0600 and mandatory provenance
+    out_file = priv / "adopt-candidates" / "candidate.yml"
     rc_ok = main(
         [
             "--snapshot",
@@ -1218,3 +1237,227 @@ def test_private_user_data_paths_and_safe_home_relative_paths(tmp_path: Path) ->
     )
     assert res.document["candidate"]["config"]["routes"]["landing"]["value"] == "home/dashboard"
     assert res.document["candidate"]["config"]["routes"]["profile"]["value"] == "users/profile"
+
+
+# ---------------------------------------------------------------------------
+# 8. R1 Review Regressions (F1 zero-oracle, F2 numeric/OSError/catch-all,
+#    F3 nested privilege & account/mode normalization, F4 no-clobber &
+#    adopt-candidates/, F5 C1/BiDi controls, F7 extra credential/env paths)
+# ---------------------------------------------------------------------------
+
+
+def test_f1_redacted_placeholders_are_zero_oracle_indistinguishable(tmp_path: Path) -> None:
+    site = _make_private_site(tmp_path)
+    snap_a = {"config": {"auth": {"debug": True, "pin": "4821", "user": "alice", "port": 8080}}}
+    snap_b = {"config": {"auth": {"debug": False, "pin": "0000", "user": "bob", "port": 9999}}}
+
+    res_a = emit_redacted_adopt_candidate(snap_a, target_site_path=site)
+    res_b = emit_redacted_adopt_candidate(snap_b, target_site_path=site)
+
+    # Identical types + keys MUST produce byte-identical output and digest
+    # so offline brute-force guessing of booleans, PINs, usernames, or ports is impossible.
+    assert res_a.to_jcs_bytes() == res_b.to_jcs_bytes()
+    assert res_a.to_json() == res_b.to_json()
+    assert res_a.to_yaml() == res_b.to_yaml()
+    assert res_a.candidate_sha256 == res_b.candidate_sha256
+    assert "source_snapshot_sha256" not in res_a.document
+
+
+def test_f2_big_integers_nonfinite_floats_and_oserror_fail_closed_without_echo(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = _make_private_site(tmp_path)
+
+    # P2a / P2b: integers exceeding 2^53 - 1 (large IDs & nanosecond timestamps)
+    for raw_num in ("9876543210" + "9876543210", "1734567890" + "123456789", "-9876543210" + "9876543210"):
+        snap_file = tmp_path / f"bigint-{raw_num.lstrip('-')}.json"
+        snap_file.write_text('{"config": {"x": {"large_id": ' + raw_num + "}}}", encoding="utf-8")
+
+        with pytest.raises(SnapshotValidationError) as exc_load:
+            load_snapshot_file(snap_file)
+        assert exc_load.value.code == "snapshot_invalid"
+        assert raw_num not in str(exc_load.value)
+
+        with pytest.raises(SnapshotValidationError) as exc_api:
+            emit_redacted_adopt_candidate({"config": {"x": {"large_id": int(raw_num)}}}, target_site_path=site)
+        assert exc_api.value.code == "snapshot_invalid"
+        assert raw_num not in str(exc_api.value)
+
+        rc = main(["--snapshot", str(snap_file), "--target-site", str(site)])
+        assert rc == EXIT_REFUSED
+        err = capsys.readouterr().err
+        assert "error [snapshot_invalid]:" in err
+        assert raw_num not in err
+        assert "Traceback" not in err
+
+    # P2c: overflowing float literal (1e999 -> inf)
+    inf_file = tmp_path / "overflow-float.json"
+    inf_file.write_text('{"config": {"x": {"huge": 1e999}}}', encoding="utf-8")
+    rc_inf = main(["--snapshot", str(inf_file), "--target-site", str(site)])
+    assert rc_inf == EXIT_REFUSED
+    err_inf = capsys.readouterr().err
+    assert "error [snapshot_invalid]:" in err_inf
+    assert "Traceback" not in err_inf
+
+    # P14: --output pointing at an existing directory inside adopt-candidates/ fails closed (no traceback)
+    valid_snap = tmp_path / "valid.json"
+    valid_snap.write_text('{"config": {"app": {"port": 8080}}}', encoding="utf-8")
+    existing_dir = site / "adopt-candidates" / "already-a-dir"
+    existing_dir.mkdir(parents=True, exist_ok=True)
+    rc_dir = main(["--snapshot", str(valid_snap), "--output", str(existing_dir)])
+    assert rc_dir == EXIT_REFUSED
+    err_dir = capsys.readouterr().err
+    assert "error [output_write_failed]:" in err_dir
+    assert "already-a-dir" not in err_dir
+    assert "Traceback" not in err_dir
+
+    # Catch-all in main() never prints str(exc) or a traceback on unexpected errors
+    sentinel_marker = "UNEXPECTED_CRASH_" + "MARKER_7741"
+
+    def _boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError(f"boom {sentinel_marker}")
+
+    monkeypatch.setattr(adopt_redacted, "emit_redacted_adopt_candidate", _boom)
+    rc_boom = main(["--snapshot", str(valid_snap), "--target-site", str(site)])
+    assert rc_boom == EXIT_REFUSED
+    err_boom = capsys.readouterr().err
+    assert "error [internal_error]:" in err_boom
+    assert sentinel_marker not in err_boom
+    assert "Traceback" not in err_boom
+
+
+@pytest.mark.parametrize(
+    "nested_or_bypass_snap",
+    [
+        # P3: nested privilege fields inside services and user-scope entries
+        {"services": {"x": {"launchd": {"UserName": "root"}}}},
+        {"services": {"x": {"plist": {"UserName": "root", "ProgramArguments": ["/usr/bin/true"]}}}},
+        {"services": {"x": {"plist": {"ProgramArguments": ["/usr/bin/sudo", "/bin/sh"]}}}},
+        {"user_scope": {"files": {"/Users/alice/.config/a/b": {"meta": {"owner": "root", "mode": "0644"}}}}},
+        {"user_scope": {"files": {"/Users/alice/.config/a/b": {"meta": {"owner": "alice", "mode": "4755"}}}}},
+        # P4: account normalization bypasses (zero-width, float 0.0, leading zero, +0, wheel)
+        {"services": {"x": {"run_as": "root\u200b"}}},
+        {"services": {"x": {"run_as": 0.0}}},
+        {"services": {"x": {"run_as": "00"}}},
+        {"services": {"x": {"run_as": "+0"}}},
+        {"services": {"x": {"run_as": "wheel"}}},
+        {"services": {"x": {"run_as": "alice;root"}}},
+        {"services": {"x": {"uid": -1}}},
+        # P4: symbolic ls -l setuid / setgid / world-writable modes
+        {"services": {"x": {"run_as": "alice", "mode": "-rwsr-xr-x"}}},
+        {"services": {"x": {"run_as": "alice", "mode": "-rwSr-xr-x"}}},
+        {"services": {"x": {"run_as": "alice", "mode": "drwxrwsr-x"}}},
+        {"services": {"x": {"run_as": "alice", "mode": "-rwxr-xrwx"}}},
+        {"user_scope": {"files": {"/Users/alice/.config/a/b": {"owner": "alice", "mode": "-rwsr-xr-x"}}}},
+    ],
+)
+def test_f3_nested_privilege_and_account_mode_bypasses_refused(
+    tmp_path: Path, nested_or_bypass_snap: dict[str, Any]
+) -> None:
+    site = _make_private_site(tmp_path)
+    with pytest.raises(PrivilegedAdoptionRefusedError) as exc_info:
+        emit_redacted_adopt_candidate(nested_or_bypass_snap, target_site_path=site)
+    assert exc_info.value.code == "privileged_escalation_refused"
+
+
+def test_f4_output_restricted_to_adopt_candidates_and_no_clobber_default(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    priv = _make_private_site(tmp_path, "acme")
+    snap_file = tmp_path / "snap.json"
+    snap_file.write_text('{"config": {"app": {"port": 8080}}}', encoding="utf-8")
+
+    # P7: Site Model files, site.lock, site/, and non-adopt-candidates paths are hard-refused
+    owner_sentinel = "# owner-authored content must never be clobbered\n"
+    for protected_rel in (
+        "services.yml",
+        "roles.yml",
+        "launchd-writers.yml",
+        "site.lock",
+        "site/candidate.yml",
+        "adopt/candidate.yml",
+        "adopt-candidates/services.yml",
+        "adopt-candidates/site.lock",
+    ):
+        protected = priv / protected_rel
+        protected.parent.mkdir(parents=True, exist_ok=True)
+        protected.write_text(owner_sentinel, encoding="utf-8")
+        with pytest.raises(PublicTargetRefusedError) as exc_prot:
+            emit_redacted_adopt_file(snap_file, output_path=protected)
+        assert exc_prot.value.code == "target_path_invalid"
+        assert protected.read_text(encoding="utf-8") == owner_sentinel
+
+    # First write inside adopt-candidates/ succeeds; second write without --replace refuses (O_EXCL)
+    cand = priv / "adopt-candidates" / "host-a.yml"
+    emit_redacted_adopt_file(snap_file, output_path=cand)
+    first_content = cand.read_text(encoding="utf-8")
+
+    with pytest.raises(SnapshotValidationError) as exc_exists:
+        emit_redacted_adopt_file(snap_file, output_path=cand)
+    assert exc_exists.value.code == "output_exists_refused"
+    assert cand.read_text(encoding="utf-8") == first_content
+
+    # CLI refuses without --replace, succeeds with --replace on existing regular candidate file
+    rc_no = main(["--snapshot", str(snap_file), "--output", str(cand)])
+    assert rc_no == EXIT_REFUSED
+    assert "output_exists_refused" in capsys.readouterr().err
+
+    rc_yes = main(["--snapshot", str(snap_file), "--output", str(cand), "--replace"])
+    assert rc_yes == EXIT_OK
+    capsys.readouterr()
+
+
+@pytest.mark.parametrize(
+    "bad_char",
+    [
+        "\u009b",  # C1 CSI
+        "\u0085",  # C1 NEL
+        "\u202e",  # BiDi RLO
+        "\u2066",  # BiDi LRI
+        "\u200b",  # zero-width space
+        "\u2028",  # line separator
+    ],
+)
+def test_f5_c1_bidi_and_format_controls_refused_in_keys_and_included_values(
+    tmp_path: Path, bad_char: str
+) -> None:
+    site = _make_private_site(tmp_path)
+
+    # Refused in key names even in default mode
+    with pytest.raises(SnapshotValidationError) as exc_key:
+        emit_redacted_adopt_candidate({"config": {f"k{bad_char}name": "ok"}}, target_site_path=site)
+    assert exc_key.value.code == "snapshot_invalid"
+
+    # Refused in explicitly included scalar values without echoing
+    val = f"safe{bad_char}text"
+    with pytest.raises(SnapshotValidationError) as exc_val:
+        emit_redacted_adopt_candidate(
+            {"config": {"app": {"label": val}}},
+            target_site_path=site,
+            include_value_paths=["config.app.label"],
+        )
+    assert exc_val.value.code == "snapshot_invalid"
+    assert val not in str(exc_val.value)
+
+
+@pytest.mark.parametrize(
+    "extra_bad_path",
+    [
+        "$XDG_CONFIG_HOME/gh/hosts.yml",
+        "${XDG_CONFIG_HOME}/git/config",
+        "~/.zshrc.d/00-env.zsh",
+        "~/.config/gcloud/credentials.db",
+        "~/.config/op/config",
+    ],
+)
+def test_f7_extra_env_anchor_and_credential_paths_refused(
+    tmp_path: Path, extra_bad_path: str
+) -> None:
+    assert is_privileged_home_path(extra_bad_path)
+    site = _make_private_site(tmp_path)
+    with pytest.raises(PrivilegedAdoptionRefusedError) as exc_info:
+        emit_redacted_adopt_candidate(
+            {"user_scope": {"files": {extra_bad_path: {"owner": "alice", "mode": "0600"}}}},
+            target_site_path=site,
+        )
+    assert exc_info.value.code == "e9_privileged_path_refused"
