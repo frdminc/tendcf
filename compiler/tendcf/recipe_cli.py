@@ -49,6 +49,7 @@ from .import_verdict import (
     record_recipe_verdict,
     scan_recipe_tree_dir,
     update_import_verdicts_atomic,
+    validate_allowed_reviewer_families,
     validate_recipe_frontend,
     verify_recipe_verdict,
 )
@@ -260,6 +261,33 @@ def add_step6d_verifier_args(parser: argparse.ArgumentParser) -> None:
         default=None,
         help=f"timeout in seconds for --ai-endpoint (default {int(DEFAULT_AI_TIMEOUT)})",
     )
+    parser.add_argument(
+        "--allowed-reviewer-family",
+        dest="allowed_reviewer_families",
+        action="append",
+        default=None,
+        help=(
+            "CI-fixed canonical AI reviewer model family allowed in --strict-release mode "
+            "(repeatable, e.g. openai, anthropic, google, xai; E7)"
+        ),
+    )
+
+
+def resolve_allowed_reviewer_families_arg(args: argparse.Namespace) -> frozenset[str] | None:
+    """Validate optional ``--allowed-reviewer-family`` CLI args (requires ``--strict-release``)."""
+    raw_fams = getattr(args, "allowed_reviewer_families", None)
+    if raw_fams is None:
+        return None
+    strict_release = bool(getattr(args, "strict_release", False))
+    if not strict_release:
+        raise TrustRootError(
+            "REFUSED: --allowed-reviewer-family requires --strict-release so CI-fixed reviewer "
+            "family allowlists are never silently ignored in advisory mode"
+        )
+    try:
+        return validate_allowed_reviewer_families(raw_fams, label="--allowed-reviewer-family")
+    except ImportVerdictError as exc:
+        raise TrustRootError(str(exc)) from exc
 
 
 def build_step6d_verifiers(
@@ -286,6 +314,7 @@ def build_step6d_verifiers(
     site_repo = getattr(args, "site_repo", None)
     head_commit = getattr(args, "head_commit", None)
     strict_release = bool(getattr(args, "strict_release", False))
+    allowed_families = resolve_allowed_reviewer_families_arg(args)
 
     if ai_att is not None and ai_ep is not None:
         raise TrustRootError("pass at most one of --ai-attestation FILE or --ai-endpoint URL")
@@ -326,6 +355,7 @@ def build_step6d_verifiers(
             expected_entry_relpath=expected_entry_relpath,
             enforce_entry_relpath=enforce_entry_relpath,
             entry_relpath_resolver=entry_relpath_resolver,
+            allowed_reviewer_families=allowed_families,
             schemas=schemas,
             max_age_seconds=max_age,
         )
@@ -520,6 +550,13 @@ def cmd_recipe_record(args: argparse.Namespace) -> int:
 
 
 def cmd_recipe_verify(args: argparse.Namespace) -> int:
+    if bool(getattr(args, "human_ack", False)):
+        print(
+            "tendcf: REFUSED: --human-ack is permanently forbidden at release entry "
+            "(tendcf recipe verify); hand-review bypasses cannot authorize verification (E8)",
+            file=sys.stderr,
+        )
+        return 1
     try:
         validate_recipe_frontend(args.frontend)
         schemas = _resolve_schemas(args.tendcf)
@@ -530,6 +567,7 @@ def cmd_recipe_verify(args: argparse.Namespace) -> int:
         verdicts_path = Path(args.verdicts).expanduser()
         store = load_import_verdicts(verdicts_path, schemas=schemas, allow_missing=False)
         norm_entry = posixpath.normpath(args.entry) if args.entry is not None else None
+        allowed_families = resolve_allowed_reviewer_families_arg(args)
         live_ai, ceremony_verifier = build_step6d_verifiers(
             args,
             trust_root=trust_root,
@@ -547,6 +585,7 @@ def cmd_recipe_verify(args: argparse.Namespace) -> int:
             strict_release=bool(args.strict_release),
             live_ai_reviewer=live_ai,
             ceremony_verifier=ceremony_verifier,
+            allowed_reviewer_families=allowed_families,
         )
     except (ImportVerdictError, TrustRootError, LockfileError, OSError) as exc:
         print(f"tendcf: REFUSED: {exc}", file=sys.stderr)
@@ -696,6 +735,13 @@ def register_recipe_subparser(subparsers: argparse._SubParsersAction) -> None:
         dest="strict_release",
         action="store_true",
         help="enforce Job B' strict mode (never trusts advisory stored AI verdicts without live AI review)",
+    )
+    rv.add_argument(
+        "--human-ack",
+        dest="human_ack",
+        action="store_true",
+        default=False,
+        help=argparse.SUPPRESS,
     )
     add_step6d_verifier_args(rv)
     rv.add_argument("--tendcf", help="tendcf checkout holding schema/ (default: $TENDCF_DIR or in-tree)")

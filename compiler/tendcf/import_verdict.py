@@ -48,7 +48,7 @@ import shutil
 import stat
 import tempfile
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -264,6 +264,53 @@ def validate_recipe_frontend(frontend: str) -> str:
             f"REFUSED: unsupported executable recipe frontend {frontend!r} (only 'nix' is permitted)"
         )
     return norm
+
+
+def _normalize_reviewer_family(model_id: str | None) -> str:
+    """Lazy import of canonical family normalizer to avoid `import_verdict <-> ai_reviewer` cycle."""
+    from .prechange_review import normalize_model_family
+
+    return normalize_model_family(model_id)
+
+
+def validate_allowed_reviewer_families(
+    allowed_reviewer_families: Iterable[str] | None,
+    *,
+    label: str = "allowed_reviewer_families",
+) -> frozenset[str] | None:
+    """Validate a CI-fixed canonical model-family allowlist for strict D-b AI review (`E7`).
+
+    Returns ``None`` when omitted (no allowlist filter configured). When supplied,
+    must be a non-empty iterable of canonical ASCII model-family identifiers
+    recognized by ``prechange_review.normalize_model_family`` (for example
+    ``"openai"``, ``"anthropic"``, ``"google"``, ``"xai"``). Non-canonical aliases,
+    raw model IDs, empty allowlists, bare strings, and unknown values fail closed.
+    """
+    if allowed_reviewer_families is None:
+        return None
+    if isinstance(allowed_reviewer_families, (str, bytes, bytearray)):
+        raise ImportVerdictError(
+            f"REFUSED: {label} must be an iterable of canonical family names, not a bare string"
+        )
+    families: set[str] = set()
+    for raw in allowed_reviewer_families:
+        if not isinstance(raw, str) or not raw.isascii() or raw != raw.strip():
+            raise ImportVerdictError(
+                f"REFUSED: {label} contains invalid non-canonical family entry {raw!r}"
+            )
+        lowered = raw.lower()
+        fam = _normalize_reviewer_family(lowered)
+        if fam == "unknown" or lowered != fam:
+            raise ImportVerdictError(
+                f"REFUSED: {label} entry {raw!r} is not a canonical model family name "
+                "(expected canonical family such as 'openai', 'anthropic', 'google', or 'xai')"
+            )
+        families.add(fam)
+    if not families:
+        raise ImportVerdictError(
+            f"REFUSED: {label} must not be empty when configured (fail-closed)"
+        )
+    return frozenset(families)
 
 
 def _read_tree_and_scan_single_pass(
@@ -956,7 +1003,22 @@ def _evaluate_verdict_against_live_scan(
     strict_release: bool,
     live_ai_reviewer: Callable[[StaticScanResult], AIReviewRecord] | None = None,
     ceremony_verifier: Callable[[CeremonyOverrideRecord, str], bool] | None = None,
+    allowed_reviewer_families: Iterable[str] | None = None,
+    human_ack: bool = False,
 ) -> VerdictCheckResult:
+    if human_ack:
+        raise ImportVerdictError(
+            "REFUSED: caller human_ack is permanently forbidden during recipe verification "
+            "and release evaluation (E8)"
+        )
+
+    allowed_fams = validate_allowed_reviewer_families(allowed_reviewer_families)
+    if not strict_release and allowed_fams is not None:
+        raise ImportVerdictError(
+            "REFUSED: allowed_reviewer_families is only enforced in strict_release=True mode; "
+            "refusing to silently ignore CI-fixed reviewer allowlist in advisory mode"
+        )
+
     verdict = store.verdicts.get(live_scan.tree)
     if verdict is None:
         raise ImportVerdictError(
@@ -1027,6 +1089,24 @@ def _evaluate_verdict_against_live_scan(
         live_static_status = "pass" if live_scan.ok else "fail"
         if live_ai_reviewer is not None:
             live_ai = live_ai_reviewer(live_scan)
+            if not isinstance(live_ai, AIReviewRecord):
+                raise ImportVerdictError(
+                    "REFUSED: strict release (Job B') live_ai_reviewer returned "
+                    f"non-AIReviewRecord ({type(live_ai).__name__}); INCONCLUSIVE never passes"
+                )
+            if live_ai.human_ack or live_ai.without_ai_mode is not None:
+                raise ImportVerdictError(
+                    "REFUSED: strict release (Job B') forbids human_ack or without_ai_mode "
+                    "bypasses on live AI review (E8)"
+                )
+            if live_ai.status == "accept" and allowed_fams is not None:
+                reviewer_fam = _normalize_reviewer_family(live_ai.reviewer)
+                if reviewer_fam == "unknown" or reviewer_fam not in allowed_fams:
+                    raise ImportVerdictError(
+                        f"REFUSED: strict release (Job B') live AI reviewer {live_ai.reviewer!r} "
+                        f"(family={reviewer_fam!r}) is not in CI-fixed allowed_reviewer_families "
+                        f"{sorted(allowed_fams)!r} (E7)"
+                    )
         else:
             live_ai = AIReviewRecord(
                 status="unavailable",
@@ -1285,10 +1365,23 @@ def verify_recipe_verdict(
     strict_release: bool = False,
     live_ai_reviewer: Callable[[StaticScanResult], AIReviewRecord] | None = None,
     ceremony_verifier: Callable[[CeremonyOverrideRecord, str], bool] | None = None,
+    allowed_reviewer_families: Iterable[str] | None = None,
+    human_ack: bool = False,
 ) -> VerdictCheckResult:
     """Verify `recipe_dir` against `store` live (re-digesting & re-scanning)."""
+    if human_ack:
+        raise ImportVerdictError(
+            "REFUSED: caller human_ack is permanently forbidden during recipe verification "
+            "and release evaluation (E8)"
+        )
     validate_recipe_frontend(frontend)
     validate_without_ai_mode(without_ai)
+    allowed_fams = validate_allowed_reviewer_families(allowed_reviewer_families)
+    if not strict_release and allowed_fams is not None:
+        raise ImportVerdictError(
+            "REFUSED: allowed_reviewer_families is only enforced in strict_release=True mode; "
+            "refusing to silently ignore CI-fixed reviewer allowlist in advisory mode"
+        )
 
     chosen_alg = hash_alg
     if chosen_alg is None:
@@ -1317,6 +1410,8 @@ def verify_recipe_verdict(
         strict_release=strict_release,
         live_ai_reviewer=live_ai_reviewer,
         ceremony_verifier=ceremony_verifier,
+        allowed_reviewer_families=allowed_fams,
+        human_ack=human_ack,
     )
 
 
@@ -1373,10 +1468,31 @@ def verified_immutable_recipe_snapshot(
     strict_release: bool = False,
     live_ai_reviewer: Callable[[StaticScanResult], AIReviewRecord] | None = None,
     ceremony_verifier: Callable[[CeremonyOverrideRecord, str], bool] | None = None,
+    allowed_reviewer_families: Iterable[str] | None = None,
+    human_ack: bool = False,
+    verify_source_unchanged: bool | None = None,
 ) -> Iterator[tuple[Path, Path, VerdictCheckResult]]:
-    """Single-pass digest + scan + verify + private read-only snapshot for TOCTOU-free Nix evaluation (`H8`)."""
+    """Single-pass digest + scan + verify + private read-only snapshot with pre/post re-verification (`H8`, `E8`)."""
+    if human_ack:
+        raise ImportVerdictError(
+            "REFUSED: caller human_ack is permanently forbidden during recipe verification "
+            "and release evaluation (E8)"
+        )
+    if verify_source_unchanged is not None and not isinstance(verify_source_unchanged, bool):
+        raise ImportVerdictError("verify_source_unchanged must be bool or None")
+    if strict_release and verify_source_unchanged is False:
+        raise ImportVerdictError(
+            "REFUSED: strict_release=True forbids disabling post-evaluation source re-verification "
+            "(verify_source_unchanged=False)"
+        )
     validate_recipe_frontend(frontend)
     validate_without_ai_mode(without_ai)
+    allowed_fams = validate_allowed_reviewer_families(allowed_reviewer_families)
+    if not strict_release and allowed_fams is not None:
+        raise ImportVerdictError(
+            "REFUSED: allowed_reviewer_families is only enforced in strict_release=True mode; "
+            "refusing to silently ignore CI-fixed reviewer allowlist in advisory mode"
+        )
 
     chosen_alg = hash_alg
     if chosen_alg is None:
@@ -1386,10 +1502,15 @@ def verified_immutable_recipe_snapshot(
         if live_sha1.tree in store.verdicts:
             live_scan = live_sha1
         elif any(len(k) == 64 for k in store.verdicts):
-            live_sha256, files_map, dirs_list = _read_tree_and_scan_single_pass(
+            live_sha256, files_map_256, dirs_list_256 = _read_tree_and_scan_single_pass(
                 recipe_dir, frontend=frontend, hash_alg="sha256", entry_relpath=entry_relpath
             )
-            live_scan = live_sha256 if live_sha256.tree in store.verdicts else live_sha1
+            if live_sha256.tree in store.verdicts:
+                live_scan = live_sha256
+                files_map = files_map_256
+                dirs_list = dirs_list_256
+            else:
+                live_scan = live_sha1
         else:
             live_scan = live_sha1
     else:
@@ -1405,8 +1526,12 @@ def verified_immutable_recipe_snapshot(
         strict_release=strict_release,
         live_ai_reviewer=live_ai_reviewer,
         ceremony_verifier=ceremony_verifier,
+        allowed_reviewer_families=allowed_fams,
+        human_ack=human_ack,
     )
 
+    effective_alg = "sha256" if len(live_scan.tree) == 64 else "sha1"
+    check_source_post = True if strict_release else bool(verify_source_unchanged)
     norm_entry = posixpath.normpath(entry_relpath)
     snap_parent = Path(tempfile.mkdtemp(prefix="tendcf-recipe-snap-"))
     os.chmod(snap_parent, 0o700)
@@ -1414,7 +1539,90 @@ def verified_immutable_recipe_snapshot(
     snap_root.mkdir(mode=0o700)
     try:
         _materialize_readonly_snapshot(snap_root, files_map, dirs_list)
+
+        # Pre-yield snapshot re-verification: independently re-walk and re-digest the
+        # materialized read-only snapshot via dir-fd before exposing it to any evaluator.
+        pre_snap_scan, _, _ = _read_tree_and_scan_single_pass(
+            snap_root, frontend=frontend, hash_alg=effective_alg, entry_relpath=entry_relpath
+        )
+        if not hmac.compare_digest(pre_snap_scan.tree, live_scan.tree) or pre_snap_scan.ok != live_scan.ok:
+            raise ImportVerdictError(
+                f"REFUSED: pre-evaluation immutable snapshot mismatch "
+                f"(expected tree {live_scan.tree}, observed {pre_snap_scan.tree})"
+            )
+
         yield snap_root, snap_root / norm_entry, check
+
+        # Post-yield snapshot re-verification: prove the read-only snapshot stayed intact
+        # throughout evaluation.
+        post_snap_scan, _, _ = _read_tree_and_scan_single_pass(
+            snap_root, frontend=frontend, hash_alg=effective_alg, entry_relpath=entry_relpath
+        )
+        if not hmac.compare_digest(post_snap_scan.tree, live_scan.tree):
+            raise ImportVerdictError(
+                f"REFUSED: post-evaluation immutable snapshot digest changed during evaluation "
+                f"(expected {live_scan.tree}, observed {post_snap_scan.tree})"
+            )
+
+        # Post-yield source re-verification (mandatory in strict_release=True, opt-in in
+        # local mode): detect concurrent mutation of the source recipe_dir during evaluation.
+        if check_source_post:
+            post_src_scan, _, _ = _read_tree_and_scan_single_pass(
+                recipe_dir, frontend=frontend, hash_alg=effective_alg, entry_relpath=entry_relpath
+            )
+            if not hmac.compare_digest(post_src_scan.tree, live_scan.tree):
+                raise ImportVerdictError(
+                    f"REFUSED: source recipe directory changed during verified evaluation "
+                    f"(expected {live_scan.tree}, observed {post_src_scan.tree}; E8 TOCTOU refusal)"
+                )
     finally:
         _cleanup_readonly_snapshot(snap_root, dirs_list)
         shutil.rmtree(snap_parent, ignore_errors=True)
+
+
+def evaluate_verified_recipe_snapshot(
+    recipe_dir: Path,
+    *,
+    entry_relpath: str,
+    store: ImportVerdictStore,
+    evaluator: Callable[[Path, Path, VerdictCheckResult], Any],
+    frontend: str = "nix",
+    hash_alg: str | None = None,
+    without_ai: str = DEFAULT_WITHOUT_AI,
+    strict_release: bool = False,
+    live_ai_reviewer: Callable[[StaticScanResult], AIReviewRecord] | None = None,
+    ceremony_verifier: Callable[[CeremonyOverrideRecord, str], bool] | None = None,
+    allowed_reviewer_families: Iterable[str] | None = None,
+    human_ack: bool = False,
+    verify_source_unchanged: bool | None = None,
+) -> VerdictCheckResult:
+    """Evaluate a verified read-only recipe snapshot with strict ``evaluator(...) is True`` admission (`E8`).
+
+    Enforces Hold (a) ("INCONCLUSIVE never passes"): any return value from ``evaluator``
+    other than exact ``True`` (including ``None``, ``False``, ``0``, ``1``, ``"INCONCLUSIVE"``,
+    or containers) is refused fail-closed, and the result is returned only after both
+    pre-evaluation and post-evaluation snapshot (and strict-mode source) re-verification succeed.
+    """
+    if not callable(evaluator):
+        raise ImportVerdictError("REFUSED: evaluator must be callable")
+    with verified_immutable_recipe_snapshot(
+        recipe_dir,
+        entry_relpath=entry_relpath,
+        store=store,
+        frontend=frontend,
+        hash_alg=hash_alg,
+        without_ai=without_ai,
+        strict_release=strict_release,
+        live_ai_reviewer=live_ai_reviewer,
+        ceremony_verifier=ceremony_verifier,
+        allowed_reviewer_families=allowed_reviewer_families,
+        human_ack=human_ack,
+        verify_source_unchanged=verify_source_unchanged,
+    ) as (snap_root, snap_entry, check):
+        eval_res = evaluator(snap_root, snap_entry, check)
+        if eval_res is not True:
+            raise ImportVerdictError(
+                "REFUSED: recipe evaluator did not return explicit True "
+                f"(got {type(eval_res).__name__}; INCONCLUSIVE never passes)"
+            )
+    return check

@@ -22,7 +22,7 @@ import json
 import os
 import posixpath
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -35,6 +35,7 @@ from .import_verdict import (
     CeremonyOverrideRecord,
     ImportVerdictError,
     StaticScanResult,
+    validate_allowed_reviewer_families,
 )
 from .lockfile import (
     SiteLock,
@@ -43,6 +44,7 @@ from .lockfile import (
     open_trusted_dir_fd,
     read_regular_file_from_dir_fd,
 )
+from .prechange_review import normalize_model_family
 from .sitemodel import Schemas
 from .trust_root import (
     DEFAULT_BRANCH_PROTECTION_MAX_AGE_SECONDS,
@@ -141,6 +143,7 @@ class AIReviewAttestation:
     signer: str
     entry_relpath: str | None = None
     schema_version: int = 1
+    reviewer_family: str = "unknown"
 
 
 def _validate_git_hash(val: Any, *, label: str) -> str:
@@ -801,6 +804,15 @@ def _validate_entry_relpath(val: Any, *, label: str) -> str | None:
     return val
 
 
+def _validate_allowed_families_for_attestation(
+    allowed_reviewer_families: Iterable[str] | None,
+) -> frozenset[str] | None:
+    try:
+        return validate_allowed_reviewer_families(allowed_reviewer_families)
+    except ImportVerdictError as exc:
+        raise AttestationError(str(exc)) from exc
+
+
 def verify_ai_review_attestation_bytes(
     raw: bytes,
     *,
@@ -809,6 +821,7 @@ def verify_ai_review_attestation_bytes(
     expected_run_id: str | None = None,
     expected_entry_relpath: str | None = None,
     enforce_entry_relpath: bool = False,
+    allowed_reviewer_families: Iterable[str] | None = None,
     schemas: Schemas | None = None,
     max_age_seconds: int = DEFAULT_BRANCH_PROTECTION_MAX_AGE_SECONDS,
     now: datetime.datetime | None = None,
@@ -816,6 +829,7 @@ def verify_ai_review_attestation_bytes(
 ) -> AIReviewAttestation:
     """Verify an Ed25519-signed Job B' AI recipe review attestation (schema v1 or v2) against `trust_root.attestation_keys`."""
     _validate_max_age(max_age_seconds)
+    allowed_fams = _validate_allowed_families_for_attestation(allowed_reviewer_families)
     doc = _parse_canonical_attestation_bytes(
         raw, schema_name="ai-review-attestation.schema.json", schemas=schemas, label=label
     )
@@ -896,6 +910,12 @@ def verify_ai_review_attestation_bytes(
     reviewer = doc.get("reviewer")
     if not isinstance(reviewer, str) or not reviewer.strip() or "\n" in reviewer or len(reviewer) > 128:
         raise AttestationError(f"{label}: invalid reviewer {reviewer!r}")
+    reviewer_family = normalize_model_family(reviewer)
+    if allowed_fams is not None and (reviewer_family == "unknown" or reviewer_family not in allowed_fams):
+        raise AttestationError(
+            f"{label}: REFUSED: AI attestation reviewer {reviewer!r} (family={reviewer_family!r}) "
+            f"is not in CI-fixed allowed_reviewer_families {sorted(allowed_fams)!r} (E7)"
+        )
 
     summary = doc.get("summary")
     if not isinstance(summary, str) or not summary.strip() or "\n" in summary or len(summary) > 500:
@@ -933,6 +953,7 @@ def verify_ai_review_attestation_bytes(
         signer=verified_signer,
         entry_relpath=entry_relpath,
         schema_version=sv,
+        reviewer_family=reviewer_family,
     )
 
 
@@ -944,6 +965,7 @@ def load_and_verify_ai_review_attestation(
     expected_run_id: str | None = None,
     expected_entry_relpath: str | None = None,
     enforce_entry_relpath: bool = False,
+    allowed_reviewer_families: Iterable[str] | None = None,
     schemas: Schemas | None = None,
     max_age_seconds: int = DEFAULT_BRANCH_PROTECTION_MAX_AGE_SECONDS,
     now: datetime.datetime | None = None,
@@ -961,6 +983,7 @@ def load_and_verify_ai_review_attestation(
         expected_run_id=expected_run_id,
         expected_entry_relpath=expected_entry_relpath,
         enforce_entry_relpath=enforce_entry_relpath,
+        allowed_reviewer_families=allowed_reviewer_families,
         schemas=schemas,
         max_age_seconds=max_age_seconds,
         now=now,
@@ -976,12 +999,14 @@ def make_attested_ai_reviewer(
     expected_entry_relpath: str | None = None,
     enforce_entry_relpath: bool = False,
     entry_relpath_resolver: Callable[[StaticScanResult], str | None] | None = None,
+    allowed_reviewer_families: Iterable[str] | None = None,
     schemas: Schemas | None = None,
     max_age_seconds: int = DEFAULT_BRANCH_PROTECTION_MAX_AGE_SECONDS,
     now: datetime.datetime | None = None,
 ) -> Callable[[StaticScanResult], AIReviewRecord]:
     """Build a `live_ai_reviewer` callback backed by a verified Job B' Ed25519 AI attestation."""
     # Pre-read file once to avoid TOCTOU; full tree/static/entrypoint binding runs against `live_scan`.
+    allowed_fams = _validate_allowed_families_for_attestation(allowed_reviewer_families)
     _, raw = _read_canonical_attestation_file(
         attestation_path,
         schema_name="ai-review-attestation.schema.json",
@@ -1004,6 +1029,7 @@ def make_attested_ai_reviewer(
                 expected_run_id=exp_run,
                 expected_entry_relpath=eff_expected_ep,
                 enforce_entry_relpath=eff_enforce_ep,
+                allowed_reviewer_families=allowed_fams,
                 schemas=schemas,
                 max_age_seconds=max_age_seconds,
                 now=now,

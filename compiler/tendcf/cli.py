@@ -70,6 +70,7 @@ from .recipe_cli import (
     add_step6d_verifier_args,
     build_step6d_verifiers,
     register_recipe_subparser,
+    resolve_allowed_reviewer_families_arg,
     resolve_release_or_policy_trust_root,
 )
 from .trust_root import (
@@ -1128,6 +1129,13 @@ def cmd_workspace(args: argparse.Namespace) -> int:
 
 
 def cmd_eval_nix(args: argparse.Namespace) -> int:
+    if bool(getattr(args, "human_ack", False)):
+        print(
+            "tendcf: REFUSED: --human-ack is permanently forbidden at release entry "
+            "(tendcf eval-nix); hand-review bypasses cannot authorize evaluation (E8)",
+            file=sys.stderr,
+        )
+        return 1
     if not args.file.strip() or "\x00" in args.file:
         print("tendcf: ERROR: Nix recipe file path must not be empty or contain NUL bytes", file=sys.stderr)
         return 2
@@ -1178,6 +1186,7 @@ def cmd_eval_nix(args: argparse.Namespace) -> int:
             getattr(args, "ai_model", None) is not None,
             getattr(args, "ai_token_file", None) is not None,
             getattr(args, "ai_timeout", None) is not None,
+            getattr(args, "allowed_reviewer_families", None) is not None,
         ]
     )
     has_site_binding_flags = any(
@@ -1512,6 +1521,7 @@ def cmd_eval_nix(args: argparse.Namespace) -> int:
                 return next(iter(distinct_eps))
 
             store = load_import_verdicts(Path(args.verdicts).expanduser(), schemas=schemas)
+            allowed_families = resolve_allowed_reviewer_families_arg(args)
             live_ai, ceremony_verifier = build_step6d_verifiers(
                 args,
                 trust_root=trust_root,
@@ -1524,7 +1534,8 @@ def cmd_eval_nix(args: argparse.Namespace) -> int:
             )
             nix_plugin = load_plugin("frontend", "nix", tendcf_root=tendcf_root)
 
-            # H8 + H1 + H2 + H6: Evaluate ONLY the verified private read-only snapshot AFTER proving exact (input, locked_tree, entrypoint) binding!
+            # H8 + H1 + H2 + H6 + E7/E8: Evaluate ONLY the verified private read-only snapshot
+            # with pre/post re-verification AFTER proving exact (input, locked_tree, entrypoint) binding!
             with verified_immutable_recipe_snapshot(
                 target_dir,
                 entry_relpath=entry_rel,
@@ -1534,6 +1545,7 @@ def cmd_eval_nix(args: argparse.Namespace) -> int:
                 strict_release=bool(args.strict_release),
                 live_ai_reviewer=live_ai,
                 ceremony_verifier=ceremony_verifier,
+                allowed_reviewer_families=allowed_families,
             ) as (snap_root, snap_entry, verdict_res):
                 if enforce_lock_binding:
                     _resolve_lock_expected_entry(verdict_res.tree)
@@ -1909,6 +1921,13 @@ def build_parser(*, opaque: bool = False) -> argparse.ArgumentParser:
         choices=list(WITHOUT_AI_VALUES),
         default=None,
         help="optional tightening override for external_import.without_ai (cannot weaken site policy)",
+    )
+    e.add_argument(
+        "--human-ack",
+        dest="human_ack",
+        action="store_true",
+        default=False,
+        help=argparse.SUPPRESS,
     )
     add_step6d_verifier_args(e)
     e.set_defaults(func=cmd_eval_nix)
