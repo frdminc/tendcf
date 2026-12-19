@@ -66,7 +66,7 @@ VALID_COVERAGES: frozenset[str] = frozenset(
 VALID_SUPERVISORS: frozenset[str] = frozenset({"launchd", "systemd", "runit", "nixos"})
 VALID_EXTRA_SCAN: frozenset[str] = frozenset({"complete", "incomplete", "not-run"})
 VALID_DOMAIN_STATUSES: frozenset[str] = frozenset(
-    {"clean", "burning-down", "unmanaged", "violation"}
+    {"clean", "burning-down", "unmanaged", "not-scanned", "violation"}
 )
 VALID_OVERALL_STATUSES: frozenset[str] = frozenset(
     {"clean", "burning-down", "violation"}
@@ -387,10 +387,77 @@ def parse_strict_json(raw: bytes | str) -> Any:
     return parsed
 
 
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _NOFOLLOW | _CLOEXEC
+_ALIAS_MAX_HOPS = 8
+
+
+def _open_parent_nofollow(raw_path: str) -> tuple[int, str]:
+    """Open the parent directory walking every component with O_NOFOLLOW|O_DIRECTORY (N2)."""
+    abs_path = Path(os.path.abspath(raw_path))
+    name = abs_path.name
+    if not name or name in (".", ".."):
+        raise InvalidInputError("invalid_path", "input file path has invalid leaf name")
+    pending = list(reversed([p for p in os.fspath(abs_path.parent).split(os.sep) if p]))
+    try:
+        fd = os.open(os.sep, _DIR_FLAGS)
+    except OSError as exc:
+        raise InvalidInputError("input_io_error", "unable to open filesystem root") from exc
+    hops = 0
+    try:
+        while pending:
+            part = pending.pop()
+            try:
+                nxt = os.open(part, _DIR_FLAGS, dir_fd=fd)
+            except OSError as exc:
+                if exc.errno not in (errno.ELOOP, errno.ENOTDIR):
+                    if exc.errno == errno.ENOENT:
+                        raise InvalidInputError("input_not_found", "input file does not exist") from exc
+                    if exc.errno == errno.EACCES:
+                        raise InvalidInputError("input_unreadable", "input directory is not readable") from exc
+                    raise InvalidInputError("input_io_error", "unable to traverse input path") from exc
+                parent_st = os.fstat(fd)
+                try:
+                    lst = os.lstat(part, dir_fd=fd)
+                except OSError as exc2:
+                    raise InvalidInputError("input_io_error", "unable to stat parent component") from exc2
+                # Allow only root-owned system aliases inside root-owned non-writable dirs (e.g. macOS /var, /tmp).
+                if not (
+                    stat.S_ISLNK(lst.st_mode)
+                    and lst.st_uid == 0
+                    and parent_st.st_uid == 0
+                    and not (parent_st.st_mode & 0o022)
+                ):
+                    raise InvalidInputError(
+                        "symlink_input_refused", "refusing to traverse symlinked parent directory"
+                    ) from exc
+                hops += 1
+                target = os.readlink(part, dir_fd=fd)
+                tparts = [c for c in target.split(os.sep) if c not in ("", ".")]
+                if hops > _ALIAS_MAX_HOPS or "\x00" in target or not tparts:
+                    raise InvalidInputError(
+                        "symlink_input_refused", "refusing invalid system symlink alias"
+                    ) from exc
+                pending.extend(reversed(tparts))
+                if target.startswith(os.sep):
+                    root_fd = os.open(os.sep, _DIR_FLAGS)
+                    stale, fd = fd, root_fd
+                    os.close(stale)
+                continue
+            stale, fd = fd, nxt
+            os.close(stale)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, name
+
+
 def load_json_file(
     path: str | os.PathLike[str], *, max_bytes: int = MAX_INPUT_BYTES
 ) -> Any:
-    """Safely read and strictly parse a regular JSON file without following symlinks."""
+    """Safely read and strictly parse a regular JSON file without following symlinks or blocking on FIFOs."""
     if not isinstance(path, (str, os.PathLike)):
         raise InvalidInputError("invalid_path", "input file path must be a string or PathLike")
     raw_path = os.fspath(path)
@@ -403,48 +470,52 @@ def load_json_file(
     if ".." in Path(raw_path).parts:
         raise InvalidInputError("path_traversal", "input file path must not contain '..' segments")
 
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    dir_fd, leaf = _open_parent_nofollow(raw_path)
+    flags = os.O_RDONLY | _NOFOLLOW | _CLOEXEC | _NONBLOCK
     try:
-        fd = os.open(raw_path, flags)
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise InvalidInputError(
-                "symlink_input_refused", "refusing to read symlinked input file"
-            ) from exc
-        if exc.errno == errno.ENOENT:
-            raise InvalidInputError("input_not_found", "input file does not exist") from exc
-        if exc.errno == errno.EACCES:
-            raise InvalidInputError("input_unreadable", "input file is not readable") from exc
-        raise InvalidInputError("input_io_error", "unable to open input file") from exc
+        try:
+            fd = os.open(leaf, flags, dir_fd=dir_fd)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise InvalidInputError(
+                    "symlink_input_refused", "refusing to read symlinked input file"
+                ) from exc
+            if exc.errno == errno.ENOENT:
+                raise InvalidInputError("input_not_found", "input file does not exist") from exc
+            if exc.errno == errno.EACCES:
+                raise InvalidInputError("input_unreadable", "input file is not readable") from exc
+            raise InvalidInputError("input_io_error", "unable to open input file") from exc
 
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise InvalidInputError(
-                "non_regular_input_file", "input path must be a regular file"
-            )
-        if st.st_size > max_bytes:
-            raise InvalidInputError(
-                "input_too_large", f"input file exceeds maximum size of {max_bytes} bytes"
-            )
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_bytes:
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise InvalidInputError(
+                    "non_regular_input_file", "input path must be a regular file"
+                )
+            if st.st_size > max_bytes:
                 raise InvalidInputError(
                     "input_too_large", f"input file exceeds maximum size of {max_bytes} bytes"
                 )
-            chunks.append(chunk)
-    except InvalidInputError:
-        raise
-    except OSError as exc:
-        raise InvalidInputError("input_io_error", "unable to read input file") from exc
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise InvalidInputError(
+                        "input_too_large", f"input file exceeds maximum size of {max_bytes} bytes"
+                    )
+                chunks.append(chunk)
+        except InvalidInputError:
+            raise
+        except OSError as exc:
+            raise InvalidInputError("input_io_error", "unable to read input file") from exc
+        finally:
+            os.close(fd)
     finally:
-        os.close(fd)
+        os.close(dir_fd)
 
     return parse_strict_json(b"".join(chunks))
 
@@ -531,6 +602,12 @@ def validate_goal_file(goal_doc: Any) -> dict[str, Any]:
         raw_entries = dom.get("entries")
         if raw_entries is not None and not isinstance(raw_entries, dict):
             raise InvalidInputError("invalid_entries", f"domain '{dname}' entries must be an object")
+        # N5 / §9.7: deliberately-unmanaged domains MUST NOT declare entries.
+        if cov == "deliberately-unmanaged" and raw_entries is not None and raw_entries:
+            raise InvalidInputError(
+                "invalid_domain",
+                f"deliberately-unmanaged domain '{dname}' must not declare entries",
+            )
 
         declared: dict[tuple[str, str], dict[str, Any]] = {}
         unit_writers: list[tuple[str, str]] = []
@@ -957,7 +1034,12 @@ def validate_inventory(inventory_doc: Any, *, goal_supervisor: str) -> dict[str,
     if pkg_mgr is not None and (not isinstance(pkg_mgr, str) or pkg_mgr not in VALID_PKG_MANAGERS):
         raise InvalidInputError("invalid_inventory", "inventory pkg_manager is unsupported")
 
-    scan_status = inventory_doc.get("scan_status", "complete")
+    # B2: scan_status is REQUIRED at top level (never default silently to 'complete').
+    if "scan_status" not in inventory_doc:
+        raise InvalidInputError(
+            "invalid_inventory", "inventory scan_status is required ('complete' or 'incomplete')"
+        )
+    scan_status = inventory_doc["scan_status"]
     if not isinstance(scan_status, str) or scan_status not in ("complete", "incomplete"):
         raise InvalidInputError(
             "invalid_inventory", "inventory scan_status must be 'complete' or 'incomplete'"
@@ -1018,7 +1100,12 @@ def validate_inventory(inventory_doc: Any, *, goal_supervisor: str) -> dict[str,
                     "invalid_inventory",
                     f"inventory.domains.{dname} contains unexpected keys",
                 )
-            d_scan = dobj.get("scan_status", "complete")
+            # B2: per-domain scan_status is REQUIRED (never default silently to 'complete').
+            if "scan_status" not in dobj:
+                raise InvalidInputError(
+                    "invalid_inventory", f"inventory.domains.{dname}.scan_status is required"
+                )
+            d_scan = dobj["scan_status"]
             if not isinstance(d_scan, str) or d_scan not in VALID_EXTRA_SCAN:
                 raise InvalidInputError(
                     "invalid_inventory", f"inventory.domains.{dname}.scan_status is invalid"
@@ -1347,9 +1434,14 @@ def build_extra_entries_report(goal_doc: Any, inventory_doc: Any) -> dict[str, A
     for dname, dom in goal["domains"].items():
         declared_present = sum(1 for e in dom["declared"].values() if e["state"] == "present")
         declared_absent = sum(1 for e in dom["declared"].values() if e["state"] == "absent")
+        init_scan = (
+            "not-run"
+            if (dname == "device-trust" or dom["coverage"] == "deliberately-unmanaged")
+            else "complete"
+        )
         acc[dname] = {
             "coverage": dom["coverage"],
-            "extra_scan": "not-run" if dom["coverage"] == "deliberately-unmanaged" else "complete",
+            "extra_scan": init_scan,
             "declared_present": declared_present,
             "declared_absent": declared_absent,
             "matched_present": 0,
@@ -1680,7 +1772,7 @@ def build_extra_entries_report(goal_doc: Any, inventory_doc: Any) -> dict[str, A
 
     # 3. Finalize per-domain counts, missing_present, coverage enforcement, and statuses.
     domains_out: dict[str, dict[str, Any]] = {}
-    summary = {
+    summary: dict[str, Any] = {
         "domains_total": len(acc),
         "domains_comprehensive": 0,
         "domains_not_yet_migrated": 0,
@@ -1688,6 +1780,7 @@ def build_extra_entries_report(goal_doc: Any, inventory_doc: Any) -> dict[str, A
         "domains_clean": 0,
         "domains_burning_down": 0,
         "domains_unmanaged": 0,
+        "domains_not_scanned": 0,
         "domains_violation": 0,
         "total_declared_present": 0,
         "total_declared_absent": 0,
@@ -1709,10 +1802,32 @@ def build_extra_entries_report(goal_doc: Any, inventory_doc: Any) -> dict[str, A
         dom = goal["domains"][dname]
         cov = st["coverage"]
 
+        # B1: device-trust contains trust kinds never scanned by extra_entries.py;
+        # never invent extra_scan="complete", extra_entries=0, or domain_status="clean".
+        if dname == "device-trust":
+            domains_out[dname] = {
+                "coverage": cov,
+                "domain_status": "not-scanned",
+                "extra_scan": "not-run",
+                "declared_present": st["declared_present"],
+                "declared_absent": st["declared_absent"],
+                "matched_present": 0,
+                "missing_present": 0,
+                "unmet_absence": None,
+                "two_writers": None,
+                "extra_entries": None,
+                "unknown_entries": 0,
+                "migration_completion_pct": None,
+                "findings": [],
+            }
+            summary["domains_comprehensive"] += 1
+            summary["domains_not_scanned"] += 1
+            continue
+
         # Fail closed for ANY non-unmanaged state domain whose declared entry
         # kinds were not covered by the supplied inventory (normalized OR direct
         # unit_classifier): never claim complete or 0 extra entries without a scan.
-        if dname != "device-trust" and cov != "deliberately-unmanaged":
+        if cov != "deliberately-unmanaged":
             has_svc_scope = _domain_has_service_scope(dom)
             has_path_scope = _domain_has_path_scope(dom)
             missing_svc_scan = has_svc_scope and not st["service_scanned"]
@@ -1771,11 +1886,13 @@ def build_extra_entries_report(goal_doc: Any, inventory_doc: Any) -> dict[str, A
                     reason_code=f"declared_{kind}_missing",
                 )
 
-        # Coverage-specific extra_entries & domain_status enforcement.
+        # Coverage-specific extra_entries, two_writers, unmet_absence & domain_status enforcement (B3 / R3d).
+        # Whenever extra_scan != "complete", extra_entries, two_writers, and unmet_absence MUST be None.
         if cov == "deliberately-unmanaged":
-            # Never claims zero extras on deliberately-unmanaged!
             extra_scan = "not-run"
             extra_entries_out: int | None = None
+            two_writers_out: int | None = None
+            unmet_absence_out: int | None = None
             has_violation = (
                 st["two_writers"] > 0
                 or st["unmet_absence"] > 0
@@ -1786,10 +1903,14 @@ def build_extra_entries_report(goal_doc: Any, inventory_doc: Any) -> dict[str, A
             extra_scan = st["extra_scan"]
             if extra_scan != "complete":
                 extra_entries_out = None
+                two_writers_out = None
+                unmet_absence_out = None
                 any_incomplete_non_unmanaged = True
                 domain_status = "violation"
             else:
                 extra_entries_out = st["extra_entries"]
+                two_writers_out = st["two_writers"]
+                unmet_absence_out = st["unmet_absence"]
                 if (
                     st["two_writers"] > 0
                     or st["unmet_absence"] > 0
@@ -1798,14 +1919,18 @@ def build_extra_entries_report(goal_doc: Any, inventory_doc: Any) -> dict[str, A
                     domain_status = "violation"
                 else:
                     domain_status = "burning-down"
-        else:  # comprehensive
+        else:  # comprehensive (Note N6: domain_status is extra-side / policy compliance)
             extra_scan = st["extra_scan"]
             if extra_scan != "complete":
                 extra_entries_out = None
+                two_writers_out = None
+                unmet_absence_out = None
                 any_incomplete_non_unmanaged = True
                 domain_status = "violation"
             else:
                 extra_entries_out = st["extra_entries"]
+                two_writers_out = st["two_writers"]
+                unmet_absence_out = st["unmet_absence"]
                 if (
                     st["extra_entries"] > 0
                     or st["unknown_entries"] > 0
@@ -1835,8 +1960,8 @@ def build_extra_entries_report(goal_doc: Any, inventory_doc: Any) -> dict[str, A
             "declared_absent": st["declared_absent"],
             "matched_present": st["matched_present"],
             "missing_present": missing_present,
-            "unmet_absence": st["unmet_absence"],
-            "two_writers": st["two_writers"],
+            "unmet_absence": unmet_absence_out,
+            "two_writers": two_writers_out,
             "extra_entries": extra_entries_out,
             "unknown_entries": st["unknown_entries"],
             "migration_completion_pct": mig_pct,
@@ -1863,10 +1988,13 @@ def build_extra_entries_report(goal_doc: Any, inventory_doc: Any) -> dict[str, A
         summary["total_declared_absent"] += st["declared_absent"]
         summary["total_matched_present"] += st["matched_present"]
         summary["total_missing_present"] += missing_present
-        summary["total_unmet_absence"] += st["unmet_absence"]
-        summary["total_two_writers"] += st["two_writers"]
         summary["total_unknown_entries"] += st["unknown_entries"]
-        if extra_entries_out is not None:
+        if extra_scan == "complete":
+            assert extra_entries_out is not None
+            assert two_writers_out is not None
+            assert unmet_absence_out is not None
+            summary["total_unmet_absence"] += unmet_absence_out
+            summary["total_two_writers"] += two_writers_out
             summary["total_extra_entries"] += extra_entries_out
             if cov == "not-yet-migrated":
                 summary["not_yet_migrated_backlog"] += extra_entries_out
@@ -1891,7 +2019,16 @@ def build_extra_entries_report(goal_doc: Any, inventory_doc: Any) -> dict[str, A
             elif cat == "unmet_absence":
                 summary["total_unmet_absence"] += 1
 
-    if not any_incomplete_non_unmanaged:
+    # B3 / R3d: a partial count is NEVER reported as a total! Null all scan-dependent
+    # summary totals whenever any contributing non-unmanaged domain is incomplete or not-run.
+    if any_incomplete_non_unmanaged:
+        summary["total_extra_entries"] = None
+        summary["not_yet_migrated_backlog"] = None
+        summary["total_two_writers"] = None
+        summary["total_unmet_absence"] = None
+        summary["total_unknown_entries"] = None
+        summary["migration_completion_pct"] = None
+    else:
         summary["migration_completion_pct"] = _compute_migration_pct(
             pct_migrated_total, pct_extra_total
         )
@@ -1973,32 +2110,90 @@ def _validate_report_for_diff(report: Any, label: str) -> dict[str, Any]:
             "declared_absent",
             "matched_present",
             "missing_present",
-            "unmet_absence",
-            "two_writers",
             "unknown_entries",
         ):
             counts[fld] = _require_nonneg_int(
                 dobj.get(fld), f"{label}.domains.{dname}.{fld}"
             )
 
-        raw_extra = dobj.get("extra_entries")
-        if cov == "deliberately-unmanaged" or extra_scan != "complete":
-            if raw_extra is not None:
+        # B1 / B3 / R3d: whenever extra_scan != "complete" (including deliberately-unmanaged
+        # and device-trust not-scanned), extra_entries, two_writers, and unmet_absence MUST be null.
+        if dname == "device-trust":
+            if extra_scan != "not-run" or status != "not-scanned":
                 raise InvalidInputError(
-                    "invalid_report",
-                    f"{label}.domains.{dname}.extra_entries must be null when unmanaged or scan incomplete",
+                    "inconsistent_report",
+                    f"{label}.domains.device-trust must have extra_scan='not-run' and domain_status='not-scanned'",
                 )
-            extra_entries: int | None = None
-        else:
-            extra_entries = _require_nonneg_int(
-                raw_extra, f"{label}.domains.{dname}.extra_entries"
+        if cov == "deliberately-unmanaged" and extra_scan != "not-run":
+            raise InvalidInputError(
+                "inconsistent_report",
+                f"{label}.domains.{dname} deliberately-unmanaged must have extra_scan='not-run'",
             )
+
+        nullable_counts: dict[str, int | None] = {}
+        if dname == "device-trust" or cov == "deliberately-unmanaged" or extra_scan != "complete":
+            for fld in ("extra_entries", "two_writers", "unmet_absence"):
+                if dobj.get(fld) is not None:
+                    raise InvalidInputError(
+                        "invalid_report",
+                        f"{label}.domains.{dname}.{fld} must be null when not-scanned, unmanaged, or scan incomplete",
+                    )
+                nullable_counts[fld] = None
+        else:
+            for fld in ("extra_entries", "two_writers", "unmet_absence"):
+                nullable_counts[fld] = _require_nonneg_int(
+                    dobj.get(fld), f"{label}.domains.{dname}.{fld}"
+                )
+
+        # N8: domain_status must agree with counts & scan status.
+        if dname != "device-trust":
+            if cov == "deliberately-unmanaged":
+                if status not in ("unmanaged", "violation"):
+                    raise InvalidInputError(
+                        "inconsistent_report",
+                        f"{label}.domains.{dname}.domain_status must be 'unmanaged' or 'violation'",
+                    )
+            elif cov == "comprehensive":
+                must_violate = (
+                    extra_scan != "complete"
+                    or (nullable_counts["extra_entries"] or 0) > 0
+                    or (nullable_counts["two_writers"] or 0) > 0
+                    or (nullable_counts["unmet_absence"] or 0) > 0
+                    or counts["unknown_entries"] > 0
+                )
+                if must_violate and status != "violation":
+                    raise InvalidInputError(
+                        "inconsistent_report",
+                        f"{label}.domains.{dname}.domain_status must be 'violation' when comprehensive scan is incomplete or findings > 0",
+                    )
+                if not must_violate and status != "clean":
+                    raise InvalidInputError(
+                        "inconsistent_report",
+                        f"{label}.domains.{dname}.domain_status must be 'clean' when comprehensive scan is complete with zero findings",
+                    )
+            else:  # not-yet-migrated
+                must_violate = (
+                    extra_scan != "complete"
+                    or (nullable_counts["two_writers"] or 0) > 0
+                    or (nullable_counts["unmet_absence"] or 0) > 0
+                    or counts["unknown_entries"] > 0
+                )
+                if must_violate and status != "violation":
+                    raise InvalidInputError(
+                        "inconsistent_report",
+                        f"{label}.domains.{dname}.domain_status must be 'violation' when not-yet-migrated scan is incomplete or policy violations exist",
+                    )
+                if not must_violate and status != "burning-down":
+                    raise InvalidInputError(
+                        "inconsistent_report",
+                        f"{label}.domains.{dname}.domain_status must be 'burning-down'",
+                    )
 
         norm_domains[dname] = {
             "coverage": cov,
             "domain_status": status,
             "extra_scan": extra_scan,
-            "extra_entries": extra_entries,
+            **nullable_counts,
             **counts,
         }
 
@@ -2084,28 +2279,37 @@ def _validate_report_for_diff(report: Any, label: str) -> dict[str, Any]:
     }
 
 
-def _classify_coverage_transition(prev_cov: str, curr_cov: str) -> tuple[str, bool]:
-    """Return `(transition_label, is_retreat)` per architecture-DEFINITIVE-v3 §9.8."""
+def _classify_coverage_transition(prev_cov: str, curr_cov: str) -> tuple[str, bool, bool]:
+    """Return `(transition_label, is_retreat, is_privileged)` per architecture-DEFINITIVE-v3 §9.8.
+
+    §9.8: any transition moving into or out of `deliberately-unmanaged`, or out of
+    `comprehensive`, is a privileged transition.
+    """
     if prev_cov == curr_cov:
-        return "unchanged", False
+        return "unchanged", False, False
+    is_privileged = (
+        prev_cov == "deliberately-unmanaged"
+        or curr_cov == "deliberately-unmanaged"
+        or prev_cov == "comprehensive"
+    )
     if prev_cov == "undeclared":
         if curr_cov == "not-yet-migrated":
-            return "declared", False
+            return "declared", False, False
         if curr_cov == "comprehensive":
-            return "tightened", False
-        return "marked-unmanaged", False
+            return "tightened", False, False
+        return "marked-unmanaged", False, True
     if prev_cov == "comprehensive":
         # Leaving comprehensive is ALWAYS a retreat (§9.8).
-        return "retreat", True
+        return "retreat", True, True
     if prev_cov == "not-yet-migrated":
         if curr_cov == "comprehensive":
-            return "tightened", False
+            return "tightened", False, False
         # Reclassifying backlog to deliberately-unmanaged or undeclared retreats coverage.
-        return "retreat", True
+        return "retreat", True, is_privileged
     # prev_cov == "deliberately-unmanaged"
     if curr_cov in ("not-yet-migrated", "comprehensive"):
-        return "tightened", False
-    return "removed-unmanaged", False
+        return "tightened", False, True
+    return "removed-unmanaged", False, True
 
 
 def compare_burndown(previous_report: Any, current_report: Any) -> dict[str, Any]:
@@ -2130,8 +2334,11 @@ def compare_burndown(previous_report: Any, current_report: Any) -> dict[str, Any
         "domains_progressed": 0,
         "domains_completed": 0,
         "domains_regressed": 0,
+        "domains_retreated": 0,
+        "privileged_transitions": 0,
         "domains_steady": 0,
         "domains_unmanaged": 0,
+        "domains_not_scanned": 0,
     }
 
     prev_total_extra = 0
@@ -2146,12 +2353,43 @@ def compare_burndown(previous_report: Any, current_report: Any) -> dict[str, Any
         cdom = curr["domains"].get(dname)
         prev_cov = pdom["coverage"] if pdom is not None else "undeclared"
         curr_cov = cdom["coverage"] if cdom is not None else "undeclared"
-        transition, is_retreat = _classify_coverage_transition(prev_cov, curr_cov)
+        transition, is_retreat, is_privileged = _classify_coverage_transition(prev_cov, curr_cov)
+
+        if dname == "device-trust":
+            counts_trend["domains_not_scanned"] += 1
+            domains_diff[dname] = {
+                "previous_coverage": prev_cov,
+                "current_coverage": curr_cov,
+                "coverage_transition": transition,
+                "privileged_transition": is_privileged,
+                "previous_extra_entries": None,
+                "current_extra_entries": None,
+                "extra_entries_delta": None,
+                "extra_entries_reduced": None,
+                "previous_matched_present": 0,
+                "current_matched_present": 0,
+                "previous_migration_completion_pct": None,
+                "current_migration_completion_pct": None,
+                "migration_completion_pct_delta": None,
+                "two_writers_delta": None,
+                "unmet_absence_delta": None,
+                "unknown_entries_delta": 0,
+                "domain_trend": "not-scanned",
+                "regressions": [],
+            }
+            continue
+
+        if is_retreat:
+            counts_trend["domains_retreated"] += 1
+        if is_privileged:
+            counts_trend["privileged_transitions"] += 1
 
         prev_extra = pdom["extra_entries"] if pdom is not None else None
         curr_extra = cdom["extra_entries"] if cdom is not None else None
         prev_matched = pdom["matched_present"] if pdom is not None else 0
         curr_matched = cdom["matched_present"] if cdom is not None else 0
+        prev_missing = pdom["missing_present"] if pdom is not None else 0
+        curr_missing = cdom["missing_present"] if cdom is not None else 0
 
         if pdom is not None and prev_cov != "deliberately-unmanaged":
             if prev_extra is None:
@@ -2171,6 +2409,18 @@ def compare_burndown(previous_report: Any, current_report: Any) -> dict[str, Any
         if prev_extra is not None and curr_extra is not None:
             extra_delta = curr_extra - prev_extra
             extra_reduced = max(0, prev_extra - curr_extra)
+
+        prev_tw = pdom["two_writers"] if pdom is not None else None
+        curr_tw = cdom["two_writers"] if cdom is not None else None
+        tw_delta = (curr_tw - prev_tw) if (prev_tw is not None and curr_tw is not None) else None
+
+        prev_ua = pdom["unmet_absence"] if pdom is not None else None
+        curr_ua = cdom["unmet_absence"] if cdom is not None else None
+        ua_delta = (curr_ua - prev_ua) if (prev_ua is not None and curr_ua is not None) else None
+
+        prev_uk = pdom["unknown_entries"] if pdom is not None else 0
+        curr_uk = cdom["unknown_entries"] if cdom is not None else 0
+        uk_delta = curr_uk - prev_uk
 
         prev_pct = (
             _compute_migration_pct(prev_matched, prev_extra)
@@ -2210,18 +2460,30 @@ def compare_burndown(previous_report: Any, current_report: Any) -> dict[str, Any
         ):
             dom_regressions.append("scan_regressed_to_incomplete")
 
+        # B5: any current non-complete scan on a non-unmanaged domain, any unresolved
+        # two_writers/unmet_absence/unknown_entries, or any domain_status=="violation"
+        # MUST produce a regression (decreases are reported separately in *_delta).
         if cdom is not None:
-            prev_tw = pdom["two_writers"] if pdom is not None else 0
-            prev_ua = pdom["unmet_absence"] if pdom is not None else 0
-            prev_uk = pdom["unknown_entries"] if pdom is not None else 0
-            if cdom["two_writers"] > 0 and cdom["two_writers"] >= prev_tw:
+            if curr_cov == "comprehensive" and cdom["extra_scan"] != "complete":
+                if "scan_regressed_to_incomplete" not in dom_regressions:
+                    dom_regressions.append("comprehensive_scan_incomplete")
+            elif curr_cov == "not-yet-migrated" and cdom["extra_scan"] != "complete":
+                if "scan_regressed_to_incomplete" not in dom_regressions:
+                    dom_regressions.append("burndown_scan_incomplete")
+            if curr_tw is not None and curr_tw > 0:
                 dom_regressions.append("two_writers_present")
-            if cdom["unmet_absence"] > 0 and cdom["unmet_absence"] >= prev_ua:
+            if curr_ua is not None and curr_ua > 0:
                 dom_regressions.append("unmet_absence_present")
-            if cdom["unknown_entries"] > 0 and cdom["unknown_entries"] >= prev_uk:
+            if curr_uk > 0:
                 dom_regressions.append("unknown_entries_present")
-            if pdom is None and cdom["domain_status"] == "violation" and not dom_regressions:
-                dom_regressions.append("new_domain_violation")
+            # N4: coverage regressions on matched_present / missing_present.
+            if pdom is not None and curr_cov != "deliberately-unmanaged":
+                if curr_matched < prev_matched:
+                    dom_regressions.append("matched_present_decreased")
+                if curr_missing > prev_missing:
+                    dom_regressions.append("missing_present_increased")
+            if cdom["domain_status"] == "violation" and not dom_regressions:
+                dom_regressions.append("domain_violation_present")
 
         dom_regressions = sorted(set(dom_regressions))
         for rc in dom_regressions:
@@ -2239,6 +2501,11 @@ def compare_burndown(previous_report: Any, current_report: Any) -> dict[str, Any
         ):
             trend = "completed"
             counts_trend["domains_completed"] += 1
+        elif is_privileged:
+            # N3 / §9.8: transitions into/out of deliberately-unmanaged are flagged as
+            # privileged transitions rather than reported as ordinary progress.
+            trend = "privileged-transition"
+            counts_trend["domains_steady"] += 1
         elif (extra_delta is not None and extra_delta < 0) or transition == "tightened":
             trend = "progress"
             counts_trend["domains_progressed"] += 1
@@ -2253,6 +2520,7 @@ def compare_burndown(previous_report: Any, current_report: Any) -> dict[str, Any
             "previous_coverage": prev_cov,
             "current_coverage": curr_cov,
             "coverage_transition": transition,
+            "privileged_transition": is_privileged,
             "previous_extra_entries": prev_extra,
             "current_extra_entries": curr_extra,
             "extra_entries_delta": extra_delta,
@@ -2262,6 +2530,9 @@ def compare_burndown(previous_report: Any, current_report: Any) -> dict[str, Any
             "previous_migration_completion_pct": prev_pct,
             "current_migration_completion_pct": curr_pct,
             "migration_completion_pct_delta": pct_delta,
+            "two_writers_delta": tw_delta,
+            "unmet_absence_delta": ua_delta,
+            "unknown_entries_delta": uk_delta,
             "domain_trend": trend,
             "regressions": dom_regressions,
         }
@@ -2327,15 +2598,7 @@ def compare_burndown(previous_report: Any, current_report: Any) -> dict[str, Any
             "regressions": bucket_regressions,
         }
 
-    curr_has_domain_violation = any(
-        cdom["domain_status"] == "violation" for cdom in curr["domains"].values()
-    )
-    if (
-        curr["overall_status"] == "violation"
-        and not curr_has_domain_violation
-        and not curr["undeclared_domains"]
-        and not regressions_all
-    ):
+    if curr["overall_status"] == "violation" and not regressions_all:
         regressions_all.append({"domain": "__overall__", "reason_code": "overall_status_violation"})
 
     prev_total_extra_out: int | None = None if prev_has_incomplete else prev_total_extra
@@ -2368,7 +2631,8 @@ def compare_burndown(previous_report: Any, current_report: Any) -> dict[str, Any
         and curr["overall_status"] == "clean"
         and not curr["undeclared_domains"]
         and all(
-            (
+            (dname == "device-trust" and cdom["domain_status"] == "not-scanned")
+            or (
                 cdom["coverage"] == "deliberately-unmanaged"
                 and cdom["domain_status"] == "unmanaged"
             )
@@ -2378,7 +2642,7 @@ def compare_burndown(previous_report: Any, current_report: Any) -> dict[str, Any
                 and cdom["extra_scan"] == "complete"
                 and cdom["extra_entries"] == 0
             )
-            for cdom in curr["domains"].values()
+            for dname, cdom in curr["domains"].items()
         )
     )
 
@@ -2445,7 +2709,14 @@ def _validate_rfc3339(ts: str, field: str) -> str:
 def to_domain_coverage_rows(
     report: Any, *, device: str, recorded_at: str, release: str
 ) -> list[dict[str, Any]]:
-    """Project an extra-entries report to `schema/report-row.schema.json` domain_coverage rows."""
+    """Project scanned state domains to `schema/report-row.schema.json` domain_coverage rows.
+
+    B1 / B4 fail-closed:
+      - `device-trust` is never scanned by `extra_entries.py` and is excluded from projection.
+      - Any state domain with `coverage == "deliberately-unmanaged"` or `extra_scan != "complete"`
+        is refused (`cannot_project_unscanned_or_unmanaged_domain`) rather than fabricating zeros
+        for schema-required `not_yet_migrated` / `deliberately_unmanaged` integer counters.
+    """
     parsed = _validate_report_for_diff(report, "report")
     if not isinstance(device, str) or len(device) > 64 or not _HOST_NAME_RE.match(device):
         raise InvalidInputError("invalid_device", "device must match common.schema.json host_name")
@@ -2455,8 +2726,15 @@ def to_domain_coverage_rows(
 
     rows: list[dict[str, Any]] = []
     for dname, dobj in sorted(parsed["domains"].items()):
+        if dname == "device-trust":
+            continue
         cov = dobj["coverage"]
         extra_scan = dobj["extra_scan"]
+        if cov == "deliberately-unmanaged" or extra_scan != "complete":
+            raise InvalidInputError(
+                "cannot_project_unscanned_or_unmanaged_domain",
+                f"refusing to project domain '{dname}' without fabricating counters (coverage={cov}, extra_scan={extra_scan})",
+            )
         row: dict[str, Any] = {
             "row_type": "domain_coverage",
             "device": device,
@@ -2465,17 +2743,14 @@ def to_domain_coverage_rows(
             "domain": dname,
             "managed": dobj["matched_present"],
             "not_yet_migrated": (
-                dobj["extra_entries"]
-                if cov == "not-yet-migrated" and extra_scan == "complete" and dobj["extra_entries"] is not None
-                else 0
+                dobj["extra_entries"] if cov == "not-yet-migrated" else 0
             ),
             "deliberately_unmanaged": 0,
-            "extra_scan": extra_scan,
+            "extra_scan": "complete",
+            "extra_entries": dobj["extra_entries"],
+            "two_writers": dobj["two_writers"],
+            "unmet_absence": dobj["unmet_absence"],
         }
-        if extra_scan == "complete":
-            row["extra_entries"] = dobj["extra_entries"]
-            row["two_writers"] = dobj["two_writers"]
-            row["unmet_absence"] = dobj["unmet_absence"]
         rows.append(row)
     return rows
 

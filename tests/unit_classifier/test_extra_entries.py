@@ -192,8 +192,11 @@ class TestUnitClassifierIntegration(unittest.TestCase):
         self.assertEqual(sup["findings"], [])
 
         dt = report["domains"]["device-trust"]
-        self.assertEqual(dt["domain_status"], "clean")
-        self.assertEqual(dt["extra_entries"], 0)
+        self.assertEqual(dt["domain_status"], "not-scanned")
+        self.assertEqual(dt["extra_scan"], "not-run")
+        self.assertIsNone(dt["extra_entries"])
+        self.assertIsNone(dt["two_writers"])
+        self.assertIsNone(dt["unmet_absence"])
 
     def test_systemd_dpkg_detects_extra_two_writers_unmet_absence_and_missing(self) -> None:
         goal = _make_goal(
@@ -365,10 +368,10 @@ class TestUnitClassifierIntegration(unittest.TestCase):
         self.assertEqual(sup["coverage"], "deliberately-unmanaged")
         self.assertEqual(sup["domain_status"], "unmanaged")
         self.assertEqual(sup["extra_scan"], "not-run")
-        # Never claims zero extras on deliberately-unmanaged!
+        # Never claims zero extras on deliberately-unmanaged; all scan counters are None (B3/R3d)!
         self.assertIsNone(sup["extra_entries"])
-        self.assertEqual(sup["two_writers"], 0)
-        self.assertEqual(sup["unmet_absence"], 0)
+        self.assertIsNone(sup["two_writers"])
+        self.assertIsNone(sup["unmet_absence"])
         self.assertEqual(sup["unknown_entries"], 0)
 
     def test_launchd_real_v11_example_fixture_with_normalized_inventory(self) -> None:
@@ -572,6 +575,7 @@ class TestUnitClassifierIntegration(unittest.TestCase):
         combined_inv = {
             "inventory_version": 1,
             "supervisor": "systemd",
+            "scan_status": "complete",
             "unit_classifier": uc_out,
             "domains": {
                 "capsule": {
@@ -614,7 +618,12 @@ class TestUnitClassifierIntegration(unittest.TestCase):
 
         for inv in (
             mixed_uc,
-            {"inventory_version": 1, "supervisor": "systemd", "unit_classifier": mixed_uc},
+            {
+                "inventory_version": 1,
+                "supervisor": "systemd",
+                "scan_status": "complete",
+                "unit_classifier": mixed_uc,
+            },
         ):
             mixed_rep = ee.build_extra_entries_report(mixed_goal, inv)
             self.assertEqual(mixed_rep["overall_status"], "violation")
@@ -692,6 +701,7 @@ class TestCoverageSemantics(unittest.TestCase):
             {
                 "inventory_version": 1,
                 "supervisor": "launchd",
+                "scan_status": "complete",
                 "entries": [
                     {"id": "/Users/alice/.config/app/main.conf", "kind": "file", "writer": "tendcf"},
                     {"id": "/Users/alice/.config/app/stray.conf", "kind": "file", "writer": "operator"},
@@ -707,6 +717,7 @@ class TestCoverageSemantics(unittest.TestCase):
             {
                 "inventory_version": 1,
                 "supervisor": "launchd",
+                "scan_status": "complete",
                 "entries": [
                     {"id": "/Users/alice/.config/app/main.conf", "kind": "file", "writer": "tendcf"},
                     {
@@ -721,6 +732,8 @@ class TestCoverageSemantics(unittest.TestCase):
         self.assertEqual(r_unknown["domains"]["capsule"]["unknown_entries"], 1)
         self.assertEqual(r_unknown["domains"]["capsule"]["extra_scan"], "incomplete")
         self.assertIsNone(r_unknown["domains"]["capsule"]["extra_entries"])
+        self.assertIsNone(r_unknown["domains"]["capsule"]["two_writers"])
+        self.assertIsNone(r_unknown["domains"]["capsule"]["unmet_absence"])
 
         # (c) two_writers > 0 -> violation
         r_two = ee.build_extra_entries_report(
@@ -728,6 +741,7 @@ class TestCoverageSemantics(unittest.TestCase):
             {
                 "inventory_version": 1,
                 "supervisor": "launchd",
+                "scan_status": "complete",
                 "entries": [
                     {
                         "id": "/Users/alice/.config/app/main.conf",
@@ -747,6 +761,7 @@ class TestCoverageSemantics(unittest.TestCase):
             {
                 "inventory_version": 1,
                 "supervisor": "launchd",
+                "scan_status": "complete",
                 "entries": [
                     {"id": "/Users/alice/.config/app/main.conf", "kind": "file", "writer": "tendcf"},
                     {"id": "/Users/alice/.config/app/removed.conf", "kind": "file", "writer": "tendcf"},
@@ -781,6 +796,7 @@ class TestCoverageSemantics(unittest.TestCase):
             {
                 "inventory_version": 1,
                 "supervisor": "launchd",
+                "scan_status": "complete",
                 "entries": [
                     {"id": "com.example.migrated", "kind": "service", "domain": "legacy-apps", "writer": "cfengine"},
                     {"id": "com.example.todo1", "kind": "service", "domain": "legacy-apps", "writer": "operator"},
@@ -804,6 +820,7 @@ class TestCoverageSemantics(unittest.TestCase):
             {
                 "inventory_version": 1,
                 "supervisor": "launchd",
+                "scan_status": "complete",
                 "entries": [
                     {
                         "id": "com.example.migrated",
@@ -824,6 +841,7 @@ class TestCoverageSemantics(unittest.TestCase):
             {
                 "inventory_version": 1,
                 "supervisor": "launchd",
+                "scan_status": "complete",
                 "entries": [
                     {"id": "com.example.migrated", "kind": "service", "domain": "legacy-apps", "writer": "cfengine"},
                     {"id": "com.example.tombstone", "kind": "service", "domain": "legacy-apps", "writer": "cfengine"},
@@ -834,7 +852,7 @@ class TestCoverageSemantics(unittest.TestCase):
         self.assertEqual(r_ua["domains"]["legacy-apps"]["unmet_absence"], 1)
 
     def test_deliberately_unmanaged_never_claims_zero_extras_but_flags_violations(self) -> None:
-        # Pure deliberately-unmanaged with observed extras -> unmanaged, extra_entries is None.
+        # Pure deliberately-unmanaged with observed extras -> unmanaged, all scan counters None.
         goal_clean = _make_goal(
             supervisor="launchd",
             extra_domains={"vendor-os": {"coverage": "deliberately-unmanaged"}},
@@ -844,6 +862,7 @@ class TestCoverageSemantics(unittest.TestCase):
             {
                 "inventory_version": 1,
                 "supervisor": "launchd",
+                "scan_status": "complete",
                 "entries": [
                     {"id": "com.apple.spotlight", "kind": "service", "domain": "vendor-os", "writer": "apple"},
                     {"id": "com.apple.finder", "kind": "service", "domain": "vendor-os", "writer": "apple"},
@@ -854,10 +873,12 @@ class TestCoverageSemantics(unittest.TestCase):
         self.assertEqual(vd["domain_status"], "unmanaged")
         self.assertEqual(vd["extra_scan"], "not-run")
         self.assertIsNone(vd["extra_entries"])
+        self.assertIsNone(vd["two_writers"])
+        self.assertIsNone(vd["unmet_absence"])
         self.assertIsNone(vd["migration_completion_pct"])
         self.assertEqual(r_clean["overall_status"], "clean")
 
-        # deliberately-unmanaged with a declared tombstone still present -> violation!
+        # N5 / §9.7: deliberately-unmanaged domain declaring entries is a schema violation (exit 2).
         goal_with_decl = _make_goal(
             supervisor="launchd",
             extra_domains={
@@ -866,32 +887,23 @@ class TestCoverageSemantics(unittest.TestCase):
                     "entries": {
                         "service": {
                             "com.example.bad": {"state": "absent"},
-                            "com.example.shared": _launchd_service(),
                         }
                     },
                 }
             },
         )
-        r_ua = ee.build_extra_entries_report(
-            goal_with_decl,
-            {
-                "inventory_version": 1,
-                "supervisor": "launchd",
-                "entries": [
-                    {"id": "com.example.bad", "kind": "service", "domain": "vendor-os", "writer": "third-party"},
-                    {"id": "com.example.shared", "kind": "service", "domain": "vendor-os", "writer": "cfengine"},
-                ],
-            },
-        )
-        self.assertEqual(r_ua["domains"]["vendor-os"]["domain_status"], "violation")
-        self.assertEqual(r_ua["domains"]["vendor-os"]["unmet_absence"], 1)
-        self.assertIsNone(r_ua["domains"]["vendor-os"]["extra_entries"])
+        with self.assertRaises(ee.InvalidInputError) as ctx_decl:
+            ee.validate_goal_file(goal_with_decl)
+        self.assertEqual(ctx_decl.exception.reason_code, "invalid_domain")
 
+        # Observed two-writers or unmet-absence inside deliberately-unmanaged STILL flags violation
+        # in findings + domain_status while keeping partial count fields null (B3/R3d).
         r_tw = ee.build_extra_entries_report(
-            goal_with_decl,
+            goal_clean,
             {
                 "inventory_version": 1,
                 "supervisor": "launchd",
+                "scan_status": "complete",
                 "entries": [
                     {
                         "id": "com.example.shared",
@@ -903,8 +915,9 @@ class TestCoverageSemantics(unittest.TestCase):
             },
         )
         self.assertEqual(r_tw["domains"]["vendor-os"]["domain_status"], "violation")
-        self.assertEqual(r_tw["domains"]["vendor-os"]["two_writers"], 1)
+        self.assertIsNone(r_tw["domains"]["vendor-os"]["two_writers"])
         self.assertIsNone(r_tw["domains"]["vendor-os"]["extra_entries"])
+        self.assertEqual(r_tw["domains"]["vendor-os"]["findings"][0]["category"], "two_writers")
 
 
 # ---------------------------------------------------------------------------
@@ -936,7 +949,12 @@ class TestBurndownComparison(unittest.TestCase):
         ]
         return ee.build_extra_entries_report(
             goal,
-            {"inventory_version": 1, "supervisor": "launchd", "entries": inv_entries},
+            {
+                "inventory_version": 1,
+                "supervisor": "launchd",
+                "scan_status": "complete",
+                "entries": inv_entries,
+            },
         )
 
     def test_burndown_progress(self) -> None:
@@ -1049,7 +1067,7 @@ class TestBurndownComparison(unittest.TestCase):
     def test_burndown_rejects_cross_host_comparison(self) -> None:
         g1 = _make_goal(host=HOST_A, supervisor="launchd")
         g2 = _make_goal(host=HOST_B, supervisor="launchd")
-        inv = {"inventory_version": 1, "supervisor": "launchd", "entries": []}
+        inv = {"inventory_version": 1, "supervisor": "launchd", "scan_status": "complete", "entries": []}
         r1 = ee.build_extra_entries_report(g1, inv)
         r2 = ee.build_extra_entries_report(g2, inv)
         with self.assertRaises(ee.InvalidInputError) as ctx:
@@ -1075,6 +1093,7 @@ class TestBurndownComparison(unittest.TestCase):
             {
                 "inventory_version": 1,
                 "supervisor": "launchd",
+                "scan_status": "complete",
                 "entries": [
                     {"id": "/Users/alice/.config/app/main.conf", "kind": "file", "writer": "tendcf"}
                 ],
@@ -1088,6 +1107,7 @@ class TestBurndownComparison(unittest.TestCase):
             {
                 "inventory_version": 1,
                 "supervisor": "launchd",
+                "scan_status": "complete",
                 "entries": [
                     {"id": "/Users/alice/.config/app/main.conf", "kind": "file", "writer": "tendcf"},
                     {
@@ -1132,6 +1152,7 @@ class TestBurndownComparison(unittest.TestCase):
                     sys.executable,
                     "-I",
                     "-S",
+                    "-B",
                     "-W",
                     "error",
                     script,
@@ -1167,6 +1188,7 @@ class TestBurndownComparison(unittest.TestCase):
             {
                 "inventory_version": 1,
                 "supervisor": "launchd",
+                "scan_status": "complete",
                 "entries": [
                     {"id": "/Users/alice/.config/app/main.conf", "kind": "file", "writer": "tendcf"}
                 ],
@@ -1177,6 +1199,7 @@ class TestBurndownComparison(unittest.TestCase):
             {
                 "inventory_version": 1,
                 "supervisor": "launchd",
+                "scan_status": "complete",
                 "entries": [
                     {"id": "/Users/alice/.config/app/main.conf", "kind": "file", "writer": "tendcf"},
                     {
@@ -1208,6 +1231,7 @@ class TestBurndownComparison(unittest.TestCase):
             {
                 "inventory_version": 1,
                 "supervisor": "launchd",
+                "scan_status": "complete",
                 "entries": [
                     {"id": "/Users/alice/.config/app/main.conf", "kind": "file", "writer": "tendcf"},
                     {"id": "/Users/alice/.outside/stray1.conf", "kind": "file", "writer": "tendcf"},
@@ -1220,6 +1244,7 @@ class TestBurndownComparison(unittest.TestCase):
             {
                 "inventory_version": 1,
                 "supervisor": "launchd",
+                "scan_status": "complete",
                 "entries": [
                     {"id": "/Users/alice/.config/app/main.conf", "kind": "file", "writer": "tendcf"},
                     {"id": "/Users/alice/.outside/stray1.conf", "kind": "file", "writer": "tendcf"},
@@ -1288,7 +1313,7 @@ class TestSafetyOpacityAndCli(unittest.TestCase):
             supervisor="launchd",
             extra_domains={"bad": {"coverage": "mostly-managed"}},
         )
-        inv = {"inventory_version": 1, "supervisor": "launchd", "entries": []}
+        inv = {"inventory_version": 1, "supervisor": "launchd", "scan_status": "complete", "entries": []}
         with self.assertRaises(ee.InvalidInputError) as ctx:
             ee.build_extra_entries_report(bad_goal, inv)
         self.assertEqual(ctx.exception.reason_code, "invalid_coverage")
@@ -1336,6 +1361,7 @@ class TestSafetyOpacityAndCli(unittest.TestCase):
         partial_inv = {
             "inventory_version": 1,
             "supervisor": "launchd",
+            "scan_status": "complete",
             "domains": {"dom-a": {"scan_status": "complete", "entries": []}},
         }
         report = ee.build_extra_entries_report(goal_two, partial_inv)
@@ -1343,8 +1369,16 @@ class TestSafetyOpacityAndCli(unittest.TestCase):
         self.assertEqual(report["domains"]["dom-a"]["domain_status"], "clean")
         self.assertEqual(report["domains"]["dom-b"]["domain_status"], "violation")
         self.assertIsNone(report["domains"]["dom-b"]["extra_entries"])
+        self.assertIsNone(report["domains"]["dom-b"]["two_writers"])
+        self.assertIsNone(report["domains"]["dom-b"]["unmet_absence"])
         self.assertEqual(report["domains"]["dom-b"]["extra_scan"], "not-run")
         self.assertEqual(report["domains"]["dom-b"]["unknown_entries"], 1)
+        # B3/R3d: summary totals MUST be null when any contributing domain is not-run/incomplete!
+        self.assertIsNone(report["summary"]["total_extra_entries"])
+        self.assertIsNone(report["summary"]["not_yet_migrated_backlog"])
+        self.assertIsNone(report["summary"]["total_two_writers"])
+        self.assertIsNone(report["summary"]["total_unmet_absence"])
+        self.assertIsNone(report["summary"]["total_unknown_entries"])
 
     def test_refuse_symlink_path_traversal_and_non_regular_input(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1424,6 +1458,7 @@ class TestSafetyOpacityAndCli(unittest.TestCase):
         self.assertIn("unclaimed_local_artifact", serialized)
 
     def test_domain_coverage_row_projection_matches_report_row_schema(self) -> None:
+        # Complete scanned state domains project cleanly; device-trust is excluded (B1).
         goal = _make_goal(
             supervisor="launchd",
             extra_domains={
@@ -1432,12 +1467,12 @@ class TestSafetyOpacityAndCli(unittest.TestCase):
                     "entries": {"service": {"com.example.a": _launchd_service()}},
                 },
                 "migrating": {"coverage": "not-yet-migrated"},
-                "unm": {"coverage": "deliberately-unmanaged"},
             },
         )
         inv = {
             "inventory_version": 1,
             "supervisor": "launchd",
+            "scan_status": "complete",
             "entries": [
                 {"id": "com.example.a", "kind": "service", "domain": "comp", "writer": "cfengine"},
                 {"id": "com.example.b", "kind": "service", "domain": "migrating", "writer": "operator"},
@@ -1451,17 +1486,47 @@ class TestSafetyOpacityAndCli(unittest.TestCase):
             release="release-1.0.0",
         )
         by_dom = {r["domain"]: r for r in rows}
+        self.assertNotIn("device-trust", by_dom)
         self.assertEqual(by_dom["comp"]["extra_scan"], "complete")
         self.assertEqual(by_dom["comp"]["extra_entries"], 0)
         self.assertEqual(by_dom["comp"]["two_writers"], 0)
         self.assertEqual(by_dom["comp"]["unmet_absence"], 0)
         self.assertEqual(by_dom["migrating"]["not_yet_migrated"], 1)
         self.assertEqual(by_dom["migrating"]["extra_entries"], 1)
-        # deliberately-unmanaged has extra_scan='not-run' and MUST omit extra counters!
-        self.assertEqual(by_dom["unm"]["extra_scan"], "not-run")
-        self.assertNotIn("extra_entries", by_dom["unm"])
-        self.assertNotIn("two_writers", by_dom["unm"])
-        self.assertNotIn("unmet_absence", by_dom["unm"])
+
+        # B4: deliberately-unmanaged or incomplete domains MUST be refused rather than fabricating zeros.
+        goal_unm = _make_goal(
+            supervisor="launchd",
+            extra_domains={
+                "comp": {"coverage": "comprehensive"},
+                "unm": {"coverage": "deliberately-unmanaged"},
+            },
+        )
+        rep_unm = ee.build_extra_entries_report(
+            goal_unm,
+            {"inventory_version": 1, "supervisor": "launchd", "scan_status": "complete", "entries": []},
+        )
+        with self.assertRaises(ee.InvalidInputError) as ctx_unm:
+            ee.to_domain_coverage_rows(
+                rep_unm,
+                device="workstation-1",
+                recorded_at="2026-12-18T19:00:00Z",
+                release="release-1.0.0",
+            )
+        self.assertEqual(ctx_unm.exception.reason_code, "cannot_project_unscanned_or_unmanaged_domain")
+
+        rep_inc = ee.build_extra_entries_report(
+            goal,
+            {"inventory_version": 1, "supervisor": "launchd", "scan_status": "incomplete"},
+        )
+        with self.assertRaises(ee.InvalidInputError) as ctx_inc:
+            ee.to_domain_coverage_rows(
+                rep_inc,
+                device="workstation-1",
+                recorded_at="2026-12-18T19:00:00Z",
+                release="release-1.0.0",
+            )
+        self.assertEqual(ctx_inc.exception.reason_code, "cannot_project_unscanned_or_unmanaged_domain")
 
     def test_cli_exit_codes_report_and_diff(self) -> None:
         script = str(_TOOLS_DIR / "extra_entries.py")
@@ -1491,6 +1556,7 @@ class TestSafetyOpacityAndCli(unittest.TestCase):
                     {
                         "inventory_version": 1,
                         "supervisor": "launchd",
+                        "scan_status": "complete",
                         "entries": [
                             {
                                 "id": "com.example.a",
@@ -1508,6 +1574,7 @@ class TestSafetyOpacityAndCli(unittest.TestCase):
                     {
                         "inventory_version": 1,
                         "supervisor": "launchd",
+                        "scan_status": "complete",
                         "entries": [
                             {
                                 "id": "com.example.a",
@@ -1531,7 +1598,7 @@ class TestSafetyOpacityAndCli(unittest.TestCase):
 
             # 1. Clean report -> exit 0
             r0 = subprocess.run(
-                [sys.executable, "-I", "-S", "-W", "error", script, "report", "--goal", str(goal_clean_p), "--inventory", str(inv_clean_p)],
+                [sys.executable, "-I", "-S", "-B", "-W", "error", script, "report", "--goal", str(goal_clean_p), "--inventory", str(inv_clean_p)],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -1541,7 +1608,7 @@ class TestSafetyOpacityAndCli(unittest.TestCase):
 
             # 2. Violation report -> exit 1
             r1 = subprocess.run(
-                [sys.executable, "-I", "-S", "-W", "error", script, "report", "--goal", str(goal_clean_p), "--inventory", str(inv_viol_p)],
+                [sys.executable, "-I", "-S", "-B", "-W", "error", script, "report", "--goal", str(goal_clean_p), "--inventory", str(inv_viol_p)],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -1556,7 +1623,7 @@ class TestSafetyOpacityAndCli(unittest.TestCase):
                 (str(goal_clean_p), str(td_path / "does_not_exist.json")),
             ):
                 r2 = subprocess.run(
-                    [sys.executable, "-I", "-S", "-W", "error", script, "report", "--goal", bad_goal, "--inventory", bad_inv],
+                    [sys.executable, "-I", "-S", "-B", "-W", "error", script, "report", "--goal", bad_goal, "--inventory", bad_inv],
                     capture_output=True,
                     text=True,
                     check=False,
@@ -1566,7 +1633,7 @@ class TestSafetyOpacityAndCli(unittest.TestCase):
             # 4. Diff progress/clean -> exit 0; diff regression -> exit 1
             rep_before_p.write_text(r0.stdout, encoding="utf-8")
             d0 = subprocess.run(
-                [sys.executable, "-I", "-S", "-W", "error", script, "diff", "--before", str(rep_before_p), "--after", str(rep_after_ok_p)],
+                [sys.executable, "-I", "-S", "-B", "-W", "error", script, "diff", "--before", str(rep_before_p), "--after", str(rep_after_ok_p)],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -1574,7 +1641,7 @@ class TestSafetyOpacityAndCli(unittest.TestCase):
             self.assertEqual(d0.returncode, 0, msg=d0.stderr)
 
             d1 = subprocess.run(
-                [sys.executable, "-I", "-S", "-W", "error", script, "diff", "--before", str(rep_before_p), "--after", str(rep_after_reg_p)],
+                [sys.executable, "-I", "-S", "-B", "-W", "error", script, "diff", "--before", str(rep_before_p), "--after", str(rep_after_reg_p)],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -1586,11 +1653,11 @@ class TestSafetyOpacityAndCli(unittest.TestCase):
             # 5. Unreadable inventory (chmod 000 when non-root) -> exit 2
             if hasattr(os, "geteuid") and os.geteuid() != 0:
                 unreadable_p = td_path / "unreadable.json"
-                unreadable_p.write_text('{"inventory_version": 1, "entries": []}\n', encoding="utf-8")
+                unreadable_p.write_text('{"inventory_version": 1, "scan_status": "complete", "entries": []}\n', encoding="utf-8")
                 os.chmod(unreadable_p, 0)
                 try:
                     ru = subprocess.run(
-                        [sys.executable, "-I", "-S", "-W", "error", script, "report", "--goal", str(goal_clean_p), "--inventory", str(unreadable_p)],
+                        [sys.executable, "-I", "-S", "-B", "-W", "error", script, "report", "--goal", str(goal_clean_p), "--inventory", str(unreadable_p)],
                         capture_output=True,
                         text=True,
                         check=False,
@@ -1616,6 +1683,7 @@ class TestSafetyOpacityAndCli(unittest.TestCase):
         dup_inv = {
             "inventory_version": 1,
             "supervisor": "systemd",
+            "scan_status": "complete",
             "entries": [
                 {"id": "app-web.service", "kind": "service", "domain": "supervision", "writer": "cfengine"},
                 {"id": "app-web.service", "kind": "service", "domain": "supervision", "writer": "cfengine"},
@@ -1717,6 +1785,7 @@ class TestSafetyOpacityAndCli(unittest.TestCase):
             {
                 "inventory_version": 1,
                 "supervisor": "launchd",
+                "scan_status": "complete",
                 "entries": [
                     {
                         "id": "com.tendcf.caddy.main",
@@ -1737,6 +1806,7 @@ class TestSafetyOpacityAndCli(unittest.TestCase):
             {
                 "inventory_version": 1,
                 "supervisor": "launchd",
+                "scan_status": "complete",
                 "entries": [
                     {"id": "com.tendcf.caddy.main", "kind": "service", "writer": "cfengine"},
                     {"id": "com.tendcf.caddy.retired", "kind": "service", "writer": "cfengine"},
@@ -1745,6 +1815,204 @@ class TestSafetyOpacityAndCli(unittest.TestCase):
         )
         self.assertEqual(r_unmet["overall_status"], "violation")
         self.assertEqual(r_unmet["domains"]["supervision"]["unmet_absence"], 1)
+
+    # ------------------------------------------------------------------
+    # R1 review regression tests (B2, B3, B5, N1, N2, N3, N4, N8)
+    # ------------------------------------------------------------------
+
+    def test_b2_missing_scan_status_refused_top_level_and_per_domain(self) -> None:
+        goal = _make_goal(
+            supervisor="launchd",
+            extra_domains={"apps": {"coverage": "comprehensive"}},
+        )
+        with self.assertRaises(ee.InvalidInputError) as ctx_top:
+            ee.build_extra_entries_report(goal, {"inventory_version": 1, "entries": []})
+        self.assertEqual(ctx_top.exception.reason_code, "invalid_inventory")
+
+        with self.assertRaises(ee.InvalidInputError) as ctx_dom:
+            ee.build_extra_entries_report(
+                goal,
+                {
+                    "inventory_version": 1,
+                    "scan_status": "complete",
+                    "domains": {"apps": {"entries": []}},
+                },
+            )
+        self.assertEqual(ctx_dom.exception.reason_code, "invalid_inventory")
+
+    def test_b5_diff_flags_unresolved_violations_and_persistent_incomplete_scans(self) -> None:
+        goal = _make_goal(
+            supervisor="launchd",
+            extra_domains={
+                "apps": {
+                    "coverage": "comprehensive",
+                    "entries": {
+                        "service": {
+                            "com.example.a": _launchd_service(),
+                            "com.example.b": _launchd_service(),
+                        }
+                    },
+                }
+            },
+        )
+        # D1: two_writers drops from 2 -> 1 while both reports remain violations -> MUST still regress!
+        r_prev = ee.build_extra_entries_report(
+            goal,
+            {
+                "inventory_version": 1,
+                "supervisor": "launchd",
+                "scan_status": "complete",
+                "entries": [
+                    {"id": "com.example.a", "kind": "service", "domain": "apps", "writers": ["cfengine", "homebrew"]},
+                    {"id": "com.example.b", "kind": "service", "domain": "apps", "writers": ["cfengine", "homebrew"]},
+                    {"id": "com.example.x1", "kind": "service", "domain": "apps", "writer": "operator"},
+                    {"id": "com.example.x2", "kind": "service", "domain": "apps", "writer": "operator"},
+                ],
+            },
+        )
+        r_curr = ee.build_extra_entries_report(
+            goal,
+            {
+                "inventory_version": 1,
+                "supervisor": "launchd",
+                "scan_status": "complete",
+                "entries": [
+                    {"id": "com.example.a", "kind": "service", "domain": "apps", "writer": "cfengine"},
+                    {"id": "com.example.b", "kind": "service", "domain": "apps", "writers": ["cfengine", "homebrew"]},
+                    {"id": "com.example.x1", "kind": "service", "domain": "apps", "writer": "operator"},
+                ],
+            },
+        )
+        diff = ee.compare_burndown(r_prev, r_curr)
+        self.assertTrue(diff["has_regressions"])
+        self.assertEqual(diff["overall_trend"], "regression")
+        self.assertIn("two_writers_present", diff["domains"]["apps"]["regressions"])
+        self.assertEqual(diff["domains"]["apps"]["two_writers_delta"], -1)
+
+        # D5: comprehensive domain incomplete in both snapshots with unknown_entries 2 -> 1 -> STILL regression!
+        r_inc2 = ee.build_extra_entries_report(
+            goal,
+            {
+                "inventory_version": 1,
+                "supervisor": "launchd",
+                "scan_status": "complete",
+                "entries": [
+                    {"id": "com.example.a", "kind": "service", "domain": "apps", "ownership_known": False},
+                    {"id": "com.example.b", "kind": "service", "domain": "apps", "ownership_known": False},
+                ],
+            },
+        )
+        r_inc1 = ee.build_extra_entries_report(
+            goal,
+            {
+                "inventory_version": 1,
+                "supervisor": "launchd",
+                "scan_status": "complete",
+                "entries": [
+                    {"id": "com.example.a", "kind": "service", "domain": "apps", "writer": "cfengine"},
+                    {"id": "com.example.b", "kind": "service", "domain": "apps", "ownership_known": False},
+                ],
+            },
+        )
+        diff_inc = ee.compare_burndown(r_inc2, r_inc1)
+        self.assertTrue(diff_inc["has_regressions"])
+        self.assertEqual(diff_inc["overall_trend"], "regression")
+        self.assertIn("comprehensive_scan_incomplete", diff_inc["domains"]["apps"]["regressions"])
+        self.assertIn("unknown_entries_present", diff_inc["domains"]["apps"]["regressions"])
+        self.assertEqual(diff_inc["domains"]["apps"]["unknown_entries_delta"], -1)
+
+    def test_n1_n2_fifo_and_symlinked_parent_dir_fail_closed_without_hanging(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            # N1: FIFO fails closed immediately via O_NONBLOCK + S_ISREG.
+            fifo_p = td_path / "pipe.json"
+            os.mkfifo(fifo_p)
+            with self.assertRaises(ee.InvalidInputError) as ctx_fifo:
+                ee.load_json_file(fifo_p)
+            self.assertEqual(ctx_fifo.exception.reason_code, "non_regular_input_file")
+
+            # N2: Symlinked parent directory fails closed with symlink_input_refused.
+            real_dir = td_path / "real_dir"
+            real_dir.mkdir()
+            (real_dir / "data.json").write_text('{"ok": true}\n', encoding="utf-8")
+            sym_dir = td_path / "sym_dir"
+            os.symlink(real_dir, sym_dir)
+            with self.assertRaises(ee.InvalidInputError) as ctx_sym_parent:
+                ee.load_json_file(sym_dir / "data.json")
+            self.assertEqual(ctx_sym_parent.exception.reason_code, "symlink_input_refused")
+
+    def test_n3_n4_n8_privileged_transition_matched_regression_and_status_consistency(self) -> None:
+        # N3: deliberately-unmanaged -> comprehensive flags privileged_transition (never plain progress).
+        g_unm = _make_goal(
+            supervisor="launchd",
+            extra_domains={"apps": {"coverage": "deliberately-unmanaged"}},
+        )
+        g_comp = _make_goal(
+            supervisor="launchd",
+            extra_domains={"apps": {"coverage": "comprehensive"}},
+        )
+        r_unm = ee.build_extra_entries_report(
+            g_unm,
+            {"inventory_version": 1, "supervisor": "launchd", "scan_status": "complete", "entries": []},
+        )
+        r_comp = ee.build_extra_entries_report(
+            g_comp,
+            {"inventory_version": 1, "supervisor": "launchd", "scan_status": "complete", "entries": []},
+        )
+        diff_priv = ee.compare_burndown(r_unm, r_comp)
+        self.assertTrue(diff_priv["domains"]["apps"]["privileged_transition"])
+        self.assertEqual(diff_priv["domains"]["apps"]["domain_trend"], "privileged-transition")
+        self.assertEqual(diff_priv["summary"]["privileged_transitions"], 1)
+
+        # N4: drop in matched_present / rise in missing_present flags regression.
+        g_two = _make_goal(
+            supervisor="launchd",
+            extra_domains={
+                "apps": {
+                    "coverage": "comprehensive",
+                    "entries": {
+                        "service": {
+                            "com.example.a": _launchd_service(),
+                            "com.example.b": _launchd_service(),
+                        }
+                    },
+                }
+            },
+        )
+        r_both = ee.build_extra_entries_report(
+            g_two,
+            {
+                "inventory_version": 1,
+                "supervisor": "launchd",
+                "scan_status": "complete",
+                "entries": [
+                    {"id": "com.example.a", "kind": "service", "domain": "apps", "writer": "cfengine"},
+                    {"id": "com.example.b", "kind": "service", "domain": "apps", "writer": "cfengine"},
+                ],
+            },
+        )
+        r_one_missing = ee.build_extra_entries_report(
+            g_two,
+            {
+                "inventory_version": 1,
+                "supervisor": "launchd",
+                "scan_status": "complete",
+                "entries": [
+                    {"id": "com.example.a", "kind": "service", "domain": "apps", "writer": "cfengine"},
+                ],
+            },
+        )
+        diff_drop = ee.compare_burndown(r_both, r_one_missing)
+        self.assertTrue(diff_drop["has_regressions"])
+        self.assertIn("matched_present_decreased", diff_drop["domains"]["apps"]["regressions"])
+        self.assertIn("missing_present_increased", diff_drop["domains"]["apps"]["regressions"])
+
+        # N8: tampered comprehensive/complete report claiming domain_status='clean' with extra_entries=5 rejected.
+        tampered = json.loads(json.dumps(r_both))
+        tampered["domains"]["apps"]["extra_entries"] = 5
+        with self.assertRaises(ee.InvalidInputError) as ctx_n8:
+            ee.compare_burndown(r_both, tampered)
+        self.assertEqual(ctx_n8.exception.reason_code, "inconsistent_report")
 
 
 if __name__ == "__main__":

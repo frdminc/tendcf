@@ -146,6 +146,11 @@ jobs:
       - name: NixOS passthrough contract tests (stdlib leg)
         run: python3 -I -S -B -W error -m unittest discover -s tests/passthrough -v
 
+      # Pure-stdlib Stage 11 / D28 per-domain extra-entry reporter & burn-down comparator
+      # (tools/extra_entries.py): runs under isolated stdlib-only python3 -I -S -B -W error.
+      - name: Extra-entries reporter and burn-down tests
+        run: python3 -I -S -B -W error -m unittest discover -s tests/unit_classifier -p test_extra_entries.py -v
+
       # Linux installer hardening contract & hermetic tests (#53, #57, #58).
       - name: Linux installer contract tests
         run: python3 -I -m unittest discover -s tests/deploy -v
