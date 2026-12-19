@@ -2019,8 +2019,11 @@ def build_extra_entries_report(goal_doc: Any, inventory_doc: Any) -> dict[str, A
             elif cat == "unmet_absence":
                 summary["total_unmet_absence"] += 1
 
-    # B3 / R3d: a partial count is NEVER reported as a total! Null all scan-dependent
+    # B3 / B7 / R3d: a partial count is NEVER reported as a total! Null all scan-dependent
     # summary totals whenever any contributing non-unmanaged domain is incomplete or not-run.
+    # Also null total_two_writers and total_unmet_absence whenever any deliberately-unmanaged
+    # domain is present (its extra_scan is "not-run" and it can still emit two_writers /
+    # unmet_absence findings, so integer totals would omit DU findings or report a partial bound).
     if any_incomplete_non_unmanaged:
         summary["total_extra_entries"] = None
         summary["not_yet_migrated_backlog"] = None
@@ -2032,6 +2035,9 @@ def build_extra_entries_report(goal_doc: Any, inventory_doc: Any) -> dict[str, A
         summary["migration_completion_pct"] = _compute_migration_pct(
             pct_migrated_total, pct_extra_total
         )
+        if summary["domains_deliberately_unmanaged"] > 0:
+            summary["total_two_writers"] = None
+            summary["total_unmet_absence"] = None
 
     if summary["domains_violation"] > 0 or undeclared_out:
         overall_status = "violation"

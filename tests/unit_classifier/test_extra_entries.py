@@ -2014,6 +2014,51 @@ class TestSafetyOpacityAndCli(unittest.TestCase):
             ee.compare_burndown(r_both, tampered)
         self.assertEqual(ctx_n8.exception.reason_code, "inconsistent_report")
 
+    def test_b7_du_domain_two_writers_and_unmet_absence_nulls_summary_totals(self) -> None:
+        # B7 regression (Probe U1): a deliberately-unmanaged domain carrying a two-writers
+        # finding next to a clean comprehensive domain must NOT produce non-null
+        # summary.total_two_writers == 0 / summary.total_unmet_absence == 0.
+        goal = _make_goal(
+            supervisor="launchd",
+            extra_domains={
+                "apps": {
+                    "coverage": "comprehensive",
+                    "entries": {"service": {"com.example.a": _launchd_service()}},
+                },
+                "vendor": {"coverage": "deliberately-unmanaged"},
+            },
+        )
+        inv_tw = {
+            "inventory_version": 1,
+            "supervisor": "launchd",
+            "scan_status": "complete",
+            "domains": {
+                "apps": {
+                    "scan_status": "complete",
+                    "entries": [
+                        {"id": "com.example.a", "kind": "service", "writer": "cfengine"},
+                    ],
+                },
+                "vendor": {
+                    "scan_status": "complete",
+                    "entries": [
+                        {"id": "com.vendor.v", "kind": "service", "verdict": "two-writers"},
+                    ],
+                },
+            },
+        }
+        rep_tw = ee.build_extra_entries_report(goal, inv_tw)
+        self.assertEqual(rep_tw["overall_status"], "violation")
+        self.assertEqual(rep_tw["domains"]["vendor"]["domain_status"], "violation")
+        self.assertEqual(rep_tw["domains"]["vendor"]["extra_scan"], "not-run")
+        self.assertIsNone(rep_tw["domains"]["vendor"]["two_writers"])
+        self.assertEqual(rep_tw["summary"]["domains_violation"], 1)
+        self.assertIsNone(rep_tw["summary"]["total_two_writers"])
+        self.assertIsNone(rep_tw["summary"]["total_unmet_absence"])
+        self.assertTrue(
+            any(f["category"] == "two_writers" for f in rep_tw["domains"]["vendor"]["findings"])
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
