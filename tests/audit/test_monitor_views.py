@@ -725,7 +725,7 @@ class TestStage9MonitorViews(unittest.TestCase):
             self.assertTrue(tablet["is_lagging"])
             self.assertEqual(tablet["lag_status"], "no_convergence_report")
 
-            # Clock skew when now_utc is earlier than mac's converged_at
+            # Clock skew when now_utc is earlier than mac's converged_at (hold (a): never silently healthy)
             res_skew = monitor_views.fleet_convergence_status(
                 db_path,
                 now_utc="2026-12-18T14:40:00Z",
@@ -735,7 +735,10 @@ class TestStage9MonitorViews(unittest.TestCase):
             self.assertEqual(mac_skew["convergence_age_seconds"], -300)
             self.assertTrue(mac_skew["clock_skew"])
             self.assertEqual(mac_skew["lag_status"], "clock_skew")
-            self.assertFalse(mac_skew["is_lagging"])
+            self.assertEqual(mac_skew["lag_reasons"], ["clock_skew"])
+            self.assertTrue(mac_skew["is_lagging"])
+            self.assertEqual(res_skew["counts"]["lagging"], 1)
+            self.assertEqual(res_skew["counts"]["clock_skew"], 1)
 
     def test_failing_and_blocked_promises_never_conflates_interlock_with_error(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -922,7 +925,8 @@ class TestStage9MonitorViews(unittest.TestCase):
             self.assertEqual(summary["promises"]["totals"]["error_count"], 1)
             self.assertEqual(summary["promises"]["totals"]["blocked_by_interlock_count"], 3)
 
-            # Healthy single-device view -> display_halt_class is None
+            # Single-device view for mac-workstation: complete scan has two_writers=1, extra_entries=2
+            # so multi-writer skew surfaces as needs-owner (never silently healthy)
             mac_summary = monitor_views.fleet_health_summary(
                 db_path,
                 now_utc=NOW_UTC,
@@ -930,7 +934,7 @@ class TestStage9MonitorViews(unittest.TestCase):
                 target_release="2026-12-18-002",
                 device="mac-workstation",
             )
-            self.assertIsNone(mac_summary["display_halt_class"])
+            self.assertEqual(mac_summary["display_halt_class"], "needs-owner")
 
             # Verify integrity halt class on equivocated release stamp
             equiv_dir = root / "equiv"
@@ -1882,6 +1886,230 @@ class TestStage9MonitorViews(unittest.TestCase):
                 self.assertEqual(len(raw_prom), 1)
                 self.assertEqual(raw_prom[0]["first_seen_at"], "2026-12-18T14:00:00Z")
                 self.assertEqual(raw_prom[0]["last_seen_at"], "2026-12-18T14:00:00.5Z")
+
+    def test_clock_skew_future_converged_at_is_lagging_and_never_healthy(self) -> None:
+        """Future-dated converged_at/recorded_at must mark the device lagging and non-healthy (hold (a))."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db_path = root / "skew.sqlite"
+            jsonl = root / "skew.jsonl"
+            app_accept, dec_digest = _make_per_change_approval(
+                target_key=HOST_KEY_MAC,
+                proposed_sha256=H_GOAL_2,
+                verdict="accept",
+                ceremony_class="privileged",
+                approval_seq=1,
+            )
+            _write_chain(
+                jsonl,
+                host="future-host",
+                events=[
+                    (
+                        "consent_decision",
+                        {
+                            "verdict": "accept",
+                            "key_id": OWNER_KEY,
+                            "decided_at": "2026-12-18T14:05:00Z",
+                            "decision_sha256": dec_digest,
+                            "ceremony_class": "privileged",
+                        },
+                        "2026-12-18T14:05:01Z",
+                        100,
+                    ),
+                    (
+                        "release_decision",
+                        {
+                            "release": "2026-12-18-002",
+                            "release_sha256": H_REL_2,
+                            "goal_sha256": H_GOAL_2,
+                            "projection_sha256": H_PROJ_2,
+                            "verdict": "pass",
+                        },
+                        "2026-12-18T14:06:00Z",
+                        200,
+                    ),
+                ],
+            )
+            rep_rows = root / "future_rows.jsonl"
+            _write_jsonl_rows(
+                rep_rows,
+                [
+                    {
+                        "row_type": "domain_coverage",
+                        "device": "future-host",
+                        "recorded_at": "2099-01-01T00:00:00Z",
+                        "release": "2026-12-18-002",
+                        "domain": "services",
+                        "managed": 5,
+                        "not_yet_migrated": 0,
+                        "deliberately_unmanaged": 0,
+                        "extra_scan": "complete",
+                        "extra_entries": 0,
+                        "two_writers": 0,
+                        "unmet_absence": 0,
+                    },
+                    {
+                        "row_type": "device_convergence",
+                        "device": "future-host",
+                        "recorded_at": "2099-01-01T00:00:00Z",
+                        "release": "2026-12-18-002",
+                        "converged_release": "2026-12-18-002",
+                        "converged_at": "2099-01-01T00:00:00Z",
+                        "complete": True,
+                        "schema_ceiling": 11,
+                        "validator_version": "2026-12-18-001",
+                    },
+                ],
+            )
+            with audit_index.AuditIndex(db_path, scope="fleet") as idx:
+                idx.ingest_jsonl_file(jsonl)
+                idx.ingest_approval_record(
+                    app_accept,
+                    host="future-host",
+                    src="tendcf",
+                    expected_target_key_id=HOST_KEY_MAC,
+                )
+                idx.ingest_report_rows_file(rep_rows)
+
+            summary = monitor_views.fleet_health_summary(
+                db_path,
+                now_utc="2027-06-01T00:00:00Z",
+                lag_threshold_seconds=3600,
+                target_release="2026-12-18-002",
+            )
+            dev = summary["fleet_convergence"]["devices"][0]
+            self.assertTrue(dev["clock_skew"])
+            self.assertTrue(dev["is_lagging"])
+            self.assertEqual(dev["lag_status"], "clock_skew")
+            self.assertEqual(dev["lag_reasons"], ["clock_skew"])
+            self.assertLess(dev["convergence_age_seconds"], 0)
+            self.assertEqual(summary["fleet_convergence"]["counts"]["lagging"], 1)
+            self.assertEqual(summary["fleet_convergence"]["counts"]["clock_skew"], 1)
+            self.assertEqual(summary["fleet_convergence"]["counts"]["converged"], 0)
+            self.assertEqual(summary["display_halt_class"], "needs-reconverge")
+            table = monitor_views.format_table("summary", summary)
+            self.assertIn("needs-reconverge", table)
+            self.assertNotIn("healthy", table)
+
+    def test_complete_scan_drift_counters_and_clean_host_halt_classes(self) -> None:
+        """Complete-scan two_writers/extra_entries/unmet_absence > 0 never report healthy; clean host does."""
+        cases: list[tuple[str, int, int, int, str | None]] = [
+            ("clean-zero", 0, 0, 0, None),
+            ("extra-entries", 2, 0, 0, "needs-reconverge"),
+            ("unmet-absence", 0, 0, 1, "needs-reconverge"),
+            ("two-writers", 0, 1, 0, "needs-owner"),
+        ]
+        for label, extra_entries, two_writers, unmet_absence, expected_halt in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                db_path = root / f"{label}.sqlite"
+                jsonl = root / f"{label}.jsonl"
+                app_accept, dec_digest = _make_per_change_approval(
+                    target_key=HOST_KEY_MAC,
+                    proposed_sha256=H_GOAL_2,
+                    verdict="accept",
+                    ceremony_class="privileged",
+                    approval_seq=1,
+                )
+                _write_chain(
+                    jsonl,
+                    host="clean-host",
+                    events=[
+                        (
+                            "consent_decision",
+                            {
+                                "verdict": "accept",
+                                "key_id": OWNER_KEY,
+                                "decided_at": "2026-12-18T14:05:00Z",
+                                "decision_sha256": dec_digest,
+                                "ceremony_class": "privileged",
+                            },
+                            "2026-12-18T14:05:01Z",
+                            100,
+                        ),
+                        (
+                            "release_decision",
+                            {
+                                "release": "2026-12-18-002",
+                                "release_sha256": H_REL_2,
+                                "goal_sha256": H_GOAL_2,
+                                "projection_sha256": H_PROJ_2,
+                                "verdict": "pass",
+                            },
+                            "2026-12-18T14:06:00Z",
+                            200,
+                        ),
+                    ],
+                )
+                rep_rows = root / "rep_rows.jsonl"
+                _write_jsonl_rows(
+                    rep_rows,
+                    [
+                        {
+                            "row_type": "domain_coverage",
+                            "device": "clean-host",
+                            "recorded_at": "2026-12-18T14:46:00Z",
+                            "release": "2026-12-18-002",
+                            "domain": "services",
+                            "managed": 10,
+                            "not_yet_migrated": 0,
+                            "deliberately_unmanaged": 0,
+                            "extra_scan": "complete",
+                            "extra_entries": extra_entries,
+                            "two_writers": two_writers,
+                            "unmet_absence": unmet_absence,
+                        },
+                        {
+                            "row_type": "device_convergence",
+                            "device": "clean-host",
+                            "recorded_at": "2026-12-18T14:46:00Z",
+                            "release": "2026-12-18-002",
+                            "converged_release": "2026-12-18-002",
+                            "converged_at": "2026-12-18T14:45:00Z",
+                            "complete": True,
+                            "schema_ceiling": 11,
+                            "validator_version": "2026-12-18-001",
+                        },
+                    ],
+                )
+                with audit_index.AuditIndex(db_path, scope="fleet") as idx:
+                    idx.ingest_jsonl_file(jsonl)
+                    idx.ingest_approval_record(
+                        app_accept,
+                        host="clean-host",
+                        src="tendcf",
+                        expected_target_key_id=HOST_KEY_MAC,
+                    )
+                    idx.ingest_report_rows_file(rep_rows)
+
+                summary = monitor_views.fleet_health_summary(
+                    db_path,
+                    now_utc=NOW_UTC,
+                    lag_threshold_seconds=3600,
+                    target_release="2026-12-18-002",
+                )
+                self.assertEqual(summary["display_halt_class"], expected_halt)
+
+    def test_table_formatter_escapes_terminal_control_characters_in_tampered_db(self) -> None:
+        """Tampered DB rows containing ANSI/OSC/C1/BiDi controls never emit raw control chars in table output."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db_path = _build_fleet_fixture(root)
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.execute(
+                    "UPDATE promise_outcomes SET bundle = ? WHERE host = ? AND outcome = ?",
+                    ("x\x1b]0;PWNED\x07\x9b31m\r\n\u202ey", "phone-pixel", "error"),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            data = monitor_views.failing_and_blocked_promises(db_path)
+            rendered = monitor_views.format_table("promises", data)
+            for forbidden in ("\x1b", "\x07", "\x9b", "\r", "\u202e"):
+                self.assertNotIn(forbidden, rendered)
+            self.assertIn("\\x1b]0;PWNED\\x07\\x9b31m\\x0d\\x0a\\u202ey", rendered)
 
 
 if __name__ == "__main__":

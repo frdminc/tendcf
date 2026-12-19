@@ -7,7 +7,7 @@ Runs cleanly under `python3 -I -S` with zero third-party, compiler, or plugin
 imports, and passes `tools/device_boundary_lint.py`.
 
 Core invariants:
-  1. **Strictly read-only (monitor never drives enforcement):**
+  1. **Read-only diagnostic access (monitor never drives enforcement):**
      Opens Stage 7's SQLite index strictly via read-only URI (`?mode=ro`,
      plus `&immutable=1` only when a cleanly-closed WAL-header database has
      zero on-disk `-wal`/`-shm`/`-journal` sidecars) with
@@ -15,11 +15,15 @@ Core invariants:
      uninitialized sidecars (such as a `-wal` file without `-shm`, an empty
      `-shm`, or an orphan `-shm`), stages a pinned private `0o700` read-only
      snapshot copy of the main DB plus any `-wal`/`-journal` sidecar
-     (omitting `-shm`) so SQLite never creates or mutates sidecars in the
-     source directory. Never creates, mutates, checkpoints, or deletes any
-     database, sidecar, or host file in the source directory; works against a
-     `0o444` database (with or without `-wal`) inside a `0o555` directory
-     with identical sha256 and mtime before and after.
+     (omitting `-shm`) so SQLite never creates sidecars in the source
+     directory. Never creates, modifies, checkpoints, or deletes the main
+     database or `-wal` file (works against a `0o444` database, with or
+     without `-wal`, inside a `0o555` directory with identical sha256 and
+     mtime before and after). Note: when an active WAL writer holds an
+     already-existing `-wal` and non-empty `-shm`, SQLite's direct `?mode=ro`
+     reader updates reader read-marks inside the existing `-shm` shared-memory
+     index per standard SQLite WAL reader semantics without touching the main
+     DB or `-wal`.
   2. **Fail closed:**
      Refuses missing, unreadable, symlinked (leaf, ancestor, or sidecar),
      non-regular, empty, truncated, corrupt, or schema-mismatched databases
@@ -754,11 +758,15 @@ def _derive_display_halt_class(
     refused_releases: int,
     revoked_releases: int,
     blocked_by_interlock_count: int,
+    complete_two_writers_total: int = 0,
     error_count: int,
     noncompliant_count: int,
     incomplete_devices: int,
     stale_age_devices: int,
+    clock_skew_devices: int = 0,
     no_convergence_report_devices: int,
+    complete_extra_entries_total: int = 0,
+    complete_unmet_absence_total: int = 0,
     unshipped_events_total: int,
     incomplete_extra_scan_rows: int,
 ) -> str | None:
@@ -782,6 +790,7 @@ def _derive_display_halt_class(
         or refused_releases > 0
         or revoked_releases > 0
         or blocked_by_interlock_count > 0
+        or complete_two_writers_total > 0
     ):
         return "needs-owner"
     if (
@@ -789,7 +798,10 @@ def _derive_display_halt_class(
         or noncompliant_count > 0
         or incomplete_devices > 0
         or stale_age_devices > 0
+        or clock_skew_devices > 0
         or no_convergence_report_devices > 0
+        or complete_extra_entries_total > 0
+        or complete_unmet_absence_total > 0
     ):
         return "needs-reconverge"
     if unshipped_events_total > 0 or incomplete_extra_scan_rows > 0:
@@ -1032,10 +1044,11 @@ class MonitorViews:
                     is_wal_header = hdr[18:20] == b"\x02\x02"
                     self._db_fingerprint = (st_fd.st_dev, st_fd.st_ino, st_fd.st_size, st_fd.st_mtime_ns)
 
-                    # Strictly read-only URI open with ZERO sidecar creation in the source dir:
+                    # Read-only URI open with ZERO sidecar creation in the source dir:
                     # - Cleanly closed WAL DB (zero sidecars): direct `?mode=ro&immutable=1`.
                     # - Active WAL DB with BOTH `-wal` and non-empty `-shm` (no `-journal`):
-                    #   direct `?mode=ro` (sees live WAL commits; both sidecars already exist).
+                    #   direct `?mode=ro` (sees live WAL commits; SQLite updates reader read-marks
+                    #   inside the existing `-shm` mmap without touching the main DB or `-wal`).
                     # - WAL DB with mismatched/uninitialized sidecars (`-wal` without `-shm`,
                     #   empty 0-byte `-shm`, orphan `-shm` without `-wal`, or `-journal` on WAL):
                     #   stage a pinned private `0o700` temp snapshot (omitting `-shm`) so SQLite
@@ -1402,8 +1415,9 @@ class MonitorViews:
                     lag_reasons.append("stale_release")
                 if conv_age_sec > threshold:
                     lag_reasons.append("stale_age")
-                if conv_age_sec < 0:
+                if conv_age_sec < 0 or (report_age_sec is not None and report_age_sec < 0):
                     clock_skew = True
+                    lag_reasons.append("clock_skew")
 
                 if not complete:
                     lag_status = "incomplete"
@@ -2226,12 +2240,38 @@ class MonitorViews:
                 dev_params,
             ).fetchone()
 
+            complete_drift_row = conn.execute(
+                f"""
+                WITH ranked_cov AS (
+                    SELECT
+                        extra_scan,
+                        extra_entries,
+                        two_writers,
+                        unmet_absence,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY host, domain
+                            ORDER BY recorded_at_utc DESC, row_sha256 DESC
+                        ) AS rn
+                    FROM domain_coverage_rows
+                    {dev_where}
+                )
+                SELECT
+                    COALESCE(SUM(CASE WHEN extra_scan = 'complete' THEN two_writers ELSE 0 END), 0) AS two_writers_sum,
+                    COALESCE(SUM(CASE WHEN extra_scan = 'complete' THEN extra_entries ELSE 0 END), 0) AS extra_entries_sum,
+                    COALESCE(SUM(CASE WHEN extra_scan = 'complete' THEN unmet_absence ELSE 0 END), 0) AS unmet_absence_sum
+                FROM ranked_cov
+                WHERE rn = 1
+                """,
+                dev_params,
+            ).fetchone()
+
         conv_devices_all = conv_full["devices"]
         unshipped_total = sum(
             int(d["unshipped_count"])
             for d in conv_devices_all
             if d["unshipped_count"] is not None
         )
+        clock_skew_devices = sum(1 for d in conv_devices_all if d["clock_skew"])
         conv_devices_bounded = conv_devices_all[:cap]
         conv_truncated = len(conv_devices_all) > len(conv_devices_bounded)
 
@@ -2240,6 +2280,15 @@ class MonitorViews:
         quarantine_total = int(stream_row["quarantine_total"]) if stream_row is not None else 0
         unlinked_promises = int(unlinked_row[0]) if unlinked_row is not None else 0
         conflict_stamps = int(conflict_stamps_row[0]) if conflict_stamps_row is not None else 0
+        complete_two_writers_total = (
+            int(complete_drift_row["two_writers_sum"]) if complete_drift_row is not None else 0
+        )
+        complete_extra_entries_total = (
+            int(complete_drift_row["extra_entries_sum"]) if complete_drift_row is not None else 0
+        )
+        complete_unmet_absence_total = (
+            int(complete_drift_row["unmet_absence_sum"]) if complete_drift_row is not None else 0
+        )
 
         conv_counts = conv_full["counts"]
         prom_totals = promises["totals"]
@@ -2257,11 +2306,15 @@ class MonitorViews:
             refused_releases=cons_counts["refused"] + cons_counts["unwitnessed_rejects"],
             revoked_releases=cons_counts["revoked"] + cons_counts["unwitnessed_withdraws"],
             blocked_by_interlock_count=prom_totals["blocked_by_interlock_count"],
+            complete_two_writers_total=complete_two_writers_total,
             error_count=prom_totals["error_count"],
             noncompliant_count=prom_totals["noncompliant_count"],
             incomplete_devices=conv_counts["incomplete"],
             stale_age_devices=conv_counts["stale_age"],
+            clock_skew_devices=clock_skew_devices,
             no_convergence_report_devices=conv_counts["no_convergence_report"],
+            complete_extra_entries_total=complete_extra_entries_total,
+            complete_unmet_absence_total=complete_unmet_absence_total,
             unshipped_events_total=unshipped_total,
             incomplete_extra_scan_rows=cov_totals["extra_scan_counts"]["incomplete"],
         )
@@ -2435,14 +2488,28 @@ def format_json(payload: Mapping[str, Any]) -> str:
     return json.dumps(payload, sort_keys=True, indent=2, ensure_ascii=True)
 
 
+def _sanitize_terminal_text(text: str) -> str:
+    """Escape C0, DEL, C1, and BiDi format control characters for safe terminal table output."""
+    out: list[str] = []
+    for ch in text:
+        cp = ord(ch)
+        if cp < 0x20 or cp == 0x7F or (0x80 <= cp <= 0x9F):
+            out.append(f"\\x{cp:02x}")
+        elif (0x202A <= cp <= 0x202E) or (0x2066 <= cp <= 0x2069) or cp in (0x200E, 0x200F):
+            out.append(f"\\u{cp:04x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def _cell(val: Any) -> str:
     if val is None:
         return "NULL"
     if isinstance(val, bool):
         return "true" if val else "false"
     if isinstance(val, list):
-        return ",".join(str(x) for x in val) if val else "-"
-    return str(val)
+        return ",".join(_sanitize_terminal_text(str(x)) for x in val) if val else "-"
+    return _sanitize_terminal_text(str(val))
 
 
 def _render_ascii_table(headers: Sequence[str], rows: Sequence[Sequence[Any]]) -> str:
@@ -2491,7 +2558,8 @@ def format_table(view_name: str, data: Mapping[str, Any]) -> str:
             f"now_utc={data['now_utc']} threshold_s={data['lag_threshold_seconds']} "
             f"total={data['total_devices']} converged={c['converged']} lagging={c['lagging']} "
             f"incomplete={c['incomplete']} stale_release={c['stale_release']} "
-            f"stale_age={c['stale_age']} no_report={c['no_convergence_report']}"
+            f"stale_age={c['stale_age']} clock_skew={c['clock_skew']} "
+            f"no_report={c['no_convergence_report']}"
         )
         return f"{_render_ascii_table(headers, rows)}\n{footer}"
 
