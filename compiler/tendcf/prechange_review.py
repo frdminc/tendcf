@@ -606,6 +606,15 @@ _CONFLICTING_FAMILY_MARKERS: tuple[tuple[str, str], ...] = (
     ("cohere", "cohere"),
 )
 
+# Short prefixes used strictly for conflict rejection (never positive family recognition),
+# so glued tokens like `openai/opusfoo`, `openai/glm4v`, or `openai/kimik2thinking`
+# cannot bypass conflict detection after positive prefix rules were tightened.
+_CONFLICTING_FAMILY_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("opus", "anthropic"),
+    ("glm", "zhipu"),
+    ("kimi", "moonshot"),
+)
+
 _VERDICT_RESPONSE_KEYS: frozenset[str] = frozenset(
     {
         "verdict",
@@ -996,28 +1005,40 @@ def _contains_secret_or_private_path(value: Any) -> bool:
 
 
 def _contains_secret_in_key_value_pairs(value: Any) -> bool:
-    """Iteratively check mapping entries at any depth for credential-like `key: value` assignments."""
-    stack: list[Any] = [value]
+    """Iteratively check mapping entries at any depth for credential-like `key: value` assignments.
+
+    Carries the enclosing mapping key through nested lists/tuples so structures like
+    `{"auth_token": [987654321]}` or `{"auth_token": [[987654321]]}` retain credential
+    context while benign boolean flags remain permitted.
+    """
+    stack: list[tuple[Any, str | None]] = [(value, None)]
     while stack:
-        current = stack.pop()
+        current, inherited_key = stack.pop()
         if isinstance(current, Mapping):
             for k, v in current.items():
-                if isinstance(k, str):
+                key_ctx = k if isinstance(k, str) else None
+                if key_ctx is not None:
                     if isinstance(v, str):
-                        if _string_contains_secret_or_private_path(f"{k}: {v}"):
+                        if _string_contains_secret_or_private_path(f"{key_ctx}: {v}"):
                             return True
                     elif isinstance(v, (int, float)) and not isinstance(v, bool):
-                        if _string_contains_secret_or_private_path(f"{k}: {v}"):
+                        if _string_contains_secret_or_private_path(f"{key_ctx}: {v}"):
                             return True
-                    elif isinstance(v, (list, tuple)):
-                        for elem in v:
-                            if isinstance(elem, str) and _string_contains_secret_or_private_path(
-                                f"{k}: {elem}"
-                            ):
-                                return True
-                stack.append(v)
+                stack.append((v, key_ctx))
         elif isinstance(current, (list, tuple)):
-            stack.extend(current)
+            for elem in current:
+                if inherited_key is not None:
+                    if isinstance(elem, str) and _string_contains_secret_or_private_path(
+                        f"{inherited_key}: {elem}"
+                    ):
+                        return True
+                    if (
+                        isinstance(elem, (int, float))
+                        and not isinstance(elem, bool)
+                        and _string_contains_secret_or_private_path(f"{inherited_key}: {elem}")
+                    ):
+                        return True
+                stack.append((elem, inherited_key))
     return False
 
 
@@ -1060,8 +1081,9 @@ def normalize_model_family(model_id: str | None) -> str:
     for tok in raw_tokens:
         if tok in _NEUTRAL_GATEWAY_PREFIXES:
             continue
-        if family != "anthropic" and tok.startswith("opus"):
-            return "unknown"
+        for prefix, prefix_fam in _CONFLICTING_FAMILY_PREFIXES:
+            if prefix_fam != family and tok.startswith(prefix):
+                return "unknown"
         for marker, marker_fam in _CONFLICTING_FAMILY_MARKERS:
             if marker_fam != family and marker in tok:
                 return "unknown"
@@ -1835,6 +1857,8 @@ def parse_openai_compatible_verdict(
     strict_cross_family: bool = True,
 ) -> PrechangeReviewResult:
     """Strictly parse an OpenAI-compatible `/v1/chat/completions` JSON response envelope."""
+    if not isinstance(strict_cross_family, bool):
+        raise PrechangeReviewError("config_invalid")
     outer = _strict_loads_object(
         raw_bytes,
         max_bytes=MAX_PRECHANGE_RESPONSE_BYTES,
@@ -2031,6 +2055,8 @@ def review_goal_diff(
             or config.max_response_bytes <= 0
             or config.max_response_bytes > MAX_PRECHANGE_RESPONSE_BYTES
         ):
+            raise PrechangeReviewError("config_invalid")
+        if not isinstance(config.strict_cross_family, bool):
             raise PrechangeReviewError("config_invalid")
 
         if config.strict_cross_family and not cross_family.verified:
