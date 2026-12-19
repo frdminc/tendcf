@@ -54,6 +54,7 @@ import shlex
 import stat
 import sys
 import unicodedata
+import xml.parsers.expat as expat
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -734,12 +735,17 @@ def _validate_source_path_unprivileged(
     *,
     kind: str,
     target: MigrationTarget | None = None,
+    required: bool = False,
 ) -> str | None:
-    """Validate optional legacy `source_path` and refuse system/privileged schedule locations."""
+    """Validate legacy `source_path` and refuse system/privileged schedule locations."""
     if source_path is None:
+        if required:
+            raise MalformedScheduleError(
+                f"{kind}: source_path is required to verify unprivileged user-home origin"
+            )
         return None
     if not isinstance(source_path, str) or not source_path or "\\" in source_path:
-        raise UnsafePathError(f"{kind} source_path {source_path!r} is invalid")
+        raise UnsafePathError(f"{kind} source_path is invalid")
     if is_darwin_unresolved_alias(source_path):
         raise UnsafePathError(f"{kind} source_path {source_path!r} uses an unresolved Darwin alias")
     err = validate_canonical_abs_path(source_path, label=f"{kind} source_path")
@@ -874,13 +880,20 @@ def _sanitize_env_vars(
     raw_env: Mapping[str, str],
     *,
     job_ref: str,
-) -> tuple[tuple[str, ...], dict[str, str]]:
-    """Validate env vars, refuse embedded secret values with L6-opaque diagnostics, return name-only refs.
+) -> tuple[tuple[str, ...], dict[str, str], tuple[str, ...]]:
+    """Validate env vars, refuse embedded secret values with L6-opaque diagnostics.
 
+    Returns `(env_var_names, env_secretspec_map, literal_env_unsupported)`:
+    - Explicit `secretspec:<KEY_NAME>` references are carried in `env_secretspec_map`.
+    - Secret-shaped keys/values raise `EmbeddedSecretError` fail-closed.
+    - Non-secret literal env values are NOT silently rewritten into secretspec lookups (F1);
+      they are recorded in `literal_env_unsupported` so the job routes to `not_migrated`.
     Never includes any environment value or value substring in raised errors or returned data.
     """
     safe_job_ref = _opaque_token(job_ref)
     env_secretspec_map: dict[str, str] = {}
+    all_env_names: list[str] = []
+    literal_unsupported: list[str] = []
     for key in sorted(raw_env):
         val = raw_env[key]
         if not isinstance(key, str) or not isinstance(val, str):
@@ -901,6 +914,7 @@ def _sanitize_env_vars(
                     f"job {safe_job_ref}: invalid environment key name {safe_key!r} (expected ^[A-Z][A-Z0-9_]*$)"
                 )
             env_secretspec_map[key] = ref_match.group(1)
+            all_env_names.append(key)
             continue
 
         if _is_secret_env_key(key) and val != "":
@@ -918,15 +932,21 @@ def _sanitize_env_vars(
             raise MalformedScheduleError(
                 f"job {safe_job_ref}: invalid environment key name {safe_key!r} (expected ^[A-Z][A-Z0-9_]*$)"
             )
-        # Name-only handling: record key name reference, never literal host values.
-        env_secretspec_map[key] = key
+        # F1: never silently rewrite literal env values into secretspec key lookups.
+        all_env_names.append(key)
+        literal_unsupported.append(f"literal_env_value_requires_manual_conversion:{safe_key}")
 
-    return tuple(sorted(env_secretspec_map)), dict(sorted(env_secretspec_map.items()))
+    return (
+        tuple(sorted(all_env_names)),
+        dict(sorted(env_secretspec_map.items())),
+        tuple(sorted(set(literal_unsupported))),
+    )
 
 
 def _check_argv_for_embedded_secrets(argv: Sequence[str], *, job_ref: str) -> None:
-    """Refuse embedded secret tokens inside command arguments with L6-opaque diagnostics."""
+    """Refuse embedded secret tokens inside command arguments (both KEY=VAL and --flag VAL) with L6-opaque diagnostics."""
     safe_job_ref = _opaque_token(job_ref)
+    n = len(argv)
     for idx, arg in enumerate(argv):
         if "=" in arg:
             lhs, rhs = arg.split("=", 1)
@@ -943,12 +963,75 @@ def _check_argv_for_embedded_secrets(argv: Sequence[str], *, job_ref: str) -> No
                     f"(rule={val_rule})"
                 )
         else:
+            # F5: flag-pair check (`--password <next>`, `--api-key <next>`, etc.).
+            if arg.startswith("-"):
+                flag_clean = arg.lstrip("-")
+                if flag_clean and _is_secret_env_key(flag_clean) and idx + 1 < n:
+                    nxt = argv[idx + 1]
+                    if nxt and not nxt.startswith("-") and SECRETSPEC_REF_RE.match(nxt) is None:
+                        raise EmbeddedSecretError(
+                            f"job {safe_job_ref}: refused embedded secret-shaped CLI argument pair at index {idx + 1} "
+                            "(rule=secret_flag_next_arg_value)"
+                        )
             val_rule = _detect_secret_value_rule(arg)
             if val_rule is not None:
                 raise EmbeddedSecretError(
                     f"job {safe_job_ref}: refused embedded secret-shaped CLI argument at index {idx} "
                     f"(rule={val_rule})"
                 )
+
+
+def _check_plist_xml_no_duplicate_dict_keys(raw_bytes: bytes) -> None:
+    """Reject XML entities and duplicate `<key>` siblings inside any plist `<dict>` (F7)."""
+    parser = expat.ParserCreate()
+    dict_stack: list[set[str]] = []
+    in_key = False
+    key_chunks: list[str] = []
+
+    def _forbid_entity(*_args: Any, **_kwargs: Any) -> None:
+        raise MalformedScheduleError("launchd plist XML entity/DTD declarations are forbidden")
+
+    def _start_elem(name: str, _attrs: dict[str, str]) -> None:
+        nonlocal in_key, key_chunks
+        if name == "dict":
+            dict_stack.append(set())
+        elif name == "key" and dict_stack:
+            in_key = True
+            key_chunks = []
+
+    def _end_elem(name: str) -> None:
+        nonlocal in_key
+        if name == "dict":
+            if dict_stack:
+                dict_stack.pop()
+        elif name == "key" and in_key:
+            in_key = False
+            key_text = "".join(key_chunks)
+            if dict_stack:
+                if key_text in dict_stack[-1]:
+                    raise DuplicateScheduleError(
+                        f"launchd plist contains duplicate <key> {_opaque_token(key_text)!r} in <dict>"
+                    )
+                dict_stack[-1].add(key_text)
+
+    def _char_data(data: str) -> None:
+        if in_key:
+            key_chunks.append(data)
+
+    parser.EntityDeclHandler = _forbid_entity
+    parser.UnparsedEntityDeclHandler = _forbid_entity
+    parser.NotationDeclHandler = _forbid_entity
+    parser.ExternalEntityRefHandler = lambda *_a, **_k: (_forbid_entity(), 0)[1]
+    parser.StartElementHandler = _start_elem
+    parser.EndElementHandler = _end_elem
+    parser.CharacterDataHandler = _char_data
+
+    try:
+        parser.Parse(raw_bytes, True)
+    except SchedMigrateError:
+        raise
+    except (expat.ExpatError, ValueError, RecursionError) as exc:
+        raise MalformedScheduleError(f"malformed launchd XML plist: {type(exc).__name__}") from exc
 
 
 def _check_safe_nfc_text(text: str, *, label: str) -> None:
@@ -971,6 +1054,7 @@ def parse_launchd_plist(
     *,
     source_path: str | None = None,
     target: MigrationTarget | None = None,
+    require_source_path: bool = False,
 ) -> ParsedLaunchdJob:
     """Parse and validate a synthetic macOS `launchd` user-agent XML plist."""
     if not isinstance(raw_bytes, (bytes, bytearray)):
@@ -982,12 +1066,16 @@ def parse_launchd_plist(
     if b"<!ENTITY" in raw_bytes or b"<!entity" in raw_bytes:
         raise MalformedScheduleError("launchd plist XML entity declarations are forbidden")
 
-    validated_source = _validate_source_path_unprivileged(source_path, kind="launchd", target=target)
+    validated_source = _validate_source_path_unprivileged(
+        source_path, kind="launchd", target=target, required=require_source_path
+    )
 
     try:
         raw_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise MalformedScheduleError(f"launchd plist is not valid UTF-8: {exc}") from exc
+
+    _check_plist_xml_no_duplicate_dict_keys(bytes(raw_bytes))
 
     try:
         plist = plistlib.loads(bytes(raw_bytes), fmt=plistlib.FMT_XML)
@@ -1042,9 +1130,10 @@ def parse_launchd_plist(
                 f"launchd job {label!r}: 'InitGroups' is privileged and refused"
             )
 
-    # LimitLoadToSessionType -> user-gui vs user-background; System/LoginWindow refused.
+    # LimitLoadToSessionType -> user-gui (default for ~/Library/LaunchAgents Aqua) vs user-background;
+    # System/LoginWindow refused (F4).
     session_type = plist.get("LimitLoadToSessionType")
-    launchd_domain = "user-background"
+    launchd_domain = "user-gui"
     unsupported: list[str] = []
     if session_type is not None:
         if not isinstance(session_type, str):
@@ -1061,14 +1150,15 @@ def parse_launchd_plist(
         else:
             unsupported.append(f"unsupported_session_type:{_opaque_token(session_type)}")
 
-    # EnvironmentVariables checked BEFORE emitting anything (L6 fail-closed on secrets).
+    # EnvironmentVariables checked BEFORE emitting anything (L6 fail-closed on secrets; F1 literal env -> not_migrated).
     raw_env = plist.get("EnvironmentVariables")
     env_names: tuple[str, ...] = ()
     env_map: dict[str, str] = {}
     if raw_env is not None:
         if not isinstance(raw_env, dict):
             raise MalformedScheduleError(f"launchd job {label!r}: EnvironmentVariables must be a dict")
-        env_names, env_map = _sanitize_env_vars(raw_env, job_ref=label)
+        env_names, env_map, literal_env_feats = _sanitize_env_vars(raw_env, job_ref=label)
+        unsupported.extend(literal_env_feats)
 
     # ProgramArguments
     prog_args = plist.get("ProgramArguments")
@@ -1094,17 +1184,19 @@ def parse_launchd_plist(
     if "WorkingDirectory" in plist:
         working_dir = _validate_working_dir(plist["WorkingDirectory"], field_name=f"launchd {label} WorkingDirectory")
 
-    # StandardOutPath / StandardErrorPath
+    # StandardOutPath / StandardErrorPath (still validate E9; route to not_migrated since v11 unit.launchd omits log redirection, F4)
     stdout_path: str | None = None
     stderr_path: str | None = None
     if "StandardOutPath" in plist:
         stdout_path = _validate_log_path(
             plist["StandardOutPath"], field_name=f"launchd {label} StandardOutPath", target=target
         )
+        unsupported.append("unsupported_launchd_log_redirection")
     if "StandardErrorPath" in plist:
         stderr_path = _validate_log_path(
             plist["StandardErrorPath"], field_name=f"launchd {label} StandardErrorPath", target=target
         )
+        unsupported.append("unsupported_launchd_log_redirection")
 
     # StartInterval
     start_interval: int | None = None
@@ -1283,6 +1375,7 @@ def parse_systemd_user_units(
     service_source_path: str | None = None,
     timer_source_path: str | None = None,
     target: MigrationTarget | None = None,
+    require_source_path: bool = False,
 ) -> ParsedSystemdJob:
     """Parse and validate a synthetic Linux systemd user timer + service unit pair."""
     if not isinstance(unit_name, str) or not unit_name:
@@ -1316,14 +1409,17 @@ def parse_systemd_user_units(
         )
 
     src_paths: list[str] = []
-    if timer_source_path is not None:
-        v_tp = _validate_source_path_unprivileged(timer_source_path, kind="systemd", target=target)
+    if timer_text is not None or timer_source_path is not None:
+        v_tp = _validate_source_path_unprivileged(
+            timer_source_path, kind="systemd-timer", target=target, required=require_source_path and timer_text is not None
+        )
         if v_tp is not None:
             src_paths.append(v_tp)
-    if service_source_path is not None:
-        v_sp = _validate_source_path_unprivileged(service_source_path, kind="systemd", target=target)
-        if v_sp is not None:
-            src_paths.append(v_sp)
+    v_sp = _validate_source_path_unprivileged(
+        service_source_path, kind="systemd-service", target=target, required=require_source_path
+    )
+    if v_sp is not None:
+        src_paths.append(v_sp)
 
     svc_sections = parse_systemd_unit_text(service_text, label=service_unit_name)
     if "Service" not in svc_sections:
@@ -1368,14 +1464,16 @@ def parse_systemd_user_units(
             else:
                 unsupported.append(f"unsupported_restart_policy:{_opaque_token(v)}")
         elif k == "Type":
-            if v not in ALLOWED_SYSTEMD_TYPES:
+            # F3: Schema v11 `unit.systemd` renders default `simple` only; non-simple types must not silently change semantics.
+            if v != "simple":
                 unsupported.append(f"unsupported_service_type:{_opaque_token(v)}")
         elif k not in SUPPORTED_SYSTEMD_SERVICE_KEYS:
             unsupported.append(f"unsupported_service_directive:{_opaque_token(k)}")
 
-    # Check Environment= secrets BEFORE anything else (L6 fail-closed).
+    # Check Environment= secrets BEFORE anything else (L6 fail-closed; F1 literal env -> not_migrated).
     raw_env = _parse_systemd_environment_values(env_lines, job_ref=service_unit_name) if env_lines else {}
-    env_names, env_map = _sanitize_env_vars(raw_env, job_ref=service_unit_name)
+    env_names, env_map, literal_env_feats = _sanitize_env_vars(raw_env, job_ref=service_unit_name)
+    unsupported.extend(literal_env_feats)
 
     if not exec_starts:
         raise MalformedScheduleError(f"{service_unit_name}: missing required [Service] ExecStart=")
@@ -1477,6 +1575,7 @@ def parse_systemd_user_units(
             unsupported.append(f"unsupported_install_directive:{_opaque_token(k)}")
 
     if wanted_by is None:
+        unsupported.append("missing_install_wanted_by")
         wanted_by = "timers.target" if timer_unit_name is not None else "default.target"
 
     if description is not None:
@@ -1620,6 +1719,7 @@ def parse_crontab(
     source_path: str | None = None,
     job_id_prefix: str = "cron",
     target: MigrationTarget | None = None,
+    require_source_path: bool = False,
 ) -> list[ParsedCrontabEntry]:
     """Read-only parser for user POSIX crontab text.
 
@@ -1632,6 +1732,8 @@ def parse_crontab(
     """
     if not isinstance(crontab_text, str):
         raise MalformedScheduleError("crontab input must be a string")
+    if not isinstance(job_id_prefix, str) or not job_id_prefix:
+        raise MalformedScheduleError("crontab job_id_prefix must be a non-empty string")
     raw_bytes = crontab_text.encode("utf-8")
     if len(raw_bytes) > MAX_INPUT_BYTES:
         raise MalformedScheduleError(f"crontab exceeds maximum {MAX_INPUT_BYTES} bytes")
@@ -1642,7 +1744,9 @@ def parse_crontab(
         if cp in (0x7F, 0xFFFE, 0xFFFF):
             raise MalformedScheduleError("crontab contains forbidden noncharacter")
 
-    validated_source = _validate_source_path_unprivileged(source_path, kind="crontab", target=target)
+    validated_source = _validate_source_path_unprivileged(
+        source_path, kind="crontab", target=target, required=require_source_path
+    )
 
     entries: list[ParsedCrontabEntry] = []
     active_env: dict[str, str] = {}
@@ -1667,8 +1771,9 @@ def parse_crontab(
             active_env[ek] = ev
             continue
 
-        # Check raw line for obvious secret shapes before routing to `not_migrated`.
-        for tok in stripped.split():
+        # Check raw line for obvious secret shapes (including F5 flag-value pairs) before routing to `not_migrated`.
+        raw_toks = stripped.split()
+        for t_idx, tok in enumerate(raw_toks):
             if "=" in tok:
                 lhs, rhs = tok.split("=", 1)
                 if _is_secret_env_key(lhs.lstrip("-")) and rhs and SECRETSPEC_REF_RE.match(rhs) is None:
@@ -1682,13 +1787,22 @@ def parse_crontab(
                         f"job crontab-line-{line_no}: refused embedded secret-shaped token (rule={val_rule})"
                     )
             else:
+                if tok.startswith("-"):
+                    flag_clean = tok.lstrip("-")
+                    if flag_clean and _is_secret_env_key(flag_clean) and t_idx + 1 < len(raw_toks):
+                        nxt = raw_toks[t_idx + 1]
+                        if nxt and not nxt.startswith("-") and SECRETSPEC_REF_RE.match(nxt) is None:
+                            raise EmbeddedSecretError(
+                                f"job crontab-line-{line_no}: refused embedded secret-shaped flag value "
+                                "(rule=secret_flag_next_arg_value)"
+                            )
                 val_rule = _detect_secret_value_rule(tok)
                 if val_rule is not None:
                     raise EmbeddedSecretError(
                         f"job crontab-line-{line_no}: refused embedded secret-shaped token (rule={val_rule})"
                     )
 
-        env_names, env_map = _sanitize_env_vars(active_env, job_ref=f"crontab-line-{line_no}")
+        env_names, env_map, _ = _sanitize_env_vars(active_env, job_ref=f"crontab-line-{line_no}")
 
         # Non-portable Vixie/BSD `@` nicknames (`@reboot`, `@daily`, etc.).
         if stripped.startswith("@"):
@@ -1885,8 +1999,6 @@ def _build_handback_checklist(
     target: MigrationTarget,
     migrated_unit_ids: list[str],
     not_migrated: list[dict[str, Any]],
-    has_crontab_migrations: bool,
-    tombstone_service_ids: list[str],
     tombstone_file_paths: list[str],
 ) -> tuple[dict[str, Any], ...]:
     steps: list[dict[str, Any]] = [
@@ -1897,7 +2009,8 @@ def _build_handback_checklist(
             "gate": "N5",
             "description": (
                 f"Disable/freeze legacy ade_sched writer for domain {target.domain!r} on host "
-                f"{target.host_id!r} before proposing adoption so two writers never race."
+                f"{target.host_id!r} before proposing adoption, and confirm no legacy "
+                "`launchd-writers.yml` entry still claims any adopted label so two writers never race."
             ),
             "targets": list(migrated_unit_ids),
         },
@@ -1918,8 +2031,9 @@ def _build_handback_checklist(
             "stage": "adopt",
             "gate": "E4",
             "description": (
-                f"Sign and apply the Schema v11 adoption release for domain {target.domain!r} "
-                "(Job A -> Job B + per-change owner consent, zero standing grants), commit the "
+                f"Apply the emitted `launchd_writers_delta` (assigning `writer: cfengine` per adopted label), "
+                f"sign and apply the Schema v11 adoption release for domain {target.domain!r} "
+                "(Job A -> Job B + per-change owner consent), commit the "
                 "new capsule generation, and verify `tendcf-validate doctor` stays clean across "
                 "reconvergence and restart."
             ),
@@ -1944,14 +2058,9 @@ def _build_handback_checklist(
             "description": (
                 "Issue a SEPARATE signed Schema v11 retirement release containing `retirement_tombstones` "
                 "(`state: \"absent\"`) with fresh per-change owner consent to remove distinct retired legacy "
-                "unmanaged files/units (in-place adopted service identities are preserved and never tombstoned)."
-                + (
-                    " Manually remove migrated legacy user crontab blocks once capsule execution is verified."
-                    if has_crontab_migrations
-                    else ""
-                )
+                "unmanaged files (in-place adopted service identities are preserved and never tombstoned)."
             ),
-            "targets": sorted(set(tombstone_service_ids) | set(tombstone_file_paths)),
+            "targets": sorted(set(tombstone_file_paths)),
         },
     ]
     if not_migrated:
@@ -2017,12 +2126,9 @@ def plan_schedule_migration(
     seen_job_ids_folded: set[str] = set()
     seen_service_names: set[str] = set()
     seen_dest_paths_folded: set[str] = set()
-    tombstone_services: dict[str, dict[str, str]] = {}
     tombstone_files: dict[str, dict[str, str]] = {}
     tombstone_files_folded: set[str] = set()
     retained_legacy_files_folded: set[str] = set()
-    manual_retirements: list[dict[str, Any]] = []
-    has_crontab_migrations = False
 
     def _register_unique_id(raw_id: str, *, context: str) -> None:
         folded = canonical_casefold(raw_id)
@@ -2071,7 +2177,10 @@ def plan_schedule_migration(
             if inp.plist_bytes is None:
                 raise MalformedScheduleError(f"launchd input[{idx}] missing plist_bytes")
             parsed_l = parse_launchd_plist(
-                inp.plist_bytes, source_path=inp.source_path, target=target
+                inp.plist_bytes,
+                source_path=inp.source_path,
+                target=target,
+                require_source_path=True,
             )
             _register_unique_id(parsed_l.label, context="launchd")
             _validate_legacy_files(inp.legacy_unmanaged_files, job_ref=parsed_l.label)
@@ -2197,16 +2306,17 @@ def plan_schedule_migration(
                 service_source_path=inp.service_source_path or inp.source_path,
                 timer_source_path=inp.timer_source_path,
                 target=target,
+                require_source_path=True,
             )
             _register_unique_id(parsed_s.service_unit, context="systemd-service")
             if parsed_s.timer_unit is not None:
                 _register_unique_id(parsed_s.timer_unit, context="systemd-timer")
             _validate_legacy_files(inp.legacy_unmanaged_files, job_ref=parsed_s.service_unit)
 
-            # Schema v11 `unit.systemd` renders only a `.service` unit (`enabled`, `restart`,
-            # `wanted_by`). Timer units and periodic triggers (`OnCalendar`, `OnUnitActiveSec`)
-            # cannot be actuated by Schema v11 `service` entries and must be routed to `not_migrated`.
-            schedule_unsupported_s: list[str] = []
+            # F3: Schema v11 has no user-scope systemd manager channel yet (`user_scope_v11_linux_gated`),
+            # and timer triggers / non-simple types / static units cannot be faithfully actuated as
+            # system-level `unit.systemd` entries. Route every systemd user unit to `not_migrated`.
+            schedule_unsupported_s: list[str] = ["systemd_user_scope_channel_unavailable"]
             if parsed_s.timer_unit is not None:
                 schedule_unsupported_s.append("uncompilable_schedule_trigger:systemd_timer")
             if parsed_s.on_calendar:
@@ -2215,94 +2325,28 @@ def plan_schedule_migration(
                 schedule_unsupported_s.append("uncompilable_schedule_trigger:OnUnitActiveSec")
             all_unsupported_s = sorted(set(parsed_s.unsupported_features) | set(schedule_unsupported_s))
 
-            if all_unsupported_s:
-                _retain_legacy_files(inp.legacy_unmanaged_files)
+            _retain_legacy_files(inp.legacy_unmanaged_files)
+            if parsed_s.timer_unit is not None or parsed_s.on_calendar or parsed_s.on_unit_active_sec is not None:
                 reason_s = (
                     "unsupported_systemd_features"
                     if parsed_s.unsupported_features
                     else "uncompilable_schedule_trigger"
                 )
-                not_migrated_items.append(
-                    {
-                        "action_required": "manual_conversion",
-                        "job_id": parsed_s.timer_unit or parsed_s.service_unit,
-                        "source_kind": "systemd",
-                        "source_path": parsed_s.source_paths[0] if parsed_s.source_paths else None,
-                        "unsupported_features": all_unsupported_s,
-                        "unsupported_reason": reason_s,
-                    }
-                )
-                continue
-
-            descriptor_s: dict[str, Any] = {
-                "command": list(parsed_s.exec_start),
-                "domain": target.domain,
-                "env_var_names": list(parsed_s.env_var_names),
-                "host_id": target.host_id,
-                "platform": target.platform,
-                "restart": parsed_s.restart,
-                "schedule": {"persistent": parsed_s.persistent},
-                "schema_version": GOAL_FILE_SCHEMA_VERSION,
-                "service_unit": parsed_s.service_unit,
-                "source_kind": "systemd",
-                "unit_id": parsed_s.service_unit,
-                "wanted_by": parsed_s.wanted_by,
-                "working_dir": parsed_s.working_directory,
-            }
-            if parsed_s.description is not None:
-                descriptor_s["description"] = parsed_s.description
-
-            svc_name = _derive_service_name(parsed_s.service_unit)
-            if svc_name in seen_service_names:
-                raise DuplicateScheduleError(
-                    f"derived service name {svc_name!r} collides for systemd unit {parsed_s.service_unit!r}"
-                )
-            seen_service_names.add(svc_name)
-
-            site_service_s: dict[str, Any] = {
-                "bundle": target.effective_bundle,
-                "command": list(parsed_s.exec_start),
-                "domain": target.domain,
-                "hosts": [target.host_id],
-                "managed_by": "cfengine",
-                "name": svc_name,
-                "platform": target.site_platform,
-                "runs_as": target.owner,
-                "systemd": {"unit": parsed_s.service_unit},
-                "working_dir": parsed_s.working_directory,
-            }
-            if parsed_s.description is not None:
-                site_service_s["description"] = parsed_s.description
-            goal_service_s: dict[str, Any] = {
-                "bundle": target.effective_bundle,
-                "command": list(parsed_s.exec_start),
-                "run_as": target.owner,
-                "state": "present",
-                "unit": {
-                    "systemd": {
-                        "enabled": True,
-                        "restart": parsed_s.restart,
-                        "wanted_by": parsed_s.wanted_by,
-                    }
-                },
-                "working_dir": parsed_s.working_directory,
-            }
-            if parsed_s.env_secretspec_map:
-                site_service_s["env"] = dict(parsed_s.env_secretspec_map)
-                goal_service_s["env"] = dict(parsed_s.env_secretspec_map)
-
-            # In-place adoption preserves `parsed_s.service_unit` as the active service identity;
-            # never emit a `state: "absent"` service tombstone for an adopted service.
-            _register_legacy_files(inp.legacy_unmanaged_files)
-            migrated_jobs.append(
+            elif parsed_s.unsupported_features:
+                reason_s = "unsupported_systemd_features"
+            else:
+                reason_s = "systemd_user_scope_channel_unavailable"
+            not_migrated_items.append(
                 {
-                    "unit_id": parsed_s.service_unit,
-                    "service_name": svc_name,
-                    "descriptor": descriptor_s,
-                    "site_service": site_service_s,
-                    "goal_service": goal_service_s,
+                    "action_required": "manual_conversion",
+                    "job_id": parsed_s.timer_unit or parsed_s.service_unit,
+                    "source_kind": "systemd",
+                    "source_path": parsed_s.source_paths[0] if parsed_s.source_paths else None,
+                    "unsupported_features": all_unsupported_s,
+                    "unsupported_reason": reason_s,
                 }
             )
+            continue
 
         elif inp.kind == "crontab":
             if inp.crontab_text is None:
@@ -2312,6 +2356,7 @@ def plan_schedule_migration(
                 source_path=inp.source_path,
                 job_id_prefix=inp.job_id_prefix or "cron",
                 target=target,
+                require_source_path=True,
             )
             if not parsed_cron_list:
                 raise MalformedScheduleError(f"crontab input[{idx}] contains no schedule entries")
@@ -2360,21 +2405,13 @@ def plan_schedule_migration(
             f"{len(not_migrated_items)} schedule(s) remain in not_migrated"
         )
 
-    # Order-independent retirement safety invariants:
-    # 1. Never tombstone any legacy file still referenced by any unmigrated job.
+    # Order-independent retirement safety invariant:
+    # Never tombstone any legacy file still referenced by any unmigrated job.
     for fp in list(tombstone_files):
         norm = darwin_norm_key(fp)
         if norm in retained_legacy_files_folded:
             del tombstone_files[fp]
             tombstone_files_folded.discard(norm)
-
-    # 2. Never emit a `state: "absent"` service tombstone for an adopted service identity.
-    adopted_service_ids_folded = {canonical_casefold(item["unit_id"]) for item in migrated_jobs}
-    tombstone_services = {
-        unit_id: entry
-        for unit_id, entry in tombstone_services.items()
-        if canonical_casefold(unit_id) not in adopted_service_ids_folded
-    }
 
     # Canonical deterministic sorting across all migrated and unmigrated entries.
     migrated_jobs.sort(key=lambda item: item["unit_id"].encode("utf-8"))
@@ -2385,7 +2422,6 @@ def plan_schedule_migration(
             item["unsupported_reason"],
         )
     )
-    manual_retirements.sort(key=lambda item: (item["source_kind"], item["job_id"]))
 
     blobs: dict[str, bytes] = {}
     v11_file_entries: dict[str, dict[str, Any]] = {}
@@ -2497,7 +2533,24 @@ def plan_schedule_migration(
             },
         }
 
+    # F6: Emit explicit `launchd-writers.yml` delta for adopted Darwin labels so N5
+    # single-writer handback is machine-checkable alongside checklist Steps 1 and 3.
+    launchd_writers_delta: dict[str, Any] = {
+        "contract_version": 1,
+        "writers": [
+            {
+                "label": uid,
+                "legacy_writer_must_not_cover": True,
+                "writer": "cfengine",
+            }
+            for uid in sorted(goal_service_entries, key=lambda s: s.encode("utf-8"))
+        ]
+        if target.platform == "darwin"
+        else [],
+    }
+
     adopt_entries: dict[str, Any] = {
+        "launchd_writers_delta": launchd_writers_delta,
         "service_goal_entries": goal_service_entries,
         "services_site_model": services_site_model,
         "unit_descriptors": unit_descriptors,
@@ -2507,10 +2560,6 @@ def plan_schedule_migration(
     }
 
     tombstone_entries: dict[str, Any] = {}
-    if tombstone_services:
-        tombstone_entries["service"] = dict(
-            sorted(tombstone_services.items(), key=lambda kv: kv[0].encode("utf-8"))
-        )
     if tombstone_files:
         tombstone_entries["file"] = dict(
             sorted(tombstone_files.items(), key=lambda kv: kv[0].encode("utf-8"))
@@ -2519,7 +2568,6 @@ def plan_schedule_migration(
     retirement_tombstones: dict[str, Any] = {
         "domain": target.domain,
         "entries": tombstone_entries,
-        "manual_retirements": manual_retirements,
         "schema_version": GOAL_FILE_SCHEMA_VERSION,
         "separate_signed_release_required": True,
     }
@@ -2528,8 +2576,6 @@ def plan_schedule_migration(
         target=target,
         migrated_unit_ids=[item["unit_id"] for item in migrated_jobs],
         not_migrated=not_migrated_items,
-        has_crontab_migrations=has_crontab_migrations,
-        tombstone_service_ids=sorted(tombstone_services),
         tombstone_file_paths=sorted(tombstone_files),
     )
 
@@ -2657,6 +2703,17 @@ def _json_unique_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise MalformedScheduleError(f"manifest contains forbidden JSON constant {token!r}")
+
+
+def _optional_str_field(entry: Mapping[str, Any], key: str, *, idx: int) -> str | None:
+    val = entry.get(key)
+    if val is not None and not isinstance(val, str):
+        raise MalformedScheduleError(f"manifest jobs[{idx}].{key} must be a string or null")
+    return val
+
+
 def load_batch_manifest(path: Path) -> list[LegacyScheduleInput]:
     """Load a synthetic JSON or YAML batch manifest of legacy schedule inputs (`O_NOFOLLOW`)."""
     raw = _read_regular_file_bounded(path, label="manifest")
@@ -2667,14 +2724,22 @@ def load_batch_manifest(path: Path) -> list[LegacyScheduleInput]:
     suffix = path.suffix.lower()
     if suffix == ".json":
         try:
-            doc = json.loads(text, object_pairs_hook=_json_unique_pairs_hook)
-        except json.JSONDecodeError as exc:
-            raise MalformedScheduleError(f"invalid JSON manifest: {exc.msg}") from exc
+            doc = json.loads(
+                text,
+                object_pairs_hook=_json_unique_pairs_hook,
+                parse_constant=_reject_json_constant,
+            )
+        except SchedMigrateError:
+            raise
+        except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+            raise MalformedScheduleError(f"invalid JSON manifest: {type(exc).__name__}") from exc
     elif suffix in (".yml", ".yaml"):
         try:
             doc = yaml.load(text, Loader=_UniqueKeySafeLoader)
-        except yaml.YAMLError as exc:
-            raise MalformedScheduleError("invalid YAML manifest") from exc
+        except SchedMigrateError:
+            raise
+        except (yaml.YAMLError, ValueError, RecursionError) as exc:
+            raise MalformedScheduleError(f"invalid YAML manifest: {type(exc).__name__}") from exc
     else:
         raise MalformedScheduleError("manifest must have .json, .yml, or .yaml extension")
 
@@ -2693,7 +2758,7 @@ def load_batch_manifest(path: Path) -> list[LegacyScheduleInput]:
             raise MalformedScheduleError(f"manifest jobs[{idx}].legacy_unmanaged_files must be a list of strings")
 
         plist_bytes: bytes | None = None
-        if "plist_xml" in entry:
+        if "plist_xml" in entry and entry["plist_xml"] is not None:
             if not isinstance(entry["plist_xml"], str):
                 raise MalformedScheduleError(f"manifest jobs[{idx}].plist_xml must be a string")
             plist_bytes = entry["plist_xml"].encode("utf-8")
@@ -2701,15 +2766,15 @@ def load_batch_manifest(path: Path) -> list[LegacyScheduleInput]:
         out.append(
             LegacyScheduleInput(
                 kind=kind,
-                source_path=entry.get("source_path"),
+                source_path=_optional_str_field(entry, "source_path", idx=idx),
                 plist_bytes=plist_bytes,
-                unit_name=entry.get("unit_name"),
-                timer_text=entry.get("timer_text"),
-                service_text=entry.get("service_text"),
-                timer_source_path=entry.get("timer_source_path"),
-                service_source_path=entry.get("service_source_path"),
-                crontab_text=entry.get("crontab_text"),
-                job_id_prefix=entry.get("job_id_prefix"),
+                unit_name=_optional_str_field(entry, "unit_name", idx=idx),
+                timer_text=_optional_str_field(entry, "timer_text", idx=idx),
+                service_text=_optional_str_field(entry, "service_text", idx=idx),
+                timer_source_path=_optional_str_field(entry, "timer_source_path", idx=idx),
+                service_source_path=_optional_str_field(entry, "service_source_path", idx=idx),
+                crontab_text=_optional_str_field(entry, "crontab_text", idx=idx),
+                job_id_prefix=_optional_str_field(entry, "job_id_prefix", idx=idx),
                 legacy_unmanaged_files=tuple(legacy_files_raw),
             )
         )
@@ -2757,9 +2822,13 @@ def _cmd_plan(args: argparse.Namespace) -> int:
 
         inputs: list[LegacyScheduleInput] = []
         for plist_path_str in args.launchd_plist:
+            # F2: Validate pre-open absolute path (without resolving symlinks) so LaunchDaemons/system paths
+            # are refused fail-closed even before opening, and propagate real source_path into the planner.
+            abs_plist = os.path.abspath(plist_path_str)
+            _validate_source_path_unprivileged(abs_plist, kind="launchd", target=target, required=True)
             p = Path(plist_path_str)
             raw = _read_regular_file_bounded(p, label="launchd-plist")
-            inputs.append(LegacyScheduleInput(kind="launchd", plist_bytes=raw))
+            inputs.append(LegacyScheduleInput(kind="launchd", source_path=abs_plist, plist_bytes=raw))
 
         for pair_spec in args.systemd_pair:
             if ":" not in pair_spec:
@@ -2767,6 +2836,10 @@ def _cmd_plan(args: argparse.Namespace) -> int:
                     "--systemd-pair requires 'TIMER_PATH:SERVICE_PATH'"
                 )
             timer_p_str, svc_p_str = pair_spec.split(":", 1)
+            abs_timer = os.path.abspath(timer_p_str)
+            abs_svc = os.path.abspath(svc_p_str)
+            _validate_source_path_unprivileged(abs_timer, kind="systemd-timer", target=target, required=True)
+            _validate_source_path_unprivileged(abs_svc, kind="systemd-service", target=target, required=True)
             timer_p = Path(timer_p_str)
             svc_p = Path(svc_p_str)
             timer_raw = _read_regular_file_bounded(timer_p, label="systemd-timer")
@@ -2782,17 +2855,21 @@ def _cmd_plan(args: argparse.Namespace) -> int:
                     unit_name=timer_p.name,
                     timer_text=timer_txt,
                     service_text=svc_txt,
+                    timer_source_path=abs_timer,
+                    service_source_path=abs_svc,
                 )
             )
 
         for cron_path_str in args.crontab:
+            abs_cron = os.path.abspath(cron_path_str)
+            _validate_source_path_unprivileged(abs_cron, kind="crontab", target=target, required=True)
             p = Path(cron_path_str)
             raw = _read_regular_file_bounded(p, label="crontab")
             try:
                 cron_txt = raw.decode("utf-8")
             except UnicodeDecodeError as exc:
                 raise MalformedScheduleError("crontab file is not valid UTF-8") from exc
-            inputs.append(LegacyScheduleInput(kind="crontab", crontab_text=cron_txt))
+            inputs.append(LegacyScheduleInput(kind="crontab", source_path=abs_cron, crontab_text=cron_txt))
 
         for manifest_path_str in args.manifest:
             inputs.extend(load_batch_manifest(Path(manifest_path_str)))
@@ -2804,6 +2881,19 @@ def _cmd_plan(args: argparse.Namespace) -> int:
                 raise UnsafePathError("--out-dir must not be empty")
             with PinnedOutputDir(Path(args.out_dir)) as pinned:
                 pinned.write_rel("migration-plan.json", plan.to_json().encode("utf-8"), mode=0o644)
+                pinned.write_rel(
+                    "launchd-writers-delta.json",
+                    (
+                        json.dumps(
+                            plan.adopt_entries["launchd_writers_delta"],
+                            indent=2,
+                            sort_keys=True,
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    ).encode("utf-8"),
+                    mode=0o644,
+                )
                 pinned.write_rel(
                     "services-site-model.json",
                     (
@@ -2848,6 +2938,9 @@ def _cmd_plan(args: argparse.Namespace) -> int:
                 pinned.verify_root_unchanged()
     except SchedMigrateError as exc:
         print(f"sched_migrate plan: ERROR [{exc.code}]: {exc}", file=sys.stderr)
+        return 2
+    except (RecursionError, ValueError) as exc:
+        print(f"sched_migrate plan: ERROR [malformed_schedule]: {type(exc).__name__}", file=sys.stderr)
         return 2
     except OSError as exc:
         print(f"sched_migrate plan: ERROR [io_error]: {exc.strerror or type(exc).__name__}", file=sys.stderr)
