@@ -747,31 +747,36 @@ class TestFailClosedTamperGapChainAndDeviceChecks(AuditSpoolShipperTestBase):
         env = shipper_mod.build_batch_envelope(entries, device_id="mac-tamper")
 
         # Case 1: Tamper payload field without updating entries_sha256 / entry h.
-        tampered = env.to_dict()
+        raw_good = env.to_bytes()
+        tampered = json.loads(raw_good.decode("utf-8"))
         tampered["entries"][1]["data"]["converged"] = False
-        with self.assertRaises(shipper_mod.SpoolVerificationError):
+        self.assertNotEqual(audit_log.jcs_dumps(tampered) + b"\n", raw_good)
+        with self.assertRaisesRegex(shipper_mod.SpoolVerificationError, r"audit_log verification"):
             receiver.receive_batch(tampered)
 
-        # Case 2: Tamper entries_sha256 directly.
-        bad_sha = env.to_dict()
+        # Case 2: Tamper entries_sha256 directly on an independent pristine envelope.
+        bad_sha = json.loads(raw_good.decode("utf-8"))
         bad_sha["entries_sha256"] = "sha256:" + "0" * 64
-        with self.assertRaises(shipper_mod.SpoolVerificationError):
+        self.assertNotEqual(bad_sha["entries_sha256"], env.entries_sha256)
+        with self.assertRaisesRegex(shipper_mod.SpoolVerificationError, r"entries_sha256 mismatch"):
             receiver.receive_batch(bad_sha)
 
-        # Case 3: Tamper batch_id directly.
-        bad_bid = env.to_dict()
+        # Case 3: Tamper batch_id directly on an independent pristine envelope.
+        bad_bid = json.loads(raw_good.decode("utf-8"))
         bad_bid["batch_id"] = "sha256:" + "e" * 64
-        with self.assertRaises(shipper_mod.SpoolVerificationError):
+        self.assertNotEqual(bad_bid["batch_id"], env.batch_id)
+        with self.assertRaisesRegex(shipper_mod.SpoolVerificationError, r"batch_id mismatch"):
             receiver.receive_batch(bad_bid)
 
-        # Case 4: Extra field or duplicate JSON key.
-        extra_field = env.to_dict()
+        # Case 4: Extra field and duplicate JSON key on independent pristine envelopes.
+        extra_field = json.loads(raw_good.decode("utf-8"))
         extra_field["injected"] = "nope"
-        with self.assertRaises(shipper_mod.SpoolVerificationError):
+        with self.assertRaisesRegex(shipper_mod.SpoolVerificationError, r"disallowed extra field"):
             receiver.receive_batch(extra_field)
 
-        raw_dup = env.to_bytes().replace(b'"v":1,', b'"v":1,"v":1,', 1)
-        with self.assertRaises(shipper_mod.SpoolVerificationError):
+        raw_dup = raw_good.replace(b'"v":1}', b'"v":1,"v":1}', 1)
+        self.assertNotEqual(raw_dup, raw_good)
+        with self.assertRaisesRegex(shipper_mod.SpoolVerificationError, r"duplicate"):
             receiver.receive_batch(raw_dup)
 
         # Zero archive directories or SQLite files created!
@@ -1040,7 +1045,7 @@ class TestSymlinkTraversalAndFileSecurity(AuditSpoolShipperTestBase):
 class TestCLISubcommandsIsolated(AuditSpoolShipperTestBase):
     def _run_cli(self, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [sys.executable, "-I", "-S", str(SHIPPER_TOOL), *args],
+            [sys.executable, "-I", "-S", "-B", str(SHIPPER_TOOL), *args],
             capture_output=True,
             text=True,
             check=False,
@@ -1406,7 +1411,7 @@ class TestArchivePartialAppendCrashRecovery(AuditSpoolShipperTestBase):
         with open(day_b, "ab") as fh:
             fh.write(canons_b[1][:110])
 
-        orig_append = shipper_mod.audit_log._append_bytes_durable_in_dir
+        orig_append = shipper_mod._append_bytes_private_durable_in_dir
         orig_write_json = shipper_mod.audit_log._write_json_atomic_in_dir
         call_order: list[str] = []
 
@@ -1421,7 +1426,7 @@ class TestArchivePartialAppendCrashRecovery(AuditSpoolShipperTestBase):
             orig_append(dfd, name, payload, mode=mode)
 
         shipper_mod.audit_log._write_json_atomic_in_dir = _spy_write_json
-        shipper_mod.audit_log._append_bytes_durable_in_dir = _crash_on_seal
+        shipper_mod._append_bytes_private_durable_in_dir = _crash_on_seal
         batch_b = shipper_mod.build_batch_envelope(entries_b[:3], device_id="midpin-host")
         try:
             with self.assertRaises(OSError):
@@ -1432,7 +1437,7 @@ class TestArchivePartialAppendCrashRecovery(AuditSpoolShipperTestBase):
             )
         finally:
             shipper_mod.audit_log._write_json_atomic_in_dir = orig_write_json
-            shipper_mod.audit_log._append_bytes_durable_in_dir = orig_append
+            shipper_mod._append_bytes_private_durable_in_dir = orig_append
 
         # Retry completes '\n' seal without duplicating pin or quarantine witness, and commits seq 2..3!
         res_b = receiver_b.receive_batch(batch_b, receive_ts="2026-12-18T20:22:00.000000Z")
@@ -1491,6 +1496,581 @@ class TestArchivePartialAppendCrashRecovery(AuditSpoolShipperTestBase):
             )
         with self.assertRaises(shipper_mod.SpoolVerificationError):
             shipper_mod.inspect_archive_status(archive)
+
+
+class TestRound2HardeningRegressions(AuditSpoolShipperTestBase):
+    """Regression suite covering PR #243 R1 P1/P2 durability, ordering, ACK, security, cursor, and index checks."""
+
+    def _make_events(self, name: str, host: str, count: int = 3) -> tuple[Any, list[dict[str, Any]], list[bytes]]:
+        spool = self._make_spool(name, host=host)
+        for idx in range(count):
+            spool.append(
+                "heartbeat",
+                {
+                    "running_release": "2026-12-18.1",
+                    "goal_sha256": H_GOAL_1,
+                    "projection_sha256": H_PROJ_1,
+                    "converged": True,
+                    "unshipped_count": idx,
+                },
+                ts=f"2026-12-18T21:00:{idx:02d}.000000Z",
+                mono_ms=100 + idx,
+            )
+        records, _, _ = shipper_mod.load_verified_spool_entries(spool.spool_dir)
+        return spool, [r for r, _ in records], [c for _, c in records]
+
+    def test_retry_restores_data_and_dir_durability_after_fsync_failure(self) -> None:
+        spool, entries, _ = self._make_events("spool-dur", host="dur-host", count=3)
+        dropbox = self._mk_private_dir("dropbox-dur")
+        archive = self._mk_private_dir("archive-dur")
+        receiver = shipper_mod.ArchiveReceiver(archive)
+
+        # Build batch 1 (seq 1..2).
+        batch1 = shipper_mod.build_batch_envelope(entries[:2], device_id="dur-host")
+        # Simulate prior crash: daily file has complete seq 1..2 on disk, but fsync failed
+        # before state.json was written.
+        orig_fsync_file = shipper_mod._fsync_regular_file_in_dir
+        orig_fsync_dir = shipper_mod.audit_log._fsync_dir_fd
+        orig_os_fsync = shipper_mod.os.fsync
+
+        # Inject fsync failure on regular-file fsync ONLY (not directory creation) during
+        # initial receive_batch write of 2026-12-18.jsonl.
+        def _fail_first_fsync(fd: int) -> None:
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError("simulated fsync EIO on daily log")
+            orig_os_fsync(fd)
+
+        shipper_mod.os.fsync = _fail_first_fsync
+        try:
+            with self.assertRaises(OSError):
+                receiver.receive_batch(batch1, receive_ts="2026-12-18T21:10:00.000000Z")
+        finally:
+            shipper_mod.os.fsync = orig_os_fsync
+
+        stream_dir = receiver.stream_dir_for("dur-host", "tendcf")
+        self.assertTrue((stream_dir / "2026-12-18.jsonl").is_file())
+        self.assertFalse((stream_dir / "state.json").exists())
+
+        # Put batch1 in dropbox; draining while recovered-file fsync still fails MUST keep
+        # state.json unwritten AND dropbox file intact!
+        shipper_mod.LocalArchiveTransport(dropbox).send_batch(batch1)
+        batch_file = dropbox / batch1.canonical_filename()
+        self.assertTrue(batch_file.is_file())
+
+        def _fail_rec_fsync(dfd: int, name: str, *, require_private: bool = True) -> None:
+            raise OSError("simulated recovered daily fsync failure")
+
+        shipper_mod._fsync_regular_file_in_dir = _fail_rec_fsync
+        try:
+            with self.assertRaises(OSError):
+                receiver.drain_dropbox(dropbox, delete_processed=True)
+            self.assertFalse((stream_dir / "state.json").exists())
+            self.assertTrue(batch_file.is_file())
+        finally:
+            shipper_mod._fsync_regular_file_in_dir = orig_fsync_file
+
+        # Once fsync succeeds, an all-duplicate retry on another day MUST fsync 2026-12-18.jsonl
+        # AND dir_fd BEFORE persisting state.json and removing dropbox file.
+        events: list[str] = []
+
+        def _spy_fsync_file(dfd: int, name: str, *, require_private: bool = True) -> None:
+            events.append(f"fsync_file:{name}")
+            orig_fsync_file(dfd, name, require_private=require_private)
+
+        def _spy_fsync_dir(dfd: int) -> None:
+            events.append("fsync_dir")
+            orig_fsync_dir(dfd)
+
+        orig_write_json = shipper_mod.audit_log._write_json_atomic_in_dir
+
+        def _spy_write_json(dfd: int, name: str, payload: Any, mode: int = 0o600) -> None:
+            events.append(f"write_json:{name}")
+            orig_write_json(dfd, name, payload, mode=mode)
+
+        shipper_mod._fsync_regular_file_in_dir = _spy_fsync_file
+        shipper_mod.audit_log._fsync_dir_fd = _spy_fsync_dir
+        shipper_mod.audit_log._write_json_atomic_in_dir = _spy_write_json
+        try:
+            drain = receiver.drain_dropbox(
+                dropbox, delete_processed=True, receive_ts="2026-12-19T01:00:00.000000Z"
+            )
+            self.assertTrue(drain.ok)
+            self.assertEqual((drain.accepted, drain.duplicates), (0, 2))
+            self.assertLess(
+                events.index("fsync_file:2026-12-18.jsonl"),
+                events.index("write_json:state.json"),
+            )
+            self.assertLess(
+                events.index("fsync_dir"),
+                events.index("write_json:state.json"),
+            )
+        finally:
+            shipper_mod._fsync_regular_file_in_dir = orig_fsync_file
+            shipper_mod.audit_log._fsync_dir_fd = orig_fsync_dir
+            shipper_mod.audit_log._write_json_atomic_in_dir = orig_write_json
+
+        self.assertTrue((stream_dir / "state.json").is_file())
+        self.assertFalse(batch_file.exists())
+
+        # Dropbox retry durability: existing matching file must fsync file + dir before ACK.
+        dropbox2 = self._mk_private_dir("dropbox-dur2")
+        transport2 = shipper_mod.LocalArchiveTransport(dropbox2)
+        shipper2 = shipper_mod.SpoolShipper(
+            spool.spool_dir, transport2, state_dir=self._mk_private_dir("state-dur2"), max_batch_entries=2
+        )
+        # First write leaves file in place while dir fsync fails.
+        fail_dir_once = {"fail": True}
+
+        def _fail_dir_fsync(dfd: int) -> None:
+            if fail_dir_once["fail"]:
+                raise OSError("simulated dropbox dir fsync EIO")
+            orig_fsync_dir(dfd)
+
+        shipper_mod.audit_log._fsync_dir_fd = _fail_dir_fsync
+        try:
+            res_fail = shipper2.ship()
+            self.assertFalse(res_fail.ok)
+            self.assertFalse(shipper2.state_path.exists())
+            self.assertTrue((dropbox2 / batch1.canonical_filename()).is_file())
+            # Second attempt while dir fsync STILL fails must STILL not advance cursor!
+            res_fail2 = shipper2.ship()
+            self.assertFalse(res_fail2.ok)
+            self.assertFalse(shipper2.state_path.exists())
+
+            # Once dir fsync recovers, retry fsyncs existing file + dir and advances cursor.
+            fail_dir_once["fail"] = False
+            drop_events: list[str] = []
+
+            def _spy_drop_file(dfd: int, name: str, *, require_private: bool = True) -> None:
+                drop_events.append(f"file:{name}")
+                orig_fsync_file(dfd, name, require_private=require_private)
+
+            def _spy_drop_dir(dfd: int) -> None:
+                drop_events.append("dir")
+                orig_fsync_dir(dfd)
+
+            shipper_mod._fsync_regular_file_in_dir = _spy_drop_file
+            shipper_mod.audit_log._fsync_dir_fd = _spy_drop_dir
+            res_ok = shipper2.ship()
+            self.assertTrue(res_ok.ok)
+            self.assertEqual(res_ok.last_shipped_seq, 3)
+            self.assertIn(f"file:{batch1.canonical_filename()}", drop_events)
+            self.assertIn("dir", drop_events)
+        finally:
+            shipper_mod._fsync_regular_file_in_dir = orig_fsync_file
+            shipper_mod.audit_log._fsync_dir_fd = orig_fsync_dir
+
+    def test_regressing_receive_date_refused_with_and_without_index(self) -> None:
+        _, entries, _ = self._make_events("spool-day", host="day-host", count=2)
+        b1 = shipper_mod.build_batch_envelope(entries[:1], device_id="day-host")
+        b2 = shipper_mod.build_batch_envelope(entries[1:2], device_id="day-host")
+
+        for use_index in (False, True):
+            archive = self._mk_private_dir(f"archive-day-{use_index}")
+            db_path = self._mk_private_dir(f"idx-day-{use_index}") / "fleet.sqlite3" if use_index else None
+            receiver = shipper_mod.ArchiveReceiver(archive, index_db=db_path)
+            r1 = receiver.receive_batch(b1, receive_ts="2026-12-19T12:00:00.000000Z")
+            self.assertEqual(r1.last_seq, 1)
+
+            with self.assertRaisesRegex(shipper_mod.SpoolVerificationError, r"regresses before latest archive day"):
+                receiver.receive_batch(b2, receive_ts="2026-12-18T12:00:00.000000Z")
+
+            stream_dir = receiver.stream_dir_for("day-host", "tendcf")
+            self.assertFalse((stream_dir / "2026-12-18.jsonl").exists())
+            st = shipper_mod.inspect_archive_status(archive)
+            self.assertEqual(st["streams"][0]["last_seq"], 1)
+            if db_path is not None:
+                rebuilt_db = self._mk_private_dir(f"idx-day-reb-{use_index}") / "rebuilt.sqlite3"
+                audit_index.rebuild(rebuilt_db, scope="fleet", sink_roots=[archive])
+                with audit_index.AuditIndex(rebuilt_db, scope="fleet", create=False) as idx:
+                    self.assertEqual(idx.query_fleet_status()[0]["last_seq"], 1)
+
+    def test_strict_ack_validation_preserves_existing_checkpoint_and_ahead_tip(self) -> None:
+        spool, entries, _ = self._make_events("spool-ack-strict", host="ack-host", count=3)
+        state_dir = self._mk_private_dir("state-ack-strict")
+
+        # Ship seq 1 cleanly first to create a valid persisted checkpoint.
+        def _ok_first(env: Any) -> shipper_mod.BatchAck:
+            return shipper_mod.BatchAck(
+                ok=True,
+                device_id=env.device_id,
+                src=env.src,
+                batch_id=env.batch_id,
+                acked_seq=env.seq_end,
+                acked_entry_hash=env.entries[-1]["h"],
+                accepted=len(env.entries),
+                duplicates=0,
+            )
+
+        s1 = shipper_mod.SpoolShipper(
+            spool.spool_dir, _ok_first, state_dir=state_dir, max_batch_entries=1, max_batches=1
+        )
+        r1 = s1.ship()
+        self.assertEqual(r1.last_shipped_seq, 1)
+        orig_state_bytes = s1.state_path.read_bytes()
+
+        bad_acks: list[Any] = [
+            # Malformed typed BatchAck: truthy string ok + boolean acked_seq.
+            lambda env: shipper_mod.BatchAck(
+                ok="false",  # type: ignore[arg-type]
+                device_id=env.device_id,
+                src=env.src,
+                batch_id=env.batch_id,
+                acked_seq=True,  # type: ignore[arg-type]
+                acked_entry_hash=entries[0]["h"],
+                accepted=len(env.entries),
+                duplicates=0,
+            ),
+            # Short ACK: acked_seq < seq_end.
+            lambda env: shipper_mod.BatchAck(
+                ok=True,
+                device_id=env.device_id,
+                src=env.src,
+                batch_id=env.batch_id,
+                acked_seq=env.seq_end - 1,
+                acked_entry_hash=entries[env.seq_end - 2]["h"],
+                accepted=len(env.entries),
+                duplicates=0,
+            ),
+            # Rejected receiver ACK.
+            lambda env: {
+                "ok": False,
+                "device_id": env.device_id,
+                "src": env.src,
+                "batch_id": env.batch_id,
+                "acked_seq": 1,
+                "acked_entry_hash": entries[0]["h"],
+                "accepted": 0,
+                "duplicates": 0,
+                "error": "receiver rejected",
+            },
+            # Mapping missing src.
+            lambda env: {
+                "ok": True,
+                "device_id": env.device_id,
+                "batch_id": env.batch_id,
+                "acked_seq": env.seq_end,
+                "acked_entry_hash": env.entries[-1]["h"],
+                "accepted": len(env.entries),
+                "duplicates": 0,
+            },
+            # Mapping missing batch_id.
+            lambda env: {
+                "ok": True,
+                "device_id": env.device_id,
+                "src": env.src,
+                "acked_seq": env.seq_end,
+                "acked_entry_hash": env.entries[-1]["h"],
+                "accepted": len(env.entries),
+                "duplicates": 0,
+            },
+            # Conflicting totals: 1 submitted entry reporting accepted=5.
+            lambda env: {
+                "ok": True,
+                "device_id": env.device_id,
+                "src": env.src,
+                "batch_id": env.batch_id,
+                "acked_seq": env.seq_end,
+                "acked_entry_hash": env.entries[-1]["h"],
+                "accepted": 5,
+                "duplicates": 0,
+            },
+            # Ahead-of-batch tip falsely claiming accepted > 0.
+            lambda env: shipper_mod.BatchAck(
+                ok=True,
+                device_id=env.device_id,
+                src=env.src,
+                batch_id=env.batch_id,
+                acked_seq=3,
+                acked_entry_hash=entries[2]["h"],
+                accepted=1,
+                duplicates=0,
+            ),
+        ]
+        for bad_fn in bad_acks:
+            s_bad = shipper_mod.SpoolShipper(
+                spool.spool_dir, bad_fn, state_dir=state_dir, max_batch_entries=1, max_batches=1
+            )
+            res = s_bad.ship()
+            self.assertFalse(res.ok)
+            self.assertEqual(res.last_shipped_seq, 1)
+            self.assertEqual(s_bad.state_path.read_bytes(), orig_state_bytes)
+
+        # Legitimate ahead-of-batch archive tip (all submitted entries duplicate, tip at seq 3) succeeds.
+        def _ahead_tip(env: Any) -> shipper_mod.BatchAck:
+            return shipper_mod.BatchAck(
+                ok=True,
+                device_id=env.device_id,
+                src=env.src,
+                batch_id=env.batch_id,
+                acked_seq=3,
+                acked_entry_hash=entries[2]["h"],
+                accepted=0,
+                duplicates=len(env.entries),
+            )
+
+        s_ahead = shipper_mod.SpoolShipper(
+            spool.spool_dir, _ahead_tip, state_dir=state_dir, max_batch_entries=1
+        )
+        res_ahead = s_ahead.ship()
+        self.assertTrue(res_ahead.ok)
+        self.assertEqual(res_ahead.last_shipped_seq, 3)
+        self.assertEqual(res_ahead.duplicates, 1)
+
+    def test_private_descriptor_checks_refuse_hardlinks_and_unsafe_modes_without_mutation(self) -> None:
+        spool, entries, _ = self._make_events("spool-priv", host="priv-host", count=2)
+        archive = self._mk_private_dir("archive-priv")
+        receiver = shipper_mod.ArchiveReceiver(archive)
+        receiver.receive_batch(
+            shipper_mod.build_batch_envelope(entries[:1], device_id="priv-host"),
+            receive_ts="2026-12-18T21:20:00.000000Z",
+        )
+        stream_dir = receiver.stream_dir_for("priv-host", "tendcf")
+        day_file = stream_dir / "2026-12-18.jsonl"
+        b2 = shipper_mod.build_batch_envelope(entries[1:2], device_id="priv-host")
+
+        # 1. Hardlinked daily .jsonl -> refused with zero mutation and unchanged mode at both names.
+        other_dir = self._mk_private_dir("hardlink-obs")
+        day_link = other_dir / "observed-day.jsonl"
+        os.link(day_file, day_link)
+        orig_day_bytes = day_link.read_bytes()
+        orig_day_mode = stat.S_IMODE(os.lstat(day_link).st_mode)
+        with self.assertRaises(shipper_mod.SpoolSecurityError):
+            receiver.receive_batch(b2, receive_ts="2026-12-18T21:21:00.000000Z")
+        self.assertEqual(day_link.read_bytes(), orig_day_bytes)
+        self.assertEqual(stat.S_IMODE(os.lstat(day_link).st_mode), orig_day_mode)
+        os.unlink(day_link)
+
+        # 2. Unsafe/executable mode (0o700 and 0o644) on daily .jsonl -> refused without chmod or write.
+        for bad_mode in (0o700, 0o644):
+            os.chmod(day_file, bad_mode)
+            with self.assertRaises(shipper_mod.SpoolSecurityError):
+                receiver.receive_batch(b2, receive_ts="2026-12-18T21:21:00.000000Z")
+            self.assertEqual(day_file.read_bytes(), orig_day_bytes)
+            self.assertEqual(stat.S_IMODE(os.lstat(day_file).st_mode), bad_mode)
+        os.chmod(day_file, 0o600)
+
+        # 3. Hardlinked .sink.lock -> refused without fchmod or mutation.
+        lock_file = stream_dir / ".sink.lock"
+        lock_link = other_dir / "observed.lock"
+        os.link(lock_file, lock_link)
+        os.chmod(lock_file, 0o644)
+        with self.assertRaises(shipper_mod.SpoolSecurityError):
+            receiver.receive_batch(b2, receive_ts="2026-12-18T21:21:00.000000Z")
+        self.assertEqual(stat.S_IMODE(os.lstat(lock_link).st_mode), 0o644)
+        os.unlink(lock_link)
+        os.chmod(lock_file, 0o600)
+
+        # 4. Unsafe mode on spool cursor.json -> refused before shipping.
+        cursor_path = spool.spool_dir / "cursor.json"
+        os.chmod(cursor_path, 0o644)
+        calls = {"n": 0}
+        shipper = shipper_mod.SpoolShipper(
+            spool.spool_dir, lambda _env: calls.__setitem__("n", calls["n"] + 1) or {}
+        )
+        with self.assertRaises(shipper_mod.SpoolSecurityError):
+            shipper.ship()
+        self.assertEqual(calls["n"], 0)
+        os.chmod(cursor_path, 0o600)
+
+        # 5. Default receive_batch_file enforces private permissions.
+        b_dir = self._mk_private_dir("batch-priv")
+        b_path = b_dir / "b2.batch.json"
+        b_path.write_bytes(b2.to_bytes())
+        os.chmod(b_path, 0o644)
+        with self.assertRaises(shipper_mod.SpoolSecurityError):
+            receiver.receive_batch_file(b_path, receive_ts="2026-12-18T21:22:00.000000Z")
+
+    def test_spool_cursor_positions_and_malformed_jsonl_refused_zero_transport_calls(self) -> None:
+        spool, entries, canons = self._make_events("spool-cur", host="cur-host", count=2)
+        cursor_path = spool.spool_dir / "cursor.json"
+        orig_cursor = json.loads(cursor_path.read_text(encoding="utf-8"))
+        line1_len = len(canons[0]) + 1
+        line2_end = line1_len + len(canons[1]) + 1
+
+        calls = {"n": 0}
+
+        def _never_called(env: Any) -> dict[str, Any]:
+            calls["n"] += 1
+            return {}
+
+        shipper = shipper_mod.SpoolShipper(spool.spool_dir, _never_called)
+
+        bad_cursors = [
+            {**orig_cursor, "local_offset": True},
+            {**orig_cursor, "local_offset": line2_end - 1},
+            {
+                **orig_cursor,
+                "acked_seq": 1,
+                "acked_h": "sha256:" + "a" * 64,
+                "acked_offset": line1_len,
+            },
+            {
+                **orig_cursor,
+                "acked_seq": 1,
+                "acked_h": entries[0]["h"],
+                "acked_offset": line1_len - 1,
+            },
+        ]
+        for bc in bad_cursors:
+            cursor_path.write_text(json.dumps(bc) + "\n", encoding="utf-8")
+            os.chmod(cursor_path, 0o600)
+            with self.assertRaises(shipper_mod.SpoolVerificationError):
+                shipper.ship()
+        self.assertEqual(calls["n"], 0)
+
+        # Empty spool with bad cursor metadata (local_seq=0, local_offset=5) also fails closed.
+        empty_spool = self._mk_private_dir("spool-empty-badcur")
+        bad_empty_cur = {
+            "host": "cur-host",
+            "src": "tendcf",
+            "local_seq": 0,
+            "local_h": shipper_mod.GENESIS_HASH,
+            "local_offset": 5,
+            "acked_seq": 0,
+            "acked_h": shipper_mod.GENESIS_HASH,
+            "acked_offset": 0,
+        }
+        (empty_spool / "cursor.json").write_text(json.dumps(bad_empty_cur) + "\n", encoding="utf-8")
+        os.chmod(empty_spool / "cursor.json", 0o600)
+        with self.assertRaises(shipper_mod.SpoolVerificationError):
+            shipper_mod.SpoolShipper(empty_spool, _never_called).ship()
+        self.assertEqual(calls["n"], 0)
+
+        # Malformed local JSONL cases (dup keys, NaN, Infinity, control byte, bool int, oversized, unterminated).
+        good_line = canons[0]
+        malformed_payloads = [
+            good_line.replace(b'"v":1}', b'"v":1,"v":1}') + b"\n",
+            b'{"v":NaN}\n',
+            b'{"v":Infinity}\n',
+            good_line + b"\r\n",
+            good_line.replace(b'"seq":1', b'"seq":true') + b"\n",
+            (b"{" + b'"a":"' + b"x" * (audit_log.MAX_LINE_BYTES + 10) + b'"}\n'),
+            good_line,  # unterminated
+        ]
+        for idx_m, raw_bad in enumerate(malformed_payloads):
+            bad_spool = self._mk_private_dir(f"spool-badjsonl-{idx_m}")
+            log_p = bad_spool / "audit.jsonl"
+            log_p.write_bytes(raw_bad)
+            os.chmod(log_p, 0o600)
+            with self.assertRaises(shipper_mod.SpoolVerificationError):
+                shipper_mod.SpoolShipper(bad_spool, _never_called).ship()
+        self.assertEqual(calls["n"], 0)
+
+    def test_partial_recovery_before_pin_torn_quarantine_and_oversized_tail(self) -> None:
+        _, entries, canons = self._make_events("spool-rec2", host="rec2-host", count=3)
+        archive = self._mk_private_dir("archive-rec2")
+        receiver = shipper_mod.ArchiveReceiver(archive)
+        receiver.receive_batch(
+            shipper_mod.build_batch_envelope(entries[:1], device_id="rec2-host"),
+            receive_ts="2026-12-18T21:30:00.000000Z",
+        )
+        stream_dir = receiver.stream_dir_for("rec2-host", "tendcf")
+        day_file = stream_dir / "2026-12-18.jsonl"
+        with open(day_file, "ab") as fh:
+            fh.write(canons[1][:90])
+
+        # 1. Crash AFTER durable quarantine witness append, BEFORE pin creation.
+        orig_write_json = shipper_mod.audit_log._write_json_atomic_in_dir
+
+        def _crash_on_pin(dfd: int, name: str, payload: Any, mode: int = 0o600) -> None:
+            if name == "2026-12-18.jsonl.2.json":
+                raise OSError("simulated crash before pin creation")
+            orig_write_json(dfd, name, payload, mode=mode)
+
+        shipper_mod.audit_log._write_json_atomic_in_dir = _crash_on_pin
+        b_all = shipper_mod.build_batch_envelope(entries[:3], device_id="rec2-host")
+        try:
+            with self.assertRaises(OSError):
+                receiver.receive_batch(b_all, receive_ts="2026-12-18T21:31:00.000000Z")
+        finally:
+            shipper_mod.audit_log._write_json_atomic_in_dir = orig_write_json
+
+        self.assertEqual(len((stream_dir / "quarantine.jsonl").read_text(encoding="utf-8").splitlines()), 1)
+
+        # Retry reconciles pending witness without duplicating it!
+        res = receiver.receive_batch(b_all, receive_ts="2026-12-18T21:32:00.000000Z")
+        self.assertEqual((res.accepted, res.duplicates, res.last_seq), (2, 1, 3))
+        self.assertEqual(len((stream_dir / "quarantine.jsonl").read_text(encoding="utf-8").splitlines()), 1)
+
+        # 2. Torn witness line in quarantine.jsonl is sealed with '\n' before appending new witness.
+        archive_q = self._mk_private_dir("archive-tornq")
+        recv_q = shipper_mod.ArchiveReceiver(archive_q)
+        recv_q.receive_batch(
+            shipper_mod.build_batch_envelope(entries[:1], device_id="rec2-host"),
+            receive_ts="2026-12-18T21:33:00.000000Z",
+        )
+        sd_q = recv_q.stream_dir_for("rec2-host", "tendcf")
+        q_file = sd_q / "quarantine.jsonl"
+        q_file.write_bytes(b'{"torn_witness":')
+        os.chmod(q_file, 0o600)
+        with open(sd_q / "2026-12-18.jsonl", "ab") as fh:
+            fh.write(canons[1][:75])
+        recv_q.receive_batch(
+            shipper_mod.build_batch_envelope(entries[:2], device_id="rec2-host"),
+            receive_ts="2026-12-18T21:34:00.000000Z",
+        )
+        q_lines = q_file.read_bytes().splitlines()
+        self.assertEqual(len(q_lines), 2)
+        parsed_new_witness = json.loads(q_lines[1].decode("utf-8"))
+        self.assertEqual(parsed_new_witness["reason"], "sink_partial_write_recovered")
+
+        # 3. Unterminated 65,537-byte (MAX_LINE_BYTES + 1) tail is refused BEFORE sealing.
+        archive_big = self._mk_private_dir("archive-bigtail")
+        recv_big = shipper_mod.ArchiveReceiver(archive_big)
+        recv_big.receive_batch(
+            shipper_mod.build_batch_envelope(entries[:1], device_id="rec2-host"),
+            receive_ts="2026-12-18T21:35:00.000000Z",
+        )
+        sd_big = recv_big.stream_dir_for("rec2-host", "tendcf")
+        day_big = sd_big / "2026-12-18.jsonl"
+        with open(day_big, "ab") as fh:
+            fh.write(b"x" * (audit_log.MAX_LINE_BYTES + 1))
+        size_before = day_big.stat().st_size
+        with self.assertRaisesRegex(shipper_mod.SpoolVerificationError, r"exceeds MAX_LINE_BYTES"):
+            recv_big.receive_batch(
+                shipper_mod.build_batch_envelope(entries[:2], device_id="rec2-host"),
+                receive_ts="2026-12-18T21:36:00.000000Z",
+            )
+        self.assertEqual(day_big.stat().st_size, size_before)
+        self.assertFalse((sd_big / "quarantine.jsonl").exists())
+
+    def test_index_db_under_spool_dir_refused_before_any_archive_delivery(self) -> None:
+        spool, _, _ = self._make_events("spool-idx-sep", host="sep-host", count=2)
+        archive = self._mk_private_dir("archive-idx-sep")
+        bad_idx = spool.spool_dir / "nested.sqlite3"
+
+        # API path: SpoolShipper rejects receiver whose index_db overlaps spool_dir BEFORE delivery.
+        receiver = shipper_mod.ArchiveReceiver(archive, index_db=bad_idx)
+        with self.assertRaises(shipper_mod.SpoolSecurityError):
+            shipper_mod.SpoolShipper(spool.spool_dir, receiver.as_transport())
+        self.assertEqual(list(archive.iterdir()), [])
+        self.assertFalse(bad_idx.exists())
+
+        # CLI path: `ship --archive-dir ... --index-db <spool>/nested.sqlite3` fails with zero writes.
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-S",
+                "-B",
+                str(SHIPPER_TOOL),
+                "ship",
+                "--spool-dir",
+                str(spool.spool_dir),
+                "--archive-dir",
+                str(archive),
+                "--index-db",
+                str(bad_idx),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(list(archive.iterdir()), [])
+        self.assertFalse(bad_idx.exists())
 
 
 if __name__ == "__main__":

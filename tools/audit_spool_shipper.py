@@ -48,7 +48,9 @@ from __future__ import annotations
 import abc
 import argparse
 import contextlib
+import copy
 import dataclasses
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -178,7 +180,7 @@ class BatchEnvelope:
             "seq_start": self.seq_start,
             "seq_end": self.seq_end,
             "entries_sha256": self.entries_sha256,
-            "entries": list(self.entries),
+            "entries": copy.deepcopy(list(self.entries)),
         }
 
     def to_bytes(self) -> bytes:
@@ -446,14 +448,59 @@ def _verify_private_regular_stat(st: os.stat_result, label: str, *, require_priv
                 f"{label} owned by uid {st.st_uid}, expected euid {os.geteuid()}"
             )
         mode_bits = stat.S_IMODE(st.st_mode)
-        if mode_bits & 0o6077:
+        if mode_bits & 0o7177:
             raise SpoolSecurityError(
-                f"{label} has unsafe permissions ({oct(mode_bits)}; require private 0600)"
+                f"{label} has unsafe permissions ({oct(mode_bits)}; require private non-executable <=0600)"
             )
         if st.st_nlink != 1:
             raise SpoolSecurityError(
                 f"{label} has unexpected link count {st.st_nlink} (hardlinks refused)"
             )
+
+
+def _fsync_regular_file_in_dir(dir_fd: int, name: str, *, require_private: bool = True) -> None:
+    """Open `name` under `dir_fd` via `O_NOFOLLOW`, verify private descriptor, and `fsync` it."""
+    try:
+        fd, _ = audit_log._open_regular_in_dir(dir_fd, name, os.O_RDONLY)
+    except audit_log.AuditFileSecurityError as exc:
+        raise SpoolSecurityError(str(exc)) from exc
+    try:
+        st = os.fstat(fd)
+        _verify_private_regular_stat(st, name, require_private=require_private)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _append_bytes_private_durable_in_dir(
+    dir_fd: int, name: str, payload: bytes, *, mode: int = 0o600
+) -> None:
+    """Append `payload` durably via `O_APPEND | O_NOFOLLOW` after verifying private descriptor.
+
+    Refuses hardlinks, foreign owners, or unsafe/executable modes BEFORE calling
+    `fchmod` or writing any bytes.
+    """
+    if not payload:
+        return
+    if not payload.endswith(b"\n"):
+        raise ValueError("payload must end with newline")
+    try:
+        fd, existed = audit_log._open_regular_in_dir(
+            dir_fd, name, os.O_WRONLY | os.O_APPEND | os.O_CREAT, mode=mode
+        )
+    except audit_log.AuditFileSecurityError as exc:
+        raise SpoolSecurityError(str(exc)) from exc
+    try:
+        st = os.fstat(fd)
+        _verify_private_regular_stat(st, name, require_private=True)
+        if not existed and stat.S_IMODE(st.st_mode) != mode:
+            os.fchmod(fd, mode)
+        audit_log._write_all(fd, payload)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    if not existed:
+        audit_log._fsync_dir_fd(dir_fd)
 
 
 @contextlib.contextmanager
@@ -551,27 +598,86 @@ def _write_bytes_atomic_in_dir(
 
 
 @contextlib.contextmanager
-def _exclusive_lock_checked(dir_fd: int, lock_name: str) -> Iterator[None]:
+def _exclusive_lock_checked(
+    dir_fd: int, lock_name: str, *, require_private: bool = True
+) -> Iterator[None]:
     try:
-        with audit_log._exclusive_lock_in_dir(dir_fd, lock_name):
-            yield
+        fd, existed = audit_log._open_regular_in_dir(
+            dir_fd, lock_name, os.O_RDWR | os.O_CREAT, mode=0o600
+        )
     except audit_log.AuditFileSecurityError as exc:
         raise SpoolSecurityError(str(exc)) from exc
+    try:
+        st = os.fstat(fd)
+        _verify_private_regular_stat(st, lock_name, require_private=require_private)
+        if not existed and stat.S_IMODE(st.st_mode) != 0o600:
+            os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 @contextlib.contextmanager
-def _shared_lock_if_present_checked(dir_fd: int, lock_name: str) -> Iterator[None]:
+def _shared_lock_if_present_checked(
+    dir_fd: int, lock_name: str, *, require_private: bool = True
+) -> Iterator[None]:
     try:
-        with audit_log._shared_lock_if_present(dir_fd, lock_name):
-            yield
+        st_pre = os.lstat(lock_name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        yield
+        return
+    if stat.S_ISLNK(st_pre.st_mode) or not stat.S_ISREG(st_pre.st_mode):
+        raise SpoolSecurityError(f"refusing symlink or non-regular lock file: {lock_name}")
+    try:
+        fd, _ = audit_log._open_regular_in_dir(dir_fd, lock_name, os.O_RDONLY)
     except audit_log.AuditFileSecurityError as exc:
         raise SpoolSecurityError(str(exc)) from exc
+    try:
+        st = os.fstat(fd)
+        _verify_private_regular_stat(st, lock_name, require_private=require_private)
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 def _paths_overlap(a: Path, b: Path) -> bool:
     ra = a.resolve(strict=False)
     rb = b.resolve(strict=False)
     return ra == rb or ra.is_relative_to(rb) or rb.is_relative_to(ra)
+
+
+def _index_db_related_paths(index_db: Path) -> tuple[Path, ...]:
+    abs_idx = _normalize_abs_path(index_db)
+    idx_str = os.fspath(abs_idx)
+    return (
+        abs_idx,
+        Path(f"{idx_str}-wal"),
+        Path(f"{idx_str}-shm"),
+        Path(f"{idx_str}-journal"),
+        abs_idx.parent / f".{abs_idx.name}.lock",
+        abs_idx.parent / ".index.lock",
+    )
+
+
+def _validate_index_disjoint(
+    index_db: Path, disallowed_dirs: Sequence[tuple[str, Path]]
+) -> None:
+    related = _index_db_related_paths(index_db)
+    for label, dir_path in disallowed_dirs:
+        abs_dir = _normalize_abs_path(dir_path)
+        for cand in related:
+            if _paths_overlap(cand, abs_dir):
+                raise SpoolSecurityError(
+                    f"index_db or sidecar {cand} must be disjoint from {label} {abs_dir}"
+                )
 
 
 # ---------------------------------------------------------------------------
@@ -632,7 +738,7 @@ def build_batch_envelope(
     for idx, raw_entry in enumerate(entries):
         if not isinstance(raw_entry, Mapping):
             raise SpoolVerificationError(f"entry[{idx}] must be an object")
-        entry = dict(raw_entry)
+        entry = copy.deepcopy(dict(raw_entry))
         try:
             audit_log.validate_envelope(
                 entry, expected_host=dev, expected_src=src_val, verify_hash=True
@@ -762,7 +868,7 @@ def validate_batch_envelope(
     for idx, item in enumerate(raw_entries):
         if not isinstance(item, Mapping):
             raise SpoolVerificationError(f"batch entry[{idx}] must be a JSON object")
-        entry = dict(item)
+        entry = copy.deepcopy(dict(item))
         try:
             audit_log.validate_envelope(
                 entry, expected_host=device_id, expected_src=src, verify_hash=True
@@ -828,6 +934,7 @@ def _validate_spool_cursor_if_present(
     *,
     expected_device_id: str | None,
     expected_src: str | None,
+    require_private: bool = True,
 ) -> tuple[dict[str, Any] | None, str | None, str | None]:
     try:
         os.lstat("cursor.json", dir_fd=spool_dfd)
@@ -835,7 +942,10 @@ def _validate_spool_cursor_if_present(
         return None, expected_device_id, expected_src
 
     raw, _ = _read_regular_file_in_dir(
-        spool_dfd, "cursor.json", max_bytes=audit_log.MAX_LINE_BYTES, require_private=False
+        spool_dfd,
+        "cursor.json",
+        max_bytes=audit_log.MAX_LINE_BYTES,
+        require_private=require_private,
     )
     try:
         cursor = audit_log.strict_json_loads(raw.rstrip(b"\n"))
@@ -858,12 +968,42 @@ def _validate_spool_cursor_if_present(
             raise SpoolVerificationError(f"spool cursor.json invalid {key}")
     for key in ("local_h", "acked_h"):
         _validate_sha256(cursor.get(key), field=f"cursor.{key}")
-    if cursor["acked_seq"] > cursor["local_seq"]:
+    for key in ("local_offset", "acked_offset"):
+        if key in cursor:
+            val = cursor[key]
+            if not _is_exact_int(val) or val < 0 or val > audit_log.MAX_SAFE_INT:
+                raise SpoolVerificationError(f"spool cursor.json invalid {key}")
+
+    local_seq = cursor["local_seq"]
+    acked_seq = cursor["acked_seq"]
+    if acked_seq > local_seq:
         raise SpoolVerificationError("spool cursor.json acked_seq exceeds local_seq")
-    if cursor["local_seq"] == 0 and cursor["local_h"] != GENESIS_HASH:
-        raise SpoolVerificationError("spool cursor.json local_seq 0 must use genesis hash")
-    if cursor["acked_seq"] == 0 and cursor["acked_h"] != GENESIS_HASH:
-        raise SpoolVerificationError("spool cursor.json acked_seq 0 must use genesis hash")
+    if "local_offset" in cursor and "acked_offset" in cursor:
+        if cursor["acked_offset"] > cursor["local_offset"]:
+            raise SpoolVerificationError("spool cursor.json acked_offset exceeds local_offset")
+
+    if local_seq == 0:
+        if cursor["local_h"] != GENESIS_HASH:
+            raise SpoolVerificationError("spool cursor.json local_seq 0 must use genesis hash")
+        if cursor.get("local_offset", 0) != 0:
+            raise SpoolVerificationError("spool cursor.json local_seq 0 must have local_offset 0")
+    else:
+        if cursor["local_h"] == GENESIS_HASH:
+            raise SpoolVerificationError("spool cursor.json positive local_seq cannot use genesis hash")
+        if "local_offset" in cursor and cursor["local_offset"] == 0:
+            raise SpoolVerificationError("spool cursor.json positive local_seq cannot have local_offset 0")
+
+    if acked_seq == 0:
+        if cursor["acked_h"] != GENESIS_HASH:
+            raise SpoolVerificationError("spool cursor.json acked_seq 0 must use genesis hash")
+        if cursor.get("acked_offset", 0) != 0:
+            raise SpoolVerificationError("spool cursor.json acked_seq 0 must have acked_offset 0")
+    else:
+        if cursor["acked_h"] == GENESIS_HASH:
+            raise SpoolVerificationError("spool cursor.json positive acked_seq cannot use genesis hash")
+        if "acked_offset" in cursor and cursor["acked_offset"] == 0:
+            raise SpoolVerificationError("spool cursor.json positive acked_seq cannot have acked_offset 0")
+
     return cursor, c_host, c_src
 
 
@@ -888,9 +1028,12 @@ def load_verified_spool_entries(
 
     with _open_dir_fd_checked(spool_dir, require_private=require_private) as dfd:
         # Short shared lock to validate cursor.json and capture audit.jsonl snapshot bounds.
-        with _shared_lock_if_present_checked(dfd, ".spool.lock"):
+        with _shared_lock_if_present_checked(dfd, ".spool.lock", require_private=require_private):
             cursor, pinned_host, pinned_src = _validate_spool_cursor_if_present(
-                dfd, expected_device_id=expected_device_id, expected_src=expected_src
+                dfd,
+                expected_device_id=expected_device_id,
+                expected_src=expected_src,
+                require_private=require_private,
             )
             try:
                 st_log = os.lstat("audit.jsonl", dir_fd=dfd)
@@ -933,7 +1076,10 @@ def load_verified_spool_entries(
                 raise SpoolVerificationError("audit.jsonl shrank during verification (truncation)")
 
             remaining = log_snap[2]
+            end_offset = 0
             lineno = 0
+            matched_local = cursor is None or cursor["local_seq"] == 0
+            matched_acked = cursor is None or cursor["acked_seq"] == 0
             while remaining > 0:
                 read_limit = min(remaining, audit_log.MAX_LINE_BYTES + 2)
                 raw = fh.readline(read_limit)
@@ -941,6 +1087,7 @@ def load_verified_spool_entries(
                     raise SpoolVerificationError("unexpected EOF reading audit.jsonl snapshot")
                 lineno += 1
                 remaining -= len(raw)
+                end_offset += len(raw)
                 if len(raw) > audit_log.MAX_LINE_BYTES + 1:
                     raise SpoolVerificationError(
                         f"audit.jsonl:{lineno} exceeds {audit_log.MAX_LINE_BYTES} bytes"
@@ -977,6 +1124,27 @@ def load_verified_spool_entries(
                     raise SpoolVerificationError(
                         f"spool hash chain broken at seq {obj['seq']}: prev disagrees with prior h"
                     )
+                if cursor is not None:
+                    if obj["seq"] == cursor["local_seq"]:
+                        if not audit_log._safe_digest_equal(obj["h"], cursor["local_h"]):
+                            raise SpoolVerificationError(
+                                f"spool audit.jsonl hash mismatch at cursor local_seq={cursor['local_seq']}"
+                            )
+                        if "local_offset" in cursor and end_offset != cursor["local_offset"]:
+                            raise SpoolVerificationError(
+                                f"spool audit.jsonl offset mismatch at cursor local_seq={cursor['local_seq']}"
+                            )
+                        matched_local = True
+                    if obj["seq"] == cursor["acked_seq"]:
+                        if not audit_log._safe_digest_equal(obj["h"], cursor["acked_h"]):
+                            raise SpoolVerificationError(
+                                f"spool audit.jsonl hash mismatch at cursor acked_seq={cursor['acked_seq']}"
+                            )
+                        if "acked_offset" in cursor and end_offset != cursor["acked_offset"]:
+                            raise SpoolVerificationError(
+                                f"spool audit.jsonl offset mismatch at cursor acked_seq={cursor['acked_seq']}"
+                            )
+                        matched_acked = True
                 expected_seq += 1
                 expected_prev = obj["h"]
                 records.append((obj, line))
@@ -987,12 +1155,14 @@ def load_verified_spool_entries(
                 raise SpoolVerificationError(
                     f"spool audit.jsonl truncated: tip seq {tip_seq} < cursor local_seq {cursor['local_seq']}"
                 )
-            if cursor["local_seq"] > 0:
-                rec_at_cursor = records[cursor["local_seq"] - 1][0]
-                if not audit_log._safe_digest_equal(rec_at_cursor["h"], cursor["local_h"]):
-                    raise SpoolVerificationError(
-                        f"spool audit.jsonl hash mismatch at cursor local_seq={cursor['local_seq']}"
-                    )
+            if not matched_local:
+                raise SpoolVerificationError(
+                    f"spool audit.jsonl missing cursor local_seq={cursor['local_seq']}"
+                )
+            if not matched_acked:
+                raise SpoolVerificationError(
+                    f"spool audit.jsonl missing cursor acked_seq={cursor['acked_seq']}"
+                )
 
         return records, pinned_host, pinned_src
 
@@ -1106,38 +1276,95 @@ class BatchTransport(abc.ABC):
         """Deliver one verified `BatchEnvelope` and return a `BatchAck` (or raise `BatchTransportError`)."""
 
 
+ACK_ALLOWED_KEYS = frozenset(
+    {"ok", "device_id", "src", "batch_id", "acked_seq", "acked_entry_hash", "accepted", "duplicates", "error"}
+)
+ACK_REQUIRED_KEYS = frozenset(
+    {"ok", "device_id", "src", "batch_id", "acked_seq", "acked_entry_hash", "accepted", "duplicates"}
+)
+
+
 def _coerce_ack(raw: BatchAck | Mapping[str, Any], envelope: BatchEnvelope) -> BatchAck:
+    """Strictly validate a transport ACK (both `BatchAck` instances and `Mapping`s)."""
     if isinstance(raw, BatchAck):
-        return raw
-    if not isinstance(raw, Mapping):
+        ok = raw.ok
+        device_id = raw.device_id
+        src = raw.src
+        batch_id = raw.batch_id
+        acked_seq = raw.acked_seq
+        acked_h = raw.acked_entry_hash
+        accepted = raw.accepted
+        duplicates = raw.duplicates
+        err = raw.error
+    elif isinstance(raw, Mapping):
+        if not all(isinstance(k, str) for k in raw.keys()):
+            raise BatchTransportError("transport ack contains non-string key")
+        keys = set(raw.keys())
+        extra = keys - ACK_ALLOWED_KEYS
+        if extra:
+            raise BatchTransportError(f"transport ack has unexpected field(s): {sorted(extra)}")
+        ok = raw.get("ok")
+        if type(ok) is not bool:
+            raise BatchTransportError("transport ack missing boolean 'ok'")
+        err = raw.get("error")
+        if err is not None and not isinstance(err, str):
+            raise BatchTransportError("transport ack invalid 'error'")
+        if not ok:
+            raise BatchTransportError(err or "transport rejected batch")
+        missing = ACK_REQUIRED_KEYS - keys
+        if missing:
+            raise BatchTransportError(f"transport ack missing required field(s): {sorted(missing)}")
+        device_id = raw["device_id"]
+        src = raw["src"]
+        batch_id = raw["batch_id"]
+        acked_seq = raw["acked_seq"]
+        acked_h = raw["acked_entry_hash"]
+        accepted = raw["accepted"]
+        duplicates = raw["duplicates"]
+    else:
         raise BatchTransportError(f"transport returned non-mapping ack ({type(raw).__name__})")
-    ok = raw.get("ok")
+
     if type(ok) is not bool:
-        raise BatchTransportError("transport ack missing boolean 'ok'")
-    device_id = raw.get("device_id", raw.get("host"))
-    if not isinstance(device_id, str):
-        raise BatchTransportError("transport ack missing 'device_id'")
-    src = raw.get("src", envelope.src)
-    if not isinstance(src, str):
-        raise BatchTransportError("transport ack has invalid 'src'")
-    batch_id = raw.get("batch_id", envelope.batch_id)
-    if not isinstance(batch_id, str):
-        raise BatchTransportError("transport ack has invalid 'batch_id'")
-    acked_seq = raw.get("acked_seq", raw.get("last_seq"))
-    if not _is_exact_int(acked_seq):
-        raise BatchTransportError("transport ack missing integer 'acked_seq'")
-    acked_h = raw.get("acked_entry_hash", raw.get("last_h"))
-    if not isinstance(acked_h, str):
-        raise BatchTransportError("transport ack missing string 'acked_entry_hash'")
-    accepted = raw.get("accepted", 0)
-    duplicates = raw.get("duplicates", 0)
+        raise BatchTransportError("transport ack 'ok' must be a boolean")
+    if err is not None and not isinstance(err, str):
+        raise BatchTransportError("transport ack invalid 'error'")
+    if not ok:
+        raise BatchTransportError(err or "transport rejected batch")
+
+    if not isinstance(device_id, str) or device_id != envelope.device_id:
+        raise BatchTransportError("transport ack device_id mismatch or invalid type")
+    if not isinstance(src, str) or src != envelope.src:
+        raise BatchTransportError("transport ack src mismatch or invalid type")
+    if not isinstance(batch_id, str) or not audit_log.SHA256_RE.match(batch_id):
+        raise BatchTransportError("transport ack invalid 'batch_id'")
+    if not audit_log._safe_digest_equal(batch_id, envelope.batch_id):
+        raise BatchTransportError("transport ack batch_id mismatch")
+
+    if not _is_exact_int(acked_seq) or acked_seq < 1 or acked_seq > audit_log.MAX_SAFE_INT:
+        raise BatchTransportError("transport ack invalid integer 'acked_seq'")
+    if acked_seq < envelope.seq_end:
+        raise BatchTransportError(
+            f"transport acked_seq {acked_seq} < batch seq_end {envelope.seq_end}"
+        )
+    if not isinstance(acked_h, str) or not audit_log.SHA256_RE.match(acked_h):
+        raise BatchTransportError("transport ack invalid 'acked_entry_hash'")
+
     if not _is_exact_int(accepted) or accepted < 0:
         raise BatchTransportError("transport ack invalid 'accepted'")
     if not _is_exact_int(duplicates) or duplicates < 0:
         raise BatchTransportError("transport ack invalid 'duplicates'")
-    err = raw.get("error")
-    if err is not None and not isinstance(err, str):
-        raise BatchTransportError("transport ack invalid 'error'")
+
+    submitted = len(envelope.entries)
+    if accepted + duplicates != submitted:
+        raise BatchTransportError(
+            f"transport ack counts (accepted={accepted}, duplicates={duplicates}) "
+            f"disagree with submitted entries ({submitted})"
+        )
+    if acked_seq > envelope.seq_end and accepted != 0:
+        raise BatchTransportError(
+            f"transport ack reports accepted={accepted} while archive tip {acked_seq} > batch seq_end {envelope.seq_end}"
+        )
+
     return BatchAck(
         ok=ok,
         device_id=device_id,
@@ -1186,6 +1413,8 @@ class LocalArchiveTransport(BatchTransport):
     ) -> None:
         self.dropbox_dir = _ensure_safe_dir(Path(dropbox_dir))
         self.receiver = receiver
+        if receiver is not None and receiver.index_db is not None:
+            _validate_index_disjoint(receiver.index_db, [("dropbox_dir", self.dropbox_dir)])
 
     def send_batch(self, envelope: BatchEnvelope) -> BatchAck:
         verified, _ = validate_batch_envelope(envelope)
@@ -1205,6 +1434,10 @@ class LocalArchiveTransport(BatchTransport):
                         raise BatchTransportError(
                             f"dropbox already contains conflicting batch file {filename}"
                         )
+                    # Re-establish file and directory durability in case a prior rename
+                    # succeeded before directory fsync completed.
+                    _fsync_regular_file_in_dir(dfd, filename, require_private=True)
+                    audit_log._fsync_dir_fd(dfd)
         except OSError as exc:
             raise BatchTransportError(f"failed writing batch to dropbox: {exc}") from exc
 
@@ -1277,6 +1510,14 @@ class SpoolShipper:
         self.transport: BatchTransport = (
             transport if isinstance(transport, BatchTransport) else CallableBatchTransport(transport)
         )
+        linked_receiver = getattr(self.transport, "_archive_receiver", None) or getattr(
+            self.transport, "receiver", None
+        )
+        if linked_receiver is not None and getattr(linked_receiver, "index_db", None) is not None:
+            _validate_index_disjoint(
+                linked_receiver.index_db,
+                [("spool_dir", self.spool_dir), ("state_dir", self.state_dir)],
+            )
 
     @property
     def state_path(self) -> Path:
@@ -1359,7 +1600,9 @@ class SpoolShipper:
         state: ShipperState | None = None
         if self._state_dir_exists_checked():
             with _open_dir_fd_checked(self.state_dir, require_private=self.require_private) as sdf:
-                with _shared_lock_if_present_checked(sdf, SHIPPER_LOCK_FILENAME):
+                with _shared_lock_if_present_checked(
+                    sdf, SHIPPER_LOCK_FILENAME, require_private=self.require_private
+                ):
                     state = _read_shipper_state_in_dir(
                         sdf,
                         expected_device_id=eff_dev,
@@ -1416,7 +1659,9 @@ class SpoolShipper:
             # No entries yet; still validate any existing shipper_state.json fail-closed.
             if self._state_dir_exists_checked():
                 with _open_dir_fd_checked(self.state_dir, require_private=self.require_private) as sdf:
-                    with _shared_lock_if_present_checked(sdf, SHIPPER_LOCK_FILENAME):
+                    with _shared_lock_if_present_checked(
+                        sdf, SHIPPER_LOCK_FILENAME, require_private=self.require_private
+                    ):
                         existing = _read_shipper_state_in_dir(
                             sdf,
                             expected_device_id=eff_dev,
@@ -1447,7 +1692,9 @@ class SpoolShipper:
             _ensure_safe_dir(self.state_dir)
 
         with _open_dir_fd_checked(self.state_dir, require_private=self.require_private) as sdf:
-            with _exclusive_lock_checked(sdf, SHIPPER_LOCK_FILENAME):
+            with _exclusive_lock_checked(
+                sdf, SHIPPER_LOCK_FILENAME, require_private=self.require_private
+            ):
                 raw_state = _read_shipper_state_in_dir(
                     sdf,
                     expected_device_id=eff_dev,
@@ -1486,16 +1733,6 @@ class SpoolShipper:
 
                     try:
                         ack = _coerce_ack(self.transport.send_batch(envelope), envelope)
-                        if not ack.ok:
-                            raise BatchTransportError(ack.error or "transport rejected batch")
-                        if ack.device_id != eff_dev or ack.src != eff_src:
-                            raise BatchTransportError("transport ack device_id/src mismatch")
-                        if not audit_log._safe_digest_equal(ack.batch_id, envelope.batch_id):
-                            raise BatchTransportError("transport ack batch_id mismatch")
-                        if ack.acked_seq < envelope.seq_end:
-                            raise BatchTransportError(
-                                f"transport acked_seq {ack.acked_seq} < batch seq_end {envelope.seq_end}"
-                            )
                         if ack.acked_seq > tip_seq:
                             raise BatchTransportError(
                                 f"transport acked_seq {ack.acked_seq} > local spool tip {tip_seq}"
@@ -1580,6 +1817,68 @@ def _build_archive_quarantine_line(
     return audit_log.jcs_dumps(entry) + b"\n"
 
 
+def _inspect_quarantine_in_dir(
+    dir_fd: int, *, require_private: bool = True
+) -> tuple[bool, set[tuple[Any, ...]]]:
+    """Inspect existing `quarantine.jsonl` under private descriptor check.
+
+    Returns `(needs_trailing_newline, existing_recovery_witness_keys)` where each key
+    uniquely identifies an already-logged `sink_partial_write_recovered` witness.
+    """
+    try:
+        os.lstat(ARCHIVE_QUARANTINE_FILENAME, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return False, set()
+
+    try:
+        fd, _ = audit_log._open_regular_in_dir(dir_fd, ARCHIVE_QUARANTINE_FILENAME, os.O_RDONLY)
+    except audit_log.AuditFileSecurityError as exc:
+        raise SpoolSecurityError(str(exc)) from exc
+
+    witness_keys: set[tuple[Any, ...]] = set()
+    needs_newline = False
+    with os.fdopen(fd, "rb") as fh:
+        st = os.fstat(fh.fileno())
+        _verify_private_regular_stat(st, ARCHIVE_QUARANTINE_FILENAME, require_private=require_private)
+        while True:
+            raw = fh.readline(audit_log.MAX_LINE_BYTES + 2)
+            if not raw:
+                break
+            if not raw.endswith(b"\n"):
+                # Prior crash left a torn witness line; seal it before appending a fresh witness.
+                needs_newline = True
+                break
+            line = raw[:-1]
+            if not line:
+                continue
+            try:
+                obj = audit_log.strict_json_loads(line)
+            except audit_log.AuditValidationError:
+                # Sealed torn fragment from an earlier interrupted witness append.
+                continue
+            if (
+                obj.get("reason") == "sink_partial_write_recovered"
+                and isinstance(obj.get("host"), str)
+                and isinstance(obj.get("src"), str)
+                and _is_exact_int(obj.get("expected_seq"))
+                and isinstance(obj.get("expected_prev"), str)
+                and isinstance(obj.get("raw_sha256"), str)
+                and _is_exact_int(obj.get("raw_len"))
+            ):
+                witness_keys.add(
+                    (
+                        obj["reason"],
+                        obj["host"],
+                        obj["src"],
+                        obj["expected_seq"],
+                        obj["expected_prev"],
+                        obj["raw_sha256"],
+                        obj["raw_len"],
+                    )
+                )
+    return needs_newline, witness_keys
+
+
 def _load_archive_stream_state_in_dir(
     dir_fd: int,
     *,
@@ -1588,18 +1887,23 @@ def _load_archive_stream_state_in_dir(
     require_private: bool = True,
     recover_unterminated: bool = False,
     now_ts: str | None = None,
-) -> tuple[dict[str, Any], dict[int, tuple[dict[str, Any], bytes]], bool]:
+) -> tuple[dict[str, Any], dict[int, tuple[dict[str, Any], bytes]], bool, list[str], list[str]]:
     """Verify existing committed archive JSONL & `state.json` under lock.
 
-    Loads witnessed partial-line pins from `recovered_partials/` (and legacy
-    `state.json["recovered_partials"]`) via `audit_log._load_recovered_partials_in_dir`.
+    Scans daily `.jsonl` files in strict chronological filename order (matching
+    `tools/audit_index.py`), enforcing private descriptor checks and strict
+    chain continuity without reordering out-of-order day files.
+
     When `recover_unterminated=True` (mutating path under exclusive `.sink.lock`),
-    recovers interrupted partial trailing writes on daily `.jsonl` files using the
-    same write-ahead witnessed protocol as `audit_log.AuditSink`:
-      1. Durably append a `sink_partial_write_recovered` witness to `quarantine.jsonl`.
+    recovers interrupted partial trailing writes on daily `.jsonl` files using a
+    retryable write-ahead witnessed protocol:
+      0. Reject oversized unterminated tails (> `MAX_LINE_BYTES`) before sealing.
+      1. Reconcile `quarantine.jsonl` (sealing any torn witness line and skipping
+         already-recorded fragment witnesses) and durably append missing witnesses.
       2. Atomically persist per-pin `recovered_partials/<day>.<lineno>.json` (`0o600`).
-      3. Persist resynchronized `state.json` if dirty (`0o600`).
-      4. Append `\\n` (`O_APPEND | O_NOFOLLOW` + `fsync`) to seal each unterminated file.
+      3. Re-establish data + dir durability for any recovered daily files ahead of
+         `state.json`, then persist resynchronized `state.json` (`0o600`).
+      4. Append `\\n` (`O_APPEND | O_NOFOLLOW` + private descriptor check + `fsync`).
     """
     try:
         os.lstat(ARCHIVE_STATE_FILENAME, dir_fd=dir_fd)
@@ -1642,31 +1946,106 @@ def _load_archive_stream_state_in_dir(
     except audit_log.AuditError as exc:
         raise SpoolVerificationError(f"archive recovered_partials invalid: {exc}") from exc
 
+    # Verify quarantine.jsonl descriptor if present (refuse hardlinks / unsafe mode on read too).
+    quarantine_needs_newline, existing_witness_keys = _inspect_quarantine_in_dir(
+        dir_fd, require_private=require_private
+    )
+
     try:
-        committed_list, unterminated = audit_log._load_sink_committed_records_in_dir(
-            dir_fd,
-            expected_host=device_id,
-            expected_src=src,
-            recovered_partials=recovered_partials,
-            allow_unterminated_tail=recover_unterminated,
-        )
+        existing_day_names = list(audit_log._iter_sink_day_names(dir_fd))
     except audit_log.AuditFileSecurityError as exc:
         raise SpoolSecurityError(str(exc)) from exc
-    except audit_log.AuditError as exc:
-        raise SpoolVerificationError(f"archive committed JSONL invalid: {exc}") from exc
 
-    findings = audit_log.verify_chain_records(
-        [rec for rec, _ in committed_list],
-        expected_host=device_id,
-        expected_src=src,
-    )
-    if findings:
-        raise SpoolVerificationError(f"archive committed chain corrupt: {findings[0].detail}")
+    committed_list: list[tuple[dict[str, Any], bytes]] = []
+    committed_days_by_seq: dict[int, str] = {}
+    unterminated: list[tuple[str, int, bytes]] = []
+    expected_seq = 1
+    expected_prev = GENESIS_HASH
+
+    for day_name in existing_day_names:
+        try:
+            dfd_file, _ = audit_log._open_regular_in_dir(dir_fd, day_name, os.O_RDONLY)
+        except audit_log.AuditFileSecurityError as exc:
+            raise SpoolSecurityError(str(exc)) from exc
+        with os.fdopen(dfd_file, "rb") as fh:
+            st_day = os.fstat(fh.fileno())
+            _verify_private_regular_stat(st_day, day_name, require_private=require_private)
+            lineno = 0
+            while True:
+                raw = fh.readline(audit_log.MAX_LINE_BYTES + 2)
+                if not raw:
+                    break
+                lineno += 1
+                if len(raw) > audit_log.MAX_LINE_BYTES + 1:
+                    raise SpoolVerificationError(
+                        f"archive {day_name}:{lineno} exceeds {audit_log.MAX_LINE_BYTES} bytes"
+                    )
+                if not raw.endswith(b"\n"):
+                    if not recover_unterminated:
+                        raise SpoolVerificationError(
+                            f"unterminated trailing line at {day_name}:{lineno} (possible partial write)"
+                        )
+                    if len(raw) > audit_log.MAX_LINE_BYTES:
+                        raise SpoolVerificationError(
+                            f"unterminated trailing line at {day_name}:{lineno} exceeds "
+                            f"MAX_LINE_BYTES ({audit_log.MAX_LINE_BYTES}); refusing to seal"
+                        )
+                    unterminated.append((day_name, lineno, raw))
+                    break
+                line = raw[:-1]
+                if not line:
+                    raise SpoolVerificationError(f"blank line at archive {day_name}:{lineno}")
+                partial_spec = recovered_partials.get((day_name, lineno))
+                if partial_spec is not None:
+                    exp_sha, exp_len = partial_spec
+                    act_sha = f"sha256:{hashlib.sha256(line).hexdigest()}"
+                    if len(line) != exp_len or not audit_log._safe_digest_equal(act_sha, exp_sha):
+                        raise SpoolVerificationError(
+                            f"archive recovered partial line at {day_name}:{lineno} was modified"
+                        )
+                    continue
+                try:
+                    obj = audit_log.strict_json_loads(line)
+                    audit_log.validate_envelope(
+                        obj, expected_host=device_id, expected_src=src, verify_hash=True
+                    )
+                    canonical = audit_log.jcs_dumps(obj)
+                except audit_log.AuditError as exc:
+                    raise SpoolVerificationError(
+                        f"archive committed JSONL invalid at {day_name}:{lineno}: {exc}"
+                    ) from exc
+                if line != canonical:
+                    raise SpoolVerificationError(
+                        f"non-canonical JCS bytes at archive {day_name}:{lineno}"
+                    )
+                if obj["seq"] != expected_seq:
+                    raise SpoolVerificationError(
+                        f"archive chronological chain sequence gap at {day_name}:{lineno}: "
+                        f"expected seq {expected_seq}, got {obj['seq']}"
+                    )
+                if not audit_log._safe_digest_equal(obj["prev"], expected_prev):
+                    raise SpoolVerificationError(
+                        f"archive chronological hash chain broken at {day_name}:{lineno} seq {obj['seq']}"
+                    )
+                committed_list.append((obj, line))
+                committed_days_by_seq[obj["seq"]] = day_name
+                expected_seq += 1
+                expected_prev = obj["h"]
 
     committed_by_seq = {rec["seq"]: (rec, raw) for rec, raw in committed_list}
     actual_seq = committed_list[-1][0]["seq"] if committed_list else 0
     actual_h = committed_list[-1][0]["h"] if committed_list else GENESIS_HASH
+    persisted_last_seq = raw_state["last_seq"] if raw_state is not None else 0
     state_dirty = False
+    unsynced_day_names: list[str] = []
+
+    if actual_seq > persisted_last_seq:
+        seen_days: set[str] = set()
+        for seq_num in range(persisted_last_seq + 1, actual_seq + 1):
+            dname = committed_days_by_seq[seq_num]
+            if dname not in seen_days:
+                seen_days.add(dname)
+                unsynced_day_names.append(dname)
 
     if raw_state is None:
         state_obj: dict[str, Any] = {
@@ -1712,6 +2091,8 @@ def _load_archive_stream_state_in_dir(
         partials_map = dict(recovered_partials)
         new_pins: list[tuple[str, dict[str, Any]]] = []
         new_witnesses: list[bytes] = []
+        exp_witness_seq = state_obj["last_seq"] + 1
+        exp_witness_prev = state_obj["last_h"] if state_obj["last_seq"] > 0 else GENESIS_HASH
         for day_name, lineno, tail_bytes in unterminated:
             tail_sha = f"sha256:{hashlib.sha256(tail_bytes).hexdigest()}"
             tail_len = len(tail_bytes)
@@ -1732,20 +2113,35 @@ def _load_archive_stream_state_in_dir(
             }
             new_pins.append((f"{day_name}.{lineno}.json", pin_entry))
             partials_map[(day_name, lineno)] = (tail_sha, tail_len)
-            new_witnesses.append(
-                _build_archive_quarantine_line(
-                    received_at=eff_now,
-                    device_id=device_id,
-                    src=src,
-                    reason="sink_partial_write_recovered",
-                    expected_seq=state_obj["last_seq"] + 1,
-                    expected_prev=state_obj["last_h"] if state_obj["last_seq"] > 0 else GENESIS_HASH,
-                    raw_line=tail_bytes,
-                )
+            witness_key = (
+                "sink_partial_write_recovered",
+                device_id,
+                src,
+                exp_witness_seq,
+                exp_witness_prev,
+                tail_sha,
+                tail_len,
             )
+            if witness_key not in existing_witness_keys:
+                existing_witness_keys.add(witness_key)
+                new_witnesses.append(
+                    _build_archive_quarantine_line(
+                        received_at=eff_now,
+                        device_id=device_id,
+                        src=src,
+                        reason="sink_partial_write_recovered",
+                        expected_seq=exp_witness_seq,
+                        expected_prev=exp_witness_prev,
+                        raw_line=tail_bytes,
+                    )
+                )
         try:
+            if quarantine_needs_newline:
+                _append_bytes_private_durable_in_dir(
+                    dir_fd, ARCHIVE_QUARANTINE_FILENAME, b"\n", mode=0o600
+                )
             if new_witnesses:
-                audit_log._append_bytes_durable_in_dir(
+                _append_bytes_private_durable_in_dir(
                     dir_fd, ARCHIVE_QUARANTINE_FILENAME, b"".join(new_witnesses), mode=0o600
                 )
             if new_pins:
@@ -1759,18 +2155,22 @@ def _load_archive_stream_state_in_dir(
                 finally:
                     os.close(rp_dfd)
             if state_dirty:
+                for rec_day in unsynced_day_names:
+                    _fsync_regular_file_in_dir(dir_fd, rec_day, require_private=True)
+                audit_log._fsync_dir_fd(dir_fd)
                 audit_log._write_json_atomic_in_dir(
                     dir_fd, ARCHIVE_STATE_FILENAME, state_obj, mode=0o600
                 )
                 state_dirty = False
+                unsynced_day_names = []
             for day_name, _, _ in unterminated:
-                audit_log._append_bytes_durable_in_dir(dir_fd, day_name, b"\n", mode=0o600)
+                _append_bytes_private_durable_in_dir(dir_fd, day_name, b"\n", mode=0o600)
         except audit_log.AuditFileSecurityError as exc:
             raise SpoolSecurityError(str(exc)) from exc
         except audit_log.AuditError as exc:
             raise SpoolVerificationError(f"archive partial-tail recovery failed: {exc}") from exc
 
-    return state_obj, committed_by_seq, state_dirty
+    return state_obj, committed_by_seq, state_dirty, unsynced_day_names, existing_day_names
 
 
 class ArchiveReceiver:
@@ -1791,6 +2191,7 @@ class ArchiveReceiver:
         index_db: Path | None = None,
         index_scope: str = "fleet",
         fail_on_quarantine: bool = False,
+        disallowed_index_dirs: Sequence[Path] = (),
     ) -> None:
         if expected_device_id is not None:
             _validate_device_id(expected_device_id, field="expected_device_id")
@@ -1809,10 +2210,10 @@ class ArchiveReceiver:
 
         if index_db is not None:
             abs_idx = _normalize_abs_path(index_db)
-            if _paths_overlap(abs_idx, self.archive_root):
-                raise SpoolSecurityError(
-                    f"index_db {abs_idx} must be disjoint from archive_root {self.archive_root}"
-                )
+            disallowed: list[tuple[str, Path]] = [("archive_root", self.archive_root)]
+            for idx_i, extra_dir in enumerate(disallowed_index_dirs):
+                disallowed.append((f"disallowed_dir[{idx_i}]", Path(extra_dir)))
+            _validate_index_disjoint(abs_idx, disallowed)
             self.index_db: Path | None = abs_idx
         else:
             self.index_db = None
@@ -1824,7 +2225,9 @@ class ArchiveReceiver:
 
     def as_transport(self) -> BatchTransport:
         """Return a direct in-process `BatchTransport` backed by this receiver."""
-        return CallableBatchTransport(lambda env: self.receive_batch(env).to_ack())
+        transport = CallableBatchTransport(lambda env: self.receive_batch(env).to_ack())
+        transport._archive_receiver = self  # type: ignore[attr-defined]
+        return transport
 
     def _sync_sqlite_index(self, stream_dir: Path, *, device_id: str, src: str) -> tuple[int, int]:
         assert self.index_db is not None
@@ -1902,8 +2305,14 @@ class ArchiveReceiver:
 
         # Step 2: Acquire exclusive archive stream lock, verify chain continuity, commit atomically.
         with _open_dir_fd_checked(stream_dir, require_private=True) as dfd:
-            with _exclusive_lock_checked(dfd, ARCHIVE_LOCK_FILENAME):
-                state, committed_by_seq, state_dirty = _load_archive_stream_state_in_dir(
+            with _exclusive_lock_checked(dfd, ARCHIVE_LOCK_FILENAME, require_private=True):
+                (
+                    state,
+                    committed_by_seq,
+                    state_dirty,
+                    unsynced_day_names,
+                    existing_day_names,
+                ) = _load_archive_stream_state_in_dir(
                     dfd,
                     device_id=dev,
                     src=src,
@@ -1954,9 +2363,29 @@ class ArchiveReceiver:
 
                 if new_pairs:
                     day_name = f"{now_ts[:10]}.jsonl"
+                    min_allowed_days: list[str] = []
+                    if existing_day_names:
+                        min_allowed_days.append(existing_day_names[-1])
+                    prev_rec_ts = state.get("last_receive_ts", "")
+                    if isinstance(prev_rec_ts, str) and len(prev_rec_ts) >= 10:
+                        min_allowed_days.append(f"{prev_rec_ts[:10]}.jsonl")
+                    if min_allowed_days and day_name < max(min_allowed_days):
+                        latest_day = max(min_allowed_days)
+                        raise SpoolVerificationError(
+                            f"receive date {now_ts[:10]} regresses before latest archive day "
+                            f"{latest_day[:10]}; refusing out-of-order daily file"
+                        )
+
+                    if state_dirty:
+                        # Re-establish data and directory durability for records recovered ahead of
+                        # state.json before appending new records or advancing state.json.
+                        for rec_day in unsynced_day_names:
+                            _fsync_regular_file_in_dir(dfd, rec_day, require_private=True)
+                        audit_log._fsync_dir_fd(dfd)
+
                     payload = b"".join(canon + b"\n" for _, canon in new_pairs)
                     try:
-                        audit_log._append_bytes_durable_in_dir(dfd, day_name, payload, mode=0o600)
+                        _append_bytes_private_durable_in_dir(dfd, day_name, payload, mode=0o600)
                     except audit_log.AuditFileSecurityError as exc:
                         raise SpoolSecurityError(str(exc)) from exc
 
@@ -1981,6 +2410,11 @@ class ArchiveReceiver:
                     final_h = new_state["last_h"]
                 else:
                     if state_dirty:
+                        # Re-establish data and directory durability for recovered records BEFORE
+                        # publishing state.json or acknowledging an all-duplicate retry.
+                        for rec_day in unsynced_day_names:
+                            _fsync_regular_file_in_dir(dfd, rec_day, require_private=True)
+                        audit_log._fsync_dir_fd(dfd)
                         try:
                             audit_log._write_json_atomic_in_dir(
                                 dfd, ARCHIVE_STATE_FILENAME, state, mode=0o600
@@ -2019,7 +2453,7 @@ class ArchiveReceiver:
         self,
         batch_file: Path,
         *,
-        require_private: bool = False,
+        require_private: bool = True,
         receive_ts: str | None = None,
     ) -> ReceiveResult:
         """Read one batch JSON file strictly via `O_NOFOLLOW` and pass to `receive_batch()`."""
@@ -2169,8 +2603,10 @@ def inspect_archive_status(
                         continue
                     s_path = h_path / s_name
                     with _open_dir_fd_checked(s_path, require_private=require_private) as sdfd:
-                        with _shared_lock_if_present_checked(sdfd, ARCHIVE_LOCK_FILENAME):
-                            state, committed_by_seq, _ = _load_archive_stream_state_in_dir(
+                        with _shared_lock_if_present_checked(
+                            sdfd, ARCHIVE_LOCK_FILENAME, require_private=require_private
+                        ):
+                            state, committed_by_seq, _, _, _ = _load_archive_stream_state_in_dir(
                                 sdfd,
                                 device_id=h_name,
                                 src=s_name,
@@ -2274,12 +2710,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 transport: BatchTransport = LocalArchiveTransport(Path(args.dropbox))
             else:
                 assert args.archive_dir is not None
+                disallowed_idx_dirs: list[Path] = [Path(args.spool_dir)]
+                if args.state_dir is not None:
+                    disallowed_idx_dirs.append(Path(args.state_dir))
                 receiver = ArchiveReceiver(
                     Path(args.archive_dir),
                     expected_device_id=args.device_id,
                     expected_src=args.src,
                     index_db=Path(args.index_db) if args.index_db is not None else None,
                     index_scope=args.index_scope,
+                    disallowed_index_dirs=disallowed_idx_dirs,
                 )
                 transport = receiver.as_transport()
             shipper = SpoolShipper(
@@ -2300,12 +2740,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.delete_processed and args.dropbox is None:
                 print("audit_spool_shipper: --delete-processed requires --dropbox", file=sys.stderr)
                 return 2
+            disallowed_recv_dirs: list[Path] = []
+            if args.dropbox is not None:
+                disallowed_recv_dirs.append(Path(args.dropbox))
             receiver = ArchiveReceiver(
                 Path(args.archive_dir),
                 expected_device_id=args.device_id,
                 expected_src=args.src,
                 index_db=Path(args.index_db) if args.index_db is not None else None,
                 index_scope=args.index_scope,
+                disallowed_index_dirs=disallowed_recv_dirs,
             )
             if args.batch_file is not None:
                 res = receiver.receive_batch_file(Path(args.batch_file))
