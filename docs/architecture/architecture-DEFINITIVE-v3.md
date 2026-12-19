@@ -1269,10 +1269,12 @@ nix-darwin keeps that configuration verbatim (passthrough, D12); whether
 the primary workstation adopts nix-darwin is Step 7, gated on §14.1.
 *(Ruled 2026-12-19: `nix-darwin` is an optional first-class choice on macOS —
 plain Macs retain zero Nix runtime; Stage 10 targets Mode 1 single-writer
-ownership with Mode 2 kept passthrough-only, authoring-time floating Homebrew
-casks + post-Stage-7 receipt ledger defaulting to pinned, and Option A +
-opportunistic zero-bump prep sequencing without preempting `U2` or Android
-`v12`; full text in
+ownership subject to a dual-frontier-reviewed amendment to standing `D3` at
+the Stage 10 design review, with Mode 2 permanently passthrough-only, Homebrew
+casks pinned by default with per-cask authoring-time `floating` and a
+post-Stage-7 receipt ledger, and Option A + opportunistic zero-bump prep
+sequencing without preempting `U2` or Android Stage 6 regardless of schema
+version; full text in
 [`nix-darwin-target-plan.md`](nix-darwin-target-plan.md#operator-rulings-2026-12-19).)*
 Unit-writers lint is the safety rail on a live daily driver. Runtime:
 CFEngine + `tendcf-validate` (D45, below).
@@ -1754,11 +1756,13 @@ rider, Linux). The pastebin canary stays the standing end-to-end proof:
 **NixOS / nix-darwin (passthrough).** The host's existing Nix
 configuration, unchanged; tendcf supplies distribution, consent and
 reporting around it ([`linux-targets.md`](linux-targets.md) §5, Step 8
-there). First host: vps-primary. Per the 2026-12-19 macOS rulings
+there). First host: vps-primary. Under standing `D3`
+([`schema-v4-reconciliation-2026-10-31.md`](schema-v4-reconciliation-2026-10-31.md#1-rulings-djbclark-2026-10-31-r-s3-3-and-r-s3-4-2026-11-01)),
+every Nix host remains passthrough-only until a dual-frontier-reviewed
+standing-`D3` amendment lands at Stage 10; per the 2026-12-19 macOS rulings
 ([`nix-darwin-target-plan.md`](nix-darwin-target-plan.md#operator-rulings-2026-12-19)),
 hosts that manage user home state via `nix-darwin` + Home Manager (Mode 2)
-remain passthrough-only under standing `D3`/`D12` rather than co-written by
-`tendcf`.
+stay permanently passthrough-only rather than co-written by `tendcf`.
 
 **`tendcf-validate`: the device-side component off Android (D45,
 operator ruling 2026-11-02; the name was chosen by the amending
@@ -1957,7 +1961,7 @@ standing end-to-end proof ("1. Keep it", B4 rider); ordering inference
 | 7 | **Peer actions and the archive.** The Mac starts ShizukuPlus over ADB when the phone cannot; JSONL capture on both devices (on Android the thin agent writes it as a support role: operator ruling, 2026-11-14, PR 62 review Q3, "1. Agent keeps log role", §8); the `log-archive` role on the VM, fleet-wide index (§8); the phone buffers while the VM sleeps. The `monitor` role is not here: state 2. | 1 |
 | 8 | **Safety score, explanation, highlighting; then the TUI** (§9.12). State 1 is declared only once these land; G4 stays whole in state 1, and there is no "state 1.5". | 1 |
 | 9 | Pull: every device self-updates from any peer; roles move by editing data; the `monitor` role (operator ruling, 2026-11-14, B4 rider, "1. State 2"). | 2 |
-| 10 | macOS as client: the other Macs; nix-darwin passthrough (§14.1 for a workstation). | 2 |
+| 10 | macOS as client: the other Macs; nix-darwin passthrough (§14.1 for a workstation), and optional Mode 1 single-writer ownership subject to a dual-frontier-reviewed standing `D3` amendment and Stage 10 design review ([`nix-darwin-target-plan.md`](nix-darwin-target-plan.md#operator-rulings-2026-12-19)). | 2 |
 | 11 | Extra-entry reporting per domain, so the `not-yet-migrated` count measures what is left. | 2 |
 | 12 | Migrate the old stack's services one domain at a time, then retire it (`~/ops`). | 2 |
 | 13 | Linux as server: the existing Debian host, canary to full. | 2 |

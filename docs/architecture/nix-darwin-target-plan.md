@@ -47,20 +47,23 @@ evaluation, activation, drift and rollback evidence.
 | 1. Disposable Mac spike | Use a dedicated Tart clone and a locked synthetic flake with two explicit Darwin host names, one typed preference, one native keyboard option, one no-op launchd agent and one benign cask. Exercise native evaluation, build, operator-invoked native switch, repeat switch and rollback. | Record Darwin and Nix versions, image provenance, lock, command results, generated service labels and paths, session requirements and observation gaps. Use a `spike/*` branch that never merges and a read-only, secret-free workflow. The note records coverage and remaining evidence. |
 | 2. Target and plan | Verify the supplied flake tree pin and lock digest. Bind the requested host ID, architecture and `darwinConfigurations` key to an offline preview of the supplied native evaluation record, including its claimed closure. Preserve the flake modules verbatim. | Verify deterministic binding, refusals for changed input, selector mismatch, unsupported or unpinned inputs and writer collisions. Include real native evaluation and absent-key evidence from a disposable environment. Keep the evaluation and closure labelled as unattested. |
 | 3. Observe | Compare the expected state with native read-only probes in the relevant identity and launchd domain, preserving the expected state's provenance in the report. | Inject drift into a managed preference, a launchd agent and a managed cask in the VM. Check each family before drift, after it, and after native switch. Record which changes remain drifted and require a reviewed reconciliation path before claiming repair. Unit-test typed comparisons, missing and unreadable observations, unsupported keys, timeouts, and duplicate labels across domains. Show that the observer leaves the checked state alone. |
-| 4. Attestation and exact-closure apply design | Design a trusted isolated builder attestation and a Darwin-only interface that activates the exact owner-approved Nix store closure without root reevaluation, subject to the Homebrew boundary below. Keep `cf-execd` off. | Require two independent frontier reviews of the trust design, the separate rule 3 code reviews, disposable-VM verification of the trust and apply path, and explicit operator confirmation of D1 completion. All standing enforcement gates below also apply. Test wrong host, moved input, failed build, interrupted activation, repeat activation and explicit rollback. Issue a success receipt only after verifying the generation and managed state. |
+| 4. Attestation and exact-closure apply design | Design a trusted isolated builder attestation and a Darwin-only interface that activates the exact owner-approved Nix store closure without root reevaluation, subject to the Homebrew boundary below. Keep `cf-execd` off. | Require two independent frontier reviews of the trust design, the separate rule 3 code reviews, disposable-VM verification of the trust and apply path, and explicit operator confirmation of Darwin exact-closure D1 (2026-12-06) completion. All standing enforcement gates below also apply. Test wrong host, moved input, failed build, interrupted activation, repeat activation and explicit rollback. Issue a success receipt only after verifying the generation and managed state. |
 | 5. Two-Mac rehearsal and inventory | Both operator Macs stay inventory-only. Rehearse delivery of the public flake, host overlays and separately provided Karabiner JSON on a disposable VM or an approved spare. | Verify cask presence, reload, both profiles, backup and recovery in rehearsal. Real enrollment requires separate, explicit operator approval. TCC and physical key behavior require human verification. |
 
 Slice 3 consumes the preview contract from slice 2. Slice 4 begins with trust
-design. Privileged apply requires the D1 checks, explicit operator confirmation
-and the standing enforcement gates below. Use a claimed workspace per writer,
-focused checks through `bgrun` before opening each PR, and CI first for heavy
-work. A Darwin VM supplies host evidence beyond Linux CI and fake probes.
-Record the cross-family review tier per PR. Design rulings and root,
-trust-root, key or handshake code take two independent frontier reviews.
-Track shared golden-state testing with
+design. Privileged apply requires the Darwin exact-closure D1 (2026-12-06)
+checks, explicit operator confirmation and the standing enforcement gates below.
+Use a claimed workspace per writer, focused checks through `bgrun` before
+opening each PR, and CI first for heavy work. A Darwin VM supplies host
+evidence beyond Linux CI and fake probes. Record the cross-family review tier
+per PR. Design rulings and root, trust-root, key or handshake code take two
+independent frontier reviews. Track shared golden-state testing with
 [issue 164](https://github.com/frdminc/tendcf/issues/164), and coordinate
-Slice 4/5 scheduling (`Phase 3`, serialized schema bump `v13+` after Android
-`v12` under `D1`, or `v14+` if `Ruling A` adds a `v12` P-256 `sig_alg` bump first)
+Slice 4/5 scheduling (`Phase 3`, serialized schema bump under schema
+monotonicity `D1` `#156` — defaulting to `v13+` after Android Stage 6 `v12`
+under locked Branch A1, shifting to `v14+` if one earlier standalone Branch A2
+or rotation-only recovery bump takes `v12`, or `v15+` if both do, per
+[`map §12` `2026-12-11` erratum item 4](architecture-DEFINITIVE-v3.md#12-platforms))
 plus serial two-VM-clone negative-control side-effect rehearsal under
 [`master-implementation-plan-2026-12-10.md`](master-implementation-plan-2026-12-10.md)
 and [`iac-papers-research-report-2026-12-10.md`](iac-papers-research-report-2026-12-10.md).
@@ -68,8 +71,10 @@ and [`iac-papers-research-report-2026-12-10.md`](iac-papers-research-report-2026
 ## Target checks
 
 The existing Linux [passthrough probe](nixos-passthrough-plan.md) provides the
-ownership precedent. Here nix-darwin owns the resources it declares. Use the
-existing label-wide launchd writer contract and reject overlaps between
+ownership precedent. For Slices 1–3 observation and passthrough, nix-darwin
+owns the resources it declares (see [Operator rulings (2026-12-19)](#operator-rulings-2026-12-19)
+for the Mode 1 Stage 10 split that assigns user LaunchAgents to `tendcf`). Use
+the existing label-wide launchd writer contract and reject overlaps between
 writers. Inventory by label from the rendered plist because Nix attribute
 names and launchd labels can differ. Record the launchd domain, UID and
 plist path in observations.
@@ -121,7 +126,11 @@ wording that only tightens. Loosening a rule requires a new operator ruling.
    selected host and architecture, evaluated result and resolved closure.
    Review signer, verifier and approval binding separately at their rule 3
    tiers. Disclose root-equivalent module activation and explicitly exclude
-   Homebrew activation, pin and verify it, or surface it as unattested.
+   Homebrew activation, pin and verify it, or surface it as unattested
+   (tightened 2026-12-19: see
+   [Operator rulings (2026-12-19)](#operator-rulings-2026-12-19) item 3, which
+   makes **Unattested external installs** disclosure mandatory even for pinned
+   casks).
    Existing [Q4 and Q6](schema-v4-reconciliation-2026-10-31.md#1-rulings-djbclark-2026-10-31-r-s3-3-and-r-s3-4-2026-11-01)
    keep current Nix goal data display-only and host-flake PR consent
    separate from a device approval record. Any change to that contract
@@ -137,11 +146,47 @@ wording that only tightens. Loosening a rule requires a new operator ruling.
    An approved spare is a non-production Mac explicitly approved by the
    operator for rehearsal. B6's State 1 root work remains VM-only.
 
+The [pinned `darwin-rebuild switch`](https://github.com/nix-darwin/nix-darwin/blob/3e25052b70811deed83a9ac706827c04d653c9d0/pkgs/nix-tools/darwin-rebuild.sh#L149)
+requires root, evaluates and builds the flake again, updates the system
+profile, and activates the resulting closure. A preflight followed by that
+command cannot enforce an exact approved closure. Under the conditional
+2026-12-06 Darwin exact-closure D1 exception, design evaluation and build of
+immutable, reviewed inputs without root. Hold the attested closure against
+garbage collection through activation.
+Design the privileged step to recheck owner approval and activate that exact closure
+without evaluating or building a flake. A store-closure activation with
+explicit profile management is a candidate that still needs a design
+review. Serialize activation and verify both the profile and observed state.
+The attested Nix closure holds the `Brewfile`. Homebrew casks, taps and any
+Brew bootstrap run outside that closure; by default, cask and tap payloads are
+fetched from the network at activation and unpinned by `flake.lock` (see
+[Operator rulings (2026-12-19)](#operator-rulings-2026-12-19) item 3 for
+Stage 10 immutable-tap and authoring-time lock targets).
+Test rollback and record any preferences, mappings, services or Homebrew
+installs it leaves behind. Rehearse with Brew cleanup and upgrades disabled.
+Verify any setting that a generation stops declaring. An omitted defaults
+key can persist and `cleanup = "none"` retains installed casks. Verify
+keyboard mapping after disabled-mode activation and reboot. Recheck launchd
+registration even when plist bytes match. The observed user-agent case is
+tracked in [nix-darwin issue 1926](https://github.com/nix-darwin/nix-darwin/issues/1926).
+If an interrupted activation advances the profile, compare the profile,
+active closure and observed state before declaring recovery.
+
 ### Operator rulings (2026-12-19)
 
-Recorded from the 2026-12-18/19 operator `/steps` walk following [`frdminc/tendcf#4`](https://github.com/frdminc/tendcf/issues/4) and cross-family architecture consults. These lock planning invariants now while deferring Stage 10 wire schema, `D3` amendment, and preset migration details to the Stage 10 design review.
+Recorded from the 2026-12-18/19 operator `/steps` walk prompted by the
+operator's follow-up on [`frdminc/tendcf#4`](https://github.com/frdminc/tendcf/issues/4)
+and backed by independent cross-family architecture consults (Claude Opus and
+Codex Astra). Operator choices: (0/3) optional first-class `nix-darwin`; (1/3)
+`"Lock planning invariants now & defer Stage 10 details"`; (2/3)
+`"Authoring-time float + receipt ledger (default pinned, per-cask override)"`;
+(3/3) `"Option A + opportunistic zero-bump prep lane"`. These lock planning
+invariants now while deferring Stage 10 wire schema, any amendment to standing
+`D3`, and preset migration details to the Stage 10 design review.
 
-*Disambiguation of "D1" across this corpus:* (a) **Schema monotonicity `D1`** (`2026-12-01`, [`frdminc/tendcf#156`](https://github.com/frdminc/tendcf/issues/156)) governs strictly increasing family schema versions (`v11` -> Android `v12` -> Darwin Slice 4 `v13+`); (b) **Darwin exact-closure `D1`** (`2026-12-06`, item 1 above) is the conditional Darwin-only exception to standing `D3` for exact-closure activation; (c) **Schema-v4 Nix-diff consent `D1`** (`2026-10-31`, [`schema-v4-reconciliation-2026-10-31.md`](schema-v4-reconciliation-2026-10-31.md#1-rulings-djbclark-2026-10-31-r-s3-3-and-r-s3-4-2026-11-01)) governs flake-lock and Nix diff consent authority.
+*Disambiguation of overloaded IDs across this corpus:*
+- **`D1`:** (a) **Schema monotonicity `D1`** (`2026-12-01`, [`frdminc/tendcf#156`](https://github.com/frdminc/tendcf/issues/156)) governs strictly increasing family schema versions (defaulting to `v11` -> Android Stage 6 `v12` -> Darwin Slice 4 `v13+` under locked Branch A1, shifting monotonically per [`map §12` `2026-12-11` erratum item 4](architecture-DEFINITIVE-v3.md#12-platforms) if an earlier standalone bump lands); (b) **Darwin exact-closure `D1`** (`2026-12-06`, item 1 above) is the conditional Darwin-only exception to standing `D3` for exact-closure activation; (c) **Schema-v4 Nix-diff consent `D1`** (`2026-10-31`, [`schema-v4-reconciliation-2026-10-31.md`](schema-v4-reconciliation-2026-10-31.md#1-rulings-djbclark-2026-10-31-r-s3-3-and-r-s3-4-2026-11-01)) governs flake-lock and Nix diff consent authority.
+- **`D3`:** (a) **Standing schema-v4 `D3`** (`2026-10-31`, [`schema-v4-reconciliation-2026-10-31.md`](schema-v4-reconciliation-2026-10-31.md#1-rulings-djbclark-2026-10-31-r-s3-3-and-r-s3-4-2026-11-01)) limits `tendcf` on any Nix host to reporting and refusal with `cf-execd` off; (b) **2026-12-06 chooser `D3`** (item 3 above) commissions trusted isolated builder attestation for native flakes.
 
 1. **Optional first-class `nix-darwin` (never required).** `nix-darwin` is an
    optional host-level choice on macOS (useful for typed `system.defaults.*` /
@@ -156,36 +201,49 @@ Recorded from the 2026-12-18/19 operator `/steps` walk following [`frdminc/tendc
      time and again on device.
    - **Mode 1 is the initial planning target** for opt-in `nix-darwin` hosts:
      `nix-darwin` owns typed `system.defaults.*` / `system.keyboard.*` and
-     Homebrew Brewfile intent (plus individually opted-in system daemons), while
+     Homebrew Brewfile intent (plus individually opted-in system daemons, which
+     are root and stay VM-only under `B6` until real `D4` enrollment), while
      `tendcf` owns user LaunchAgents, capsules, dotfiles, and owner-supplied
-     Karabiner JSON (reserving `tendcf`'s scheduler and validator labels). Name
-     one Brew executor per host; reject any second Brew reconciler.
+     user-scope Karabiner JSON once enrolled (reserving `tendcf`'s scheduler
+     and validator labels; any non-overlapping `nix-darwin` launchd agent scope
+     is reviewed at Stage 10). Name one Brew executor per host; reject any
+     second Brew reconciler.
    - **Mode 2 (`nix-darwin` + Home Manager co-writing user scope) is rejected
      for enforcement:** running root `darwin-rebuild` / Home Manager activation
      as a user-scope co-writer cannot preserve per-user consent diffs, `E9`
      privilege/persistence boundaries, `SafeguardPolicy`, or `N2` display
-     completeness. Hosts that already manage home via Nix stay on standing
-     `D3` / `D12` passthrough-only (reporting and refusal, `cf-execd` off).
+     completeness. Hosts that already manage home via Nix stay permanently on
+     standing `D3` / `D12` passthrough-only (reporting and refusal, `cf-execd`
+     off).
    - **Mode 3 (narrow `nix-darwin` defaults-only with `tendcf`-owned Homebrew)
      is deferred** while preserving its boundary (no conflicting Brew writer
-     assumptions in Stage 10).
-   - **Deferred to the Stage 10 design review:** exact `v13+` wire schema
-     representation, any dual-frontier-reviewed amendment to standing
+     assumptions in Stage 10). Plain-Mac (zero-Nix) Homebrew cask management is
+     likewise deferred with Mode 3.
+   - **Deferred to the Stage 10 design review:** exact wire schema
+     representation (Darwin Slice 4 family version), any dual-frontier-reviewed
+     amendment to standing
      [`D3`](schema-v4-reconciliation-2026-10-31.md#1-rulings-djbclark-2026-10-31-r-s3-3-and-r-s3-4-2026-11-01)
      (required before `tendcf` writes non-Nix domains alongside `nix-darwin`, as
      the 2026-12-06 Darwin exact-closure `D1` exception covers exact-closure
-     activation only), and owner-approved preset migration protocols. Until
-     Stage 10 signs off on those designs, live operator Macs remain
-     inventory-only (`D4`) and mixed-writer domains stay observational.
+     activation only), `brew.env` and Mode 1 receipt-ledger writer assignment,
+     and owner-approved preset migration protocols. Until Stage 10 signs off on
+     those designs, live operator Macs remain inventory-only (`D4`) and all
+     mixed-writer Nix hosts remain observational/passthrough-only under
+     standing `D3`.
 3. **Homebrew casks — unattested external disclosure + authoring-time float +
    post-Stage-7 receipt ledger (default pinned, per-cask override).**
    - Keep Homebrew casks explicitly separated and surfaced under **Unattested
-     external installs** in consent briefings (attesting the `Brewfile` leaves
-     network-fetched cask payloads outside the attested Nix closure).
-   - Enforce `HOMEBREW_NO_AUTO_UPDATE=1` outside approved runs (via `brew.env`
-     as well as probes, with immutable taps and blanket upgrades, cleanup, and
-     zap disabled) so background or GUI `brew` invocations do not silently
-     mutate state.
+     external installs** in consent briefings (mandatory even for pinned casks,
+     as attesting the `Brewfile` leaves network-fetched cask payloads outside
+     the attested Nix closure).
+   - On **Stage 10 enrolled hosts and rehearsal VMs only** (never live
+     inventory-only or plain Macs; read-only probes pass
+     `HOMEBREW_NO_AUTO_UPDATE=1` without writing host files), enforce
+     `HOMEBREW_NO_AUTO_UPDATE=1` and `HOMEBREW_NO_INSTALL_UPGRADE=1` outside
+     approved runs (via `brew.env` — exact writer assignment deferred to Stage
+     10 — alongside immutable pinned taps and blanket upgrades, cleanup, and
+     zap disabled) so background, GUI, or `brew install` invocations do not
+     silently mutate or upgrade installed casks.
    - Support a global policy with per-cask override between **`pinned`**
      (default for new entries: retrievable reviewed definition and artifact,
      digest, and observable exact version; refuse unavailable pins or silent
@@ -199,45 +257,27 @@ Recorded from the 2026-12-18/19 operator `/steps` walk following [`frdminc/tendc
      delegated AI decisions remain bounded by Design A `SafeguardPolicy`, and
      introducing a new privileged path requires direct owner approval).
    - **Post-Stage-7 device-observed receipt ledger:** once Stage 7 event-joined
-     logging is live, the sole Brew executor durably records install intent and
-     append-only outcomes (joining host pseudonym, release and approval IDs,
-     sequence, tap revision, token, mode, old/resolved/observed versions,
-     artifact digest, and outcome), and a private authoring-side reconciler
-     validates authenticated receipts to open versioned lock-refresh PRs for
-     observed or self-updated versions without turning observations into
-     automatic desired-state authorization. `doctor` remains strictly read-only.
+     logging is live, the Stage 10-designated receipt writer durably records
+     install intent and append-only outcomes for the sole Brew executor
+     (joining host pseudonym, release and approval IDs, sequence, tap revision,
+     token, mode, old/resolved/observed versions, artifact digest, and
+     outcome), and a private authoring-side reconciler validates authenticated
+     receipts to open versioned lock-refresh PRs for observed or self-updated
+     versions without turning observations into automatic desired-state
+     authorization. `doctor` remains strictly read-only.
 4. **Sequencing (`Option A + opportunistic zero-bump prep lane`).**
    - Keep Phase 1 `U2` on plain `v11` user scope and keep `nix-darwin`
-     activation in **Stage 10 (`v13+` after Android Stage 6 `v12`)** under
-     monotonic Schema `D1` (`frdminc/tendcf#156`).
+     activation in **Stage 10** after **Android Stage 6** under monotonic
+     Schema `D1` (`frdminc/tendcf#156`; defaulting to Android `v12` -> Darwin
+     Slice 4 `v13+` under locked Branch A1, shifting monotonically to
+     `v13+`/`v14+` if one earlier standalone Branch A2 or rotation-only
+     recovery bump lands first, or `v14+`/`v15+` if both do, per
+     [`map §12` `2026-12-11` erratum item 4](architecture-DEFINITIVE-v3.md#12-platforms);
+     priority stays tied to Android Stage 6 regardless of version number).
    - Permit an **opportunistic zero-bump prep lane** (finishing Slice 3,
      offline previews, read-only probes, collision fixtures, and trust/cask
      design docs) strictly when review pools are idle, never preempting `U2` or
      Android Stage 6 and never advancing a Darwin schema bump ahead of Android.
-
-The [pinned `darwin-rebuild switch`](https://github.com/nix-darwin/nix-darwin/blob/3e25052b70811deed83a9ac706827c04d653c9d0/pkgs/nix-tools/darwin-rebuild.sh#L149)
-requires root, evaluates and builds the flake again, updates the system
-profile, and activates the resulting closure. A preflight followed by that
-command cannot enforce an exact approved closure. Under the conditional
-2026-12-06 D1 exception, design evaluation and build of immutable, reviewed
-inputs without root. Hold the attested closure against garbage collection
-through activation.
-Design the privileged step to recheck owner approval and activate that exact closure
-without evaluating or building a flake. A store-closure activation with
-explicit profile management is a candidate that still needs a design
-review. Serialize activation and verify both the profile and observed state.
-The attested Nix closure holds the `Brewfile`. Homebrew casks, taps and any
-Brew bootstrap run outside that closure, with cask and tap payloads fetched
-from the network at activation and unpinned by `flake.lock`.
-Test rollback and record any preferences, mappings, services or Homebrew
-installs it leaves behind. Rehearse with Brew cleanup and upgrades disabled.
-Verify any setting that a generation stops declaring. An omitted defaults
-key can persist and `cleanup = "none"` retains installed casks. Verify
-keyboard mapping after disabled-mode activation and reboot. Recheck launchd
-registration even when plist bytes match. The observed user-agent case is
-tracked in [nix-darwin issue 1926](https://github.com/nix-darwin/nix-darwin/issues/1926).
-If an interrupted activation advances the profile, compare the profile,
-active closure and observed state before declaring recovery.
 
 ## Drift checks
 
@@ -249,7 +289,7 @@ Current generation equality does not prove live state equality.
 | `system.defaults.*` | Read managed keys without cross-domain fallback. Preserve types, including nested plist values, where the probe supports lossless comparison. | Unset, read error and unsupported comparison are separate outcomes. A persisted value alone cannot establish what a running app has cached. |
 | `system.keyboard.*` | Check the pinned version's concrete outputs and, for configured native remaps, the effective mapping for the intended device or user context. | A VM can exercise evaluation and supported outputs. Report physical hardware verification separately. |
 | launchd agents | Check the installed plist and query launchd for the resolved label in the intended domain. Distinguish system-wide LaunchAgents in `/Library/LaunchAgents` from per-user files in `~/Library/LaunchAgents`. | Registration, plist integrity and one-shot job execution are separate. System daemons are outside this slice. |
-| `homebrew.casks` | Query installed cask tokens from the configured Brew prefix as the intended user, with `HOMEBREW_NO_AUTO_UPDATE=1` (read-only; never mutates Git or locks). | Compare exact versions for `pinned` entries and record observed versions against the latest authoring lock/receipt for `floating` entries. Keep absence distinct from an unreadable inventory. |
+| `homebrew.casks` | Query installed cask tokens from the configured Brew prefix as the intended user, with `HOMEBREW_NO_AUTO_UPDATE=1` (read-only; never mutates Git, locks, or receipts; durable receipt recording belongs strictly to the executor). | Current Slice 3 (`compiler/tendcf/darwin_drift.py`) checks token presence only. Once Stage 10 carries per-cask mode and resolved versions, compare both `pinned` and `floating` entries against the resolution bound to the **approved release being checked**, returning `unverified` when version evidence is unavailable; surface newer authoring lock-refresh proposals and post-Stage-7 authenticated receipts separately as evidence (never as the desired-state baseline). Keep absence distinct from an unreadable inventory. |
 | Karabiner config | Compare managed profiles and rules from the owner-supplied file. Treat switching between supported profiles as runtime state. | Keep comparison local and report unreadable data separately. TCC, driver approval and device behavior need separate checks. |
 
 Report each managed item as matching, drifted, or unverified with a reason.
