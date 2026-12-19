@@ -19,12 +19,28 @@ Security invariants:
   floats/booleans where exact integers are required, and excessive nesting
   depth (`RecursionError` or depth > `MAX_JSON_DEPTH`).
 - Path safety: refuses traversals (`..`, `.`), NUL/control bytes, symlinks,
-  system validator state paths, and `E9` privileged home paths
+  system validator state paths, privileged `/etc` escalation paths, importer
+  credential-file denylist paths, and `E9` privileged home paths
   (`HOME_PRIVILEGED_RELPATHS_FOLDED`, canonical casefold matching
   `tools/v11_contract.py`).
-- `L6` diagnostic opacity: secret-shaped environment/password/file values are
-  refused fail-closed (or excluded into `not_carried` when opted in) without
-  ever echoing raw secret values into exceptions, logs, or emitted output.
+- `L6` diagnostic opacity: secret-shaped environment/password/argv/metadata/file
+  values are refused fail-closed (or excluded into `not_carried` when opted in)
+  without ever echoing raw secret values into exceptions, logs, or output.
+- Snapshot provenance & limits: operators produce input snapshots out of band
+  (for example `nix eval --json` on chosen pure-data attribute paths under
+  `D46(9)` restricted evaluation); this importer treats every snapshot as
+  untrusted input. Real evaluated Home Manager / NixOS `home.file` and
+  `environment.etc` entries that carry a `/nix/store/...` `source` fail closed
+  into `not_carried` (`impure_or_script_option`) rather than being silently
+  adopted.
+- Alignment with 2026-12-19 `#262` Mode 1 / `B6` / Homebrew rulings: on darwin,
+  root `launchd.daemons` are refused in every scope (individually opted-in
+  system daemons remain `nix-darwin`-owned and VM-only until Stage 10 / `D4`),
+  `homebrew.*` is never adopted (deferred to Stage 10 with explicit
+  pinned/floating casks and `Unattested external installs` disclosure), and
+  carrying `launchd.user.agents` or `home.file` emits an explicit
+  `single_writer_disclosure` requiring retirement of the Nix-side writer before
+  activation.
 """
 
 from __future__ import annotations
@@ -117,6 +133,48 @@ HOME_PRIVILEGED_RELPATHS_FOLDED: tuple[str, ...] = (
 
 SYSTEM_VALIDATOR_ETC_RELPATHS_FOLDED: tuple[str, ...] = ("tendcf",)
 
+# Additional importer-local credential file denylist (separate from E9 parity tuple above).
+IMPORTER_CREDENTIAL_HOME_RELPATHS_FOLDED: tuple[str, ...] = (
+    ".netrc",
+    ".pgpass",
+    ".docker/config.json",
+    ".kube/config",
+    ".git-credentials",
+    ".pypirc",
+    ".vault-token",
+    ".config/hub",
+    ".m2/settings.xml",
+    ".terraformrc",
+    ".terraform.d/credentials.tfrc.json",
+)
+
+# Privileged /etc escalation or trust paths refused in host-scope environment.etc import.
+HOST_PRIVILEGED_ETC_RELPATHS_FOLDED: tuple[str, ...] = (
+    "sudoers",
+    "sudoers.d",
+    "pam.d",
+    "ssh",
+    "shadow",
+    "gshadow",
+    "master.passwd",
+    "passwd",
+    "group",
+    "nix",
+    "launchd.conf",
+    "paths.d",
+    "ssl/private",
+)
+
+RESERVED_PRIVILEGED_DOMAINS: frozenset[str] = frozenset({"device-trust", "supervision"})
+
+OUTPUT_OWNERSHIP_MARKER = ".tendcf-nix-import.json"
+
+SINGLE_WRITER_DISCLOSURE_TEXT = (
+    "Imported launchd.user.agents and/or home.file entries assume the corresponding "
+    "nix-darwin or Home Manager writers are retired before activation (Mode 1 single-writer "
+    "rule, 2026-12-19 #262 rulings); running two active writers on the same host is forbidden."
+)
+
 FORBIDDEN_USER_SCOPE_NAMES_FOLDED: frozenset[str] = frozenset(
     {"root", "shared", "guest", "deleted users", "nobody", "daemon"}
 )
@@ -155,11 +213,13 @@ _SECRET_KEY_TOKEN_RE = re.compile(
     r"(?:^|_)(?:"
     r"SECRET|SECRETS|TOKEN|TOKENS|PASSWORD|PASSWD|PASSPHRASE|"
     r"APIKEY|PRIVKEY|CREDENTIAL|CREDENTIALS|BEARER|JWT|PAT|"
-    r"DSN|DATABASE_URL|AUTH_HEADER"
+    r"DSN|DATABASE_URL|AUTH|AUTH_HEADER"
     r")(?:_|\Z)"
     r"|(?:API|PRIVATE|ACCESS|SECRET|CLIENT|SIGNING|ENCRYPTION|MASTER|SESSION|COOKIE|WEBHOOK|AUTH|SSH|GPG|TLS|SSL|CERT|LICENSE)_(?:KEY|SECRET|TOKEN|PASS|PWD)(?:_|\Z)"
     r"|_(?:PASS|PWD)\Z"
 )
+
+_HIGH_ENTROPY_KEY_VALUE_RE = re.compile(r"^(?:[0-9a-fA-F]{24,}|[A-Za-z0-9+/_=-]{24,})\Z")
 
 _SECRET_VALUE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile("-----" + r"BEGIN [A-Z0-9 ]*PRIVATE KEY" + "-----"),
@@ -569,6 +629,16 @@ class ImportOptions:
                     f"invalid {label} identifier {ident!r} (must match lowercase kebab <= 64 chars)",
                     code="invalid_option",
                 )
+        for label, ident in (
+            ("domain", effective_domain),
+            ("role", effective_role),
+            ("user_scope_domain", self.user_scope_domain),
+        ):
+            if ident in RESERVED_PRIVILEGED_DOMAINS:
+                raise NixImportError(
+                    f"{label} may not use reserved privileged identifier {ident!r}",
+                    code="reserved_privileged_name",
+                )
         return ImportOptions(
             platform=self.platform,
             scope=self.scope,
@@ -600,6 +670,7 @@ class NixImportResult:
     systemd_metadata: dict[str, dict[str, Any]]
     not_carried: tuple[NotCarriedEntry, ...]
     nix_module: str | None
+    single_writer_disclosure: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -613,6 +684,8 @@ class NixImportResult:
             },
             "not_carried": [entry.to_dict() for entry in self.not_carried],
         }
+        if self.single_writer_disclosure is not None:
+            out["single_writer_disclosure"] = self.single_writer_disclosure
         if self.user_scope_doc is not None:
             out["site_model"]["user_scope"] = self.user_scope_doc
         if self.schedules:
@@ -654,9 +727,17 @@ def _is_strict_bool(value: Any) -> bool:
 
 
 def _opaque_option_path(path: str) -> str:
-    """Bound and sanitize an option path for diagnostics (never echoes values)."""
+    """Bound and sanitize an option path for diagnostics (redacts secret-shaped segments per L6)."""
     cleaned = _CONTROL_OR_NONCHAR_RE.sub("?", path)
-    return cleaned[:MAX_OPTION_PATH_LEN]
+    segments = [
+        "<redacted-segment>" if _looks_like_secret_value(seg) else seg
+        for seg in cleaned.split(".")
+    ]
+    rebuilt = ".".join(segments)
+    for pattern in _SECRET_VALUE_PATTERNS:
+        if pattern.search(rebuilt):
+            rebuilt = pattern.sub("<redacted-segment>", rebuilt)
+    return rebuilt[:MAX_OPTION_PATH_LEN]
 
 
 def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -909,9 +990,34 @@ def is_privileged_home_relpath(relpath: str) -> bool:
     return False
 
 
+def is_credential_home_relpath(relpath: str) -> bool:
+    """Return True iff `relpath` intersects the importer-local credential file denylist."""
+    folded = _canonical_casefold(relpath)
+    if not folded:
+        return True
+    for cred_rel in IMPORTER_CREDENTIAL_HOME_RELPATHS_FOLDED:
+        if folded == cred_rel or folded.startswith(cred_rel + "/") or cred_rel.startswith(folded + "/"):
+            return True
+    return False
+
+
 def _is_validator_etc_relpath(relpath: str) -> bool:
     folded = _canonical_casefold(relpath)
     for target in SYSTEM_VALIDATOR_ETC_RELPATHS_FOLDED:
+        if folded == target or folded.startswith(target + "/") or target.startswith(folded + "/"):
+            return True
+    return False
+
+
+def _is_privileged_etc_relpath(relpath: str) -> bool:
+    """Return True iff `/etc/<relpath>` targets a privileged escalation or trust path."""
+    folded = _canonical_casefold(relpath)
+    if not folded:
+        return True
+    first_seg = folded.split("/", 1)[0]
+    if first_seg.startswith("sudoers"):
+        return True
+    for target in HOST_PRIVILEGED_ETC_RELPATHS_FOLDED:
         if folded == target or folded.startswith(target + "/") or target.startswith(folded + "/"):
             return True
     return False
@@ -959,6 +1065,57 @@ def _looks_like_secret_value(value: str) -> bool:
     return False
 
 
+def _is_high_entropy_key_assignment(key: str, value: str) -> bool:
+    """Catch bare `key = <high-entropy token/hex>` without false-positiving short labels."""
+    norm = _normalize_secret_key(key)
+    if norm != "KEY" and not norm.endswith("_KEY"):
+        return False
+    stripped = value.strip()
+    if len(stripped) < 24 or stripped.lower() in _NON_SECRET_UNQUOTED_LITERALS:
+        return False
+    if not _HIGH_ENTROPY_KEY_VALUE_RE.match(stripped):
+        return False
+    # Require mixed digits+letters or pure hex >= 32 chars to avoid plain English words/paths.
+    has_digit = any(ch.isdigit() for ch in stripped)
+    has_alpha = any(ch.isalpha() for ch in stripped)
+    return (has_digit and has_alpha) or (len(stripped) >= 32 and all(ch in "0123456789abcdefABCDEF" for ch in stripped))
+
+
+def _argv_contains_secret(argv: list[str]) -> bool:
+    """Scan command argv for inline secret values, headers, or `--<secret-key>` flag pairs."""
+    for idx, tok in enumerate(argv):
+        if _looks_like_secret_value(tok) or _regex_file_assign_contains_secret(tok):
+            return True
+        if tok.startswith("--") and len(tok) > 2:
+            body = tok[2:]
+        elif tok.startswith("-") and len(tok) > 2:
+            body = tok[1:]
+        else:
+            continue
+        if "=" in body:
+            flag_name, flag_val = body.split("=", 1)
+            val_clean = flag_val.strip()
+            if val_clean and val_clean.lower() not in _NON_SECRET_UNQUOTED_LITERALS:
+                if _looks_like_secret_key(flag_name) or _is_high_entropy_key_assignment(flag_name, val_clean):
+                    return True
+        else:
+            if idx + 1 < len(argv):
+                next_tok = argv[idx + 1].strip()
+                if (
+                    next_tok
+                    and not next_tok.startswith("-")
+                    and next_tok.lower() not in _NON_SECRET_UNQUOTED_LITERALS
+                ):
+                    if _looks_like_secret_key(body) or _is_high_entropy_key_assignment(body, next_tok):
+                        return True
+    return False
+
+
+def _carried_string_contains_secret(value: str) -> bool:
+    """Scan any carried scalar string (description, Label, WorkingDirectory, unit token, notes)."""
+    return _looks_like_secret_value(value) or _regex_file_assign_contains_secret(value)
+
+
 def _structured_has_nonempty_str(value: Any, *, depth: int = 0) -> bool:
     if depth > MAX_JSON_DEPTH:
         return True
@@ -974,14 +1131,17 @@ def _structured_has_nonempty_str(value: Any, *, depth: int = 0) -> bool:
 def _structured_pair_contains_secret(key: Any, value: Any, *, depth: int = 0) -> bool:
     if depth > MAX_JSON_DEPTH:
         return True
-    if isinstance(key, str) and _looks_like_secret_key(key):
-        if isinstance(value, str) and value.strip():
-            return True
-        if isinstance(value, (list, tuple)) and _structured_has_nonempty_str(value, depth=depth + 1):
-            return True
-        if isinstance(value, Mapping) and _is_secret_container_key(key):
-            if _structured_has_nonempty_str(value, depth=depth + 1):
+    if isinstance(key, str):
+        if _looks_like_secret_key(key):
+            if isinstance(value, str) and value.strip():
                 return True
+            if isinstance(value, (list, tuple)) and _structured_has_nonempty_str(value, depth=depth + 1):
+                return True
+            if isinstance(value, Mapping) and _is_secret_container_key(key):
+                if _structured_has_nonempty_str(value, depth=depth + 1):
+                    return True
+        elif isinstance(value, str) and _is_high_entropy_key_assignment(key, value):
+            return True
     return _structured_value_contains_secret(value, depth=depth + 1)
 
 
@@ -1067,6 +1227,12 @@ def _yaml_node_contains_secret(node: yaml.Node, *, depth: int = 0) -> bool:
                     elif isinstance(val_node, yaml.MappingNode) and _is_secret_container_key(key_str):
                         if _yaml_node_has_nonempty_str(val_node, depth=depth + 1):
                             return True
+                elif (
+                    isinstance(val_node, yaml.ScalarNode)
+                    and val_node.tag == "tag:yaml.org,2002:str"
+                    and _is_high_entropy_key_assignment(key_str, val_node.value)
+                ):
+                    return True
             if _yaml_node_contains_secret(key_node, depth=depth + 1):
                 return True
             if _yaml_node_contains_secret(val_node, depth=depth + 1):
@@ -1089,15 +1255,21 @@ def _yaml_text_contains_secret(text: str) -> bool:
 def _regex_file_assign_contains_secret(text: str) -> bool:
     for match in _SECRET_FILE_ASSIGN_RE.finditer(text):
         key = match.group(1) or match.group(2) or match.group(3)
-        if key is None or not _looks_like_secret_key(key):
+        if key is None:
             continue
         quoted_val = match.group(4) or match.group(5)
-        if quoted_val is not None:
-            if quoted_val.strip():
-                return True
-            continue
         unquoted_val = match.group(6)
-        if unquoted_val is not None and unquoted_val.lower() not in _NON_SECRET_UNQUOTED_LITERALS:
+        raw_val = quoted_val if quoted_val is not None else unquoted_val
+        if raw_val is None:
+            continue
+        if _looks_like_secret_key(key):
+            if quoted_val is not None:
+                if quoted_val.strip():
+                    return True
+                continue
+            if unquoted_val.lower() not in _NON_SECRET_UNQUOTED_LITERALS:
+                return True
+        elif _is_high_entropy_key_assignment(key, raw_val):
             return True
     return False
 
@@ -1201,6 +1373,17 @@ class _ImporterState:
             )
         )
 
+    def _handle_secret_hit(self, option_path: str, detail: str) -> None:
+        """Apply `secret_policy` on a detected secret without echoing raw values (L6)."""
+        opaque = _opaque_option_path(option_path)
+        if self.opts.secret_policy == "not_carried":
+            self.add_not_carried(opaque, "secret_field_refused", detail)
+            return
+        raise SecretFieldRefusedError(
+            f"REFUSED (secret_field_refused): secret-shaped value at {opaque} (value omitted per L6)",
+            code="secret_field_refused",
+        )
+
     def record_subtree_not_carried(
         self,
         prefix: str,
@@ -1274,22 +1457,34 @@ class _ImporterState:
                     code="unsafe_path",
                 )
             is_secretspec_ref = val == key
-            secret_hit = (not is_secretspec_ref and _looks_like_secret_key(key)) or _looks_like_secret_value(val)
-            if secret_hit:
-                if self.opts.secret_policy == "not_carried":
-                    self.add_not_carried(
+            if is_secretspec_ref:
+                if _looks_like_secret_value(val):
+                    self._handle_secret_hit(
                         key_path,
-                        "secret_field_refused",
                         "secret-shaped environment variable excluded (value omitted per L6)",
                     )
                     continue
-                raise SecretFieldRefusedError(
-                    f"REFUSED (secret_field_refused): secret-shaped value at {_opaque_option_path(key_path)} (value omitted per L6)",
-                    code="secret_field_refused",
+                env_out[key] = key
+                continue
+            secret_hit = (
+                _looks_like_secret_key(key)
+                or _looks_like_secret_value(val)
+                or _is_high_entropy_key_assignment(key, val)
+            )
+            if secret_hit:
+                self._handle_secret_hit(
+                    key_path,
+                    "secret-shaped environment variable excluded (value omitted per L6)",
                 )
-            # Names-only scrubbing: tendcf env_map maps ENV_KEY -> SECRETSPEC_KEY_NAME,
-            # never copying raw literal values into public Site Model output.
-            env_out[key] = key
+                continue
+            # M3 / B7 zero silent drops: tendcf env_map only represents secretspec key names,
+            # never raw literal values. Record dropped literals in not_carried instead of
+            # inventing a bogus `secret:KEY` dependency.
+            self.add_not_carried(
+                key_path,
+                "unsupported_family",
+                "literal environment value not representable in tendcf env_map (values are secretspec key names); value omitted",
+            )
         return env_out
 
     def _parse_systemd_environment_field(
@@ -1378,6 +1573,12 @@ class _ImporterState:
                 option_path,
                 "impure_or_script_option",
                 "inline shell invocation (-c) cannot be carried as a pure-data argv command",
+            )
+            return None
+        if _argv_contains_secret(out):
+            self._handle_secret_hit(
+                option_path,
+                "secret-shaped token or flag value in command argv excluded (value omitted per L6)",
             )
             return None
         return out
@@ -1499,7 +1700,14 @@ class _ImporterState:
 
             description: str | None = None
             if "description" in entry and entry["description"] is not None:
-                description = _require_clean_str(entry["description"], option_path=f"{entry_path}.description")
+                desc_candidate = _require_clean_str(entry["description"], option_path=f"{entry_path}.description")
+                if _carried_string_contains_secret(desc_candidate):
+                    self._handle_secret_hit(
+                        f"{entry_path}.description",
+                        "secret-shaped service description excluded (value omitted per L6)",
+                    )
+                else:
+                    description = desc_candidate
 
             # Walk all keys on the launchd entry so zero keys are silently dropped.
             has_impure_script = False
@@ -1612,6 +1820,12 @@ class _ImporterState:
             # Label.
             if "Label" in sc and sc["Label"] is not None:
                 label = _require_clean_str(sc["Label"], option_path=f"{sc_path}.Label")
+                if _carried_string_contains_secret(label):
+                    self._handle_secret_hit(
+                        f"{sc_path}.Label",
+                        "secret-shaped launchd Label excluded (value omitted per L6)",
+                    )
+                    continue
                 if not _LAUNCHD_LABEL_RE.match(label):
                     raise SnapshotParseError(
                         f"invalid reverse-DNS launchd Label at {_opaque_option_path(sc_path)}.Label",
@@ -1633,6 +1847,13 @@ class _ImporterState:
                         f"{sc_path}.UserName",
                         "privileged_scope_refused",
                         "system/privileged UserName refused on user LaunchAgent",
+                    )
+                    continue
+                if is_user_agent and self.opts.scope == "user" and runs_as != self.opts.user:
+                    self.add_not_carried(
+                        f"{sc_path}.UserName",
+                        "privileged_scope_refused",
+                        "LaunchAgent UserName differs from target user (launchd ignores UserName for per-user agents; cross-user agent refused in user scope)",
                     )
                     continue
             else:
@@ -1699,11 +1920,18 @@ class _ImporterState:
                         "impure Nix store path in WorkingDirectory",
                     )
                 else:
-                    working_dir = _validate_abs_path(
+                    wd_candidate = _validate_abs_path(
                         sc["WorkingDirectory"],
                         option_path=f"{sc_path}.WorkingDirectory",
                         allow_root=True,
                     )
+                    if _carried_string_contains_secret(wd_candidate):
+                        self._handle_secret_hit(
+                            f"{sc_path}.WorkingDirectory",
+                            "secret-shaped WorkingDirectory excluded (value omitted per L6)",
+                        )
+                    else:
+                        working_dir = wd_candidate
 
             env_map: dict[str, str] = {}
             if "EnvironmentVariables" in sc and sc["EnvironmentVariables"] is not None:
@@ -1776,21 +2004,7 @@ class _ImporterState:
                             detail="unrecognized option under launchd.user",
                         )
             elif key == "daemons":
-                if self.opts.scope == "user":
-                    if isinstance(val, dict) and val:
-                        for dname in sorted(val.keys()):
-                            self.add_not_carried(
-                                f"launchd.daemons.{dname}",
-                                "privileged_scope_refused",
-                                "root system LaunchDaemon refused in user-scope import",
-                            )
-                    else:
-                        self.add_not_carried(
-                            "launchd.daemons",
-                            "privileged_scope_refused",
-                            "root system LaunchDaemons refused in user-scope import",
-                        )
-                elif self.opts.platform != "darwin":
+                if self.opts.platform != "darwin":
                     self.record_subtree_not_carried(
                         "launchd.daemons",
                         val,
@@ -1798,7 +2012,29 @@ class _ImporterState:
                         detail="launchd options are only carried for darwin platform imports",
                     )
                 else:
-                    self._import_launchd_map(val, prefix="launchd.daemons", is_user_agent=False)
+                    # M4 / #262 Mode 1 & B6 alignment: on darwin, individually opted-in root
+                    # system LaunchDaemons stay nix-darwin-owned and VM-only until Stage 10 / D4.
+                    detail = (
+                        "root system LaunchDaemon refused in user-scope import"
+                        if self.opts.scope == "user"
+                        else (
+                            "root system LaunchDaemon refused per 2026-12-19 Mode 1 / B6 rulings "
+                            "(#262): system daemons remain nix-darwin-owned and VM-only until Stage 10 / D4"
+                        )
+                    )
+                    if isinstance(val, dict) and val:
+                        for dname in sorted(val.keys()):
+                            self.add_not_carried(
+                                f"launchd.daemons.{dname}",
+                                "privileged_scope_refused",
+                                detail,
+                            )
+                    else:
+                        self.add_not_carried(
+                            "launchd.daemons",
+                            "privileged_scope_refused",
+                            detail,
+                        )
             elif key == "agents":
                 reason = "privileged_scope_refused" if self.opts.scope == "user" else "unsupported_family"
                 self.record_subtree_not_carried(
@@ -1846,7 +2082,14 @@ class _ImporterState:
 
             description: str | None = None
             if "description" in entry and entry["description"] is not None:
-                description = _require_clean_str(entry["description"], option_path=f"{entry_path}.description")
+                desc_candidate = _require_clean_str(entry["description"], option_path=f"{entry_path}.description")
+                if _carried_string_contains_secret(desc_candidate):
+                    self._handle_secret_hit(
+                        f"{entry_path}.description",
+                        "secret-shaped service description excluded (value omitted per L6)",
+                    )
+                else:
+                    description = desc_candidate
 
             after_units: list[str] = []
             if "after" in entry and entry["after"] is not None:
@@ -1973,11 +2216,18 @@ class _ImporterState:
                         "impure Nix store path in WorkingDirectory",
                     )
                 else:
-                    working_dir = _validate_abs_path(
+                    wd_candidate = _validate_abs_path(
                         sc["WorkingDirectory"],
                         option_path=f"{sc_path}.WorkingDirectory",
                         allow_root=True,
                     )
+                    if _carried_string_contains_secret(wd_candidate):
+                        self._handle_secret_hit(
+                            f"{sc_path}.WorkingDirectory",
+                            "secret-shaped WorkingDirectory excluded (value omitted per L6)",
+                        )
+                    else:
+                        working_dir = wd_candidate
 
             restart: str | None = None
             if "Restart" in sc and sc["Restart"] is not None:
@@ -2008,6 +2258,13 @@ class _ImporterState:
                         f"{sc_path}.User",
                         "privileged_scope_refused",
                         "system/privileged User refused on systemd user service",
+                    )
+                    continue
+                if is_user_service and self.opts.scope == "user" and runs_as != self.opts.user:
+                    self.add_not_carried(
+                        f"{sc_path}.User",
+                        "privileged_scope_refused",
+                        "systemd user service User differs from target user (cross-user service refused in user scope)",
                     )
                     continue
             else:
@@ -2074,6 +2331,12 @@ class _ImporterState:
                     f"invalid systemd unit token at {_opaque_option_path(option_path)}[{idx}]",
                     code="invalid_field_type",
                 )
+            if _carried_string_contains_secret(clean):
+                self._handle_secret_hit(
+                    f"{option_path}[{idx}]",
+                    "secret-shaped systemd unit token excluded (value omitted per L6)",
+                )
+                continue
             units.append(clean)
         return sorted(set(units))
 
@@ -2257,19 +2520,32 @@ class _ImporterState:
             else:
                 dest_rel = validated_key_rel
 
-            # Enforce E9 privileged home floor / system validator state floor.
+            # Enforce E9 privileged home floor / importer credential-file denylist / system validator & /etc escalation floors.
             if is_home_file:
                 if is_privileged_home_relpath(dest_rel):
                     raise PrivilegedPathError(
                         f"REFUSED (privileged_home_path_refused): E9 privileged home path at {_opaque_option_path(entry_path)}",
                         code="privileged_home_path_refused",
                     )
+                if is_credential_home_relpath(dest_rel):
+                    self._handle_secret_hit(
+                        entry_path,
+                        "well-known credential file path excluded (content omitted per L6)",
+                    )
+                    continue
             else:
                 if _is_validator_etc_relpath(dest_rel):
                     raise PrivilegedPathError(
                         f"REFUSED (validator_state_path_refused): system validator state path at {_opaque_option_path(entry_path)}",
                         code="validator_state_path_refused",
                     )
+                if _is_privileged_etc_relpath(dest_rel):
+                    self.add_not_carried(
+                        entry_path,
+                        "privileged_scope_refused",
+                        "privileged /etc escalation or trust path refused by importer floor",
+                    )
+                    continue
 
             enabled = True
             if "enable" in entry:
@@ -2355,17 +2631,11 @@ class _ImporterState:
 
             # L6 secret scanning on file content: never copy raw secret values into public output.
             if _file_text_contains_secret(text):
-                if self.opts.secret_policy == "not_carried":
-                    self.add_not_carried(
-                        f"{entry_path}.text",
-                        "secret_field_refused",
-                        "secret-shaped file text excluded (content omitted per L6)",
-                    )
-                    continue
-                raise SecretFieldRefusedError(
-                    f"REFUSED (secret_field_refused): secret-shaped content at {_opaque_option_path(entry_path)}.text (content omitted per L6)",
-                    code="secret_field_refused",
+                self._handle_secret_hit(
+                    f"{entry_path}.text",
+                    "secret-shaped file text excluded (content omitted per L6)",
                 )
+                continue
 
             mode = self._parse_file_mode(
                 entry.get("mode"), executable=executable, option_path=f"{entry_path}.mode"
@@ -2649,8 +2919,13 @@ class _ImporterState:
                 )
 
     def _classify_homebrew(self, brew_obj: Any) -> None:
+        detail = (
+            "homebrew package manager family is not carried in pure-data mode "
+            "(deferred to Stage 10 per 2026-12-19 #262 rulings: explicit pinned/floating "
+            "cask design with 'Unattested external installs' disclosure)"
+        )
         if not isinstance(brew_obj, dict):
-            self.add_not_carried("homebrew", "unsupported_family", "homebrew option family is not carried")
+            self.add_not_carried("homebrew", "unsupported_family", detail)
             return
         for key in sorted(brew_obj.keys()):
             val = brew_obj[key]
@@ -2659,7 +2934,7 @@ class _ImporterState:
                     f"homebrew.{key}",
                     val,
                     reason="unsupported_family",
-                    detail="homebrew package manager family is not carried in pure-data mode",
+                    detail=detail,
                 )
             else:
                 self.record_subtree_not_carried(
@@ -2873,6 +3148,12 @@ class _ImporterState:
             sorted(self._not_carried, key=lambda e: (e.option_path, e.reason, e.detail))
         )
 
+        has_launchd_agents = any(kind == "launchd_agent" for kind in self.service_kind.values())
+        has_home_files = any(k.startswith("files/home/") for k in self.staged_files)
+        disclosure = (
+            SINGLE_WRITER_DISCLOSURE_TEXT if (has_launchd_agents or has_home_files) else None
+        )
+
         partial = NixImportResult(
             platform=self.opts.platform,
             scope=self.opts.scope,
@@ -2885,6 +3166,7 @@ class _ImporterState:
             systemd_metadata=dict(sorted(self.systemd_metadata.items())),
             not_carried=sorted_not_carried,
             nix_module=None,
+            single_writer_disclosure=disclosure,
         )
         if not self.opts.emit_nix:
             return partial
@@ -2901,6 +3183,7 @@ class _ImporterState:
             systemd_metadata=partial.systemd_metadata,
             not_carried=partial.not_carried,
             nix_module=nix_text,
+            single_writer_disclosure=partial.single_writer_disclosure,
         )
 
 
@@ -3253,14 +3536,6 @@ def import_nix_file(
     )
 
 
-_IMPORTER_SITE_DOC_STEMS: tuple[str, ...] = (
-    "services",
-    "roles",
-    "launchd-writers",
-    "user-scope",
-)
-
-
 def _assert_no_symlink_components(root: Path, rel_path: str) -> None:
     """Refuse any existing symlink component along `root / rel_path`."""
     current = root
@@ -3287,71 +3562,79 @@ def _verify_regular_output_path(path: Path) -> None:
         )
 
 
-def _verify_symlink_free_dir(directory: Path) -> None:
-    """Verify `directory` (if present) is a real directory containing zero symlinks."""
-    if directory.is_symlink():
-        raise UnsafePathError(
-            f"refusing to touch symlinked output directory: {directory.name}",
-            code="symlink_refused",
-        )
-    if not directory.exists():
-        return
-    if not directory.is_dir():
-        raise UnsafePathError(
-            f"expected directory at staged output path: {directory.name}",
-            code="unsafe_path",
-        )
-    for dirpath, dirnames, filenames in os.walk(directory, topdown=True, followlinks=False):
-        base = Path(dirpath)
-        for name in dirnames:
-            if (base / name).is_symlink():
-                raise UnsafePathError(
-                    f"refusing to traverse symlinked staged directory: {name}",
-                    code="symlink_refused",
-                )
-        for name in filenames:
-            if (base / name).is_symlink():
-                raise UnsafePathError(
-                    f"refusing to touch symlinked staged file: {name}",
-                    code="symlink_refused",
-                )
-
-
 def _remove_verified_file(path: Path) -> None:
     _verify_regular_output_path(path)
     if path.exists():
         path.unlink()
 
 
-def _remove_verified_dir(directory: Path) -> None:
-    _verify_symlink_free_dir(directory)
-    if not directory.exists():
-        return
-    for dirpath, dirnames, filenames in os.walk(directory, topdown=False, followlinks=False):
-        base = Path(dirpath)
-        for name in filenames:
-            target = base / name
-            if target.is_symlink():
-                raise UnsafePathError(
-                    f"refusing to remove symlinked staged file: {name}",
-                    code="symlink_refused",
-                )
-            target.unlink()
-        for name in dirnames:
-            target = base / name
-            if target.is_symlink():
-                raise UnsafePathError(
-                    f"refusing to remove symlinked staged directory: {name}",
-                    code="symlink_refused",
-                )
-            target.rmdir()
-    directory.rmdir()
-
-
 def _write_regular_file(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     _verify_regular_output_path(path)
     path.write_text(content, encoding="utf-8")
+
+
+def _read_ownership_marker(marker_path: Path, resolved_root: Path) -> set[str]:
+    """Read and strictly validate `.tendcf-nix-import.json` ownership marker (O_NOFOLLOW)."""
+    if marker_path.is_symlink():
+        raise UnsafePathError(
+            f"refusing to read symlinked ownership marker: {OUTPUT_OWNERSHIP_MARKER}",
+            code="symlink_refused",
+        )
+    data = load_snapshot_file(marker_path)
+    if data.get("importer_version") != IMPORTER_VERSION:
+        raise NixImportError(
+            f"unsupported or invalid importer_version in {OUTPUT_OWNERSHIP_MARKER}",
+            code="invalid_ownership_marker",
+        )
+    raw_files = data.get("managed_files")
+    if not isinstance(raw_files, list) or not all(isinstance(x, str) for x in raw_files):
+        raise NixImportError(
+            f"{OUTPUT_OWNERSHIP_MARKER} managed_files must be a list of relative file paths",
+            code="invalid_ownership_marker",
+        )
+    managed: set[str] = set()
+    for rel in raw_files:
+        validated = _validate_rel_path(rel, option_path=f"{OUTPUT_OWNERSHIP_MARKER}.managed_files")
+        if validated == OUTPUT_OWNERSHIP_MARKER:
+            raise NixImportError(
+                f"{OUTPUT_OWNERSHIP_MARKER} may not list itself in managed_files",
+                code="invalid_ownership_marker",
+            )
+        _assert_no_symlink_components(resolved_root, validated)
+        dest = (resolved_root / validated).resolve(strict=False)
+        try:
+            dest.relative_to(resolved_root)
+        except ValueError as exc:
+            raise UnsafePathError(
+                f"managed path in {OUTPUT_OWNERSHIP_MARKER} escapes output directory: {validated}",
+                code="unsafe_path",
+            ) from exc
+        _verify_regular_output_path(dest)
+        managed.add(validated)
+    return managed
+
+
+def _prune_empty_staged_parents(removed_file: Path, resolved_root: Path) -> None:
+    """Remove empty parent directories strictly under `resolved_root / 'files'`."""
+    files_root = resolved_root / "files"
+    current = removed_file.parent
+    while current != resolved_root:
+        if current.is_symlink():
+            raise UnsafePathError(
+                f"refusing to prune symlinked directory: {current.name}",
+                code="symlink_refused",
+            )
+        try:
+            current.relative_to(files_root)
+        except ValueError:
+            break
+        if not current.exists() or not current.is_dir():
+            break
+        if any(current.iterdir()):
+            break
+        current.rmdir()
+        current = current.parent
 
 
 def write_import_output(
@@ -3363,9 +3646,10 @@ def write_import_output(
 ) -> dict[str, Path]:
     """Write Site Model documents, `not-carried.json`, staged files, and optional `site.nix`.
 
-    Reconciles previously generated importer outputs in `output_dir` so repeated
-    imports into an existing directory never retain stale `user-scope.*`,
-    alternate-format Site Model files, `site.nix`, or obsolete `files/` entries.
+    Requires `output_dir` to be nonexistent, empty, or already owned by this
+    importer via `.tendcf-nix-import.json`. Only reconciles paths recorded in
+    that ownership marker so hand-authored site documents and user `files/`
+    entries are never overwritten or deleted.
     """
     if output_format not in {"yaml", "json"}:
         raise NixImportError(f"unsupported output format {output_format!r}", code="invalid_option")
@@ -3374,87 +3658,122 @@ def write_import_output(
         raise UnsafePathError("output directory must not be a symlink", code="symlink_refused")
     if out_root.exists() and not out_root.is_dir():
         raise UnsafePathError("output directory path is not a directory", code="unsafe_path")
+
+    existed_before = out_root.exists()
+    existing_entries = list(out_root.iterdir()) if existed_before else []
+    marker_path = out_root / OUTPUT_OWNERSHIP_MARKER
+
+    if existing_entries:
+        if marker_path.is_symlink():
+            raise UnsafePathError(
+                f"refusing to touch symlinked ownership marker: {OUTPUT_OWNERSHIP_MARKER}",
+                code="symlink_refused",
+            )
+        if not marker_path.exists():
+            raise NixImportError(
+                f"refusing to write into non-empty directory without {OUTPUT_OWNERSHIP_MARKER}; "
+                "choose an empty directory or an importer-managed output directory",
+                code="unmanaged_output_dir",
+            )
+
     out_root.mkdir(parents=True, exist_ok=True)
     resolved_root = out_root.resolve(strict=True)
+    resolved_marker = resolved_root / OUTPUT_OWNERSHIP_MARKER
+
+    previous_managed: set[str] = (
+        _read_ownership_marker(resolved_marker, resolved_root) if existing_entries else set()
+    )
 
     ext = "yml" if output_format == "yaml" else "json"
-    other_ext = "json" if ext == "yml" else "yml"
-
-    # Fail-closed preflight before mutating disk state: verify no importer-owned
-    # output path or staged file path traverses a symlink or escapes `resolved_root`.
-    for stem in _IMPORTER_SITE_DOC_STEMS:
-        _verify_regular_output_path(resolved_root / f"{stem}.{ext}")
-        _verify_regular_output_path(resolved_root / f"{stem}.{other_ext}")
-    _verify_regular_output_path(resolved_root / "not-carried.json")
-    _verify_regular_output_path(resolved_root / "site.nix")
-    staged_root = resolved_root / "files"
-    _verify_symlink_free_dir(staged_root)
-
-    staged_targets: list[tuple[str, Path, str]] = []
-    for rel_path, content in sorted(result.staged_files.items()):
-        _validate_rel_path(rel_path, option_path=f"staged_files.{rel_path}")
-        _assert_no_symlink_components(resolved_root, rel_path)
-        dest = (resolved_root / rel_path).resolve(strict=False)
-        try:
-            dest.relative_to(resolved_root)
-        except ValueError as exc:
-            raise UnsafePathError(
-                f"staged file escapes output directory: {rel_path}",
-                code="unsafe_path",
-            ) from exc
-        staged_targets.append((rel_path, dest, content))
-
-    # Reconcile stale importer outputs from previous runs in the same directory.
-    for stem in _IMPORTER_SITE_DOC_STEMS:
-        _remove_verified_file(resolved_root / f"{stem}.{other_ext}")
-    if result.user_scope_doc is None:
-        _remove_verified_file(resolved_root / f"user-scope.{ext}")
-    if not (write_nix and result.nix_module is not None):
-        _remove_verified_file(resolved_root / "site.nix")
-    _remove_verified_dir(staged_root)
 
     def _serialize(doc: dict[str, Any]) -> str:
         if output_format == "yaml":
             return yaml.safe_dump(doc, sort_keys=True, allow_unicode=True)
         return json.dumps(doc, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
 
-    written: dict[str, Path] = {}
-    for name, filename, doc in (
-        ("services", f"services.{ext}", result.services_doc),
-        ("roles", f"roles.{ext}", result.roles_doc),
-        ("launchd_writers", f"launchd-writers.{ext}", result.launchd_writers_doc),
-    ):
-        dest = resolved_root / filename
-        _write_regular_file(dest, _serialize(doc))
-        written[name] = dest
+    not_carried_payload: dict[str, Any] = {
+        "importer_version": IMPORTER_VERSION,
+        "platform": result.platform,
+        "scope": result.scope,
+        "not_carried": [e.to_dict() for e in result.not_carried],
+    }
+    if result.single_writer_disclosure is not None:
+        not_carried_payload["single_writer_disclosure"] = result.single_writer_disclosure
 
+    # Build the complete planned output map before mutating disk state.
+    planned_writes: list[tuple[str, str, str]] = [
+        ("services", f"services.{ext}", _serialize(result.services_doc)),
+        ("roles", f"roles.{ext}", _serialize(result.roles_doc)),
+        ("launchd_writers", f"launchd-writers.{ext}", _serialize(result.launchd_writers_doc)),
+    ]
     if result.user_scope_doc is not None:
-        dest = resolved_root / f"user-scope.{ext}"
-        _write_regular_file(dest, _serialize(result.user_scope_doc))
-        written["user_scope"] = dest
-
-    nc_dest = resolved_root / "not-carried.json"
-    _write_regular_file(
-        nc_dest,
-        json.dumps(
-            [e.to_dict() for e in result.not_carried],
-            sort_keys=True,
-            indent=2,
-            ensure_ascii=False,
+        planned_writes.append(("user_scope", f"user-scope.{ext}", _serialize(result.user_scope_doc)))
+    planned_writes.append(
+        (
+            "not_carried",
+            "not-carried.json",
+            json.dumps(not_carried_payload, sort_keys=True, indent=2, ensure_ascii=False) + "\n",
         )
-        + "\n",
     )
-    written["not_carried"] = nc_dest
-
     if write_nix and result.nix_module is not None:
-        nix_dest = resolved_root / "site.nix"
-        _write_regular_file(nix_dest, result.nix_module)
-        written["site_nix"] = nix_dest
+        planned_writes.append(("site_nix", "site.nix", result.nix_module))
+    for rel_path, content in sorted(result.staged_files.items()):
+        _validate_rel_path(rel_path, option_path=f"staged_files.{rel_path}")
+        planned_writes.append((f"staged:{rel_path}", rel_path, content))
 
-    for rel_path, dest, content in staged_targets:
+    new_managed: set[str] = {rel for _, rel, _ in planned_writes}
+
+    # Fail-closed preflight before any write or removal:
+    # 1. Verify every planned write target is symlink-free, stays inside resolved_root,
+    #    and does not clobber a pre-existing unmanaged file.
+    resolved_targets: list[tuple[str, str, Path, str]] = []
+    for key, rel_path, content in planned_writes:
+        _assert_no_symlink_components(resolved_root, rel_path)
+        dest = (resolved_root / rel_path).resolve(strict=False)
+        try:
+            dest.relative_to(resolved_root)
+        except ValueError as exc:
+            raise UnsafePathError(
+                f"output file escapes output directory: {rel_path}",
+                code="unsafe_path",
+            ) from exc
+        _verify_regular_output_path(dest)
+        if dest.exists() and rel_path not in previous_managed:
+            raise NixImportError(
+                f"refusing to overwrite unmanaged existing file in output directory: {rel_path}",
+                code="unmanaged_output_dir",
+            )
+        resolved_targets.append((key, rel_path, dest, content))
+
+    # 2. Verify every stale marker-listed file scheduled for removal is symlink-free.
+    stale_relpaths = sorted(previous_managed - new_managed)
+    stale_paths: list[Path] = []
+    for rel_path in stale_relpaths:
+        _assert_no_symlink_components(resolved_root, rel_path)
+        dest = (resolved_root / rel_path).resolve(strict=False)
+        _verify_regular_output_path(dest)
+        stale_paths.append(dest)
+
+    # Reconcile strictly the stale paths previously owned by this importer.
+    for stale_path in stale_paths:
+        _remove_verified_file(stale_path)
+        _prune_empty_staged_parents(stale_path, resolved_root)
+
+    written: dict[str, Path] = {}
+    for key, rel_path, dest, content in resolved_targets:
         _assert_no_symlink_components(resolved_root, rel_path)
         _write_regular_file(dest, content)
-        written[f"staged:{rel_path}"] = dest
+        written[key] = dest
+
+    marker_doc = {
+        "importer_version": IMPORTER_VERSION,
+        "managed_files": sorted(new_managed),
+    }
+    _write_regular_file(
+        resolved_marker,
+        json.dumps(marker_doc, sort_keys=True, indent=2, ensure_ascii=False) + "\n",
+    )
+    written["ownership_marker"] = resolved_marker
 
     return written
 
@@ -3489,10 +3808,30 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Import privilege scope (default: user).",
     )
     imp.add_argument("--host", default="imported-host", help="Host name for emitted Site Model entries.")
-    imp.add_argument("--user", default="alice", help="Default local OS user for user-scope services/files.")
+    imp.add_argument(
+        "--user",
+        required=True,
+        help="Target local OS user for user-scope services and home.file entries.",
+    )
     imp.add_argument("--domain", default=None, help="Override Site Model service domain identifier.")
     imp.add_argument("--bundle", default="imported-services", help="Override Site Model service bundle identifier.")
     imp.add_argument("--role", default=None, help="Override Site Model role identifier.")
+    imp.add_argument(
+        "--user-scope-domain",
+        default="imported-files",
+        help="Override Site Model user_scope domain identifier (default: imported-files).",
+    )
+    imp.add_argument(
+        "--user-scope-bundle",
+        default="imported-files",
+        help="Override Site Model user_scope bundle identifier (default: imported-files).",
+    )
+    imp.add_argument(
+        "--secret-policy",
+        default="refuse",
+        choices=sorted(SUPPORTED_SECRET_POLICIES),
+        help="Policy when a carried field contains a secret-shaped value (default: refuse).",
+    )
     imp.add_argument(
         "--launchd-domain",
         default="user-gui",
@@ -3532,6 +3871,9 @@ def main(argv: list[str] | None = None) -> int:
         domain=args.domain,
         bundle=args.bundle,
         role=args.role,
+        user_scope_domain=args.user_scope_domain,
+        user_scope_bundle=args.user_scope_bundle,
+        secret_policy=args.secret_policy,
         launchd_domain=args.launchd_domain,
         emit_nix=not args.no_nix,
     )

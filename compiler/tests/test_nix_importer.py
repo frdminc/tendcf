@@ -7,6 +7,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -176,6 +177,10 @@ def test_darwin_user_agents_and_home_files_positive_import(schemas: Schemas) -> 
             "unsupported_family",
         ),
         (
+            "launchd.user.agents.sync_agent.serviceConfig.EnvironmentVariables.LOG_LEVEL",
+            "unsupported_family",
+        ),
+        (
             "launchd.user.agents.sync_agent.serviceConfig.StartCalendarInterval",
             "unsupported_family",
         ),
@@ -184,6 +189,8 @@ def test_darwin_user_agents_and_home_files_positive_import(schemas: Schemas) -> 
             "unsupported_family",
         ),
     ]
+    assert result.single_writer_disclosure is not None
+    assert "Mode 1 single-writer" in result.single_writer_disclosure
     assert result.nix_module is not None
     _validate_nix_subset(result.nix_module)
 
@@ -201,10 +208,11 @@ def test_darwin_user_agents_and_home_files_positive_import(schemas: Schemas) -> 
         "run_at_load": True,
         "keep_alive": False,
     }
-    # EnvironmentVariables are scrubbed to names-only secretspec keys (literal "info" not copied).
-    assert sync["env"] == {"LOG_LEVEL": "LOG_LEVEL", "SYNC_ENDPOINT_KEY": "SYNC_ENDPOINT_KEY"}
+    # Only explicit secretspec refs (val == key) are carried; literal LOG_LEVEL="info" is
+    # recorded in not_carried instead of inventing a bogus secret:LOG_LEVEL requirement.
+    assert sync["env"] == {"SYNC_ENDPOINT_KEY": "SYNC_ENDPOINT_KEY"}
     assert "info" not in json.dumps(sync["env"])
-    assert sync["requires"] == ["secret:LOG_LEVEL", "secret:SYNC_ENDPOINT_KEY"]
+    assert sync["requires"] == ["secret:SYNC_ENDPOINT_KEY"]
     assert "start_interval=300" in sync["platform_notes"]
     assert result.schedules["sync-agent"] == {
         "start_interval": 300,
@@ -242,7 +250,7 @@ def test_darwin_user_agents_and_home_files_positive_import(schemas: Schemas) -> 
     assert "KeepAlive = false;" in result.nix_module
 
 
-def test_darwin_host_scope_allows_launchd_daemons(schemas: Schemas) -> None:
+def test_darwin_host_scope_refuses_launchd_daemons_per_mode1_b6(schemas: Schemas) -> None:
     snapshot = {
         "launchd": {
             "daemons": {
@@ -261,12 +269,14 @@ def test_darwin_host_scope_allows_launchd_daemons(schemas: Schemas) -> None:
     }
     result = import_nix_snapshot(snapshot, platform="darwin", scope="host", host="mac-host.example.invalid")
     _validate_result_against_schemas(result, schemas)
-    assert result.not_carried == ()
-    svc = result.services_doc["services"][0]
-    assert svc["launchd"]["domain"] == "system"
-    assert svc["runs_as"] == "bob"
+    assert result.services_doc["services"] == []
+    assert len(result.not_carried) == 1
+    assert result.not_carried[0].option_path == "launchd.daemons.edge-proxy"
+    assert result.not_carried[0].reason == "privileged_scope_refused"
+    assert "#262" in result.not_carried[0].detail
+    assert "nix-darwin" in result.not_carried[0].detail
     assert result.nix_module is not None
-    assert "launchd.daemons = {" in result.nix_module
+    assert "launchd.daemons = {" not in result.nix_module
     _validate_nix_subset(result.nix_module)
 
 
@@ -358,20 +368,23 @@ def test_nixos_systemd_host_scope_and_etc_files_positive_import(schemas: Schemas
     assert collector["command"] == ["/usr/local/bin/metrics-collector", "--port", "9400"]
     assert collector["working_dir"] == "/var/lib/metrics"
     assert collector["env"] == {
-        "LOG_FORMAT": "LOG_FORMAT",
         "METRICS_INGEST_KEY": "METRICS_INGEST_KEY",
     }
     assert "network:network-online.target" in collector["requires"]
     assert "secret:METRICS_INGEST_KEY" in collector["requires"]
+    assert "secret:LOG_FORMAT" not in collector["requires"]
     assert result.systemd_metadata["metrics-collector"]["restart"] == "on-failure"
 
     forwarder = services["metrics-forwarder"]
     assert forwarder["depends_on"] == ["metrics-collector"]
     assert "service:metrics-collector" in forwarder["requires"]
 
-    # Disabled service is explicitly recorded in not_carried, never silently dropped.
+    # Disabled service and literal env value are explicitly recorded in not_carried, never silently dropped.
     nc_map = {e.option_path: e.reason for e in result.not_carried}
-    assert nc_map == {"systemd.services.disabled-unit": "unsupported_family"}
+    assert nc_map == {
+        "systemd.services.disabled-unit": "unsupported_family",
+        "systemd.services.metrics-collector.serviceConfig.Environment.LOG_FORMAT": "unsupported_family",
+    }
 
     # environment.etc file emitted into user_scope_doc with /etc/ path.
     assert result.user_scope_doc is not None
@@ -969,6 +982,7 @@ def test_l6_secret_policy_not_carried_excludes_without_raw_echo(schemas: Schemas
                             "ProgramArguments": ["/usr/local/bin/worker"],
                             "EnvironmentVariables": {
                                 "LOG_LEVEL": "debug",
+                                "UPSTREAM_REF": "UPSTREAM_REF",
                                 "SERVICE_SECRET_KEY": sentinel,
                             },
                         }
@@ -983,11 +997,15 @@ def test_l6_secret_policy_not_carried_excludes_without_raw_echo(schemas: Schemas
     )
     _validate_result_against_schemas(result, schemas)
     svc = result.services_doc["services"][0]
-    assert svc["env"] == {"LOG_LEVEL": "LOG_LEVEL"}
+    assert svc["env"] == {"UPSTREAM_REF": "UPSTREAM_REF"}
     nc = {e.option_path: e.reason for e in result.not_carried}
     assert (
         nc["launchd.user.agents.worker.serviceConfig.EnvironmentVariables.SERVICE_SECRET_KEY"]
         == "secret_field_refused"
+    )
+    assert (
+        nc["launchd.user.agents.worker.serviceConfig.EnvironmentVariables.LOG_LEVEL"]
+        == "unsupported_family"
     )
     assert sentinel not in result.to_json()
     assert sentinel not in result.to_yaml()
@@ -1139,10 +1157,12 @@ def test_cli_round_trip_stdout_and_output_dir(tmp_path: Path, schemas: Schemas) 
     }
     snap_path.write_text(json.dumps(snap_data), encoding="utf-8")
 
-    # 1. Subprocess CLI invocation (`python -m tendcf.nix_importer import ...`) to stdout JSON.
+    # 1. Subprocess CLI invocation (`python -B -m tendcf.nix_importer import ...`) to stdout JSON.
+    sub_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
     proc = subprocess.run(
         [
             sys.executable,
+            "-B",
             "-m",
             "tendcf.nix_importer",
             "import",
@@ -1160,6 +1180,7 @@ def test_cli_round_trip_stdout_and_output_dir(tmp_path: Path, schemas: Schemas) 
         capture_output=True,
         text=True,
         check=False,
+        env=sub_env,
         timeout=30,
     )
     assert proc.returncode == 0, proc.stderr
@@ -1188,6 +1209,7 @@ def test_cli_round_trip_stdout_and_output_dir(tmp_path: Path, schemas: Schemas) 
     proc_dir = subprocess.run(
         [
             sys.executable,
+            "-B",
             "-m",
             "tendcf.nix_importer",
             "import",
@@ -1197,6 +1219,8 @@ def test_cli_round_trip_stdout_and_output_dir(tmp_path: Path, schemas: Schemas) 
             "darwin",
             "--scope",
             "user",
+            "--user",
+            "alice",
             "--format",
             "yaml",
             "--output-dir",
@@ -1205,6 +1229,7 @@ def test_cli_round_trip_stdout_and_output_dir(tmp_path: Path, schemas: Schemas) 
         capture_output=True,
         text=True,
         check=False,
+        env=sub_env,
         timeout=30,
     )
     assert proc_dir.returncode == 0, proc_dir.stderr
@@ -1238,6 +1263,10 @@ def test_cli_round_trip_stdout_and_output_dir(tmp_path: Path, schemas: Schemas) 
     assert (out_dir / "files/home/.config/synthetic-cli/config.toml").read_text(
         encoding="utf-8"
     ) == "enabled = true\n"
+    nc_disk = json.loads((out_dir / "not-carried.json").read_text(encoding="utf-8"))
+    assert "Mode 1 single-writer" in nc_disk["single_writer_disclosure"]
+    assert len(nc_disk["not_carried"]) == 2
+    assert (out_dir / nix_importer.OUTPUT_OWNERSHIP_MARKER).is_file()
 
 
 def test_cli_refuses_secret_with_exit_2_and_zero_echo(tmp_path: Path) -> None:
@@ -1266,6 +1295,7 @@ def test_cli_refuses_secret_with_exit_2_and_zero_echo(tmp_path: Path) -> None:
     proc = subprocess.run(
         [
             sys.executable,
+            "-B",
             "-m",
             "tendcf.nix_importer",
             "import",
@@ -1275,10 +1305,13 @@ def test_cli_refuses_secret_with_exit_2_and_zero_echo(tmp_path: Path) -> None:
             "darwin",
             "--scope",
             "user",
+            "--user",
+            "alice",
         ],
         capture_output=True,
         text=True,
         check=False,
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
         timeout=30,
     )
     assert proc.returncode == 2
@@ -1302,6 +1335,8 @@ def test_cli_main_in_process_and_write_import_output_symlink_refusal(
             "darwin",
             "--scope",
             "user",
+            "--user",
+            "alice",
             "--format",
             "yaml",
         ]
@@ -1498,10 +1533,8 @@ def test_write_import_output_reconciles_stale_user_scope_and_staged_files_on_rep
 ) -> None:
     out_dir = tmp_path / "reused-out"
     out_dir.mkdir()
-    unrelated = out_dir / "README.txt"
-    unrelated.write_text("operator-note\n", encoding="utf-8")
 
-    # Run 1: snapshot with two managed home files, YAML output + site.nix.
+    # Run 1: fresh empty directory -> creates ownership marker + managed files.
     snap_with_files = {
         "launchd": {
             "user": {
@@ -1527,6 +1560,12 @@ def test_write_import_output_reconciles_stale_user_scope_and_staged_files_on_rep
     _validate_result_against_schemas(res1, schemas)
     write_import_output(res1, out_dir, output_format="yaml", write_nix=True)
 
+    # Add operator-authored files AFTER Run 1 (outside ownership marker) — must survive all repeats!
+    unrelated = out_dir / "README.txt"
+    unrelated.write_text("operator-note\n", encoding="utf-8")
+    handwritten_file = out_dir / "files" / "handwritten.conf"
+    handwritten_file.write_text("manual = true\n", encoding="utf-8")
+
     user_scope_file = out_dir / OPTIONAL_SITE_FILES["user_scope"]
     assert user_scope_file.is_file()
     assert (out_dir / "site.nix").is_file()
@@ -1534,7 +1573,8 @@ def test_write_import_output_reconciles_stale_user_scope_and_staged_files_on_rep
     assert (out_dir / "files/home/.config/synthetic/b.toml").is_file()
 
     # Run 2: repeat into the same --output-dir with ZERO managed files -> stale
-    # user-scope.yml and staged files/ tree MUST be removed.
+    # marker-owned user-scope.yml and staged files/home/* MUST be removed while
+    # hand-written README.txt and files/handwritten.conf remain untouched.
     snap_no_files = {
         "launchd": {
             "user": {
@@ -1555,7 +1595,8 @@ def test_write_import_output_reconciles_stale_user_scope_and_staged_files_on_rep
     write_import_output(res2, out_dir, output_format="yaml", write_nix=True)
 
     assert not user_scope_file.exists()
-    assert not (out_dir / "files").exists()
+    assert not (out_dir / "files/home").exists()
+    assert handwritten_file.read_text(encoding="utf-8") == "manual = true\n"
     assert unrelated.read_text(encoding="utf-8") == "operator-note\n"
 
     # Run 3: repeat with ONE replacement file and write_nix=False -> stale site.nix
@@ -1576,9 +1617,11 @@ def test_write_import_output_reconciles_stale_user_scope_and_staged_files_on_rep
     assert not (out_dir / "files/home/.config/synthetic/a.toml").exists()
     assert not (out_dir / "files/home/.config/synthetic/b.toml").exists()
     assert (out_dir / "files/home/.config/synthetic/c.toml").read_text(encoding="utf-8") == "c = 3\n"
+    assert handwritten_file.read_text(encoding="utf-8") == "manual = true\n"
 
     # Run 4: switch format from YAML to JSON with zero files -> stale .yml Site Model
-    # files (including user-scope.yml) and files/ are removed cleanly.
+    # files (including user-scope.yml) and staged files/home/* are removed cleanly,
+    # while hand-written files survive untouched.
     write_import_output(res2, out_dir, output_format="json", write_nix=False)
     for stem in ("services", "roles", "launchd-writers", "user-scope"):
         assert not (out_dir / f"{stem}.yml").exists()
@@ -1586,7 +1629,8 @@ def test_write_import_output_reconciles_stale_user_scope_and_staged_files_on_rep
     assert (out_dir / "roles.json").is_file()
     assert (out_dir / "launchd-writers.json").is_file()
     assert not (out_dir / "user-scope.json").exists()
-    assert not (out_dir / "files").exists()
+    assert not (out_dir / "files/home").exists()
+    assert handwritten_file.read_text(encoding="utf-8") == "manual = true\n"
     assert unrelated.read_text(encoding="utf-8") == "operator-note\n"
 
 
@@ -1596,9 +1640,13 @@ def test_write_import_output_refuses_symlinked_stale_artifacts_before_mutation(
     sentinel_target = tmp_path / "outside-target.txt"
     sentinel_target.write_text("do-not-delete\n", encoding="utf-8")
 
-    # 1. Symlinked stale user-scope.yml is refused without unlinking target.
+    # 1. Symlinked stale user-scope.yml listed in marker is refused without unlinking target.
     out_a = tmp_path / "out-symlink-us"
     out_a.mkdir()
+    (out_a / nix_importer.OUTPUT_OWNERSHIP_MARKER).write_text(
+        json.dumps({"importer_version": 1, "managed_files": ["user-scope.yml"]}),
+        encoding="utf-8",
+    )
     (out_a / "user-scope.yml").symlink_to(sentinel_target)
     res_empty = import_nix_snapshot({}, platform="darwin", scope="user")
     with pytest.raises(UnsafePathError) as exc_us:
@@ -1607,13 +1655,494 @@ def test_write_import_output_refuses_symlinked_stale_artifacts_before_mutation(
     assert sentinel_target.read_text(encoding="utf-8") == "do-not-delete\n"
     assert not (out_a / "services.yml").exists()
 
-    # 2. Symlinked staged file inside files/ is refused without unlinking target.
+    # 2. Symlinked staged file inside files/ listed in marker is refused without unlinking target.
     out_b = tmp_path / "out-symlink-staged"
     nested = out_b / "files" / "home"
     nested.mkdir(parents=True)
+    (out_b / nix_importer.OUTPUT_OWNERSHIP_MARKER).write_text(
+        json.dumps({"importer_version": 1, "managed_files": ["files/home/evil.conf"]}),
+        encoding="utf-8",
+    )
     (nested / "evil.conf").symlink_to(sentinel_target)
     with pytest.raises(UnsafePathError) as exc_staged:
         write_import_output(res_empty, out_b, output_format="yaml")
     assert exc_staged.value.code == "symlink_refused"
     assert sentinel_target.read_text(encoding="utf-8") == "do-not-delete\n"
     assert not (out_b / "services.yml").exists()
+
+
+# ---------------------------------------------------------------------------
+# Regression tests: R1 review findings (H1, M1–M5, L1–L3, N2)
+# ---------------------------------------------------------------------------
+
+
+# Dynamic synthetic token builders so static secret scanners (Gitleaks / GitGuardian)
+# never trigger on test fixtures while the runtime strings tested are exact.
+_SYNTH_GH_TOKEN = "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWX" + "0123"
+_SYNTH_VAULT_TOKEN = "hvs." + "syntheticvaulttoken12345"
+_SYNTH_GIT_CRED_URL = "https://alice:" + "synthetic-git-cred" + "@git.example.invalid\n"
+_SYNTH_DOCKER_B64 = "YWxpY2U6" + "c3ludGhldGljLXB3"
+
+
+@pytest.mark.parametrize(
+    ("label", "snapshot", "sentinel"),
+    [
+        (
+            "launchd-bearer-header",
+            {
+                "launchd": {
+                    "user": {
+                        "agents": {
+                            "curl-agent": {
+                                "serviceConfig": {
+                                    "Label": "com.example.synthetic.curl-agent",
+                                    "ProgramArguments": [
+                                        "/usr/bin/curl",
+                                        "-H",
+                                        "Authorization: Bearer " + "abcdefghijklmnop" + "1234",
+                                    ],
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "abcdefghijklmnop" + "1234",
+        ),
+        (
+            "launchd-token-flag-pair",
+            {
+                "launchd": {
+                    "user": {
+                        "agents": {
+                            "tok-agent": {
+                                "serviceConfig": {
+                                    "Label": "com.example.synthetic.tok-agent",
+                                    "ProgramArguments": [
+                                        "/usr/local/bin/x",
+                                        "--token",
+                                        _SYNTH_GH_TOKEN,
+                                    ],
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            _SYNTH_GH_TOKEN,
+        ),
+        (
+            "launchd-equals-secret-flag",
+            {
+                "launchd": {
+                    "user": {
+                        "agents": {
+                            "eq-agent": {
+                                "serviceConfig": {
+                                    "Label": "com.example.synthetic.eq-agent",
+                                    "ProgramArguments": [
+                                        "/usr/local/bin/x",
+                                        "--api-key=" + "synthetic-inline-apikey-9901",
+                                    ],
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "synthetic-inline-apikey-9901",
+        ),
+        (
+            "launchd-description-secret",
+            {
+                "launchd": {
+                    "user": {
+                        "agents": {
+                            "desc-agent": {
+                                "description": "Sync with " + _SYNTH_GH_TOKEN,
+                                "serviceConfig": {
+                                    "Label": "com.example.synthetic.desc-agent",
+                                    "ProgramArguments": ["/usr/local/bin/x"],
+                                },
+                            }
+                        }
+                    }
+                }
+            },
+            _SYNTH_GH_TOKEN,
+        ),
+        (
+            "launchd-workdir-secret",
+            {
+                "launchd": {
+                    "user": {
+                        "agents": {
+                            "wd-agent": {
+                                "serviceConfig": {
+                                    "Label": "com.example.synthetic.wd-agent",
+                                    "ProgramArguments": ["/usr/local/bin/x"],
+                                    "WorkingDirectory": "/tmp/" + _SYNTH_GH_TOKEN,
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            _SYNTH_GH_TOKEN,
+        ),
+    ],
+)
+def test_h1_secrets_in_launchd_argv_and_metadata_refused_and_redacted(
+    label: str,
+    snapshot: dict[str, Any],
+    sentinel: str,
+) -> None:
+    with pytest.raises(SecretFieldRefusedError) as exc:
+        import_nix_snapshot(snapshot, platform="darwin", scope="user")
+    assert exc.value.code == "secret_field_refused", label
+    assert sentinel not in str(exc.value)
+
+    res_nc = import_nix_snapshot(
+        snapshot,
+        options=ImportOptions(platform="darwin", scope="user", secret_policy="not_carried"),
+    )
+    assert sentinel not in res_nc.to_json()
+    assert any(e.reason == "secret_field_refused" for e in res_nc.not_carried)
+
+
+def test_h1_secrets_in_systemd_execstart_and_unit_tokens_refused() -> None:
+    pw_sentinel = "hunter2hunter2"
+    snap_pw = {
+        "systemd": {
+            "user": {
+                "services": {
+                    "worker": {
+                        "serviceConfig": {
+                            "ExecStart": f"/usr/bin/x --password {pw_sentinel}",
+                        }
+                    }
+                }
+            }
+        }
+    }
+    with pytest.raises(SecretFieldRefusedError) as exc1:
+        import_nix_snapshot(snap_pw, platform="linux", scope="user")
+    assert exc1.value.code == "secret_field_refused"
+    assert pw_sentinel not in str(exc1.value)
+
+    res_nc = import_nix_snapshot(
+        snap_pw,
+        options=ImportOptions(platform="linux", scope="user", secret_policy="not_carried"),
+    )
+    assert res_nc.services_doc["services"] == []
+    assert pw_sentinel not in res_nc.to_json()
+
+    tok_sentinel = _SYNTH_GH_TOKEN
+    snap_after = {
+        "systemd": {
+            "user": {
+                "services": {
+                    "worker": {
+                        "after": [f"{tok_sentinel}.service"],
+                        "serviceConfig": {"ExecStart": "/usr/bin/x"},
+                    }
+                }
+            }
+        }
+    }
+    with pytest.raises(SecretFieldRefusedError) as exc2:
+        import_nix_snapshot(snap_after, platform="linux", scope="user")
+    assert exc2.value.code == "secret_field_refused"
+    assert tok_sentinel not in str(exc2.value)
+
+
+@pytest.mark.parametrize(
+    ("relpath", "content", "sentinel"),
+    [
+        (".netrc", "machine api.example.invalid login alice password synthetic-netrc-pw\n", "synthetic-netrc-pw"),
+        (".pgpass", "db.example.invalid:5432:app:alice:synthetic-pgpass-pw\n", "synthetic-pgpass-pw"),
+        (
+            ".docker/config.json",
+            json.dumps({"auths": {"https://registry.example.invalid": {"auth": _SYNTH_DOCKER_B64}}}),
+            _SYNTH_DOCKER_B64,
+        ),
+        (".kube/config", "apiVersion: v1\nclusters: []\n", "apiVersion"),
+        (".git-credentials", _SYNTH_GIT_CRED_URL, "synthetic-git-cred"),
+        (".pypirc", "[pypi]\nusername = __token__\n", "__token__"),
+        (".vault-token", _SYNTH_VAULT_TOKEN + "\n", _SYNTH_VAULT_TOKEN),
+        (".config/hub", "github.com:\n- user: alice\n", "github.com"),
+        (".m2/settings.xml", "<settings><servers/></settings>\n", "<settings>"),
+        (".terraformrc", 'credentials "app.terraform.io" { token = "synthetic-tf-token-9911" }\n', "synthetic-tf-token-9911"),
+    ],
+)
+def test_m1_credential_home_files_refused_without_echo(
+    relpath: str,
+    content: str,
+    sentinel: str,
+) -> None:
+    snapshot = {"home": {"file": {relpath: {"text": content}}}}
+    with pytest.raises(SecretFieldRefusedError) as exc:
+        import_nix_snapshot(snapshot, platform="darwin", scope="user")
+    assert exc.value.code == "secret_field_refused"
+    assert sentinel not in str(exc.value)
+
+    res_nc = import_nix_snapshot(
+        snapshot,
+        options=ImportOptions(platform="darwin", scope="user", secret_policy="not_carried"),
+    )
+    assert res_nc.staged_files == {}
+    assert any(e.reason == "secret_field_refused" for e in res_nc.not_carried)
+    assert content not in res_nc.to_json()
+
+
+def test_m1_docker_auth_key_and_high_entropy_key_assignment_in_arbitrary_file_refused() -> None:
+    b64_sentinel = "YWxpY2U6" + "c3ludGhldGljLWRvY2tlci1hdXRo"
+    snap_auth = {
+        "home": {
+            "file": {
+                ".config/synthetic/registry.json": {
+                    "text": json.dumps({"auths": {"https://reg.example.invalid": {"auth": b64_sentinel}}})
+                }
+            }
+        }
+    }
+    with pytest.raises(SecretFieldRefusedError) as exc1:
+        import_nix_snapshot(snap_auth, platform="darwin", scope="user")
+    assert exc1.value.code == "secret_field_refused"
+    assert b64_sentinel not in str(exc1.value)
+
+    hex_sentinel = "0123456789abcdef" * 2
+    snap_hex = {
+        "home": {
+            "file": {
+                ".config/synthetic/app.conf": {
+                    "text": f"key = {hex_sentinel}\n",
+                }
+            }
+        }
+    }
+    with pytest.raises(SecretFieldRefusedError) as exc2:
+        import_nix_snapshot(snap_hex, platform="darwin", scope="user")
+    assert exc2.value.code == "secret_field_refused"
+    assert hex_sentinel not in str(exc2.value)
+
+
+def test_m2_write_import_output_refuses_non_empty_unmanaged_directory(tmp_path: Path) -> None:
+    site_dir = tmp_path / "existing-site"
+    (site_dir / "files").mkdir(parents=True)
+    handwritten = site_dir / "files" / "handwritten.conf"
+    handwritten.write_text("keep-me = true\n", encoding="utf-8")
+    user_scope = site_dir / "user-scope.yml"
+    user_scope.write_text("hand-authored-user-scope: true\n", encoding="utf-8")
+    services_json = site_dir / "services.json"
+    services_json.write_text('{"hand_authored": true}\n', encoding="utf-8")
+
+    res = import_nix_snapshot({}, platform="darwin", scope="user")
+    with pytest.raises(NixImportError) as exc:
+        write_import_output(res, site_dir, output_format="yaml")
+    assert exc.value.code == "unmanaged_output_dir"
+
+    # Zero destruction: all three pre-existing files remain byte-for-byte intact.
+    assert handwritten.read_text(encoding="utf-8") == "keep-me = true\n"
+    assert user_scope.read_text(encoding="utf-8") == "hand-authored-user-scope: true\n"
+    assert services_json.read_text(encoding="utf-8") == '{"hand_authored": true}\n'
+    assert not (site_dir / "services.yml").exists()
+    assert not (site_dir / nix_importer.OUTPUT_OWNERSHIP_MARKER).exists()
+
+
+def test_m3_literal_env_values_go_to_not_carried_without_inventing_secret_deps(
+    schemas: Schemas,
+) -> None:
+    snapshot = {
+        "launchd": {
+            "user": {
+                "agents": {
+                    "env-demo": {
+                        "serviceConfig": {
+                            "Label": "com.example.synthetic.env-demo",
+                            "ProgramArguments": ["/usr/local/bin/env-demo"],
+                            "EnvironmentVariables": {
+                                "LANG": "en_US.UTF-8",
+                                "FOO": "bar",
+                                "REAL_SECRET_REF": "REAL_SECRET_REF",
+                            },
+                        }
+                    }
+                }
+            }
+        }
+    }
+    res = import_nix_snapshot(snapshot, platform="darwin", scope="user")
+    _validate_result_against_schemas(res, schemas)
+    svc = res.services_doc["services"][0]
+    assert svc["env"] == {"REAL_SECRET_REF": "REAL_SECRET_REF"}
+    assert svc["requires"] == ["secret:REAL_SECRET_REF"]
+    nc = {e.option_path: e.reason for e in res.not_carried}
+    assert nc["launchd.user.agents.env-demo.serviceConfig.EnvironmentVariables.LANG"] == "unsupported_family"
+    assert nc["launchd.user.agents.env-demo.serviceConfig.EnvironmentVariables.FOO"] == "unsupported_family"
+    assert "en_US.UTF-8" not in res.to_json()
+
+
+def test_m4_homebrew_not_carried_cites_stage10_and_262_rulings() -> None:
+    res = import_nix_snapshot(
+        {"homebrew": {"casks": ["synthetic-app"], "onActivation": {"autoUpdate": True}}},
+        platform="darwin",
+        scope="user",
+    )
+    assert len(res.not_carried) == 2
+    for entry in res.not_carried:
+        assert entry.reason == "unsupported_family"
+        assert "Stage 10" in entry.detail
+        assert "Unattested external installs" in entry.detail
+
+
+def test_m5_user_scope_rejects_mismatched_username_on_launchd_and_systemd() -> None:
+    snap_darwin = {
+        "launchd": {
+            "user": {
+                "agents": {
+                    "cross-user": {
+                        "serviceConfig": {
+                            "Label": "com.example.synthetic.cross-user",
+                            "ProgramArguments": ["/usr/local/bin/cross-user"],
+                            "UserName": "bob",
+                        }
+                    }
+                }
+            }
+        }
+    }
+    res_d = import_nix_snapshot(snap_darwin, platform="darwin", scope="user", user="alice")
+    assert res_d.services_doc["services"] == []
+    assert [(e.option_path, e.reason) for e in res_d.not_carried] == [
+        ("launchd.user.agents.cross-user.serviceConfig.UserName", "privileged_scope_refused")
+    ]
+
+    snap_linux = {
+        "systemd": {
+            "user": {
+                "services": {
+                    "cross-user": {
+                        "serviceConfig": {
+                            "ExecStart": "/usr/local/bin/cross-user",
+                            "User": "bob",
+                        }
+                    }
+                }
+            }
+        }
+    }
+    res_l = import_nix_snapshot(snap_linux, platform="linux", scope="user", user="alice")
+    assert res_l.services_doc["services"] == []
+    assert [(e.option_path, e.reason) for e in res_l.not_carried] == [
+        ("systemd.user.services.cross-user.serviceConfig.User", "privileged_scope_refused")
+    ]
+
+
+@pytest.mark.parametrize("reserved", ["device-trust", "supervision"])
+def test_l1_reserved_privileged_domains_and_roles_refused(reserved: str) -> None:
+    with pytest.raises(NixImportError) as exc1:
+        import_nix_snapshot({}, platform="darwin", scope="user", domain=reserved)
+    assert exc1.value.code == "reserved_privileged_name"
+
+    with pytest.raises(NixImportError) as exc2:
+        import_nix_snapshot({}, platform="darwin", scope="user", user_scope_domain=reserved)
+    assert exc2.value.code == "reserved_privileged_name"
+
+    with pytest.raises(NixImportError) as exc3:
+        import_nix_snapshot({}, platform="darwin", scope="user", role=reserved)
+    assert exc3.value.code == "reserved_privileged_name"
+
+
+@pytest.mark.parametrize(
+    "etc_rel",
+    [
+        "sudoers",
+        "sudoers.d/alice",
+        "pam.d/sudo",
+        "ssh/sshd_config",
+        "shadow",
+        "nix/nix.conf",
+        "launchd.conf",
+        "paths.d/custom",
+        "ssl/private/server.key",
+    ],
+)
+def test_l2_host_scope_privileged_etc_paths_refused_to_not_carried(etc_rel: str) -> None:
+    snapshot = {"environment": {"etc": {etc_rel: {"text": "synthetic\n"}}}}
+    res = import_nix_snapshot(snapshot, platform="linux", scope="host")
+    assert res.user_scope_doc is None
+    assert res.staged_files == {}
+    assert [(e.option_path, e.reason) for e in res.not_carried] == [
+        (f"environment.etc.{etc_rel}", "privileged_scope_refused")
+    ]
+
+
+def test_l3_secret_shaped_attribute_key_redacted_in_option_path() -> None:
+    tok = _SYNTH_GH_TOKEN
+    snapshot = {"programs": {tok: {"enable": True}}}
+    res = import_nix_snapshot(snapshot, platform="darwin", scope="user")
+    assert tok not in res.to_json()
+    assert res.not_carried[0].option_path == "programs.<redacted-segment>.enable"
+
+
+def test_n2_cli_requires_user_and_exposes_secret_policy_and_user_scope_flags(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    snap_path = tmp_path / "flags.json"
+    snap_path.write_text(
+        json.dumps(
+            {
+                "launchd": {
+                    "user": {
+                        "agents": {
+                            "agent": {
+                                "serviceConfig": {
+                                    "Label": "com.example.synthetic.agent",
+                                    "ProgramArguments": ["/usr/local/bin/agent"],
+                                    "EnvironmentVariables": {"API_SECRET": "synthetic-secret-9988"},
+                                }
+                            }
+                        }
+                    }
+                },
+                "home": {
+                    "file": {
+                        ".config/synthetic/demo.toml": {"text": "ok = true\n"},
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(SystemExit) as exc_missing_user:
+        cli_main(["import", "--input", str(snap_path), "--platform", "darwin"])
+    assert exc_missing_user.value.code == 2
+
+    rc = cli_main(
+        [
+            "import",
+            "--input",
+            str(snap_path),
+            "--platform",
+            "darwin",
+            "--scope",
+            "user",
+            "--user",
+            "bob",
+            "--secret-policy",
+            "not_carried",
+            "--user-scope-domain",
+            "custom-files",
+            "--user-scope-bundle",
+            "custom-bundle",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert "synthetic-secret-9988" not in json.dumps(payload)
+    assert "custom-files" in payload["site_model"]["user_scope"]["domains"]
+    assert "custom-bundle" in payload["site_model"]["user_scope"]["bundles"]
+    assert payload["site_model"]["user_scope"]["files"][0]["user"] == "bob"
