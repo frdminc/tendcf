@@ -46,6 +46,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import stat
 import sys
 import unicodedata
@@ -64,6 +65,7 @@ from .compile import (
     NIXOS_REFUSAL,
     RESERVED_LAUNCHD_UNIT,
     RESERVED_SYSTEMD_SERVICE_IDS,
+    RESERVED_SYSTEMD_UNIT,
     SUPERVISION_DOMAIN,
     SUPERVISORS,
     TOKEN,
@@ -88,6 +90,9 @@ from .user_scope import (
     darwin_norm_key,
     find_unsafe_path_char,
     is_darwin_unresolved_alias,
+    link_writer_conflicts_with_managed_path,
+    link_writers_conflict,
+    proper_ancestors,
 )
 
 PLAN_SCHEMA_VERSION = 1
@@ -134,6 +139,7 @@ SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")
 HOME_USER_RE = re.compile(r"^/(?:users|home)/([^/]+)(?:/(.*))?\Z")
 MAX_HOST_NAME_LENGTH = 64
 MAX_INPUT_BYTES = 16 * 1024 * 1024  # 16 MiB fail-closed read bound
+MAX_PLAN_OUTPUT_BYTES = MAX_INPUT_BYTES  # generated plans must stay within verifier read bound
 
 
 class RoleMoveError(Exception):
@@ -188,6 +194,7 @@ class FleetRole:
     backups: tuple[str, ...] = ()
     peers: tuple[str, ...] = ()
     trust_tier_required: str | None = None
+    singleton: bool | None = None
     provides: tuple[str, ...] = ()
     requires: tuple[str, ...] = ()
     entries: Mapping[str, Mapping[str, Mapping[str, dict[str, Any]]]] = field(
@@ -200,6 +207,7 @@ class FleetRole:
     peer_clients: tuple[str, ...] = ()
     expected_coverage: Mapping[str, str] = field(default_factory=dict)
     service_platforms: Mapping[str, str] = field(default_factory=dict)
+    service_provides: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -436,7 +444,7 @@ def _strict_json_loads(raw: str | bytes, *, label: str) -> Any:
         )
     except RoleMoveError:
         raise
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, ValueError, RecursionError) as exc:
         raise RoleMoveError(
             [f"{label} could not be parsed as strict JSON: {exc}"],
             codes=("invalid_json",),
@@ -474,18 +482,114 @@ def _read_regular_file_bounded(path: Path, *, label: str) -> bytes:
     return raw
 
 
+def _write_output_file_atomic(out_path: Path, payload_bytes: bytes) -> None:
+    """Atomically write ``payload_bytes`` to ``out_path`` via a sibling temp file.
+
+    Refuses preexisting symlinks and non-regular files (``unsafe_path``) and never
+    truncates an existing destination file before the new write and close succeed.
+    """
+    if not out_path.name or out_path.name in (".", ".."):
+        raise RoleMoveError(
+            [f"output path must name a regular file: {out_path}"],
+            codes=("unsafe_path",),
+        )
+    try:
+        st_out = os.lstat(out_path)
+    except FileNotFoundError:
+        st_out = None
+    if st_out is not None and (
+        stat.S_ISLNK(st_out.st_mode) or not stat.S_ISREG(st_out.st_mode)
+    ):
+        raise RoleMoveError(
+            [f"output path must not be a symlink or non-regular file: {out_path}"],
+            codes=("unsafe_path",),
+        )
+
+    parent_dir = out_path.parent if str(out_path.parent) else Path(".")
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+    parent_fd = os.open(os.fspath(parent_dir), dir_flags)
+    tmp_name: str | None = None
+    tmp_fd = -1
+    try:
+        try:
+            st_leaf = os.lstat(out_path.name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            st_leaf = None
+        if st_leaf is not None and (
+            stat.S_ISLNK(st_leaf.st_mode) or not stat.S_ISREG(st_leaf.st_mode)
+        ):
+            raise RoleMoveError(
+                [f"output path must not be a symlink or non-regular file: {out_path}"],
+                codes=("unsafe_path",),
+            )
+
+        create_flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        for _ in range(16):
+            cand = f".{out_path.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+            try:
+                tmp_fd = os.open(cand, create_flags, 0o600, dir_fd=parent_fd)
+                tmp_name = cand
+                break
+            except FileExistsError:
+                continue
+        if tmp_fd < 0 or tmp_name is None:
+            raise OSError(f"unable to allocate unique temporary file for {out_path}")
+
+        view = memoryview(payload_bytes)
+        written = 0
+        while written < len(view):
+            n = os.write(tmp_fd, view[written:])
+            if n <= 0:
+                raise OSError("short write returning 0 bytes")
+            written += n
+        os.fsync(tmp_fd)
+        os.close(tmp_fd)
+        tmp_fd = -1
+        os.rename(tmp_name, out_path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        tmp_name = None
+        try:
+            os.fsync(parent_fd)
+        except OSError:
+            pass
+    except BaseException:
+        if tmp_fd >= 0:
+            try:
+                os.close(tmp_fd)
+            except OSError:
+                pass
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name, dir_fd=parent_fd)
+            except OSError:
+                pass
+        raise
+    finally:
+        os.close(parent_fd)
+
+
 def _find_non_nfc(node: Any, path: str = "") -> list[str]:
     found: list[str] = []
-    if isinstance(node, dict):
-        for k, v in node.items():
-            if isinstance(k, str) and not unicodedata.is_normalized("NFC", k):
-                found.append(f"{path}/{k} (key)")
-            found.extend(_find_non_nfc(v, f"{path}/{k}"))
-    elif isinstance(node, list):
-        for idx, v in enumerate(node):
-            found.extend(_find_non_nfc(v, f"{path}/{idx}"))
-    elif isinstance(node, str) and not unicodedata.is_normalized("NFC", node):
-        found.append(path or "<root>")
+    stack: list[tuple[Any, str]] = [(node, path)]
+    while stack:
+        cur, cur_path = stack.pop()
+        if isinstance(cur, dict):
+            items = list(cur.items())
+            for k, v in reversed(items):
+                child_path = f"{cur_path}/{k}"
+                stack.append((v, child_path))
+                if isinstance(k, str) and not unicodedata.is_normalized("NFC", k):
+                    found.append(f"{child_path} (key)")
+        elif isinstance(cur, list):
+            for idx in range(len(cur) - 1, -1, -1):
+                stack.append((cur[idx], f"{cur_path}/{idx}"))
+        elif isinstance(cur, str) and not unicodedata.is_normalized("NFC", cur):
+            found.append(cur_path or "<root>")
     return found
 
 
@@ -559,6 +663,44 @@ def _is_reserved_unit(unit_id: str) -> bool:
     )
 
 
+def _systemd_writer_reserved_target(key: str) -> str | None:
+    """Return the first reserved systemd unit covered by unit-writer ``key``, if any."""
+    for unit in sorted(RESERVED_SYSTEMD_SERVICE_IDS):
+        if "." not in unit:
+            continue
+        if _unit_writer_covers("systemd", key, unit):
+            return unit
+    return None
+
+
+def _service_stem(service_id: str) -> str:
+    """Extract the logical service stem from a launchd, systemd, or runit unit id."""
+    if service_id.endswith((".service", ".timer", ".socket", ".path", ".target", ".mount")):
+        stem = service_id.rsplit(".", 1)[0]
+        if "@" in stem:
+            stem = stem.split("@", 1)[0]
+        return stem
+    if "." in service_id:
+        return service_id.rsplit(".", 1)[-1]
+    return service_id
+
+
+def _service_id_matches_token(service_id: str, token: str) -> bool:
+    """Return True when ``service_id`` corresponds to a ``service:<name>`` token."""
+    if not token.startswith("service:"):
+        return False
+    svc_name = token[len("service:") :]
+    if not svc_name:
+        return False
+    if service_id == svc_name:
+        return True
+    if service_id.endswith("." + svc_name):
+        return True
+    if service_id.startswith(svc_name + ".") or service_id.startswith(svc_name + "@"):
+        return True
+    return False
+
+
 def _unit_writer_covers(supervisor: str, key: str, service_id: str) -> bool:
     """Return True if a ``unit-writer`` key covers ``service_id`` on ``supervisor``."""
     if supervisor == "launchd":
@@ -601,8 +743,13 @@ def _unit_writer_keys_overlap(supervisor: str, a: str, b: str) -> bool:
     return False
 
 
-def _extract_host_trust_tier(goal_file: dict[str, Any]) -> str | None:
-    dt = goal_file.get("domains", {}).get("device-trust")
+def _extract_host_trust_tier(goal_file: Any) -> str | None:
+    if not isinstance(goal_file, dict):
+        return None
+    domains = goal_file.get("domains")
+    if not isinstance(domains, dict):
+        return None
+    dt = domains.get("device-trust")
     if not isinstance(dt, dict):
         return None
     entries = dt.get("entries")
@@ -618,8 +765,13 @@ def _extract_host_trust_tier(goal_file: dict[str, Any]) -> str | None:
     return tier if isinstance(tier, str) else None
 
 
-def _extract_local_yes_required(goal_file: dict[str, Any]) -> bool:
-    dt = goal_file.get("domains", {}).get("device-trust")
+def _extract_local_yes_required(goal_file: Any) -> bool:
+    if not isinstance(goal_file, dict):
+        return True
+    domains = goal_file.get("domains")
+    if not isinstance(domains, dict):
+        return True
+    dt = domains.get("device-trust")
     if not isinstance(dt, dict):
         return True  # fail closed
     entries = dt.get("entries")
@@ -635,8 +787,13 @@ def _extract_local_yes_required(goal_file: dict[str, Any]) -> bool:
     return True if not isinstance(val, bool) else val
 
 
-def _extract_goal_supervisor(goal_file: dict[str, Any]) -> str | None:
-    dt = goal_file.get("domains", {}).get("device-trust")
+def _extract_goal_supervisor(goal_file: Any) -> str | None:
+    if not isinstance(goal_file, dict):
+        return None
+    domains = goal_file.get("domains")
+    if not isinstance(domains, dict):
+        return None
+    dt = domains.get("device-trust")
     if not isinstance(dt, dict):
         return None
     entries = dt.get("entries")
@@ -991,7 +1148,7 @@ def _validate_goal_file_structure(
             codes.append("invalid_goal_file")
             continue
         cov = dom_obj.get("coverage")
-        if cov not in VALID_GOAL_COVERAGES:
+        if not isinstance(cov, str) or cov not in VALID_GOAL_COVERAGES:
             findings.append(f"{label}: domain {dom_name!r} has invalid coverage {cov!r}")
             codes.append("invalid_goal_file")
         entries = dom_obj.get("entries")
@@ -1010,7 +1167,7 @@ def _validate_goal_file_structure(
                 codes.append("invalid_goal_file")
                 continue
             for kind, kmap in sorted(entries.items()):
-                if kind not in ALL_STATE_KINDS:
+                if not isinstance(kind, str) or kind not in ALL_STATE_KINDS:
                     findings.append(
                         f"{label}: domain {dom_name!r} has unknown entry kind {kind!r}"
                     )
@@ -1088,6 +1245,316 @@ def _validate_goal_file_structure(
                 findings.append(f"{label}: goal-file schema violation: {se}")
             codes.append("invalid_goal_file")
 
+    if not findings:
+        ce_findings, ce_codes = _validate_goal_file_cross_entries(
+            goal_file,
+            expected_supervisor=expected_supervisor,
+            label=label,
+        )
+        findings.extend(ce_findings)
+        codes.extend(ce_codes)
+
+    return findings, codes
+
+
+def _validate_goal_file_cross_entries(
+    goal_file: dict[str, Any],
+    *,
+    expected_supervisor: str,
+    label: str,
+) -> tuple[list[str], list[str]]:
+    """Enforce cross-entry goal-file invariants (parity with ``tools/schema_lint.py``)."""
+    findings: list[str] = []
+    codes: list[str] = []
+    domains = goal_file.get("domains") or {}
+
+    keys: list[tuple[str, str, str | None]] = []
+    seen_keys: set[str] = set()
+    seen_packages: dict[str, str] = {}
+    service_ids_by_domain: dict[str, list[str]] = {}
+    tombstones_by_domain: dict[str, list[str]] = {}
+    bundles_in_use: set[str] = set()
+    seen_defines_classes: dict[str, str] = {}
+    managed_paths: list[tuple[str, str, str, str]] = []  # (norm_key, raw_path, dom, kind)
+    link_writers: list[tuple[str, str]] = []  # (raw_key, dom)
+
+    for dom_name, dom_obj in sorted(domains.items()):
+        if dom_name == "device-trust" or not isinstance(dom_obj, dict):
+            continue
+        entries = dom_obj.get("entries") or {}
+        if not isinstance(entries, dict):
+            continue
+        cov = dom_obj.get("coverage")
+
+        svc_map = entries.get("service") or {}
+        il_map = entries.get("interlock") or {}
+        for sid, sdoc in sorted(svc_map.items()):
+            if not isinstance(sdoc, dict):
+                continue
+            if _is_reserved_unit(sid):
+                findings.append(
+                    f"{label}: domains/{dom_name}/entries/service/{sid} targets reserved "
+                    "tendcf-install unit"
+                )
+                codes.append("reserved_unit")
+            if sdoc.get("state") == "present":
+                service_ids_by_domain.setdefault(dom_name, []).append(sid)
+                bundle = sdoc.get("bundle")
+                if isinstance(bundle, str) and bundle:
+                    bundles_in_use.add(bundle)
+                unit = sdoc.get("unit")
+                launchd_unit = unit.get("launchd") if isinstance(unit, dict) else None
+                ld_domain = launchd_unit.get("domain") if isinstance(launchd_unit, dict) else None
+                if ld_domain in ("user-gui", "user-background") and sdoc.get("run_as") == "root":
+                    findings.append(
+                        f"{label}: domains/{dom_name}/entries/service/{sid} sets "
+                        f"unit.launchd.domain {ld_domain!r} with run_as 'root'"
+                    )
+                    codes.append("invalid_goal_file")
+            elif sdoc.get("state") == "absent":
+                tombstones_by_domain.setdefault(dom_name, []).append(sid)
+
+        id_clash = sorted(set(svc_map) & set(il_map))
+        if id_clash:
+            findings.append(
+                f"{label}: domain {dom_name!r} service/interlock id collision: {id_clash}"
+            )
+            codes.append("entry_collision")
+
+        for iid, idoc in sorted(il_map.items()):
+            if not isinstance(idoc, dict):
+                continue
+            dc = idoc.get("defines_class")
+            if isinstance(dc, str):
+                if dc in seen_defines_classes:
+                    findings.append(
+                        f"{label}: interlock defines_class {dc!r} collides between "
+                        f"{seen_defines_classes[dc]!r} and {iid!r}"
+                    )
+                    codes.append("entry_collision")
+                else:
+                    seen_defines_classes[dc] = iid
+
+        for wkey, wdoc in sorted((entries.get("unit-writer") or {}).items()):
+            if wkey in seen_keys:
+                findings.append(f"{label}: unit-writer key {wkey!r} declared twice")
+                codes.append("entry_collision")
+            seen_keys.add(wkey)
+            writer = wdoc.get("writer") if isinstance(wdoc, dict) else None
+            keys.append((dom_name, wkey, writer if isinstance(writer, str) else None))
+
+        for pkg in sorted((entries.get("unit-package") or {}).keys()):
+            if pkg in seen_packages:
+                findings.append(
+                    f"{label}: unit-package {pkg!r} declared in both "
+                    f"{seen_packages[pkg]!r} and {dom_name!r}"
+                )
+                codes.append("entry_collision")
+            else:
+                seen_packages[pkg] = dom_name
+
+        # Schema v11 user-scope cross-entry invariants.
+        trees_in_dom = set((entries.get("artifact-tree") or {}).keys())
+        referenced_trees: set[str] = set()
+        for fpath in sorted((entries.get("file") or {}).keys()):
+            managed_paths.append((darwin_norm_key(fpath), fpath, dom_name, "file"))
+        for spath, sdoc in sorted((entries.get("symlink") or {}).items()):
+            managed_paths.append((darwin_norm_key(spath), spath, dom_name, "symlink"))
+            if isinstance(sdoc, dict) and sdoc.get("state") == "present":
+                target = sdoc.get("target")
+                if isinstance(target, dict):
+                    if "tree" in target:
+                        tid = target["tree"]
+                        if tid not in trees_in_dom:
+                            findings.append(
+                                f"{label}: symlink {spath!r} in domain {dom_name!r} "
+                                f"references undeclared artifact-tree {tid!r}"
+                            )
+                            codes.append("invalid_goal_file")
+                        else:
+                            referenced_trees.add(tid)
+                    elif "dev_path" in target and cov == "comprehensive":
+                        findings.append(
+                            f"{label}: symlink {spath!r} uses dev_path in comprehensive "
+                            f"domain {dom_name!r}"
+                        )
+                        codes.append("invalid_goal_file")
+        for tid in sorted(trees_in_dom - referenced_trees):
+            findings.append(
+                f"{label}: artifact-tree {tid!r} in domain {dom_name!r} is not referenced "
+                "by any present same-domain symlink"
+            )
+            codes.append("invalid_goal_file")
+        for lw_key in sorted((entries.get("link-writer") or {}).keys()):
+            link_writers.append((lw_key, dom_name))
+
+    # Every interlock's bundle must be used by >= 1 present service.
+    for dom_name, dom_obj in sorted(domains.items()):
+        if dom_name == "device-trust" or not isinstance(dom_obj, dict):
+            continue
+        entries = dom_obj.get("entries") or {}
+        for iid, idoc in sorted((entries.get("interlock") or {}).items()):
+            bundle = idoc.get("bundle") if isinstance(idoc, dict) else None
+            if bundle not in bundles_in_use:
+                findings.append(
+                    f"{label}: domains/{dom_name}/entries/interlock/{iid} bundle "
+                    f"{bundle!r} is used by no present service"
+                )
+                codes.append("invalid_goal_file")
+
+    # No two distinct unit-writer keys overlap across the unit namespace.
+    all_keys = [k for _, k, _ in keys]
+    for idx, first in enumerate(all_keys):
+        for second in all_keys[idx + 1 :]:
+            if first != second and _unit_writer_keys_overlap(expected_supervisor, first, second):
+                findings.append(
+                    f"{label}: unit-writer keys {first!r} and {second!r} overlap"
+                )
+                codes.append("entry_collision")
+
+    # Comprehensive-domain present services must fall under a cfengine unit-writer.
+    for dom_name, dom_obj in sorted(domains.items()):
+        if dom_name == "device-trust" or not isinstance(dom_obj, dict):
+            continue
+        if dom_obj.get("coverage") != "comprehensive":
+            continue
+        dom_keys = [(k, w) for d, k, w in keys if d == dom_name]
+        for sid in service_ids_by_domain.get(dom_name, []):
+            matched = [
+                (k, w) for k, w in dom_keys if _unit_writer_covers(expected_supervisor, k, sid)
+            ]
+            if not any(w == "cfengine" for _, w in matched):
+                findings.append(
+                    f"{label}: domains/{dom_name}/entries/service/{sid} is not covered by "
+                    "any 'cfengine' unit-writer key"
+                )
+                codes.append("missing_unit_writer")
+
+    # Every tombstone in the projecting domain ('supervision') must fall under a
+    # cfengine unit-writer key regardless of coverage (schema_lint.py §2.2(4)).
+    supervision_keys = [(k, w) for d, k, w in keys if d == SUPERVISION_DOMAIN]
+    for sid in tombstones_by_domain.get(SUPERVISION_DOMAIN, []):
+        matched = [
+            (k, w)
+            for k, w in supervision_keys
+            if _unit_writer_covers(expected_supervisor, k, sid)
+        ]
+        if not any(w == "cfengine" for _, w in matched):
+            findings.append(
+                f"{label}: domains/{SUPERVISION_DOMAIN}/entries/service/{sid} is a "
+                "tombstone under no 'cfengine' unit-writer key"
+            )
+            codes.append("missing_unit_writer")
+
+    # No unit identity may be present in one domain and a tombstone in another.
+    all_present_sids = sorted({sid for sids in service_ids_by_domain.values() for sid in sids})
+    for sid in all_present_sids:
+        present_in = [d for d, sids in service_ids_by_domain.items() if sid in sids]
+        absent_in = [d for d, sids in tombstones_by_domain.items() if sid in sids]
+        if present_in and absent_in:
+            findings.append(
+                f"{label}: service {sid!r} is present in domain {present_in[0]!r} "
+                f"and a tombstone in domain {absent_in[0]!r}"
+            )
+            codes.append("invalid_goal_file")
+
+    # Device's own host key must never appear as an advisor-key entry.
+    own_key = goal_file.get("host")
+    advisor_map = ((domains.get("device-trust") or {}).get("entries") or {}).get("advisor-key")
+    if isinstance(own_key, str) and isinstance(advisor_map, dict) and own_key in advisor_map:
+        findings.append(
+            f"{label}: host's own key {own_key!r} is an advisor-key entry"
+        )
+        codes.append("invalid_goal_file")
+
+    # Reserved tendcf-install unit-writer rules.
+    for _dom_name, wkey, writer in keys:
+        if expected_supervisor == "systemd":
+            reserved_target = _systemd_writer_reserved_target(wkey)
+            if reserved_target is not None and not (
+                wkey == RESERVED_SYSTEMD_UNIT and writer == "tendcf-install"
+            ):
+                findings.append(
+                    f"{label}: unit-writer {wkey!r} (writer {writer!r}) covers reserved "
+                    f"systemd unit {reserved_target!r}"
+                )
+                codes.append("reserved_unit")
+            elif _unit_writer_covers("launchd", wkey.lower(), RESERVED_LAUNCHD_UNIT):
+                findings.append(
+                    f"{label}: unit-writer {wkey!r} covers reserved launchd unit "
+                    f"{RESERVED_LAUNCHD_UNIT!r}"
+                )
+                codes.append("reserved_unit")
+            elif writer == "tendcf-install" and wkey != RESERVED_SYSTEMD_UNIT:
+                findings.append(
+                    f"{label}: unit-writer {wkey!r} uses writer 'tendcf-install' for a "
+                    f"unit other than {RESERVED_SYSTEMD_UNIT!r}"
+                )
+                codes.append("reserved_unit")
+        elif expected_supervisor == "launchd":
+            if _unit_writer_covers("launchd", wkey.lower(), RESERVED_LAUNCHD_UNIT) and not (
+                wkey == RESERVED_LAUNCHD_UNIT and writer == "tendcf-install"
+            ):
+                findings.append(
+                    f"{label}: unit-writer {wkey!r} (writer {writer!r}) covers reserved "
+                    f"launchd unit {RESERVED_LAUNCHD_UNIT!r}"
+                )
+                codes.append("reserved_unit")
+            elif _systemd_writer_reserved_target(wkey) is not None:
+                findings.append(
+                    f"{label}: unit-writer {wkey!r} covers reserved systemd unit"
+                )
+                codes.append("reserved_unit")
+            elif writer == "tendcf-install" and wkey != RESERVED_LAUNCHD_UNIT:
+                findings.append(
+                    f"{label}: unit-writer {wkey!r} uses writer 'tendcf-install' for a "
+                    f"unit other than {RESERVED_LAUNCHD_UNIT!r}"
+                )
+                codes.append("reserved_unit")
+        else:
+            if (
+                _unit_writer_covers("launchd", wkey.lower(), RESERVED_LAUNCHD_UNIT)
+                or _systemd_writer_reserved_target(wkey) is not None
+            ):
+                findings.append(
+                    f"{label}: unit-writer {wkey!r} covers a reserved tendcf-install unit"
+                )
+                codes.append("reserved_unit")
+
+    # Darwin-key global disjointness for user-scope managed paths and link-writers.
+    by_norm: dict[str, list[tuple[str, str, str]]] = {}
+    for nkey, raw_p, dom, kind in managed_paths:
+        by_norm.setdefault(nkey, []).append((raw_p, dom, kind))
+    for nkey, occs in sorted(by_norm.items()):
+        if len(occs) > 1:
+            findings.append(
+                f"{label}: conflicting user-scope destination {nkey!r} across {occs}"
+            )
+            codes.append("entry_collision")
+    for nkey, occs in sorted(by_norm.items()):
+        for anc in proper_ancestors(nkey):
+            if anc in by_norm:
+                findings.append(
+                    f"{label}: nested user-scope destination overlap between "
+                    f"{by_norm[anc][0][0]!r} and {occs[0][0]!r}"
+                )
+                codes.append("entry_collision")
+    for idx, (k1, d1) in enumerate(link_writers):
+        for k2, d2 in link_writers[idx + 1 :]:
+            if link_writers_conflict(k1, k2):
+                findings.append(
+                    f"{label}: overlapping link-writer claims {k1!r} ({d1}) and {k2!r} ({d2})"
+                )
+                codes.append("entry_collision")
+    for lw_key, lw_dom in link_writers:
+        for _, raw_p, m_dom, m_kind in managed_paths:
+            if link_writer_conflicts_with_managed_path(lw_key, raw_p):
+                findings.append(
+                    f"{label}: link-writer {lw_key!r} ({lw_dom}) overlaps "
+                    f"{m_kind} {raw_p!r} ({m_dom})"
+                )
+                codes.append("entry_collision")
+
     return findings, codes
 
 
@@ -1123,13 +1590,17 @@ def _validate_fleet(fleet: FleetSnapshot, *, schemas: Schemas) -> None:
         else:
             seen_keys[host.key] = hname
 
-        if host.supervisor not in SUPERVISORS:
+        if not isinstance(host.supervisor, str) or host.supervisor not in SUPERVISORS:
             findings.append(
                 f"host {hname!r}: unknown supervisor {host.supervisor!r} (known: {list(SUPERVISORS)})"
             )
             codes.append("invalid_fleet")
         else:
-            allowed_sups = FLEET_PLATFORM_SUPERVISORS.get(host.platform)
+            allowed_sups = (
+                FLEET_PLATFORM_SUPERVISORS.get(host.platform)
+                if isinstance(host.platform, str)
+                else None
+            )
             if allowed_sups is None:
                 findings.append(
                     f"host {hname!r}: unknown platform {host.platform!r} "
@@ -1153,18 +1624,19 @@ def _validate_fleet(fleet: FleetSnapshot, *, schemas: Schemas) -> None:
         findings.extend(gf_findings)
         codes.extend(gf_codes)
 
-        goal_tier = _extract_host_trust_tier(host.goal_file)
-        if goal_tier is None or goal_tier not in TRUST_TIER_RANK:
-            findings.append(
-                f"host {hname!r}: baseline device-trust missing valid trust-policy.consent.tier"
-            )
-            codes.append("invalid_fleet")
-        elif host.trust_tier is not None and host.trust_tier != goal_tier:
-            findings.append(
-                f"host {hname!r}: declared trust_tier {host.trust_tier!r} disagrees with "
-                f"baseline device-trust tier {goal_tier!r}"
-            )
-            codes.append("invalid_fleet")
+        if not gf_findings:
+            goal_tier = _extract_host_trust_tier(host.goal_file)
+            if goal_tier is None or goal_tier not in TRUST_TIER_RANK:
+                findings.append(
+                    f"host {hname!r}: baseline device-trust missing valid trust-policy.consent.tier"
+                )
+                codes.append("invalid_fleet")
+            elif host.trust_tier is not None and host.trust_tier != goal_tier:
+                findings.append(
+                    f"host {hname!r}: declared trust_tier {host.trust_tier!r} disagrees with "
+                    f"baseline device-trust tier {goal_tier!r}"
+                )
+                codes.append("invalid_fleet")
 
         for tok in (*host.provides, *host.requires):
             if not isinstance(tok, str) or not TOKEN.match(tok):
@@ -1190,17 +1662,36 @@ def _validate_fleet(fleet: FleetSnapshot, *, schemas: Schemas) -> None:
                     f"role {rname!r}: referenced host {candidate!r} is not declared in fleet.hosts"
                 )
                 codes.append("invalid_fleet")
-        if role.trust_tier_required is not None and role.trust_tier_required not in TRUST_TIER_RANK:
+        if role.trust_tier_required is not None and (
+            not isinstance(role.trust_tier_required, str)
+            or role.trust_tier_required not in TRUST_TIER_RANK
+        ):
             findings.append(
                 f"role {rname!r}: invalid trust_tier_required {role.trust_tier_required!r}"
+            )
+            codes.append("invalid_fleet")
+        if role.singleton is not None and not isinstance(role.singleton, bool):
+            findings.append(
+                f"role {rname!r}: invalid singleton {role.singleton!r} (expected boolean)"
             )
             codes.append("invalid_fleet")
         for tok in (*role.provides, *role.requires):
             if not isinstance(tok, str) or not TOKEN.match(tok):
                 findings.append(f"role {rname!r}: invalid token {tok!r}")
                 codes.append("invalid_fleet")
+        for sid, toks in sorted(role.service_provides.items()):
+            if not isinstance(sid, str) or not sid:
+                findings.append(f"role {rname!r}: invalid service_provides key {sid!r}")
+                codes.append("invalid_fleet")
+                continue
+            for tok in toks:
+                if not isinstance(tok, str) or not TOKEN.match(tok):
+                    findings.append(
+                        f"role {rname!r}: invalid service_provides token {tok!r} for {sid!r}"
+                    )
+                    codes.append("invalid_fleet")
         for dom_name, cov in role.expected_coverage.items():
-            if cov not in VALID_GOAL_COVERAGES:
+            if not isinstance(cov, str) or cov not in VALID_GOAL_COVERAGES:
                 findings.append(
                     f"role {rname!r}: invalid expected_coverage {cov!r} for domain {dom_name!r}"
                 )
@@ -1390,6 +1881,7 @@ def parse_fleet_json(
         "backups",
         "peers",
         "trust_tier_required",
+        "singleton",
         "provides",
         "requires",
         "entries",
@@ -1398,6 +1890,7 @@ def parse_fleet_json(
         "peer_clients",
         "expected_coverage",
         "service_platforms",
+        "service_provides",
     }
     for rname, rdata in sorted(raw_roles.items()):
         if not isinstance(rdata, dict):
@@ -1411,6 +1904,12 @@ def parse_fleet_json(
         if "main" not in rdata or not isinstance(rdata["main"], str):
             raise RoleMoveError(
                 [f"roles.{rname!r} requires string 'main'"], codes=("invalid_fleet",)
+            )
+        raw_singleton = rdata.get("singleton")
+        if raw_singleton is not None and not isinstance(raw_singleton, bool):
+            raise RoleMoveError(
+                [f"roles.{rname!r}.singleton must be a boolean"],
+                codes=("invalid_fleet",),
             )
         raw_sup_entries = rdata.get("supervisor_entries") or {}
         if not isinstance(raw_sup_entries, dict):
@@ -1452,6 +1951,22 @@ def parse_fleet_json(
                 [f"roles.{rname!r}.service_platforms must be a mapping service_id -> platform"],
                 codes=("invalid_fleet",),
             )
+        raw_sprov = rdata.get("service_provides") or {}
+        if not isinstance(raw_sprov, dict):
+            raise RoleMoveError(
+                [f"roles.{rname!r}.service_provides must be a mapping service_id -> list"],
+                codes=("invalid_fleet",),
+            )
+        parsed_sprov: dict[str, tuple[str, ...]] = {}
+        for sid, toks in sorted(raw_sprov.items()):
+            if not isinstance(sid, str) or not sid:
+                raise RoleMoveError(
+                    [f"roles.{rname!r}.service_provides has invalid service_id {sid!r}"],
+                    codes=("invalid_fleet",),
+                )
+            parsed_sprov[sid] = _as_str_tuple(
+                toks, label=f"roles.{rname}.service_provides.{sid}"
+            )
         ttr = rdata.get("trust_tier_required")
         if ttr is not None and not isinstance(ttr, str):
             raise RoleMoveError(
@@ -1470,6 +1985,7 @@ def parse_fleet_json(
             backups=_as_str_tuple(rdata.get("backups"), label=f"roles.{rname}.backups"),
             peers=_as_str_tuple(rdata.get("peers"), label=f"roles.{rname}.peers"),
             trust_tier_required=ttr,
+            singleton=raw_singleton,
             provides=_as_str_tuple(rdata.get("provides"), label=f"roles.{rname}.provides"),
             requires=_as_str_tuple(rdata.get("requires"), label=f"roles.{rname}.requires"),
             entries=_validate_entries_tree(
@@ -1482,6 +1998,7 @@ def parse_fleet_json(
             ),
             expected_coverage=dict(raw_ecov),
             service_platforms=dict(raw_sp),
+            service_provides=parsed_sprov,
         )
 
     fleet = FleetSnapshot(hosts=hosts, roles=roles)
@@ -1535,7 +2052,14 @@ def build_fleet_from_site_model(
     hosts: dict[str, FleetHost] = {}
     role_service_platforms: dict[str, dict[str, str]] = {}
     role_service_provides: dict[str, set[str]] = {}
+    role_service_provides_by_id: dict[str, dict[str, tuple[str, ...]]] = {}
     role_service_requires: dict[str, set[str]] = {}
+
+    user_scope_data = (
+        model.user_scope.data
+        if (model.user_scope is not None and isinstance(model.user_scope.data, dict))
+        else None
+    )
 
     for hname, hspec in sorted(host_specs.items()):
         selected, _, sel_errs = select_services(model, hspec)
@@ -1575,12 +2099,70 @@ def build_fleet_from_site_model(
                 per_role_refs[rec_role].extend(bundle_il_refs)
                 role_service_platforms.setdefault(rec_role, {})[unit_id] = rec.get("platform", "any")
                 role_service_provides.setdefault(rec_role, set()).update(svc_tokens_prov)
+                role_service_provides_by_id.setdefault(rec_role, {})[unit_id] = tuple(
+                    sorted(svc_tokens_prov)
+                )
                 role_service_requires.setdefault(rec_role, set()).update(svc_tokens_req)
             if is_direct:
                 direct_refs.append(svc_ref)
                 direct_refs.extend(bundle_il_refs)
                 direct_host_provides.update(svc_tokens_prov)
                 direct_host_requires.update(svc_tokens_req)
+
+        # Carry compiled Schema v11 user-scope entry ownership (role vs direct) into the snapshot.
+        if user_scope_data is not None:
+            host_domains = goals[hname].get("domains") or {}
+            for us_key, goal_kind in (
+                ("artifact_trees", "artifact-tree"),
+                ("files", "file"),
+                ("symlinks", "symlink"),
+                ("link_writers", "link-writer"),
+            ):
+                for rec in user_scope_data.get(us_key) or ():
+                    if not isinstance(rec, dict):
+                        continue
+                    rec_plats = rec.get("platforms")
+                    if not isinstance(rec_plats, list) or hspec.platform not in rec_plats:
+                        continue
+                    rec_hosts = rec.get("hosts") or ()
+                    is_direct = isinstance(rec_hosts, list) and hname in rec_hosts
+                    rec_role = rec.get("role")
+                    is_role = (
+                        isinstance(rec_role, str)
+                        and raw_roles.get(rec_role, {}).get("main") == hname
+                    )
+                    if not (is_direct or is_role):
+                        continue
+                    dom = rec.get("domain")
+                    if not isinstance(dom, str):
+                        continue
+                    eid: str | None = None
+                    if goal_kind == "artifact-tree":
+                        raw_name = rec.get("name")
+                        eid = raw_name if isinstance(raw_name, str) else None
+                    elif isinstance(rec.get("path"), str):
+                        eid = rec["path"]
+                    elif (
+                        isinstance(rec.get("home_path"), str)
+                        and isinstance(rec.get("user"), str)
+                        and rec["user"] in hspec.users
+                    ):
+                        eid = f"{hspec.users[rec['user']].home}/{rec['home_path']}"
+                    if not eid:
+                        continue
+                    rendered = (
+                        (host_domains.get(dom) or {})
+                        .get("entries", {})
+                        .get(goal_kind, {})
+                        .get(eid)
+                    )
+                    if isinstance(rendered, dict) and rendered.get("state") == "present":
+                        us_ref = RoleEntryRef(domain=dom, kind=goal_kind, entry_id=eid)
+                        if is_role:
+                            assert isinstance(rec_role, str)
+                            per_role_refs.setdefault(rec_role, []).append(us_ref)
+                        if is_direct:
+                            direct_refs.append(us_ref)
 
         # Deduplicate deterministically.
         dedup_role_refs = {
@@ -1606,14 +2188,27 @@ def build_fleet_from_site_model(
     for rname, rdef in sorted(raw_roles.items()):
         r_prov = set(rdef.get("provides") or []) | role_service_provides.get(rname, set())
         r_req = set(rdef.get("requires") or []) | role_service_requires.get(rname, set())
-        # Collect service platforms for services bound to this role even if currently on another supervisor.
+        # Collect service platforms & per-service provides for services bound to this role
+        # across all declared supervisors.
         s_plats = dict(role_service_platforms.get(rname, {}))
+        s_provs = dict(role_service_provides_by_id.get(rname, {}))
         for rec in all_services:
             if rec.get("role") == rname:
+                svc_tokens = tuple(
+                    sorted({f"service:{rec['name']}", *(rec.get("provides") or [])})
+                )
                 if isinstance(rec.get("launchd"), dict) and rec["launchd"].get("label"):
-                    s_plats.setdefault(rec["launchd"]["label"], rec.get("platform", "any"))
+                    lbl = rec["launchd"]["label"]
+                    s_plats.setdefault(lbl, rec.get("platform", "any"))
+                    s_provs.setdefault(lbl, svc_tokens)
                 if isinstance(rec.get("systemd"), dict) and rec["systemd"].get("unit"):
-                    s_plats.setdefault(rec["systemd"]["unit"], rec.get("platform", "any"))
+                    unit = rec["systemd"]["unit"]
+                    s_plats.setdefault(unit, rec.get("platform", "any"))
+                    s_provs.setdefault(unit, svc_tokens)
+                if isinstance(rec.get("termux"), dict) and rec["termux"].get("service_name"):
+                    sname = rec["termux"]["service_name"]
+                    s_plats.setdefault(sname, rec.get("platform", "any"))
+                    s_provs.setdefault(sname, svc_tokens)
         roles[rname] = FleetRole(
             name=rname,
             main=rdef["main"],
@@ -1625,6 +2220,7 @@ def build_fleet_from_site_model(
             requires=tuple(sorted(r_req)),
             peer_clients=tuple(sorted(set((role_peer_clients or {}).get(rname, ())))),
             service_platforms=s_plats,
+            service_provides=s_provs,
         )
 
     fleet = FleetSnapshot(hosts=hosts, roles=roles, site_model=model)
@@ -1662,6 +2258,7 @@ def _collect_role_owned_refs_on_from_host(
     # all interlocks guarding those bundles in from_host's baseline goal file.
     base_domains = from_host.goal_file.get("domains") or {}
     role_bundles_by_domain: dict[str, set[str]] = {}
+    role_trees_by_domain: dict[str, set[str]] = {}
     for ref in sorted(owned, key=lambda r: r.as_key()):
         if ref.kind == "service":
             dom_obj = base_domains.get(ref.domain) or {}
@@ -1670,22 +2267,53 @@ def _collect_role_owned_refs_on_from_host(
                 bundle = svc.get("bundle")
                 if isinstance(bundle, str):
                     role_bundles_by_domain.setdefault(ref.domain, set()).add(bundle)
+        elif ref.kind == "symlink":
+            dom_obj = base_domains.get(ref.domain) or {}
+            sym = (dom_obj.get("entries") or {}).get("symlink", {}).get(ref.entry_id)
+            if isinstance(sym, dict) and sym.get("state") == "present":
+                target = sym.get("target")
+                if isinstance(target, dict) and isinstance(target.get("tree"), str):
+                    role_trees_by_domain.setdefault(ref.domain, set()).add(target["tree"])
 
     # Detect bundles STILL used by any non-exclusive present service on from_host so
     # shared-bundle interlocks are automatically preserved in retained_other_roles.
     exclusive_services = {
         r for r in (owned - retained_other_roles) if r.kind == "service"
     }
+    exclusive_symlinks = {
+        r for r in (owned - retained_other_roles) if r.kind == "symlink"
+    }
     retained_bundles_by_domain: dict[str, set[str]] = {}
+    retained_trees_by_domain: dict[str, set[str]] = {}
     for dom_name, dom_obj in sorted(base_domains.items()):
         if dom_name == "device-trust" or not isinstance(dom_obj, dict):
             continue
-        for sid, svc in sorted(((dom_obj.get("entries") or {}).get("service") or {}).items()):
+        entries = dom_obj.get("entries") or {}
+        for sid, svc in sorted((entries.get("service") or {}).items()):
             if not isinstance(svc, dict) or svc.get("state") != "present":
                 continue
             sref = RoleEntryRef(domain=dom_name, kind="service", entry_id=sid)
             if sref not in exclusive_services and isinstance(svc.get("bundle"), str):
                 retained_bundles_by_domain.setdefault(dom_name, set()).add(svc["bundle"])
+        for spath, sym in sorted((entries.get("symlink") or {}).items()):
+            if not isinstance(sym, dict) or sym.get("state") != "present":
+                continue
+            sref = RoleEntryRef(domain=dom_name, kind="symlink", entry_id=spath)
+            if sref not in exclusive_symlinks:
+                target = sym.get("target")
+                if isinstance(target, dict) and isinstance(target.get("tree"), str):
+                    retained_trees_by_domain.setdefault(dom_name, set()).add(target["tree"])
+
+    # Attach artifact-trees referenced by role-owned symlinks, preserving shared ones.
+    for dom, trees in sorted(role_trees_by_domain.items()):
+        dom_obj = base_domains.get(dom) or {}
+        tmap = (dom_obj.get("entries") or {}).get("artifact-tree") or {}
+        for tid in sorted(trees):
+            if tid in tmap:
+                tref = RoleEntryRef(domain=dom, kind="artifact-tree", entry_id=tid)
+                owned.add(tref)
+                if tid in retained_trees_by_domain.get(dom, ()):
+                    retained_other_roles.add(tref)
 
     # Attach bundle interlocks automatically so they can never be forgotten during a move.
     role_interlocks: dict[str, dict[str, Any]] = {}
@@ -1711,6 +2339,28 @@ def _collect_role_owned_refs_on_from_host(
         role_interlocks.setdefault(iid, copy.deepcopy(idoc))
 
     return owned, retained_other_roles, role_interlocks
+
+
+def _collect_source_service_bundles(
+    from_host: FleetHost, role_owned_refs: set[RoleEntryRef]
+) -> dict[str, str]:
+    """Return ``{service_id: bundle}`` for role-owned present services on ``from_host``."""
+    out: dict[str, str] = {}
+    from_domains = from_host.goal_file.get("domains") or {}
+    for ref in sorted(role_owned_refs, key=lambda r: r.as_key()):
+        if ref.kind != "service":
+            continue
+        svc = (
+            (from_domains.get(ref.domain) or {})
+            .get("entries", {})
+            .get("service", {})
+            .get(ref.entry_id)
+        )
+        if isinstance(svc, dict) and svc.get("state") == "present":
+            bundle = svc.get("bundle")
+            if isinstance(bundle, str):
+                out[ref.entry_id] = bundle
+    return out
 
 
 def _resolve_target_entries_for_to_host(
@@ -1910,21 +2560,8 @@ def _resolve_target_entries_for_to_host(
             codes=("missing_activation_entry",),
         )
 
-    source_has_service = any(
-        ref.kind == "service"
-        and isinstance(
-            (from_domains.get(ref.domain) or {})
-            .get("entries", {})
-            .get("service", {})
-            .get(ref.entry_id),
-            dict,
-        )
-        and (from_domains.get(ref.domain) or {})["entries"]["service"][ref.entry_id].get(
-            "state"
-        )
-        == "present"
-        for ref in role_owned_refs
-    )
+    source_service_bundles = _collect_source_service_bundles(from_host, role_owned_refs)
+    source_has_service = bool(source_service_bundles)
     if source_has_service:
         target_has_service = any(
             isinstance(sdoc, dict) and sdoc.get("state") == "present"
@@ -1946,15 +2583,16 @@ def _resolve_target_entries_for_to_host(
         if COVERAGE_RANK[cov] > COVERAGE_RANK[cur]:
             source_coverages[dom] = cov
 
-    # Verify target_tree carries all required interlocks (if caller supplied custom
-    # supervisor_entries or proposed_to_entries that dropped/weakened one, we catch it!).
+    # Verify target_tree carries all required interlocks AND keeps every formerly guarded
+    # service inside its protected bundle (policy/tendcf_services.cf bundle-scoped refusal).
+    target_domains_view = {dom: {"entries": kinds} for dom, kinds in target_tree.items()}
     _verify_interlocks_intact(
         expected_interlocks=role_interlocks,
-        target_domains={
-            dom: {"entries": kinds} for dom, kinds in target_tree.items()
-        },
+        target_domains=target_domains_view,
         role_name=role.name,
         to_host_name=to_host.name,
+        source_service_bundles=source_service_bundles,
+        role_target_domains=target_domains_view,
     )
 
     return target_tree, source_coverages, used_explicit_portable
@@ -2007,31 +2645,49 @@ def _verify_interlocks_intact(
     target_domains: Mapping[str, Any],
     role_name: str,
     to_host_name: str,
+    source_service_bundles: Mapping[str, str] | None = None,
+    role_target_domains: Mapping[str, Any] | None = None,
 ) -> None:
-    """Refuse fail-closed if ANY interlock attached to ``role_name`` is dropped or weakened."""
+    """Refuse fail-closed if ANY interlock attached to ``role_name`` is dropped, weakened, or bypassed."""
     if not expected_interlocks:
         return
 
-    found_interlocks: dict[str, dict[str, Any]] = {}
+    found_interlocks: dict[str, tuple[str, dict[str, Any]]] = {}
+    target_bundles_by_domain: dict[str, set[str]] = {}
     for dom_name, dom_obj in sorted(target_domains.items()):
         if dom_name == "device-trust" or not isinstance(dom_obj, dict):
             continue
-        il_map = (dom_obj.get("entries") or {}).get("interlock") or {}
+        entries = dom_obj.get("entries") or {}
+        if not isinstance(entries, dict):
+            continue
+        il_map = entries.get("interlock") or {}
         if isinstance(il_map, dict):
             for iid, idoc in sorted(il_map.items()):
                 if isinstance(idoc, dict):
-                    found_interlocks[iid] = idoc
+                    found_interlocks[iid] = (dom_name, idoc)
+        svc_map = entries.get("service") or {}
+        if isinstance(svc_map, dict):
+            for sdoc in svc_map.values():
+                if isinstance(sdoc, dict) and sdoc.get("state") == "present":
+                    bundle = sdoc.get("bundle")
+                    if isinstance(bundle, str):
+                        target_bundles_by_domain.setdefault(dom_name, set()).add(bundle)
 
     findings: list[str] = []
     codes: list[str] = []
+    guarded_bundles: set[str] = set()
     for iid, expected in sorted(expected_interlocks.items()):
-        actual = found_interlocks.get(iid)
-        if actual is None:
+        exp_bundle = expected.get("bundle")
+        if isinstance(exp_bundle, str):
+            guarded_bundles.add(exp_bundle)
+        found = found_interlocks.get(iid)
+        if found is None:
             findings.append(
                 f"interlock {iid!r} attached to role {role_name!r} was dropped on destination host {to_host_name!r}"
             )
             codes.append("interlock_dropped")
             continue
+        il_dom, actual = found
         if actual.get("state") != "present":
             findings.append(
                 f"interlock {iid!r} on {to_host_name!r} is not state='present' (got {actual.get('state')!r})"
@@ -2049,9 +2705,134 @@ def _verify_interlocks_intact(
                     f"expected {expected.get(key)!r}, got {actual.get(key)!r}"
                 )
                 codes.append("interlock_weakened")
+        actual_bundle = actual.get("bundle")
+        if (
+            isinstance(actual_bundle, str)
+            and actual_bundle not in target_bundles_by_domain.get(il_dom, set())
+        ):
+            findings.append(
+                f"interlock {iid!r} on {to_host_name!r} guards bundle {actual_bundle!r}, "
+                f"which has no present service in domain {il_dom!r}"
+            )
+            codes.append("interlock_weakened")
+
+    # Verify moved role services remain inside the bundle(s) guarded by their source interlocks.
+    if source_service_bundles and role_target_domains is not None and guarded_bundles:
+        src_guarded_by_bundle: dict[str, list[str]] = {}
+        src_guarded_by_stem: dict[str, set[str]] = {}
+        src_unguarded: list[str] = []
+        src_unguarded_stems: set[str] = set()
+        for src_sid, src_bundle in sorted(source_service_bundles.items()):
+            if src_bundle in guarded_bundles:
+                src_guarded_by_bundle.setdefault(src_bundle, []).append(src_sid)
+                src_guarded_by_stem.setdefault(_service_stem(src_sid), set()).add(src_bundle)
+            else:
+                src_unguarded.append(src_sid)
+                src_unguarded_stems.add(_service_stem(src_sid))
+
+        dst_role_services: list[tuple[str, str, str | None]] = []
+        for dom_name, dom_obj in sorted(role_target_domains.items()):
+            if dom_name == "device-trust" or not isinstance(dom_obj, dict):
+                continue
+            svc_map = (dom_obj.get("entries") or {}).get("service") or {}
+            if not isinstance(svc_map, dict):
+                continue
+            for dst_sid, sdoc in sorted(svc_map.items()):
+                if isinstance(sdoc, dict) and sdoc.get("state") == "present":
+                    bundle = sdoc.get("bundle")
+                    dst_role_services.append(
+                        (dom_name, dst_sid, bundle if isinstance(bundle, str) else None)
+                    )
+
+        for req_bundle, src_sids in sorted(src_guarded_by_bundle.items()):
+            dst_in_bundle = [sid for _, sid, b in dst_role_services if b == req_bundle]
+            if len(dst_in_bundle) < len(src_sids):
+                findings.append(
+                    f"destination mapping for role {role_name!r} on {to_host_name!r} "
+                    f"places only {len(dst_in_bundle)} service(s) in interlock-guarded bundle "
+                    f"{req_bundle!r}, fewer than the {len(src_sids)} guarded source service(s) "
+                    f"{src_sids}"
+                )
+                codes.append("interlock_weakened")
+
+        dst_unguarded = [
+            (dom, sid, b) for dom, sid, b in dst_role_services if b not in guarded_bundles
+        ]
+        if len(dst_unguarded) > len(src_unguarded):
+            escaped = [f"{sid} (bundle={b!r})" for _, sid, b in dst_unguarded]
+            findings.append(
+                f"destination mapping for role {role_name!r} on {to_host_name!r} "
+                f"moves formerly guarded service(s) outside their interlock-protected bundle(s): "
+                f"{', '.join(escaped)}"
+            )
+            codes.append("interlock_weakened")
+
+        for _, dst_sid, dst_bundle in dst_role_services:
+            if dst_sid in source_service_bundles:
+                src_b = source_service_bundles[dst_sid]
+                if src_b in guarded_bundles and dst_bundle != src_b:
+                    findings.append(
+                        f"destination service {dst_sid!r} on {to_host_name!r} moved from "
+                        f"interlock-guarded bundle {src_b!r} to {dst_bundle!r}"
+                    )
+                    codes.append("interlock_weakened")
+                continue
+            stem = _service_stem(dst_sid)
+            guarded_for_stem = src_guarded_by_stem.get(stem)
+            if (
+                guarded_for_stem
+                and len(guarded_for_stem) == 1
+                and stem not in src_unguarded_stems
+            ):
+                req_b = next(iter(guarded_for_stem))
+                if dst_bundle != req_b:
+                    findings.append(
+                        f"destination service {dst_sid!r} on {to_host_name!r} escaped "
+                        f"interlock-guarded bundle {req_b!r} (placed in {dst_bundle!r})"
+                    )
+                    codes.append("interlock_weakened")
 
     if findings:
         raise RoleMoveError(findings, codes=codes)
+
+
+def _derive_activated_role_provides(
+    *,
+    role: FleetRole,
+    from_host: FleetHost,
+    to_host: FleetHost,
+    src_present_services: set[str],
+    dst_present_services: set[str],
+) -> set[str]:
+    """Derive the subset of ``role.provides`` actually confirmed by activated services on ``to_host``."""
+    if not role.provides:
+        return set()
+    if from_host.supervisor == to_host.supervisor and src_present_services.issubset(
+        dst_present_services
+    ):
+        return set(role.provides)
+
+    activated: set[str] = set()
+    for dst_sid in sorted(dst_present_services):
+        activated.update(role.service_provides.get(dst_sid, ()))
+
+    explicitly_bound_tokens: set[str] = set()
+    for toks in role.service_provides.values():
+        explicitly_bound_tokens.update(toks)
+
+    for tok in role.provides:
+        if tok in activated:
+            continue
+        if tok in explicitly_bound_tokens:
+            # Bound to source service(s) that were NOT activated in target_tree.
+            continue
+        if tok.startswith("service:"):
+            if any(_service_id_matches_token(dst_sid, tok) for dst_sid in dst_present_services):
+                activated.add(tok)
+        elif dst_present_services and len(dst_present_services) >= len(src_present_services):
+            activated.add(tok)
+
+    return activated
 
 
 def _check_provides_requires_continuity(
@@ -2060,12 +2841,29 @@ def _check_provides_requires_continuity(
     role: FleetRole,
     from_host: FleetHost,
     to_host: FleetHost,
+    role_owned_refs: set[RoleEntryRef],
     target_tree: Mapping[str, Any],
+    drain_then_activate: bool,
 ) -> list[str]:
     """Verify fleet-wide ``provides``/``requires`` continuity and return drain warnings."""
     findings: list[str] = []
     codes: list[str] = []
     warnings: list[str] = []
+
+    src_present_services = set(_collect_source_service_bundles(from_host, role_owned_refs).keys())
+    dst_present_services = {
+        sid
+        for kinds in target_tree.values()
+        for sid, sdoc in (kinds.get("service") or {}).items()
+        if isinstance(sdoc, dict) and sdoc.get("state") == "present"
+    }
+    activated_provides = _derive_activated_role_provides(
+        role=role,
+        from_host=from_host,
+        to_host=to_host,
+        src_present_services=src_present_services,
+        dst_present_services=dst_present_services,
+    )
 
     # Tokens provided per host BEFORE the move (host direct + active roles on that host).
     before_host_provides: dict[str, set[str]] = {
@@ -2076,8 +2874,10 @@ def _check_provides_requires_continuity(
     }
     for rname, r in fleet.roles.items():
         before_host_provides[r.main].update(r.provides)
-        dest = to_host.name if rname == role.name else r.main
-        after_host_provides[dest].update(r.provides)
+        if rname == role.name:
+            after_host_provides[to_host.name].update(activated_provides)
+        else:
+            after_host_provides[r.main].update(r.provides)
 
     # Also auto-provide service names if site_model is attached.
     fleet_before_provides: set[str] = set().union(*before_host_provides.values())
@@ -2137,28 +2937,19 @@ def _check_provides_requires_continuity(
                     f"provider when role {role.name!r} moves from {from_host.name!r} to {to_host.name!r}"
                 )
                 codes.append("unsatisfied_requires")
-            elif tok in role_only_tokens and hname != to_host.name:
+            elif tok in role_only_tokens and drain_then_activate:
                 warnings.append(
                     f"host {hname!r} consumes {tok!r} from role {role.name!r}; during "
                     f"drain-then-activate cutover it must buffer/retry locally (D37)"
                 )
 
-    # Sanity check: if role declares `provides` tokens, target_tree must not be empty
-    # (otherwise the role stopped actually running anything to provide those tokens!).
-    if role.provides:
-        has_present_service = any(
-            any(
-                isinstance(sdoc, dict) and sdoc.get("state") == "present"
-                for sdoc in (kinds.get("service") or {}).values()
-            )
-            for kinds in target_tree.values()
+    # Sanity check: if role declares `provides` tokens, target_tree must activate present service(s).
+    if role.provides and not dst_present_services:
+        findings.append(
+            f"role {role.name!r} declares provides {list(role.provides)} but "
+            f"activates no present service on {to_host.name!r}"
         )
-        if not has_present_service:
-            findings.append(
-                f"role {role.name!r} declares provides {list(role.provides)} but "
-                f"activates no present service on {to_host.name!r}"
-            )
-            codes.append("unsatisfied_requires")
+        codes.append("unsatisfied_requires")
 
     if findings:
         raise RoleMoveError(findings, codes=codes)
@@ -2554,29 +3345,35 @@ def _build_activate_goal_file(
             )
             codes.append("entry_collision")
 
-        # Verify comprehensive service entries on to_host have a covering cfengine unit-writer.
-        if domains[dom_name]["coverage"] == "comprehensive":
-            wmap = dom_entries.get("unit-writer") or {}
-            for sid, sdoc in sorted((dom_entries.get("service") or {}).items()):
-                if not isinstance(sdoc, dict) or sdoc.get("state") != "present":
-                    continue
-                covered = any(
-                    isinstance(wdoc, dict)
-                    and wdoc.get("writer") == "cfengine"
-                    and _unit_writer_covers(to_host.supervisor, wkey, sid)
-                    for wkey, wdoc in wmap.items()
-                )
-                if not covered:
-                    findings.append(
-                        f"present service {sid!r} on comprehensive domain {dom_name!r} of "
-                        f"{to_host.name!r} is not covered by any 'cfengine' unit-writer key"
-                    )
-                    codes.append("missing_unit_writer")
-
     if coverage_overrides:
         for dom_name, cov in sorted(coverage_overrides.items()):
             if dom_name in domains and isinstance(domains[dom_name], dict):
                 domains[dom_name]["coverage"] = cov
+
+    # Verify comprehensive service entries on to_host have a covering cfengine unit-writer
+    # (evaluated AFTER coverage_overrides so upgraded comprehensive domains are checked too).
+    for dom_name in sorted(target_tree.keys()):
+        if dom_name not in domains or not isinstance(domains[dom_name], dict):
+            continue
+        if domains[dom_name].get("coverage") != "comprehensive":
+            continue
+        dom_entries = domains[dom_name].get("entries") or {}
+        wmap = dom_entries.get("unit-writer") or {}
+        for sid, sdoc in sorted((dom_entries.get("service") or {}).items()):
+            if not isinstance(sdoc, dict) or sdoc.get("state") != "present":
+                continue
+            covered = any(
+                isinstance(wdoc, dict)
+                and wdoc.get("writer") == "cfengine"
+                and _unit_writer_covers(to_host.supervisor, wkey, sid)
+                for wkey, wdoc in wmap.items()
+            )
+            if not covered:
+                findings.append(
+                    f"present service {sid!r} on comprehensive domain {dom_name!r} of "
+                    f"{to_host.name!r} is not covered by any 'cfengine' unit-writer key"
+                )
+                codes.append("missing_unit_writer")
 
     if findings:
         raise RoleMoveError(findings, codes=codes)
@@ -2799,13 +3596,211 @@ def _compute_peer_trust_advisories(
 # ---------------------------------------------------------------------------
 
 
+def _validate_coverage_overrides(
+    target_coverage_overrides: Mapping[str, Mapping[str, str]] | None,
+    *,
+    from_host: str,
+    to_host: str,
+) -> dict[str, dict[str, str]]:
+    """Validate optional ``target_coverage_overrides`` mapping fail-closed."""
+    if target_coverage_overrides is None:
+        return {}
+    if not isinstance(target_coverage_overrides, Mapping):
+        raise RoleMoveError(
+            ["target_coverage_overrides must be a mapping host -> domain -> coverage"],
+            codes=("invalid_argument",),
+        )
+    out: dict[str, dict[str, str]] = {}
+    for hname, dom_map in sorted(target_coverage_overrides.items()):
+        if not isinstance(hname, str) or hname not in (from_host, to_host):
+            raise RoleMoveError(
+                [
+                    f"target_coverage_overrides references host {hname!r} outside "
+                    f"move endpoints ({from_host!r}, {to_host!r})"
+                ],
+                codes=("invalid_argument",),
+            )
+        if not isinstance(dom_map, Mapping):
+            raise RoleMoveError(
+                [f"target_coverage_overrides[{hname!r}] must be a mapping domain -> coverage"],
+                codes=("invalid_argument",),
+            )
+        parsed_doms: dict[str, str] = {}
+        for dom, cov in sorted(dom_map.items()):
+            if not isinstance(dom, str) or not IDENTIFIER_RE.match(dom):
+                raise RoleMoveError(
+                    [f"target_coverage_overrides[{hname!r}] has invalid domain {dom!r}"],
+                    codes=("invalid_argument",),
+                )
+            if dom == "device-trust":
+                raise RoleMoveError(
+                    [f"target_coverage_overrides cannot alter 'device-trust' on {hname!r}"],
+                    codes=("device_trust_mutation_forbidden",),
+                )
+            if not isinstance(cov, str) or cov not in VALID_GOAL_COVERAGES:
+                raise RoleMoveError(
+                    [
+                        f"target_coverage_overrides[{hname!r}][{dom!r}] has invalid coverage {cov!r}"
+                    ],
+                    codes=("invalid_argument",),
+                )
+            parsed_doms[dom] = cov
+        out[hname] = parsed_doms
+    return out
+
+
+def _check_third_host_exclusivity(
+    *,
+    fleet: FleetSnapshot,
+    role: FleetRole,
+    from_host_name: str,
+    to_host_name: str,
+    active_exclusive_refs: set[RoleEntryRef],
+    active_supervisor: str,
+) -> None:
+    """Refuse a singleton move or convergence claim when a third host already runs an active copy."""
+    for other_name, other_host in sorted(fleet.hosts.items()):
+        if other_name in (from_host_name, to_host_name):
+            continue
+        other_owned, other_retained, _ = _collect_role_owned_refs_on_from_host(other_host, role)
+        other_excl = other_owned - other_retained
+        check_refs: set[RoleEntryRef] = {
+            r for r in other_excl if r.kind in TOMBSTONEABLE_KINDS
+        }
+        if other_host.supervisor == active_supervisor:
+            for ref in active_exclusive_refs:
+                if ref.kind == "service":
+                    check_refs.add(ref)
+                elif ref.kind in TOMBSTONEABLE_KINDS and ref not in other_retained:
+                    check_refs.add(ref)
+        other_domains = other_host.goal_file.get("domains") or {}
+        for ref in sorted(check_refs, key=lambda r: r.as_key()):
+            cur = (
+                (other_domains.get(ref.domain) or {})
+                .get("entries", {})
+                .get(ref.kind, {})
+                .get(ref.entry_id)
+            )
+            if isinstance(cur, dict) and cur.get("state") == "present":
+                raise RoleMoveError(
+                    [
+                        f"dual-active split-brain detected: singleton role {role.name!r} "
+                        f"already has active present entry {ref.domain}/{ref.kind}/{ref.entry_id!r} "
+                        f"on third host {other_name!r}"
+                    ],
+                    codes=("dual_active_detected",),
+                )
+
+
+def _check_source_absent_for_idempotent(
+    *,
+    src: FleetHost,
+    dst: FleetHost,
+    role: FleetRole,
+    dst_owned: set[RoleEntryRef],
+    dst_retained: set[RoleEntryRef],
+    effective_singleton: bool,
+) -> None:
+    """Verify ``src`` has no active copy of ``role`` before confirming ``already_converged=True``."""
+    src_owned, src_retained, _ = _collect_role_owned_refs_on_from_host(src, role)
+    dst_excl = dst_owned - dst_retained
+    src_domains = src.goal_file.get("domains") or {}
+
+    if src.supervisor == dst.supervisor:
+        check_refs: set[RoleEntryRef] = {
+            r for r in (src_owned - src_retained) if r.kind in TOMBSTONEABLE_KINDS
+        }
+        for ref in dst_excl:
+            if ref.kind == "service" and effective_singleton:
+                check_refs.add(ref)
+            elif ref.kind in TOMBSTONEABLE_KINDS and ref not in src_retained:
+                check_refs.add(ref)
+        for ref in sorted(check_refs, key=lambda r: r.as_key()):
+            cur = (
+                (src_domains.get(ref.domain) or {})
+                .get("entries", {})
+                .get(ref.kind, {})
+                .get(ref.entry_id)
+            )
+            if isinstance(cur, dict) and cur.get("state") == "present":
+                raise RoleMoveError(
+                    [
+                        f"dual-active split-brain detected: role {role.name!r} main is {dst.name!r} "
+                        f"but {src.name!r} still has present exclusive entry "
+                        f"{ref.domain}/{ref.kind}/{ref.entry_id!r}"
+                    ],
+                    codes=("dual_active_detected",),
+                )
+        return
+
+    # Cross-supervisor idempotency: verify known source refs and fail closed if ownership
+    # evidence is missing while unattributed present entries remain on src.
+    for ref in sorted(src_owned - src_retained, key=lambda r: r.as_key()):
+        if ref.kind not in TOMBSTONEABLE_KINDS:
+            continue
+        cur = (
+            (src_domains.get(ref.domain) or {})
+            .get("entries", {})
+            .get(ref.kind, {})
+            .get(ref.entry_id)
+        )
+        if isinstance(cur, dict) and cur.get("state") == "present":
+            raise RoleMoveError(
+                [
+                    f"dual-active split-brain detected: role {role.name!r} main is {dst.name!r} "
+                    f"but {src.name!r} still has present exclusive entry "
+                    f"{ref.domain}/{ref.kind}/{ref.entry_id!r}"
+                ],
+                codes=("dual_active_detected",),
+            )
+
+    if not src_owned:
+        unattributed_present: list[str] = []
+        matched_service_present: list[str] = []
+        for dom_name, dom_obj in sorted(src_domains.items()):
+            if dom_name == "device-trust" or not isinstance(dom_obj, dict):
+                continue
+            entries = dom_obj.get("entries") or {}
+            for kind in sorted(TOMBSTONEABLE_KINDS):
+                for eid, edoc in sorted((entries.get(kind) or {}).items()):
+                    if not isinstance(edoc, dict) or edoc.get("state") != "present":
+                        continue
+                    ref = RoleEntryRef(domain=dom_name, kind=kind, entry_id=eid)
+                    if kind == "service" and (
+                        eid in role.service_platforms
+                        or eid in role.service_provides
+                        or any(_service_id_matches_token(eid, tok) for tok in role.provides)
+                    ):
+                        matched_service_present.append(f"{dom_name}/{kind}/{eid!r}")
+                    if ref not in src_retained:
+                        unattributed_present.append(f"{dom_name}/{kind}/{eid!r}")
+        if matched_service_present:
+            raise RoleMoveError(
+                [
+                    f"dual-active split-brain detected: role {role.name!r} main is {dst.name!r} "
+                    f"but {src.name!r} still has matching present service(s) "
+                    f"{', '.join(matched_service_present)}"
+                ],
+                codes=("dual_active_detected",),
+            )
+        if unattributed_present:
+            raise RoleMoveError(
+                [
+                    f"cannot confirm absence of cross-supervisor role {role.name!r} on "
+                    f"{src.name!r}: missing source ownership metadata while unattributed present "
+                    f"entry/entries remain ({', '.join(unattributed_present)})"
+                ],
+                codes=("missing_ownership_evidence", "not_converged"),
+            )
+
+
 def plan_role_move(
     fleet: FleetSnapshot,
     role_name: str,
     from_host: str,
     to_host: str,
     *,
-    singleton: bool = True,
+    singleton: bool | None = None,
     transition_mode: str | None = None,
     allow_idempotent: bool = False,
     proposed_to_entries: Mapping[str, Any] | None = None,
@@ -2821,30 +3816,17 @@ def plan_role_move(
     )
     _validate_fleet(fleet, schemas=effective_schemas)
 
-    if not isinstance(singleton, bool):
+    if singleton is not None and not isinstance(singleton, bool):
         raise RoleMoveError(["singleton must be a boolean"], codes=("invalid_argument",))
-
-    resolved_mode = (
-        (TRANSITION_DRAIN_THEN_ACTIVATE if singleton else TRANSITION_CUTOVER_PAIRED)
-        if transition_mode is None
-        else transition_mode
-    )
-    if resolved_mode not in VALID_TRANSITION_MODES:
+    if transition_mode is not None and (
+        not isinstance(transition_mode, str) or transition_mode not in VALID_TRANSITION_MODES
+    ):
         raise RoleMoveError(
             [
-                f"invalid transition_mode {resolved_mode!r}; expected one of "
+                f"invalid transition_mode {transition_mode!r}; expected one of "
                 f"{sorted(VALID_TRANSITION_MODES)}"
             ],
             codes=("invalid_transition_mode",),
-        )
-    if singleton and resolved_mode == TRANSITION_CUTOVER_PAIRED:
-        raise RoleMoveError(
-            [
-                f"refusing transition_mode={TRANSITION_CUTOVER_PAIRED!r} for singleton role "
-                f"{role_name!r}: activating {to_host!r} before retiring {from_host!r} would "
-                "cause dual-active split-brain. Use 'drain-then-activate' for singletons."
-            ],
-            codes=("split_brain_mode_forbidden",),
         )
 
     if from_host == to_host:
@@ -2869,6 +3851,48 @@ def plan_role_move(
     dst = fleet.hosts[to_host]
     role = fleet.roles[role_name]
 
+    if role.singleton is not None:
+        if singleton is not None and singleton != role.singleton:
+            raise RoleMoveError(
+                [
+                    f"role {role_name!r} declares singleton={role.singleton!r} in fleet, "
+                    f"conflicting with requested singleton={singleton!r}"
+                ],
+                codes=(
+                    ("singleton_policy_mismatch", "split_brain_mode_forbidden")
+                    if role.singleton
+                    else ("singleton_policy_mismatch",)
+                ),
+            )
+        effective_singleton = role.singleton
+    else:
+        effective_singleton = True if singleton is None else singleton
+
+    resolved_mode = (
+        (
+            TRANSITION_DRAIN_THEN_ACTIVATE
+            if effective_singleton
+            else TRANSITION_CUTOVER_PAIRED
+        )
+        if transition_mode is None
+        else transition_mode
+    )
+    if effective_singleton and resolved_mode == TRANSITION_CUTOVER_PAIRED:
+        raise RoleMoveError(
+            [
+                f"refusing transition_mode={TRANSITION_CUTOVER_PAIRED!r} for singleton role "
+                f"{role_name!r}: activating {to_host!r} before retiring {from_host!r} would "
+                "cause dual-active split-brain. Use 'drain-then-activate' for singletons."
+            ],
+            codes=("split_brain_mode_forbidden",),
+        )
+
+    validated_cov_overrides = _validate_coverage_overrides(
+        target_coverage_overrides,
+        from_host=from_host,
+        to_host=to_host,
+    )
+
     # Trust-tier floor check (roles.schema.json: consented device must never acquire higher role).
     if role.trust_tier_required is not None:
         dst_tier = _extract_host_trust_tier(dst.goal_file)
@@ -2891,28 +3915,7 @@ def plan_role_move(
                 ],
                 codes=("role_already_active_on_to_host",),
             )
-        # Verify from_host has no active exclusive entries left and to_host has present entries + interlocks.
-        src_owned, src_retained, _ = _collect_role_owned_refs_on_from_host(src, role)
-        src_excl = src_owned - src_retained
-        for ref in sorted(src_excl, key=lambda r: r.as_key()):
-            if ref.kind not in TOMBSTONEABLE_KINDS:
-                continue
-            cur = (
-                (src.goal_file.get("domains") or {})
-                .get(ref.domain, {})
-                .get("entries", {})
-                .get(ref.kind, {})
-                .get(ref.entry_id)
-            )
-            if isinstance(cur, dict) and cur.get("state") == "present":
-                raise RoleMoveError(
-                    [
-                        f"dual-active split-brain detected: role {role_name!r} main is {to_host!r} "
-                        f"but {from_host!r} still has present exclusive entry {ref.domain}/{ref.kind}/{ref.entry_id!r}"
-                    ],
-                    codes=("dual_active_detected",),
-                )
-        dst_owned, _, dst_interlocks = _collect_role_owned_refs_on_from_host(dst, role)
+        dst_owned, dst_retained, dst_interlocks = _collect_role_owned_refs_on_from_host(dst, role)
         if not dst_owned:
             raise RoleMoveError(
                 [
@@ -2937,6 +3940,24 @@ def plan_role_move(
                     ],
                     codes=("not_converged",),
                 )
+        # Verify from_host has no active exclusive copy left (even when src lacks role_entries metadata).
+        _check_source_absent_for_idempotent(
+            src=src,
+            dst=dst,
+            role=role,
+            dst_owned=dst_owned,
+            dst_retained=dst_retained,
+            effective_singleton=effective_singleton,
+        )
+        if effective_singleton:
+            _check_third_host_exclusivity(
+                fleet=fleet,
+                role=role,
+                from_host_name=from_host,
+                to_host_name=to_host,
+                active_exclusive_refs=dst_owned - dst_retained,
+                active_supervisor=dst.supervisor,
+            )
         _verify_interlocks_intact(
             expected_interlocks=dst_interlocks,
             target_domains=dst.goal_file.get("domains") or {},
@@ -2947,7 +3968,7 @@ def plan_role_move(
             role_name=role_name,
             from_host=from_host,
             to_host=to_host,
-            singleton=singleton,
+            singleton=effective_singleton,
             transition_mode=resolved_mode,
             split_brain_invariant=(
                 "no_dual_active"
@@ -3024,6 +4045,31 @@ def plan_role_move(
     shared_refs = role_owned_refs & retained_other_roles_refs
     exclusive_refs = role_owned_refs - shared_refs
 
+    # Refuse a singleton move if its singleton entry/service must stay on from_host (no retirement possible).
+    if effective_singleton:
+        has_any_exclusive_tombstoneable = any(
+            r.kind in TOMBSTONEABLE_KINDS for r in exclusive_refs
+        )
+        role_has_service = any(r.kind == "service" for r in role_owned_refs)
+        has_exclusive_service = any(r.kind == "service" for r in exclusive_refs)
+        if not has_any_exclusive_tombstoneable or (role_has_service and not has_exclusive_service):
+            raise RoleMoveError(
+                [
+                    f"singleton role {role_name!r} cannot be retired from {from_host!r}: "
+                    "every singleton service/entry is retained by a direct host declaration "
+                    "or another role on the source host (Phase 1 cannot establish absence)"
+                ],
+                codes=("singleton_cannot_retire", "dual_active_detected"),
+            )
+        _check_third_host_exclusivity(
+            fleet=fleet,
+            role=role,
+            from_host_name=from_host,
+            to_host_name=to_host,
+            active_exclusive_refs=exclusive_refs,
+            active_supervisor=src.supervisor,
+        )
+
     # Resolve & validate target entries for to_host (supervisor/platform/nixos/interlock checks).
     target_tree, source_coverages, used_explicit_portable = (
         _resolve_target_entries_for_to_host(
@@ -3036,18 +4082,52 @@ def plan_role_move(
         )
     )
 
+    # Check destination baseline for already-active copies of role entries even when
+    # dst.role_entries[role_name] ownership metadata is omitted.
+    dst_other_owned: set[RoleEntryRef] = set(dst.direct_entries)
+    for rname, refs in sorted(dst.role_entries.items()):
+        if rname != role.name:
+            dst_other_owned.update(refs)
+    dst_domains = dst.goal_file.get("domains") or {}
+    for dom, kinds in sorted(target_tree.items()):
+        for kind in sorted(TOMBSTONEABLE_KINDS):
+            for eid in sorted(kinds.get(kind) or {}):
+                tref = RoleEntryRef(domain=dom, kind=kind, entry_id=eid)
+                existing = (
+                    (dst_domains.get(dom) or {})
+                    .get("entries", {})
+                    .get(kind, {})
+                    .get(eid)
+                )
+                if not isinstance(existing, dict) or existing.get("state") != "present":
+                    continue
+                if tref not in dst_other_owned or (
+                    effective_singleton
+                    and kind == "service"
+                    and (tref in exclusive_refs or src.supervisor != dst.supervisor)
+                ):
+                    raise RoleMoveError(
+                        [
+                            f"role {role_name!r} already has active present entry "
+                            f"{dom}/{kind}/{eid!r} in destination baseline on {to_host!r}"
+                        ],
+                        codes=("role_already_active_on_to_host", "dual_active_detected"),
+                    )
+
     # Check fleet-wide provides/requires continuity.
     warnings = _check_provides_requires_continuity(
         fleet=fleet,
         role=role,
         from_host=src,
         to_host=dst,
+        role_owned_refs=role_owned_refs,
         target_tree=target_tree,
+        drain_then_activate=(resolved_mode == TRANSITION_DRAIN_THEN_ACTIVATE),
     )
 
     # Build (or verify caller-supplied) retire candidate for from_host and activate candidate for to_host.
-    from_cov_override = (target_coverage_overrides or {}).get(from_host)
-    to_cov_override = (target_coverage_overrides or {}).get(to_host)
+    from_cov_override = validated_cov_overrides.get(from_host)
+    to_cov_override = validated_cov_overrides.get(to_host)
 
     computed_from_goal, _, preserved_shared, _ = _build_retire_goal_file(
         from_host=src,
@@ -3090,12 +4170,32 @@ def plan_role_move(
         shared_refs=shared_refs,
     )
 
-    # Enforce interlock preservation on final_to_goal.
+    # Enforce interlock preservation & moved-service bundle binding on final_to_goal.
+    source_service_bundles = _collect_source_service_bundles(src, role_owned_refs)
+    final_to_domains = final_to_goal.get("domains") or {}
+    role_final_to_domains: dict[str, dict[str, Any]] = {}
+    for dom, kinds in sorted(target_tree.items()):
+        dom_entries = (
+            (final_to_domains.get(dom) or {}).get("entries")
+            if isinstance(final_to_domains.get(dom), dict)
+            else None
+        )
+        if not isinstance(dom_entries, dict):
+            continue
+        svc_bucket: dict[str, Any] = {}
+        for sid in sorted(kinds.get("service") or {}):
+            actual_svc = (dom_entries.get("service") or {}).get(sid)
+            if isinstance(actual_svc, dict):
+                svc_bucket[sid] = actual_svc
+        if svc_bucket:
+            role_final_to_domains[dom] = {"entries": {"service": svc_bucket}}
     _verify_interlocks_intact(
         expected_interlocks=role_interlocks,
-        target_domains=final_to_goal.get("domains") or {},
+        target_domains=final_to_domains,
         role_name=role.name,
         to_host_name=dst.name,
+        source_service_bundles=source_service_bundles,
+        role_target_domains=role_final_to_domains,
     )
 
     # Enforce non-weakening coverage on BOTH from_host and to_host.
@@ -3252,7 +4352,7 @@ def plan_role_move(
         role_name=role_name,
         from_host=from_host,
         to_host=to_host,
-        singleton=singleton,
+        singleton=effective_singleton,
         transition_mode=resolved_mode,
         split_brain_invariant=split_brain_invariant,
         already_converged=False,
@@ -3304,6 +4404,14 @@ def _finalize_plan(
     full_doc = dict(body)
     full_doc["plan_sha256"] = digest
     raw_bytes = canonical_json_bytes(full_doc)
+    if len(raw_bytes) > MAX_PLAN_OUTPUT_BYTES:
+        raise RoleMoveError(
+            [
+                f"generated canonical plan ({len(raw_bytes)} bytes) exceeds maximum "
+                f"verifiable plan size of {MAX_PLAN_OUTPUT_BYTES} bytes"
+            ],
+            codes=("plan_too_large",),
+        )
     return RoleMovePlan(
         plan_schema_version=PLAN_SCHEMA_VERSION,
         role_name=role_name,
@@ -3332,20 +4440,27 @@ def verify_role_move_plan(
     fleet: FleetSnapshot,
     plan_doc: dict[str, Any],
     *,
+    expected_singleton: bool | None = None,
     proposed_to_entries: Mapping[str, Any] | None = None,
-    allow_inline_portable_mapping: bool = True,
+    allow_inline_portable_mapping: bool = False,
+    target_coverage_overrides: Mapping[str, Mapping[str, str]] | None = None,
     schemas: Schemas | None = None,
     tendcf_root: Path | None = None,
 ) -> str:
     """Verify a serialized ``RoleMovePlan`` fail-closed against ``fleet`` and return ``plan_sha256``.
 
     Recomputes the plan independently from ``fleet`` (never adopting untrusted
-    ``proposed_goal_file`` documents from ``plan_doc``) and checks byte-identity
-    against the deterministic planner output.
+    ``proposed_goal_file``, ``singleton`` policy, or unverified inline portable
+    mappings from ``plan_doc``) and checks byte-identity against the deterministic
+    planner output.
     """
     effective_schemas = (
         schemas if schemas is not None else _resolve_default_schemas(tendcf_root)
     )
+    if expected_singleton is not None and not isinstance(expected_singleton, bool):
+        raise RoleMoveError(
+            ["expected_singleton must be a boolean"], codes=("invalid_argument",)
+        )
     if not isinstance(plan_doc, dict):
         raise RoleMoveError(["plan document must be a JSON object"], codes=("invalid_plan",))
 
@@ -3417,6 +4532,8 @@ def verify_role_move_plan(
                 codes=("invalid_phase_order",),
             )
 
+        c1 = p1.get("candidate")
+        c2 = p2.get("candidate")
         if transition_mode == TRANSITION_DRAIN_THEN_ACTIVATE:
             if not (
                 p1.get("action") == "retire"
@@ -3431,8 +4548,12 @@ def verify_role_move_plan(
                     ],
                     codes=("invalid_phase_order",),
                 )
-            proposed_from = (p1.get("candidate") or {}).get("proposed_goal_file")
-            proposed_to = (p2.get("candidate") or {}).get("proposed_goal_file")
+            if not isinstance(c1, dict) or not isinstance(c2, dict):
+                raise RoleMoveError(
+                    ["phase candidates must be JSON objects"], codes=("invalid_plan",)
+                )
+            proposed_from = c1.get("proposed_goal_file")
+            proposed_to = c2.get("proposed_goal_file")
         elif transition_mode == TRANSITION_CUTOVER_PAIRED:
             if singleton:
                 raise RoleMoveError(
@@ -3452,8 +4573,12 @@ def verify_role_move_plan(
                     ],
                     codes=("invalid_phase_order",),
                 )
-            proposed_to = (p1.get("candidate") or {}).get("proposed_goal_file")
-            proposed_from = (p2.get("candidate") or {}).get("proposed_goal_file")
+            if not isinstance(c1, dict) or not isinstance(c2, dict):
+                raise RoleMoveError(
+                    ["phase candidates must be JSON objects"], codes=("invalid_plan",)
+                )
+            proposed_to = c1.get("proposed_goal_file")
+            proposed_from = c2.get("proposed_goal_file")
         else:
             raise RoleMoveError(
                 [f"invalid transition_mode {transition_mode!r}"],
@@ -3464,6 +4589,51 @@ def verify_role_move_plan(
                 ["phase candidates must carry object proposed_goal_file documents"],
                 codes=("invalid_plan",),
             )
+
+    # Validate fleet and derive trusted singleton policy from trusted input ONLY
+    # (never trusting plan_doc["singleton"]). Fail closed to singleton=True when
+    # neither the fleet role nor the verifier caller declares statelessness.
+    _validate_fleet(fleet, schemas=effective_schemas)
+    if role_name not in fleet.roles:
+        raise RoleMoveError([f"unknown role {role_name!r}"], codes=("unknown_role",))
+    role_obj = fleet.roles[role_name]
+    if expected_singleton is not None:
+        if role_obj.singleton is not None and role_obj.singleton != expected_singleton:
+            raise RoleMoveError(
+                [
+                    f"role {role_name!r} declares singleton={role_obj.singleton!r} in fleet, "
+                    f"conflicting with expected_singleton={expected_singleton!r}"
+                ],
+                codes=(
+                    ("singleton_policy_mismatch", "split_brain_mode_forbidden")
+                    if role_obj.singleton
+                    else ("singleton_policy_mismatch",)
+                ),
+            )
+        trusted_singleton = expected_singleton
+    elif role_obj.singleton is not None:
+        trusted_singleton = role_obj.singleton
+    else:
+        trusted_singleton = True
+
+    if singleton != trusted_singleton:
+        raise RoleMoveError(
+            [
+                f"plan claims singleton={singleton!r} for role {role_name!r}, but trusted "
+                f"policy requires singleton={trusted_singleton!r} (declare singleton=False in "
+                "fleet or pass expected_singleton=False / --no-singleton for stateless roles)"
+            ],
+            codes=(
+                ("singleton_policy_mismatch", "split_brain_mode_forbidden")
+                if trusted_singleton
+                else ("singleton_policy_mismatch",)
+            ),
+        )
+    if trusted_singleton and transition_mode == TRANSITION_CUTOVER_PAIRED:
+        raise RoleMoveError(
+            ["singleton role cannot use cutover-paired"],
+            codes=("split_brain_mode_forbidden",),
+        )
 
     # Validate explicit cross-supervisor portable mapping when present in plan_doc.
     effective_portable: Mapping[str, Any] | None = proposed_to_entries
@@ -3482,11 +4652,9 @@ def verify_role_move_plan(
         plan_portable = _validate_entries_tree(
             raw_portable, label="plan.portable_to_entries"
         )
-        _validate_fleet(fleet, schemas=effective_schemas)
-        if from_host in fleet.hosts and to_host in fleet.hosts and role_name in fleet.roles:
+        if from_host in fleet.hosts and to_host in fleet.hosts:
             src_host = fleet.hosts[from_host]
             dst_host = fleet.hosts[to_host]
-            role_obj = fleet.roles[role_name]
             if (
                 src_host.supervisor == dst_host.supervisor
                 or dst_host.supervisor in role_obj.supervisor_entries
@@ -3523,16 +4691,17 @@ def verify_role_move_plan(
             effective_portable = plan_portable
 
     # Independently recompute the unique deterministic plan from fleet (NEVER feeding
-    # untrusted proposed_from / proposed_to goal files back as planner inputs).
+    # untrusted proposed_from / proposed_to goal files or untrusted singleton policy).
     recomputed = plan_role_move(
         fleet,
         role_name,
         from_host,
         to_host,
-        singleton=singleton,
+        singleton=trusted_singleton,
         transition_mode=transition_mode,
         allow_idempotent=already_converged,
         proposed_to_entries=effective_portable,
+        target_coverage_overrides=target_coverage_overrides,
         schemas=effective_schemas,
         tendcf_root=tendcf_root,
     )
@@ -3580,6 +4749,49 @@ def verify_role_move_plan(
 # ---------------------------------------------------------------------------
 
 
+def _parse_coverage_overrides_cli(
+    specs: list[str] | None,
+) -> dict[str, dict[str, str]] | None:
+    """Parse repeatable ``--coverage-override HOST:DOMAIN=COVERAGE`` CLI flags."""
+    if not specs:
+        return None
+    out: dict[str, dict[str, str]] = {}
+    for spec in specs:
+        if ":" not in spec or "=" not in spec:
+            raise RoleMoveError(
+                [
+                    f"invalid --coverage-override {spec!r}; expected HOST:DOMAIN=COVERAGE"
+                ],
+                codes=("invalid_argument",),
+            )
+        host_part, rest = spec.split(":", 1)
+        if "=" not in rest:
+            raise RoleMoveError(
+                [
+                    f"invalid --coverage-override {spec!r}; expected HOST:DOMAIN=COVERAGE"
+                ],
+                codes=("invalid_argument",),
+            )
+        dom_part, cov_part = rest.split("=", 1)
+        if not host_part or not dom_part or not cov_part:
+            raise RoleMoveError(
+                [
+                    f"invalid --coverage-override {spec!r}; expected HOST:DOMAIN=COVERAGE"
+                ],
+                codes=("invalid_argument",),
+            )
+        host_map = out.setdefault(host_part, {})
+        if dom_part in host_map:
+            raise RoleMoveError(
+                [
+                    f"duplicate --coverage-override for host {host_part!r} domain {dom_part!r}"
+                ],
+                codes=("invalid_argument",),
+            )
+        host_map[dom_part] = cov_part
+    return out
+
+
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m tendcf.role_move",
@@ -3598,8 +4810,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     plan_cmd.add_argument(
         "--singleton",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Whether the role is a singleton (default: --singleton).",
+        default=None,
+        help="Whether the role is a singleton (default: fleet role.singleton if set, else --singleton).",
     )
     plan_cmd.add_argument(
         "--transition-mode",
@@ -3616,6 +4828,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--portable-entries",
         default=None,
         help="Optional JSON file carrying explicit cross-supervisor portable target entries.",
+    )
+    plan_cmd.add_argument(
+        "--coverage-override",
+        action="append",
+        default=None,
+        help="Optional trusted coverage override in HOST:DOMAIN=COVERAGE form (repeatable).",
     )
     plan_cmd.add_argument(
         "--tendcf",
@@ -3641,9 +4859,21 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     verify_cmd.add_argument("--fleet", required=True, help="Path to fleet snapshot JSON file.")
     verify_cmd.add_argument("--plan", required=True, help="Path to serialized plan JSON file.")
     verify_cmd.add_argument(
+        "--singleton",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Trusted singleton policy for the role (default: fleet role.singleton if set, else --singleton).",
+    )
+    verify_cmd.add_argument(
         "--portable-entries",
         default=None,
         help="Optional JSON file carrying trusted cross-supervisor portable target entries.",
+    )
+    verify_cmd.add_argument(
+        "--coverage-override",
+        action="append",
+        default=None,
+        help="Optional trusted coverage override in HOST:DOMAIN=COVERAGE form (repeatable).",
     )
     verify_cmd.add_argument(
         "--tendcf",
@@ -3683,6 +4913,7 @@ def main(argv: list[str] | None = None) -> int:
                     codes=("invalid_fleet",),
                 )
             portable_entries = parsed_portable
+        cov_overrides = _parse_coverage_overrides_cli(args.coverage_override)
 
         if args.command == "plan":
             plan = plan_role_move(
@@ -3694,6 +4925,7 @@ def main(argv: list[str] | None = None) -> int:
                 transition_mode=args.transition_mode,
                 allow_idempotent=args.allow_idempotent,
                 proposed_to_entries=portable_entries,
+                target_coverage_overrides=cov_overrides,
                 schemas=schemas,
                 tendcf_root=tendcf_root,
             )
@@ -3703,23 +4935,16 @@ def main(argv: list[str] | None = None) -> int:
                 payload_bytes = (
                     json.dumps(plan.to_dict(), indent=2, sort_keys=True) + "\n"
                 ).encode("utf-8")
+            if len(payload_bytes) > MAX_PLAN_OUTPUT_BYTES:
+                raise RoleMoveError(
+                    [
+                        f"serialized plan ({len(payload_bytes)} bytes) exceeds maximum "
+                        f"verifiable plan size of {MAX_PLAN_OUTPUT_BYTES} bytes"
+                    ],
+                    codes=("plan_too_large",),
+                )
             if args.output:
-                out_path = Path(args.output)
-                try:
-                    st_out = os.lstat(out_path)
-                except FileNotFoundError:
-                    st_out = None
-                if st_out is not None and (
-                    stat.S_ISLNK(st_out.st_mode) or not stat.S_ISREG(st_out.st_mode)
-                ):
-                    raise RoleMoveError(
-                        [f"output path must not be a symlink or non-regular file: {out_path}"],
-                        codes=("unsafe_path",),
-                    )
-                flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-                fd = os.open(out_path, flags, 0o600)
-                with os.fdopen(fd, "wb") as handle:
-                    handle.write(payload_bytes)
+                _write_output_file_atomic(Path(args.output), payload_bytes)
             else:
                 sys.stdout.buffer.write(payload_bytes)
             return 0
@@ -3730,8 +4955,10 @@ def main(argv: list[str] | None = None) -> int:
             digest = verify_role_move_plan(
                 fleet,
                 plan_doc,
+                expected_singleton=args.singleton,
                 proposed_to_entries=portable_entries,
                 allow_inline_portable_mapping=False,
+                target_coverage_overrides=cov_overrides,
                 schemas=schemas,
                 tendcf_root=tendcf_root,
             )
