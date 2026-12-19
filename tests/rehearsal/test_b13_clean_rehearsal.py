@@ -3,13 +3,13 @@
 Implements Operator Ruling `2026-11-14 B13 item 5` and
 `docs/architecture/master-implementation-plan-2026-12-10.md` (Phase 2 Stage 8 / Paper 5).
 
-Runs cleanly under BOTH:
-  - Pure-stdlib isolated unittest: `python3 -I -S -m unittest discover -s tests/rehearsal -v`
-  - Locked compiler pytest: `(cd compiler && uv run --locked pytest -c pyproject.toml ../tests/rehearsal -v)`
+Runs cleanly under BOTH (after one-time `(cd compiler && uv sync --locked)`):
+  - Pure-stdlib isolated unittest: `python3 -I -S -B -W error -m unittest discover -s tests/rehearsal -v`
+  - Locked compiler pytest: `(cd compiler && PYTHONDONTWRITEBYTECODE=1 uv run --locked --offline --no-sync pytest -p no:cacheprovider -c pyproject.toml ../tests/rehearsal -v)`
 
-Every rehearsal test runs inside a fresh scrubbed `TemporaryDirectory` with isolated `HOME`,
-`XDG_*`, and `TMPDIR`, zero `TENDCF_*` or credential env leakage, ephemeral throwaway Ed25519
-keys, and zero writes outside the temp workspace.
+Every rehearsal test runs inside a fresh scrubbed `TemporaryDirectory` with allowlisted `HOME`,
+`XDG_*`, `TMPDIR`, `GNUPGHOME`, and `PYTHONDONTWRITEBYTECODE=1`, zero `TENDCF_*` or ambient
+credential leakage, ephemeral throwaway Ed25519 keys, and zero writes outside the temp workspace.
 """
 
 from __future__ import annotations
@@ -101,6 +101,7 @@ _PROJECTOR = _load_module("_b13_projector", REPO / "tools" / "projector.py")
 _TUF = _load_module("_b13_tuf", REPO / "tools" / "tuf_release.py")
 _AE = _load_module("_b13_ae", REPO / "tools" / "approval_enforce.py")
 _RP = _load_module("_b13_rp", REPO / "tools" / "release_pipeline.py")
+_V11S4 = _load_module("_b13_v11s4", REPO / "tools" / "v11_device_stage4.py")
 _DV = _load_module("_b13_dv", REPO / "tools" / "tendcf_validate.py")
 
 
@@ -191,6 +192,7 @@ def _scrubbed_env(ws_root: Path, *, extra: Mapping[str, str] | None = None) -> d
         "XDG_DATA_HOME": os.fspath(iso_data),
         "TMPDIR": os.fspath(iso_tmp),
         "GNUPGHOME": os.fspath(iso_gnupg),
+        "PYTHONDONTWRITEBYTECODE": "1",
         "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8",
         "TZ": "UTC",
@@ -202,15 +204,13 @@ def _scrubbed_env(ws_root: Path, *, extra: Mapping[str, str] | None = None) -> d
 
 @contextlib.contextmanager
 def _isolated_validator_env(ws_root: Path) -> Iterator[None]:
-    """Strip ambient `TENDCF_*` vars and block reading host `/etc/tendcf/rollback-anchor.path`."""
+    """Run in-process validator and Job B'/Job B helpers under a strict allowlisted environment."""
     nonexistent_locator = ws_root / "nonexistent-host-locator" / "rollback-anchor.path"
+    allowlisted = _scrubbed_env(ws_root)
     with (
-        mock.patch.dict(os.environ, {}, clear=False),
+        mock.patch.dict(os.environ, allowlisted, clear=True),
         mock.patch.object(_DV, "DEFAULT_ANCHOR_LOCATOR_FILE", nonexistent_locator),
     ):
-        for key in list(os.environ):
-            if key.startswith("TENDCF_"):
-                os.environ.pop(key, None)
         yield
 
 
@@ -245,28 +245,61 @@ def _rehearsal_tempdir(prefix: str) -> Iterator[Path]:
         yield root
 
 
-def _resolve_compiler_command(ws_root: Path) -> tuple[list[str], dict[str, str]]:
-    """Resolve the in-tree `tendcf` compiler CLI command for scrubbed subprocess execution."""
-    extra_env: dict[str, str] = {}
-    try:
-        if importlib.util.find_spec("tendcf") is not None:
-            return [sys.executable, "-m", "tendcf.cli"], extra_env
-    except (ImportError, ValueError):
-        pass
+_VERIFIED_COMPILER_CMD: list[str] | None = None
 
+
+def _is_in_tree_tendcf_path(origin: Path) -> bool:
+    expected_pkg = (REPO / "compiler" / "tendcf").resolve()
+    try:
+        origin.resolve().relative_to(expected_pkg)
+        return True
+    except ValueError:
+        return False
+
+
+def _resolve_compiler_command(ws_root: Path) -> tuple[list[str], dict[str, str]]:
+    """Resolve the pre-provisioned in-tree `tendcf` compiler CLI command (fail-closed, zero writes)."""
+    global _VERIFIED_COMPILER_CMD
+    if _VERIFIED_COMPILER_CMD is not None:
+        return list(_VERIFIED_COMPILER_CMD), {}
+
+    candidates: list[str] = [sys.executable]
     venv_py = REPO / "compiler" / ".venv" / "bin" / "python"
     if venv_py.is_file() and os.access(venv_py, os.X_OK):
-        return [os.fspath(venv_py), "-m", "tendcf.cli"], extra_env
+        venv_str = os.fspath(venv_py)
+        if venv_str not in candidates:
+            candidates.append(venv_str)
 
-    uv_bin = shutil.which("uv")
-    if uv_bin is not None:
-        # Keep uv isolated to the temp workspace cache unless an existing UV_CACHE_DIR is present.
-        uv_cache = os.environ.get("UV_CACHE_DIR") or os.fspath(ws_root / "iso-xdg" / "uv-cache")
-        Path(uv_cache).mkdir(parents=True, exist_ok=True)
-        extra_env["UV_CACHE_DIR"] = uv_cache
-        return [uv_bin, "run", "--locked", "--directory", os.fspath(REPO / "compiler"), "tendcf"], extra_env
+    for py_exe in candidates:
+        probe = subprocess.run(
+            [
+                py_exe,
+                "-B",
+                "-c",
+                "import pathlib, tendcf; print(pathlib.Path(tendcf.__file__).resolve())",
+            ],
+            cwd=os.fspath(REPO),
+            env=_scrubbed_env(ws_root),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+        if probe.returncode == 0 and probe.stdout.strip():
+            origin = Path(probe.stdout.strip().splitlines()[-1])
+            if _is_in_tree_tendcf_path(origin):
+                _VERIFIED_COMPILER_CMD = [py_exe, "-B", "-m", "tendcf.cli"]
+                return list(_VERIFIED_COMPILER_CMD), {}
 
-    raise unittest.SkipTest("tendcf compiler environment not available (no compiler/.venv and no uv on PATH)")
+    raise AssertionError(
+        "in-tree tendcf compiler environment is not provisioned "
+        "(provision once with `(cd compiler && uv sync --locked)`, then run offline with "
+        "`python3 -I -S -B -W error -m unittest discover -s tests/rehearsal -v` or "
+        "`(cd compiler && PYTHONDONTWRITEBYTECODE=1 uv run --locked --offline --no-sync pytest "
+        "-p no:cacheprovider -c pyproject.toml ../tests/rehearsal -v)`; "
+        "for docs-only checks without a compiler env, select "
+        "`-k test_key_public_docs_exist_and_have_no_private_leakage`)"
+    )
 
 
 def _run_compiler(
@@ -372,24 +405,168 @@ def _init_clean_git_mirror(ws_root: Path, repo_dir: Path) -> tuple[str, str]:
     return rev, tree
 
 
-def _snapshot_fs(root: Path) -> dict[str, tuple[Any, ...]]:
-    """Byte-exact structural snapshot (entry kind, mode, size, content hash / link target) without mtime jitter."""
-    out: dict[str, tuple[Any, ...]] = {}
+def _snapshot_fs(
+    root: Path,
+    *,
+    ignore_relpaths: frozenset[str] = frozenset(),
+) -> dict[str, tuple[Any, ...]]:
+    """Complete filesystem snapshot (root + descendants: kind, mode, uid, gid, dev, ino, size, mtime_ns, digest/target).
+
+    Distinguishes missing vs empty root and fails closed on walk errors.
+    """
     if not os.path.lexists(root):
-        return out
-    for dirpath, dirnames, filenames in os.walk(root):
+        return {"__root__": ("missing",)}
+
+    st_root = os.lstat(root)
+    if stat.S_ISLNK(st_root.st_mode):
+        return {
+            "__root__": (
+                "link",
+                stat.S_IMODE(st_root.st_mode),
+                st_root.st_uid,
+                st_root.st_gid,
+                st_root.st_dev,
+                st_root.st_ino,
+                st_root.st_mtime_ns,
+                os.readlink(root),
+            )
+        }
+    if not stat.S_ISDIR(st_root.st_mode):
+        return {
+            "__root__": (
+                "file",
+                stat.S_IMODE(st_root.st_mode),
+                st_root.st_uid,
+                st_root.st_gid,
+                st_root.st_dev,
+                st_root.st_ino,
+                st_root.st_size,
+                st_root.st_mtime_ns,
+                hashlib.sha256(root.read_bytes()).hexdigest(),
+            )
+        }
+
+    out: dict[str, tuple[Any, ...]] = {
+        "__root__": (
+            "dir",
+            stat.S_IMODE(st_root.st_mode),
+            st_root.st_uid,
+            st_root.st_gid,
+            st_root.st_dev,
+            st_root.st_ino,
+            None if ignore_relpaths else st_root.st_mtime_ns,
+        )
+    }
+
+    def _raise_walk_error(exc: OSError) -> None:
+        raise exc
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=_raise_walk_error):
+        dirnames.sort()
+        for name in sorted(dirnames) + sorted(filenames):
+            p = Path(dirpath) / name
+            rel = str(p.relative_to(root))
+            if rel in ignore_relpaths:
+                continue
+            st = os.lstat(p)
+            if stat.S_ISLNK(st.st_mode):
+                out[rel] = (
+                    "link",
+                    stat.S_IMODE(st.st_mode),
+                    st.st_uid,
+                    st.st_gid,
+                    st.st_dev,
+                    st.st_ino,
+                    st.st_mtime_ns,
+                    os.readlink(p),
+                )
+            elif stat.S_ISDIR(st.st_mode):
+                out[rel] = (
+                    "dir",
+                    stat.S_IMODE(st.st_mode),
+                    st.st_uid,
+                    st.st_gid,
+                    st.st_dev,
+                    st.st_ino,
+                    st.st_mtime_ns,
+                )
+            else:
+                out[rel] = (
+                    "file",
+                    stat.S_IMODE(st.st_mode),
+                    st.st_uid,
+                    st.st_gid,
+                    st.st_dev,
+                    st.st_ino,
+                    st.st_size,
+                    st.st_mtime_ns,
+                    hashlib.sha256(p.read_bytes()).hexdigest(),
+                )
+    return out
+
+
+def _assert_only_allowed_state_bookkeeping(
+    test_case: unittest.TestCase,
+    before: dict[str, tuple[Any, ...]],
+    after: dict[str, tuple[Any, ...]],
+    *,
+    allowed_added_exact: frozenset[str] = frozenset(),
+    allowed_added_prefixes: tuple[str, ...] = (),
+    allowed_dir_mtime_only: frozenset[str] = frozenset(),
+) -> list[str]:
+    """Assert `after` has zero removals, zero unexpected additions, and zero committed-file mutations.
+
+    Returns the sorted list of newly added relative paths under `state_dir`.
+    """
+    removed = sorted(set(before) - set(after))
+    test_case.assertEqual(removed, [], f"unexpected removed state entries: {removed}")
+
+    added = sorted(set(after) - set(before))
+    unexpected_added = [
+        p
+        for p in added
+        if p not in allowed_added_exact and not any(p.startswith(pref) for pref in allowed_added_prefixes)
+    ]
+    test_case.assertEqual(unexpected_added, [], f"unexpected added state entries: {unexpected_added}")
+
+    for key in sorted(set(before) & set(after)):
+        if before[key] == after[key]:
+            continue
+        # Only explicitly allowed parent directories may change `mtime_ns` (never kind/mode/uid/gid/dev/ino).
+        if (
+            key in allowed_dir_mtime_only
+            and before[key][0] == "dir"
+            and after[key][0] == "dir"
+            and before[key][:6] == after[key][:6]
+        ):
+            continue
+        test_case.fail(f"unexpected mutation of existing state entry {key!r}: {before[key]!r} -> {after[key]!r}")
+    return added
+
+
+def _scan_tree_for_sentinel(root: Path, sentinel: str) -> list[str]:
+    """Return relative paths under `root` where `sentinel` appears in file contents or link targets."""
+    hits: list[str] = []
+    if not os.path.lexists(root):
+        return hits
+    sentinel_bytes = sentinel.encode("utf-8")
+
+    def _raise_err(exc: OSError) -> None:
+        raise exc
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=_raise_err):
         dirnames.sort()
         for name in sorted(dirnames) + sorted(filenames):
             p = Path(dirpath) / name
             rel = str(p.relative_to(root))
             st = os.lstat(p)
             if stat.S_ISLNK(st.st_mode):
-                out[rel] = ("link", os.readlink(p))
-            elif stat.S_ISDIR(st.st_mode):
-                out[rel] = ("dir", stat.S_IMODE(st.st_mode))
-            else:
-                out[rel] = ("file", stat.S_IMODE(st.st_mode), st.st_size, hashlib.sha256(p.read_bytes()).hexdigest())
-    return out
+                if sentinel in os.readlink(p):
+                    hits.append(rel)
+            elif stat.S_ISREG(st.st_mode):
+                if sentinel_bytes in p.read_bytes():
+                    hits.append(rel)
+    return hits
 
 
 def _schema_errors(root: dict[str, Any], inst: Any, schema: dict[str, Any] | None = None, at: str = "$") -> list[str]:
@@ -760,35 +937,167 @@ def _write_synthetic_site(
     }
 
 
-def _strip_fenced_code_blocks(markdown_text: str) -> str:
-    out_lines: list[str] = []
-    in_fence = False
-    for line in markdown_text.splitlines():
-        if line.lstrip().startswith("```"):
-            in_fence = not in_fence
-            continue
-        if not in_fence:
-            out_lines.append(line)
-    return "\n".join(out_lines)
+PRIVATE_LEAKAGE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("private macOS user home path", re.compile(r"/Users/(?!Shared\b|<)[A-Za-z0-9._-]+")),
+    ("private Linux user home path", re.compile(r"/home/(?!<)[A-Za-z0-9._-]+")),
+    ("private Tailscale domain", re.compile(r"\b[A-Za-z0-9-]+\.ts\.net\b|tailscale\.net")),
+    ("private CGNAT/Tailscale IP", re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+\b")),
+    (
+        "private RFC1918 IP",
+        re.compile(r"\b(?:192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+)\b"),
+    ),
+    ("private key material", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    (
+        "hardcoded provider bearer token",
+        re.compile(
+            r"\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-ant-[A-Za-z0-9_-]{20,}|sk-proj-[A-Za-z0-9_-]{20,})"
+        ),
+    ),
+    (
+        "HTTP Authorization bearer header",
+        re.compile(r"\bAuthorization\s*:\s*Bearer\s+(?!<)[A-Za-z0-9._~+/=-]{6,}", re.IGNORECASE),
+    ),
+    ("concrete private operator site repo", re.compile(r"\b(?:tendcf-private-djbclark|site-djbclark)\b")),
+)
 
 
-def _extract_relative_markdown_links(markdown_text: str) -> list[str]:
-    cleaned = _strip_fenced_code_blocks(markdown_text)
-    links: list[str] = []
-    for match in re.finditer(r"\[[^\]]+\]\(([^)]+)\)", cleaned):
-        raw_target = match.group(1).strip().split()[0]
-        if (
-            not raw_target
-            or raw_target.startswith("#")
-            or raw_target.startswith("http://")
-            or raw_target.startswith("https://")
-            or raw_target.startswith("mailto:")
-        ):
+def _iter_non_fenced_lines(markdown_text: str) -> Iterator[tuple[int, str]]:
+    """Yield `(1-based lineno, line)` outside ``` and ~~~ fenced code blocks."""
+    fence_char: str | None = None
+    fence_len = 0
+    for lineno, line in enumerate(markdown_text.splitlines(), start=1):
+        stripped = line.lstrip()
+        if fence_char is None:
+            m = re.match(r"^(`{3,}|~{3,})", stripped)
+            if m:
+                fence_char = m.group(1)[0]
+                fence_len = len(m.group(1))
+                continue
+            yield lineno, line
+        else:
+            if stripped.startswith(fence_char * fence_len) and stripped.strip(fence_char).strip() == "":
+                fence_char = None
+                fence_len = 0
+
+
+def _strip_inline_code_spans(line: str) -> str:
+    """Replace inline backtick code spans with spaces so link regexes ignore code examples."""
+    return re.sub(r"(`+)([^`]*?)\1", lambda m: " " * len(m.group(0)), line)
+
+
+def _github_heading_slug(raw_heading: str) -> str:
+    """Compute a GitHub-Flavored Markdown heading slug for fragment verification."""
+    text = raw_heading.strip()
+    text = re.sub(r"\s+#+\s*$", "", text)
+    # Unwrap markdown links `[label](target)` -> `label`.
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    # Strip inline code and emphasis markers.
+    text = text.replace("`", "").replace("*", "").replace("_", "_")
+    text = text.lower()
+    # Keep unicode word characters, digits, hyphens, and spaces (matching GitHub slugger).
+    cleaned_chars: list[str] = []
+    for ch in text:
+        if ch.isalnum() or ch in (" ", "-", "_"):
+            cleaned_chars.append(ch)
+    slug = "".join(cleaned_chars).strip()
+    return slug.replace(" ", "-")
+
+
+def _markdown_heading_slugs(markdown_text: str) -> set[str]:
+    """Return all valid GitHub heading slugs and explicit HTML anchor IDs in `markdown_text`."""
+    slugs: set[str] = set()
+    counts: dict[str, int] = {}
+    for _, line in _iter_non_fenced_lines(markdown_text):
+        m = re.match(r"^\s{0,3}#{1,6}\s+(.+?)\s*$", line)
+        if m:
+            base = _github_heading_slug(m.group(1))
+            if base:
+                idx = counts.get(base, 0)
+                slug = base if idx == 0 else f"{base}-{idx}"
+                counts[base] = idx + 1
+                slugs.add(slug)
+        for anchor_m in re.finditer(r"""<a\s+[^>]*(?:id|name)=["']([^"']+)["']""", line, re.IGNORECASE):
+            slugs.add(anchor_m.group(1).strip().lower())
+    return slugs
+
+
+def _clean_link_target(raw_target: str) -> str:
+    target = raw_target.strip()
+    if target.startswith("<") and ">" in target:
+        target = target[1 : target.index(">")].strip()
+    else:
+        target = target.split()[0] if target else ""
+    return target
+
+
+def _extract_markdown_link_targets(markdown_text: str) -> list[tuple[int, str]]:
+    """Extract relative file paths and `#fragment` anchors from inline and reference-style Markdown links."""
+    targets: list[tuple[int, str]] = []
+    ref_def_re = re.compile(r"^\s{0,3}\[[^\]]+\]:\s*(\S+)")
+    inline_re = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
+    for lineno, line in _iter_non_fenced_lines(markdown_text):
+        ref_m = ref_def_re.match(line)
+        if ref_m:
+            cleaned = _clean_link_target(ref_m.group(1))
+            if cleaned and not cleaned.startswith(("http://", "https://", "mailto:", "file://", "data:", "javascript:")):
+                targets.append((lineno, cleaned))
             continue
-        path_only = raw_target.split("#", 1)[0]
-        if path_only:
-            links.append(path_only)
-    return links
+        scrubbed_line = _strip_inline_code_spans(line)
+        for m in inline_re.finditer(scrubbed_line):
+            cleaned = _clean_link_target(m.group(1))
+            if not cleaned or cleaned.startswith(("http://", "https://", "mailto:", "file://", "data:", "javascript:")):
+                continue
+            targets.append((lineno, cleaned))
+    return targets
+
+
+def _validate_markdown_links(
+    doc_path: Path,
+    text: str,
+    *,
+    repo_root: Path,
+    slug_cache: dict[Path, set[str]] | None = None,
+) -> list[str]:
+    """Validate relative paths, repo confinement, and same-page / cross-file heading fragments."""
+    cache = {} if slug_cache is None else slug_cache
+    resolved_root = repo_root.resolve()
+    resolved_doc = doc_path.resolve()
+    if resolved_doc not in cache:
+        cache[resolved_doc] = _markdown_heading_slugs(text)
+
+    errors: list[str] = []
+    for lineno, raw_target in _extract_markdown_link_targets(text):
+        if raw_target.startswith("#"):
+            frag = raw_target[1:].strip().lower()
+            if not frag or frag not in cache[resolved_doc]:
+                errors.append(f"{doc_path}:{lineno}: dangling same-page anchor {raw_target!r}")
+            continue
+        path_part, _, frag_part = raw_target.partition("#")
+        resolved = (doc_path.parent / path_part).resolve()
+        try:
+            resolved.relative_to(resolved_root)
+        except ValueError:
+            errors.append(f"{doc_path}:{lineno}: relative link {raw_target!r} escapes repo root")
+            continue
+        if not resolved.exists():
+            errors.append(f"{doc_path}:{lineno}: dangling relative link {raw_target!r}")
+            continue
+        if frag_part and resolved.is_file() and resolved.suffix.lower() == ".md":
+            if resolved not in cache:
+                cache[resolved] = _markdown_heading_slugs(resolved.read_text(encoding="utf-8"))
+            if frag_part.strip().lower() not in cache[resolved]:
+                errors.append(f"{doc_path}:{lineno}: dangling cross-file anchor {raw_target!r}")
+    return errors
+
+
+def _scan_doc_for_private_leakage(rel_doc: str, text: str) -> list[str]:
+    """Scan `text` for tested private-leakage patterns, reporting only location and category (never secret text)."""
+    findings: list[str] = []
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        for label, pat in PRIVATE_LEAKAGE_PATTERNS:
+            if pat.search(line) is not None:
+                findings.append(f"{rel_doc}:{lineno}: matched forbidden pattern ({label})")
+    return findings
 
 
 # ---------------------------------------------------------------------------
@@ -797,27 +1106,16 @@ def _extract_relative_markdown_links(markdown_text: str) -> list[str]:
 
 
 class TestPublicDocsCompletenessAndReachability(unittest.TestCase):
-    """Verify public docs exist, contain zero private operator leakage, and point to real in-tree paths."""
+    """Verify public docs exist, pass tested private-leakage checks, and point to real in-tree targets/anchors."""
 
     def test_key_public_docs_exist_and_have_no_private_leakage(self) -> None:
-        forbidden_patterns: tuple[tuple[str, re.Pattern[str]], ...] = (
-            ("private macOS user home path", re.compile(r"/Users/(?!Shared\b|<)[A-Za-z0-9._-]+")),
-            ("private Linux user home path", re.compile(r"/home/(?!<)[A-Za-z0-9._-]+")),
-            ("private Tailscale domain", re.compile(r"\b[A-Za-z0-9-]+\.ts\.net\b|tailscale\.net")),
-            ("private CGNAT/Tailscale IP", re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+\b")),
-            ("private RFC1918 IP", re.compile(r"\b(?:192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+)\b")),
-            ("private key material", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
-            ("hardcoded bearer token", re.compile(r"\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-ant-[A-Za-z0-9_-]{20,}|sk-proj-[A-Za-z0-9_-]{20,})")),
-            ("concrete private operator site repo", re.compile(r"\b(?:tendcf-private-djbclark|site-djbclark)\b")),
-        )
         for rel_doc in KEY_PUBLIC_DOCS:
             doc_path = REPO / rel_doc
             self.assertTrue(doc_path.is_file(), f"missing key public doc: {rel_doc}")
             text = doc_path.read_text(encoding="utf-8")
             self.assertGreater(len(text.strip()), 200, f"unexpectedly short public doc: {rel_doc}")
-            for label, pat in forbidden_patterns:
-                hit = pat.search(text)
-                self.assertIsNone(hit, f"{rel_doc} leaked {label}: {hit.group(0) if hit else ''!r}")
+            findings = _scan_doc_for_private_leakage(rel_doc, text)
+            self.assertEqual(findings, [], "\n".join(findings))
 
     def test_public_docs_relative_links_and_referenced_tools_exist(self) -> None:
         for rel_path in EXPECTED_PUBLIC_IN_TREE_PATHS:
@@ -825,51 +1123,138 @@ class TestPublicDocsCompletenessAndReachability(unittest.TestCase):
             self.assertTrue(target.exists(), f"missing documented in-tree path: {rel_path}")
 
         docs_to_check = (*KEY_PUBLIC_DOCS, "tests/rehearsal/README.md")
+        slug_cache: dict[Path, set[str]] = {}
         for rel_doc in docs_to_check:
             doc_path = REPO / rel_doc
             text = doc_path.read_text(encoding="utf-8")
-            for link in _extract_relative_markdown_links(text):
-                resolved = (doc_path.parent / link).resolve()
-                try:
-                    resolved.relative_to(REPO.resolve())
-                except ValueError as exc:
-                    self.fail(f"{rel_doc} link {link!r} escapes repository root: {exc}")
-                self.assertTrue(resolved.exists(), f"{rel_doc} has dangling relative link {link!r} -> {resolved}")
+            errors = _validate_markdown_links(doc_path, text, repo_root=REPO, slug_cache=slug_cache)
+            self.assertEqual(errors, [], "\n".join(errors))
+
+    def test_markdown_link_and_leakage_scanners_reject_negative_fixtures(self) -> None:
+        """Negative self-tests proving link/fragment/reference checks and redacted leakage scans catch real errors."""
+        with _rehearsal_tempdir("tendcf-b13-doc-lint-") as ws:
+            target_md = ws / "target.md"
+            target_md.write_text("# Target Doc\n\n## 13. Build Order\n\nBody.\n", encoding="utf-8")
+
+            good_md = ws / "good.md"
+            good_md.write_text(
+                "# Good Doc\n\n"
+                "## Local Section\n\n"
+                "See [local](#local-section), [cross](target.md#13-build-order), and [ref][r1].\n\n"
+                "[r1]: target.md#target-doc\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(_validate_markdown_links(good_md, good_md.read_text(encoding="utf-8"), repo_root=ws), [])
+
+            bad_md = ws / "bad.md"
+            bad_md.write_text(
+                "# Bad Doc\n\n"
+                "1. [missing file](./nope.md)\n"
+                "2. [bad cross anchor](target.md#nonexistent-heading)\n"
+                "3. [bad local anchor](#no-such-local-heading)\n"
+                "4. [dangling ref][dead]\n"
+                "5. [bad ref anchor][dead-frag]\n\n"
+                "[dead]: ./missing-ref-target.md\n"
+                "[dead-frag]: target.md#missing-ref-anchor\n",
+                encoding="utf-8",
+            )
+            errs = _validate_markdown_links(bad_md, bad_md.read_text(encoding="utf-8"), repo_root=ws)
+            self.assertEqual(len(errs), 5, errs)
+            joined = "\n".join(errs)
+            self.assertIn("./nope.md", joined)
+            self.assertIn("target.md#nonexistent-heading", joined)
+            self.assertIn("#no-such-local-heading", joined)
+            self.assertIn("./missing-ref-target.md", joined)
+            self.assertIn("target.md#missing-ref-anchor", joined)
+
+            bearer_secret = "SYNTHETIC-BEARER-TOKEN-991827"
+            leaky_text = (
+                "line 1 clean\n"
+                "private lan 172.16.42.9\n"
+                f"Authorization: Bearer {bearer_secret}\n"
+            )
+            leak_hits = _scan_doc_for_private_leakage("synthetic.md", leaky_text)
+            self.assertEqual(len(leak_hits), 2, leak_hits)
+            leak_joined = "\n".join(leak_hits)
+            self.assertIn("synthetic.md:2", leak_joined)
+            self.assertIn("RFC1918", leak_joined)
+            self.assertIn("synthetic.md:3", leak_joined)
+            self.assertIn("Authorization bearer", leak_joined)
+            self.assertNotIn("172.16.42.9", leak_joined)
+            self.assertNotIn(bearer_secret, leak_joined)
+
+    def test_isolated_validator_env_strips_ambient_credentials_in_process_and_children(self) -> None:
+        """Verify `_isolated_validator_env` drops ambient secrets both in-process and in child subprocesses."""
+        with _rehearsal_tempdir("tendcf-b13-env-") as ws:
+            synthetic_vars = {
+                "TENDCF_SYNTHETIC_CANARY": "canary-tendcf-value",
+                "GITHUB_TOKEN": "ghp_syntheticCanaryToken0123456789",
+                "AWS_SECRET_ACCESS_KEY": "synthetic-aws-secret-value",
+            }
+            with mock.patch.dict(os.environ, synthetic_vars, clear=False):
+                with _isolated_validator_env(ws):
+                    for key in synthetic_vars:
+                        self.assertNotIn(key, os.environ)
+                    self.assertEqual(os.environ.get("PYTHONDONTWRITEBYTECODE"), "1")
+                    self.assertTrue(Path(os.environ["HOME"]).resolve().is_relative_to(ws))
+                    self.assertTrue(Path(os.environ["TMPDIR"]).resolve().is_relative_to(ws))
+                    child = subprocess.run(
+                        [
+                            sys.executable,
+                            "-I",
+                            "-S",
+                            "-B",
+                            "-c",
+                            "import json, os; print(json.dumps({k: os.environ.get(k) for k in "
+                            "('TENDCF_SYNTHETIC_CANARY','GITHUB_TOKEN','AWS_SECRET_ACCESS_KEY',"
+                            "'PYTHONDONTWRITEBYTECODE','HOME','TMPDIR')}))",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                        timeout=15,
+                    )
+                    seen = json.loads(child.stdout)
+                    for key in synthetic_vars:
+                        self.assertIsNone(seen[key])
+                    self.assertEqual(seen["PYTHONDONTWRITEBYTECODE"], "1")
+                    self.assertTrue(Path(seen["HOME"]).resolve().is_relative_to(ws))
+                    self.assertTrue(Path(seen["TMPDIR"]).resolve().is_relative_to(ws))
 
     def test_public_example_site_compiles_unaided_in_scrubbed_env(self) -> None:
         """The public `compiler/examples/site/` compiles cleanly from scratch in a scrubbed environment."""
-        with tempfile.TemporaryDirectory(prefix="tendcf-b13-example-") as td:
-            ws = Path(td).resolve()
-            site_copy = ws / "site"
-            shutil.copytree(EXAMPLE_SITE_DIR, site_copy)
-            goal_out = ws / "mac.goal.json"
-            _, host_key = _ephemeral_keypair()
+        with _rehearsal_tempdir("tendcf-b13-example-") as ws:
+            with _isolated_validator_env(ws):
+                site_copy = ws / "site"
+                shutil.copytree(EXAMPLE_SITE_DIR, site_copy)
+                goal_out = ws / "mac.goal.json"
+                _, host_key = _ephemeral_keypair()
 
-            res = _run_compiler(
-                ws,
-                [
-                    "compile",
-                    "--host", "mac",
-                    "--platform", "macos",
-                    "--supervisor", "launchd",
-                    "--host-key", host_key,
-                    "--device-trust", os.fspath(site_copy / "device-trust.json"),
-                    "--site", os.fspath(site_copy),
-                    "-o", os.fspath(goal_out),
-                ],
-            )
-            self.assertEqual(res.returncode, 0, res.stderr)
-            goal_bytes = goal_out.read_bytes()
-            goal_doc = _TUF.parse_canonical_json_bytes(goal_bytes, label="example goal")
-            self.assertEqual(goal_doc["schema_version"], 11)
-            self.assertEqual(goal_doc["host"], host_key)
-            self.assertIn("supervision", goal_doc["domains"])
+                res = _run_compiler(
+                    ws,
+                    [
+                        "compile",
+                        "--host", "mac",
+                        "--platform", "macos",
+                        "--supervisor", "launchd",
+                        "--host-key", host_key,
+                        "--device-trust", os.fspath(site_copy / "device-trust.json"),
+                        "--site", os.fspath(site_copy),
+                        "-o", os.fspath(goal_out),
+                    ],
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                goal_bytes = goal_out.read_bytes()
+                goal_doc = _TUF.parse_canonical_json_bytes(goal_bytes, label="example goal")
+                self.assertEqual(goal_doc["schema_version"], 11)
+                self.assertEqual(goal_doc["host"], host_key)
+                self.assertIn("supervision", goal_doc["domains"])
 
-            projected = _PROJECTOR.project(goal_doc)
-            self.assertEqual(_PROJECTOR.validate_projection(projected), [])
-            proj_doc = json.loads(projected.decode("utf-8"))
-            self.assertIn("tendcf_service", proj_doc["vars"])
-            self.assertNotIn("device-trust", projected.decode("utf-8"))
+                projected = _PROJECTOR.project(goal_doc)
+                self.assertEqual(_PROJECTOR.validate_projection(projected), [])
+                proj_doc = json.loads(projected.decode("utf-8"))
+                self.assertIn("tendcf_service", proj_doc["vars"])
+                self.assertNotIn("device-trust", projected.decode("utf-8"))
 
 
 # ---------------------------------------------------------------------------
@@ -1119,6 +1504,7 @@ class TestCleanMachineEndToEndLifecycle(unittest.TestCase):
                         sys.executable,
                         "-I",
                         "-S",
+                        "-B",
                         os.fspath(REPO / "tools" / "tendcf_validate.py"),
                         "preview",
                         "--state-dir",
@@ -1143,6 +1529,7 @@ class TestCleanMachineEndToEndLifecycle(unittest.TestCase):
                 # Step 6 push-only dry-run MUST still refuse a `consented` release fail-closed.
                 dry_state = ws / "dry-run-state"
                 shutil.copytree(state_dir, dry_state)
+                before_dry_state = _snapshot_fs(dry_state, ignore_relpaths=frozenset({"lock"}))
                 with self.assertRaises(_DV.DeviceValidateError) as dry_cm:
                     _DV.verify_and_apply_release(
                         dry_state,
@@ -1152,10 +1539,12 @@ class TestCleanMachineEndToEndLifecycle(unittest.TestCase):
                         now=NOW,
                     )
                 self.assertEqual(dry_cm.exception.code, "consent_required")
+                self.assertEqual(_snapshot_fs(dry_state, ignore_relpaths=frozenset({"lock"})), before_dry_state)
 
                 projected_v1 = _project_v11_goal(standalone_doc, staged_root=os.fspath(state_dir))
                 self.assertEqual(_PROJECTOR.validate_projection(projected_v1, schema_version=11), [])
                 self.assertEqual(_TUF.sha256_hex(projected_v1), preview1["projection_sha256"])
+                self.assertNotIn(b"device-trust", projected_v1)
 
                 # 8. Step-9 propose + owner-signed accept (binding briefing_sha256 & confirmed_domains).
                 prop1 = _DV.propose_release(
@@ -1197,6 +1586,7 @@ class TestCleanMachineEndToEndLifecycle(unittest.TestCase):
                 )
                 self.assertEqual(acc1["status"], "applied")
                 self.assertEqual(proj_out.read_bytes(), projected_v1)
+                self.assertNotIn(b"device-trust", proj_out.read_bytes())
                 self.assertTrue((pol_link / "tendcf_services.cf").is_file())
 
                 # 9. Stage 4 user-scope convergence inside isolated sandbox_home.
@@ -1209,9 +1599,26 @@ class TestCleanMachineEndToEndLifecycle(unittest.TestCase):
                 self.assertEqual(managed_file.read_bytes(), b"mode = 'rehearsal-v1'\n")
                 self.assertEqual(stat.S_IMODE(managed_file.stat().st_mode), 0o644)
                 self.assertTrue(managed_link.is_symlink())
+                expected_tree_sha = standalone_doc["domains"]["rehearsal-files"]["entries"]["artifact-tree"]["rehearsal-pack"]["sha256"]
+                expected_tree_hex = expected_tree_sha.split(":", 1)[1]
+                expected_gen_dir = state_dir / "generations" / f"sha256-{expected_tree_hex}"
+                expected_skill_file = expected_gen_dir / "skills" / "demo" / "SKILL.md"
+                expected_bin_file = expected_gen_dir / "bin" / "check.sh"
                 link_target = os.readlink(managed_link)
-                self.assertIn("generations/sha256-", link_target)
+                self.assertEqual(Path(link_target).resolve(), expected_skill_file.resolve())
                 self.assertEqual(managed_link.read_bytes(), b"# Rehearsal Skill v1\n")
+                self.assertEqual(stat.S_IMODE(expected_gen_dir.stat().st_mode), 0o555)
+                self.assertEqual(stat.S_IMODE(expected_skill_file.stat().st_mode), 0o444)
+                self.assertEqual(stat.S_IMODE(expected_bin_file.stat().st_mode), 0o555)
+
+                ledger_path = state_dir / "managed-links.tsv"
+                self.assertTrue(ledger_path.is_file())
+                self.assertEqual(stat.S_IMODE(ledger_path.stat().st_mode), 0o600)
+                ledger_rows = _V11S4.read_managed_links_ledger(state_dir)
+                self.assertEqual(len(ledger_rows), 1)
+                self.assertEqual(ledger_rows[0].dest_path, os.fspath(managed_link))
+                self.assertEqual(ledger_rows[0].tree_sha256, expected_tree_sha)
+                self.assertEqual(ledger_rows[0].expected_target, link_target)
 
                 # 10. Read-only `doctor` (clean, schema-valid, byte-exact zero mutation).
                 snap_state_1 = _snapshot_fs(state_dir)
@@ -1453,6 +1860,7 @@ class TestCleanMachineEndToEndLifecycle(unittest.TestCase):
                 self.assertEqual(apply2["status"], "applied")
                 self.assertFalse(os.path.lexists(managed_file))
                 self.assertFalse(os.path.lexists(managed_link))
+                self.assertEqual(_V11S4.read_managed_links_ledger(state_dir), [])
 
                 snap_state_2 = _snapshot_fs(state_dir)
                 snap_anchor_2 = _snapshot_fs(anchor_dir)
@@ -1659,7 +2067,7 @@ class TestAdversarialFailClosedRehearsal(unittest.TestCase):
         }
 
     def test_tampered_release_refused_before_any_state_write(self) -> None:
-        """Tampering with goal file, content-addressed blob, or TUF signature fails closed with zero state mutation."""
+        """Tampering with goal file, content-addressed blob, or TUF timestamp signature fails closed with specific diagnostics."""
         with _rehearsal_tempdir("tendcf-b13-tamper-") as ws:
             with _isolated_validator_env(ws):
                 fx = self._build_signed_v1_fixture(ws)
@@ -1668,7 +2076,17 @@ class TestAdversarialFailClosedRehearsal(unittest.TestCase):
                 sandbox_home: Path = fx["sandbox_home"]
                 rel_dir: Path = fx["rel_dir"]
 
-                # Prepare three distinct tampered copies of the signed release.
+                # Positive control: untampered release previews cleanly with zero state or anchor mutation.
+                before = (_snapshot_fs(state_dir), _snapshot_fs(anchor_dir), _snapshot_fs(sandbox_home))
+                good_prev = _DV.preview_release(state_dir, release_source=rel_dir, allow_same_fs_anchor=True, now=NOW)
+                self.assertIs(good_prev["persisted"], False)
+                self.assertIs(good_prev["preview_only"], True)
+                self.assertEqual((_snapshot_fs(state_dir), _snapshot_fs(anchor_dir), _snapshot_fs(sandbox_home)), before)
+
+                # Prepare three distinct tampered copies of the signed release:
+                # 1) tampered goal bytes (fails TUF target digest/length verification),
+                # 2) tampered content-addressed blob bytes (fails blob digest/length verification),
+                # 3) tampered `timestamp.json` Ed25519 signature (reaches real signature verification before any hash check).
                 t_goal = ws / "tampered-goal"
                 shutil.copytree(rel_dir, t_goal)
                 (t_goal / "targets" / f"{fx['host_slug']}.goal.json").write_bytes(b'{"tampered":true}')
@@ -1679,32 +2097,56 @@ class TestAdversarialFailClosedRehearsal(unittest.TestCase):
                 self.assertTrue(blob_files)
                 blob_files[0].write_bytes(b"corrupted-blob-bytes\n")
 
-                t_sig = ws / "tampered-sig"
+                t_sig = ws / "tampered-timestamp-sig"
                 shutil.copytree(rel_dir, t_sig)
-                tgt_doc = json.loads((t_sig / "targets.json").read_text(encoding="utf-8"))
-                orig_sig = tgt_doc["signatures"][0]["sig"]
-                tgt_doc["signatures"][0]["sig"] = ("0" if orig_sig[0] != "0" else "1") + orig_sig[1:]
-                (t_sig / "targets.json").write_bytes(_TUF.jcs_bytes(tgt_doc))
+                ts_doc = json.loads((t_sig / "timestamp.json").read_text(encoding="utf-8"))
+                orig_sig = ts_doc["signatures"][0]["sig"]
+                ts_doc["signatures"][0]["sig"] = ("0" if orig_sig[0] != "0" else "1") + orig_sig[1:]
+                (t_sig / "timestamp.json").write_bytes(_TUF.jcs_bytes(ts_doc))
 
-                fail_codes = ("tuf_error", "blob_read_error", "v11_stage4_error", "integrity_error")
-                before = (_snapshot_fs(state_dir), _snapshot_fs(anchor_dir), _snapshot_fs(sandbox_home))
-                # First prove non-persisting `preview_release` refuses every tampered release with byte-exact ZERO writes.
-                for label, bad_rel in (("goal", t_goal), ("blob", t_blob), ("signature", t_sig)):
+                cases: tuple[tuple[str, Path, str, tuple[str, ...]], ...] = (
+                    ("goal", t_goal, "tuf_error", (f"{fx['host_slug']}.goal.json", "length")),
+                    ("blob", t_blob, "blob_read_error", ("targets/blobs/", "exceeds maximum")),
+                    ("timestamp_signature", t_sig, "tuf_error", ("timestamp.json", "signature")),
+                )
+
+                # First prove non-persisting `preview_release` refuses every tampered release with exact zero writes.
+                for label, bad_rel, expected_code, expected_terms in cases:
                     with self.subTest(preview_tamper=label):
                         with self.assertRaises(_DV.DeviceValidateError) as prev_cm:
                             _DV.preview_release(state_dir, release_source=bad_rel, allow_same_fs_anchor=True, now=NOW)
-                        self.assertIn(prev_cm.exception.code, fail_codes)
-                        self.assertEqual((_snapshot_fs(state_dir), _snapshot_fs(anchor_dir), _snapshot_fs(sandbox_home)), before)
+                        self.assertEqual(prev_cm.exception.code, expected_code)
+                        msg_low = str(prev_cm.exception).lower()
+                        for term in expected_terms:
+                            self.assertIn(term.lower(), msg_low, f"{label}: {prev_cm.exception}")
+                        self.assertEqual(
+                            (_snapshot_fs(state_dir), _snapshot_fs(anchor_dir), _snapshot_fs(sandbox_home)),
+                            before,
+                        )
 
-                # Next prove `propose_release` also refuses every tampered release before committing state, HWM, approval, anchor, or host home.
-                for label, bad_rel in (("goal", t_goal), ("blob", t_blob), ("signature", t_sig)):
+                # Next prove `propose_release` also refuses every tampered release with zero committed state,
+                # HWM, approval, anchor, or host-home mutation (allowing only lock & empty quarantine scaffolding).
+                allowed_propose_entries = frozenset(
+                    {"lock", "staging/.coord.lock", "quarantine", "quarantine/blobs", "quarantine/trees"}
+                )
+                for label, bad_rel, expected_code, expected_terms in cases:
                     with self.subTest(propose_tamper=label):
                         with self.assertRaises(_DV.DeviceValidateError) as prop_cm:
                             _DV.propose_release(state_dir, release_source=bad_rel, allow_same_fs_anchor=True, now=NOW)
-                        self.assertIn(prop_cm.exception.code, fail_codes)
-                        self.assertFalse((state_dir / "current").exists())
-                        self.assertFalse((state_dir / "hwm.json").exists())
-                        self.assertFalse((state_dir / "approval").exists())
+                        self.assertEqual(prop_cm.exception.code, expected_code)
+                        msg_low = str(prop_cm.exception).lower()
+                        for term in expected_terms:
+                            self.assertIn(term.lower(), msg_low, f"{label}: {prop_cm.exception}")
+                        _assert_only_allowed_state_bookkeeping(
+                            self,
+                            before[0],
+                            _snapshot_fs(state_dir),
+                            allowed_added_exact=allowed_propose_entries,
+                            allowed_dir_mtime_only=frozenset({"__root__", "staging"}),
+                        )
+                        self.assertFalse(os.path.lexists(state_dir / "current"))
+                        self.assertFalse(os.path.lexists(state_dir / "hwm.json"))
+                        self.assertFalse(os.path.lexists(state_dir / "approval"))
                         self.assertEqual(_snapshot_fs(anchor_dir), before[1])
                         self.assertEqual(_snapshot_fs(sandbox_home), before[2])
 
@@ -1718,7 +2160,9 @@ class TestAdversarialFailClosedRehearsal(unittest.TestCase):
                 sandbox_home: Path = fx["sandbox_home"]
                 rel1_dir: Path = fx["rel_dir"]
 
-                # A. Push-only apply on a `consented` device refuses BEFORE any committed state, anchor, or host mutation.
+                # A. Push-only apply on a `consented` device refuses BEFORE any committed state, anchor, or host mutation
+                # (only coordination locks, uncommitted quarantine staging, and `rejects/` audit records may be written).
+                before_state = _snapshot_fs(state_dir)
                 before_anchor = _snapshot_fs(anchor_dir)
                 before_home = _snapshot_fs(sandbox_home)
                 with self.assertRaises(_DV.DeviceValidateError) as cm:
@@ -1730,9 +2174,18 @@ class TestAdversarialFailClosedRehearsal(unittest.TestCase):
                         now=NOW,
                     )
                 self.assertEqual(cm.exception.code, "consent_required")
-                self.assertFalse((ws / "unused-proj.json").exists())
-                self.assertFalse((state_dir / "current").exists())
-                self.assertFalse((state_dir / "hwm.json").exists())
+                self.assertFalse(os.path.lexists(ws / "unused-proj.json"))
+                added_unconsented = _assert_only_allowed_state_bookkeeping(
+                    self,
+                    before_state,
+                    _snapshot_fs(state_dir),
+                    allowed_added_exact=frozenset({"lock", "staging/.coord.lock", "quarantine"}),
+                    allowed_added_prefixes=("quarantine/", "rejects/reject-"),
+                    allowed_dir_mtime_only=frozenset({"__root__", "staging", "rejects"}),
+                )
+                self.assertTrue(any(p.startswith("rejects/reject-") for p in added_unconsented))
+                self.assertFalse(os.path.lexists(state_dir / "current"))
+                self.assertFalse(os.path.lexists(state_dir / "hwm.json"))
                 self.assertEqual(_snapshot_fs(anchor_dir), before_anchor)
                 self.assertEqual(_snapshot_fs(sandbox_home), before_home)
 
@@ -1832,6 +2285,9 @@ class TestAdversarialFailClosedRehearsal(unittest.TestCase):
                 )
 
                 t2 = NOW + datetime.timedelta(minutes=2)
+                snap_current_before_reject = _snapshot_fs(state_dir / "current")
+                snap_hwm_before_reject = _snapshot_fs(state_dir / "hwm.json")
+                anchor_before_reject = json.loads((anchor_dir / "anchor.json").read_text(encoding="utf-8"))
                 snap_home_before_reject = _snapshot_fs(sandbox_home)
                 p2 = _DV.propose_release(state_dir, release_source=rel2_dir, allow_same_fs_anchor=True, now=t2)
                 rej_rec = _sign_approval_record(
@@ -1854,231 +2310,283 @@ class TestAdversarialFailClosedRehearsal(unittest.TestCase):
                 )
                 rej_out = _DV.accept_release(state_dir, release_source=rel2_dir, record_bytes=rej_rec, allow_same_fs_anchor=True, now=t2)
                 self.assertEqual(rej_out["status"], "rejected")
+                self.assertEqual(_snapshot_fs(state_dir / "current"), snap_current_before_reject)
+                self.assertEqual(_snapshot_fs(state_dir / "hwm.json"), snap_hwm_before_reject)
                 self.assertEqual(_snapshot_fs(sandbox_home), snap_home_before_reject)
                 self.assertEqual(managed_file.read_bytes(), b"version = 1\n")
+                # Intended monotonic replay-anchor bookkeeping advances store_generation to persist the rejection.
+                anchor_after_reject = json.loads((anchor_dir / "anchor.json").read_text(encoding="utf-8"))
+                self.assertGreater(anchor_after_reject["store_generation"], anchor_before_reject["store_generation"])
+                doc_after_reject = _DV.doctor_device_state(state_dir, allow_same_fs_anchor=True, now=t2)
+                self.assertEqual(doc_after_reject["status"], "ok")
+                self.assertEqual(doc_after_reject["findings"], [])
+                with self.assertRaises(_DV.DeviceValidateError) as replay_cm:
+                    _DV.accept_release(state_dir, release_source=rel2_dir, record_bytes=rej_rec, allow_same_fs_anchor=True, now=t2)
+                self.assertEqual(replay_cm.exception.code, "unknown_or_consumed_nonce")
 
     def test_sibling_checkout_and_private_path_leakage_refused(self) -> None:
         """Refuse `$TENDCF_DIR` override, sibling-checkout path/symlink escapes, and cross-host private leaks."""
-        with tempfile.TemporaryDirectory(prefix="tendcf-b13-leak-") as td:
-            ws = Path(td).resolve()
-            os.chmod(ws, 0o700)
-            rev, tree = _init_clean_git_mirror(ws, ws / "tendcf-mirror")
-            policy_sha = _deterministic_policy_tar_sha256(POLICY_DIR)
-            _, owner_key = _ephemeral_keypair()
-            _, host_key_a = _ephemeral_keypair()
-            _, host_key_b = _ephemeral_keypair()
+        with _rehearsal_tempdir("tendcf-b13-leak-") as ws:
+            with _isolated_validator_env(ws):
+                rev, tree = _init_clean_git_mirror(ws, ws / "tendcf-mirror")
+                policy_sha = _deterministic_policy_tar_sha256(POLICY_DIR)
+                _, owner_key = _ephemeral_keypair()
+                _, host_key_a = _ephemeral_keypair()
+                _, host_key_b = _ephemeral_keypair()
 
-            sandbox_home = ws / "sandbox-home"
-            sandbox_home.mkdir(mode=0o755)
-            site_dir = ws / "site"
-            paths = _write_synthetic_site(
-                site_dir,
-                owner_key=owner_key,
-                policy_sha=policy_sha,
-                host_slug="rehearsal-mac",
-                host_key=host_key_a,
-                user_owner=CUR_USER,
-                user_group=CUR_GROUP,
-                user_home=os.fspath(sandbox_home),
-                tendcf_rev=rev,
-                tendcf_tree=tree,
-            )
-
-            # 1. Ambient `$TENDCF_DIR` override pointing at a sibling checkout is refused by Job A.
-            sibling_checkout = ws / "sibling-tendcf"
-            sibling_checkout.mkdir()
-            ja_override_out = ws / "ja-override"
-            res_env = _run_compiler(
-                ws,
-                [
-                    "release", "compile-fleet",
-                    "--site", os.fspath(site_dir),
-                    "--fleet", os.fspath(paths["fleet"]),
-                    "--site-lock", os.fspath(paths["lock"]),
-                    "--output-dir", os.fspath(ja_override_out),
-                    "--site-repo", SITE_REPO_URL,
-                    "--head-commit", "2" * 40,
-                    "--head-tree", "3" * 40,
-                    "--job-a-run-id", "leak-env-1",
-                ],
-                extra_env={"TENDCF_DIR": os.fspath(sibling_checkout)},
-                check=False,
-            )
-            self.assertNotEqual(res_env.returncode, 0)
-            self.assertIn("TENDCF_DIR", res_env.stderr + res_env.stdout)
-            self.assertFalse((ja_override_out / "job-a-manifest.json").exists())
-
-            # 2. Sibling private checkout symlink & traversal escape inside `user-scope.yml` refused without leaking secret bytes.
-            sibling_private = ws / "tendcf-private-sibling"
-            sibling_private.mkdir()
-            sibling_sentinel = "sibling-private-sentinel"
-            sentinel_file = sibling_private / "sentinel.txt"
-            sentinel_file.write_text(sibling_sentinel + "\n", encoding="utf-8")
-
-            # 2a. Symlink inside site/blobs pointing to sibling private checkout -> refused cleanly, sentinel never echoed.
-            blob_path = site_dir / "blobs" / "settings.toml"
-            blob_path.unlink()
-            blob_path.symlink_to(sentinel_file)
-            ja_sym_out = ws / "ja-sym"
-            res_sym = _run_compiler(
-                ws,
-                [
-                    "release", "compile-fleet",
-                    "--site", os.fspath(site_dir),
-                    "--fleet", os.fspath(paths["fleet"]),
-                    "--site-lock", os.fspath(paths["lock"]),
-                    "--output-dir", os.fspath(ja_sym_out),
-                    "--site-repo", SITE_REPO_URL,
-                    "--head-commit", "2" * 40,
-                    "--head-tree", "3" * 40,
-                    "--job-a-run-id", "leak-sym-1",
-                ],
-                check=False,
-            )
-            self.assertNotEqual(res_sym.returncode, 0)
-            self.assertNotIn(sibling_sentinel, res_sym.stderr + res_sym.stdout)
-            self.assertFalse((ja_sym_out / "job-a-manifest.json").exists())
-
-            # 2b. Relative `../` traversal to sibling private checkout -> refused cleanly, sentinel never echoed.
-            blob_path.unlink()
-            blob_path.write_bytes(b"clean = true\n")
-            us_text = (site_dir / "user-scope.yml").read_text(encoding="utf-8")
-            (site_dir / "user-scope.yml").write_text(
-                us_text.replace("source: blobs/settings.toml", "source: ../tendcf-private-sibling/sentinel.txt"),
-                encoding="utf-8",
-            )
-            ja_trav_out = ws / "ja-trav"
-            res_trav = _run_compiler(
-                ws,
-                [
-                    "release", "compile-fleet",
-                    "--site", os.fspath(site_dir),
-                    "--fleet", os.fspath(paths["fleet"]),
-                    "--site-lock", os.fspath(paths["lock"]),
-                    "--output-dir", os.fspath(ja_trav_out),
-                    "--site-repo", SITE_REPO_URL,
-                    "--head-commit", "2" * 40,
-                    "--head-tree", "3" * 40,
-                    "--job-a-run-id", "leak-trav-1",
-                ],
-                check=False,
-            )
-            self.assertNotEqual(res_trav.returncode, 0)
-            self.assertNotIn(sibling_sentinel, res_trav.stderr + res_trav.stdout)
-            self.assertFalse((ja_trav_out / "job-a-manifest.json").exists())
-
-            # 3. Cross-host private-value leakage inside a v11 blob refused by Gate 4 (`M1`) without echoing secret.
-            kr = _make_tuf_keyring(deterministic=False)
-            att_signer, att_key = _ephemeral_tuf_signer()
-            _, cer_key = _ephemeral_tuf_signer()
-            tr_p = ws / "site-trust-root.json"
-            tr_p.write_bytes(
-                _TUF.jcs_bytes(
-                    {
-                        "schema_version": 1,
-                        "tendcf": {"url": TENDCF_REPO_URL, "branches": ["master"]},
-                        "external_import": {"without_ai": "require-human-ack"},
-                        "ceremony_keys": [cer_key],
-                        "attestation_keys": [att_key],
-                    }
+                sandbox_home = ws / "sandbox-home"
+                sandbox_home.mkdir(mode=0o755)
+                site_dir = ws / "site"
+                paths = _write_synthetic_site(
+                    site_dir,
+                    owner_key=owner_key,
+                    policy_sha=policy_sha,
+                    host_slug="rehearsal-mac",
+                    host_key=host_key_a,
+                    user_owner=CUR_USER,
+                    user_group=CUR_GROUP,
+                    user_home=os.fspath(sandbox_home),
+                    tendcf_rev=rev,
+                    tendcf_tree=tree,
                 )
-            )
-            tuf_root_p = ws / "tuf-root.json"
-            tuf_root_p.write_bytes(kr["root_v1"])
 
-            host_b_secret = "SYNTHETIC-HOST-B-SECRET-TOKEN-4482"
-            leaked_blob = f"token = '{host_b_secret}'\n".encode("utf-8")
-            site_leak = ws / "site-leak"
-            paths_leak = _write_synthetic_site(
-                site_leak,
-                owner_key=owner_key,
-                policy_sha=policy_sha,
-                host_slug="host-a",
-                host_key=host_key_a,
-                user_owner=CUR_USER,
-                user_group=CUR_GROUP,
-                user_home=os.fspath(sandbox_home),
-                tendcf_rev=rev,
-                tendcf_tree=tree,
-                settings_content=leaked_blob,
-            )
-            # Add a second host `host-b` to fleet.yml (preserving 2-space list indentation under `hosts:`).
-            host_b_yaml = (
-                f"  - host: host-b\n"
-                f"    platform: macos\n"
-                f"    supervisor: launchd\n"
-                f'    host_key: "{host_key_b}"\n'
-                f"    device_trust: device-trust.json\n"
-                f"    users:\n"
-                f"      primary:\n"
-                f"        owner: {CUR_USER}\n"
-                f"        group: {CUR_GROUP}\n"
-                f'        home: "{os.fspath(sandbox_home)}"\n'
-            )
-            (site_leak / "fleet.yml").write_text(
-                (site_leak / "fleet.yml").read_text(encoding="utf-8") + host_b_yaml,
-                encoding="utf-8",
-            )
-            ja_leak = ws / "ja-cross-leak"
-            _run_compiler(
-                ws,
-                [
-                    "release", "compile-fleet",
-                    "--site", os.fspath(site_leak),
-                    "--fleet", os.fspath(paths_leak["fleet"]),
-                    "--site-lock", os.fspath(paths_leak["lock"]),
-                    "--output-dir", os.fspath(ja_leak),
-                    "--site-repo", SITE_REPO_URL,
-                    "--head-commit", "2" * 40,
-                    "--head-tree", "3" * 40,
-                    "--job-a-run-id", "leak-m1-1",
-                ],
-            )
-            bs_leak = ws / "bs-leak.json"
-            bs_leak.write_bytes(
-                _sign_jcs_attestation(
-                    {
-                        "schema_version": 1,
-                        "attestation_kind": "job-b-prime-first-release-bootstrap",
-                        "site_repo": SITE_REPO_URL,
-                        "head_commit": "2" * 40,
-                        "job_b_prime_run_id": "leak-bp-1",
-                        "tendcf_url": TENDCF_REPO_URL,
-                        "tendcf_branch": "master",
-                        "resolved_tendcf_rev": rev,
-                        "resolved_tendcf_tree": tree,
-                        "resolved_at": _TUF.format_utc_timestamp(NOW - datetime.timedelta(minutes=2)),
-                    },
-                    att_signer,
+                # 1. Ambient `$TENDCF_DIR` override pointing at a sibling checkout is refused by Job A.
+                sibling_checkout = ws / "sibling-tendcf"
+                sibling_checkout.mkdir()
+                ja_override_out = ws / "ja-override"
+                res_env = _run_compiler(
+                    ws,
+                    [
+                        "release", "compile-fleet",
+                        "--site", os.fspath(site_dir),
+                        "--fleet", os.fspath(paths["fleet"]),
+                        "--site-lock", os.fspath(paths["lock"]),
+                        "--output-dir", os.fspath(ja_override_out),
+                        "--site-repo", SITE_REPO_URL,
+                        "--head-commit", "2" * 40,
+                        "--head-tree", "3" * 40,
+                        "--job-a-run-id", "leak-env-1",
+                    ],
+                    extra_env={"TENDCF_DIR": os.fspath(sibling_checkout)},
+                    check=False,
                 )
-            )
-            with self.assertRaises(_RP.ReleasePipelineError) as leak_err:
-                _RP.run_job_b_prime(
-                    site_repo=SITE_REPO_URL,
-                    base_commit="1" * 40,
-                    head_commit="2" * 40,
-                    head_tree="3" * 40,
-                    job_b_prime_run_id="leak-bp-1",
-                    expected_job_a_run_id="leak-m1-1",
-                    expected_bootstrap_run_id="leak-bp-1",
-                    gate_tools_tendcf_rev=rev,
-                    expected_gate_tools_tree=tree,
-                    base_trust_root_path=tr_p,
-                    trusted_tuf_root_path=tuf_root_p,
-                    site_lock_path=paths_leak["lock"],
-                    manifest_path=ja_leak / "job-a-manifest.json",
-                    artifacts_dir=ja_leak,
-                    output_dir=ws / "jbp-leak",
-                    attestation_signer=att_signer,
-                    previous_release_version=0,
-                    first_release_bootstrap_path=bs_leak,
-                    plugins_toml_path=paths_leak["plugins"],
-                    pin_repos={"tendcf": ws / "tendcf-mirror"},
-                    host_private_values={host_key_a: ["host-a-only-val"], host_key_b: [host_b_secret]},
-                    now=NOW,
+                self.assertEqual(res_env.returncode, 1, res_env.stderr)
+                self.assertEqual(res_env.stdout, "")
+                self.assertIn("REFUSED", res_env.stderr)
+                self.assertIn("forbids $TENDCF_DIR override", res_env.stderr)
+                self.assertEqual(_snapshot_fs(ja_override_out), {"__root__": ("missing",)})
+
+                # 2. Sibling private checkout symlink & traversal escape inside `user-scope.yml` refused without leaking secret bytes.
+                sibling_private = ws / "tendcf-private-sibling"
+                sibling_private.mkdir()
+                sibling_sentinel = "sibling-private-sentinel"
+                sentinel_file = sibling_private / "sentinel.txt"
+                sentinel_file.write_text(sibling_sentinel + "\n", encoding="utf-8")
+
+                # 2a. Symlink inside site/blobs pointing to sibling private checkout -> refused cleanly, sentinel never echoed or written.
+                blob_path = site_dir / "blobs" / "settings.toml"
+                blob_path.unlink()
+                blob_path.symlink_to(sentinel_file)
+                ja_sym_out = ws / "ja-sym"
+                res_sym = _run_compiler(
+                    ws,
+                    [
+                        "release", "compile-fleet",
+                        "--site", os.fspath(site_dir),
+                        "--fleet", os.fspath(paths["fleet"]),
+                        "--site-lock", os.fspath(paths["lock"]),
+                        "--output-dir", os.fspath(ja_sym_out),
+                        "--site-repo", SITE_REPO_URL,
+                        "--head-commit", "2" * 40,
+                        "--head-tree", "3" * 40,
+                        "--job-a-run-id", "leak-sym-1",
+                    ],
+                    check=False,
                 )
-            self.assertIn("cross-host isolation failure", str(leak_err.exception))
-            self.assertNotIn(host_b_secret, str(leak_err.exception))
+                self.assertEqual(res_sym.returncode, 1, res_sym.stderr)
+                self.assertEqual(res_sym.stdout, "")
+                self.assertIn("REFUSED: job_a_compile_failed (compile_error)", res_sym.stderr)
+                self.assertNotIn(sibling_sentinel, res_sym.stderr + res_sym.stdout)
+                self.assertFalse(os.path.lexists(ja_sym_out / "job-a-manifest.json"))
+                self.assertEqual(_scan_tree_for_sentinel(ja_sym_out, sibling_sentinel), [])
+
+                # Also confirm standalone `tendcf compile` identifies the exact symlink confinement refusal (not an unrelated crash).
+                standalone_sym_goal = ws / "standalone-sym.goal.json"
+                res_sym_direct = _run_compiler(
+                    ws,
+                    [
+                        "compile",
+                        "--host", "rehearsal-mac",
+                        "--platform", "macos",
+                        "--supervisor", "launchd",
+                        "--host-key", host_key_a,
+                        "--device-trust", os.fspath(paths["trust"]),
+                        "--site", os.fspath(site_dir),
+                        "--user-home", f"primary={CUR_USER}:{CUR_GROUP}:{os.fspath(sandbox_home)}",
+                        "-o", os.fspath(standalone_sym_goal),
+                    ],
+                    check=False,
+                )
+                self.assertEqual(res_sym_direct.returncode, 1, res_sym_direct.stderr)
+                self.assertEqual(res_sym_direct.stdout, "")
+                self.assertIn("symlink component", res_sym_direct.stderr.lower())
+                self.assertNotIn(sibling_sentinel, res_sym_direct.stderr + res_sym_direct.stdout)
+                self.assertFalse(os.path.lexists(standalone_sym_goal))
+
+                # 2b. Relative `../` traversal to sibling private checkout -> refused cleanly, sentinel never echoed or written.
+                blob_path.unlink()
+                blob_path.write_bytes(b"clean = true\n")
+                us_text = (site_dir / "user-scope.yml").read_text(encoding="utf-8")
+                (site_dir / "user-scope.yml").write_text(
+                    us_text.replace("source: blobs/settings.toml", "source: ../tendcf-private-sibling/sentinel.txt"),
+                    encoding="utf-8",
+                )
+                ja_trav_out = ws / "ja-trav"
+                res_trav = _run_compiler(
+                    ws,
+                    [
+                        "release", "compile-fleet",
+                        "--site", os.fspath(site_dir),
+                        "--fleet", os.fspath(paths["fleet"]),
+                        "--site-lock", os.fspath(paths["lock"]),
+                        "--output-dir", os.fspath(ja_trav_out),
+                        "--site-repo", SITE_REPO_URL,
+                        "--head-commit", "2" * 40,
+                        "--head-tree", "3" * 40,
+                        "--job-a-run-id", "leak-trav-1",
+                    ],
+                    check=False,
+                )
+                self.assertEqual(res_trav.returncode, 1, res_trav.stderr)
+                self.assertEqual(res_trav.stdout, "")
+                self.assertIn("REFUSED: Site Model schema validation failed", res_trav.stderr)
+                self.assertIn("site-model#user_scope: /files/0: schema_violation", res_trav.stderr)
+                self.assertNotIn(sibling_sentinel, res_trav.stderr + res_trav.stdout)
+                self.assertFalse(os.path.lexists(ja_trav_out / "job-a-manifest.json"))
+                self.assertEqual(_scan_tree_for_sentinel(ja_trav_out, sibling_sentinel), [])
+
+                # 3. Cross-host private-value leakage inside a v11 blob refused by Gate 4 (`M1`) without echoing or writing secret.
+                kr = _make_tuf_keyring(deterministic=False)
+                att_signer, att_key = _ephemeral_tuf_signer()
+                _, cer_key = _ephemeral_tuf_signer()
+                tr_p = ws / "site-trust-root.json"
+                tr_p.write_bytes(
+                    _TUF.jcs_bytes(
+                        {
+                            "schema_version": 1,
+                            "tendcf": {"url": TENDCF_REPO_URL, "branches": ["master"]},
+                            "external_import": {"without_ai": "require-human-ack"},
+                            "ceremony_keys": [cer_key],
+                            "attestation_keys": [att_key],
+                        }
+                    )
+                )
+                tuf_root_p = ws / "tuf-root.json"
+                tuf_root_p.write_bytes(kr["root_v1"])
+
+                host_b_secret = "SYNTHETIC-HOST-B-SECRET-TOKEN-4482"
+                leaked_blob = f"token = '{host_b_secret}'\n".encode("utf-8")
+                site_leak = ws / "site-leak"
+                paths_leak = _write_synthetic_site(
+                    site_leak,
+                    owner_key=owner_key,
+                    policy_sha=policy_sha,
+                    host_slug="host-a",
+                    host_key=host_key_a,
+                    user_owner=CUR_USER,
+                    user_group=CUR_GROUP,
+                    user_home=os.fspath(sandbox_home),
+                    tendcf_rev=rev,
+                    tendcf_tree=tree,
+                    settings_content=leaked_blob,
+                )
+                # Add a second host `host-b` to fleet.yml (preserving 2-space list indentation under `hosts:`).
+                host_b_yaml = (
+                    f"  - host: host-b\n"
+                    f"    platform: macos\n"
+                    f"    supervisor: launchd\n"
+                    f'    host_key: "{host_key_b}"\n'
+                    f"    device_trust: device-trust.json\n"
+                    f"    users:\n"
+                    f"      primary:\n"
+                    f"        owner: {CUR_USER}\n"
+                    f"        group: {CUR_GROUP}\n"
+                    f'        home: "{os.fspath(sandbox_home)}"\n'
+                )
+                (site_leak / "fleet.yml").write_text(
+                    (site_leak / "fleet.yml").read_text(encoding="utf-8") + host_b_yaml,
+                    encoding="utf-8",
+                )
+                ja_leak = ws / "ja-cross-leak"
+                _run_compiler(
+                    ws,
+                    [
+                        "release", "compile-fleet",
+                        "--site", os.fspath(site_leak),
+                        "--fleet", os.fspath(paths_leak["fleet"]),
+                        "--site-lock", os.fspath(paths_leak["lock"]),
+                        "--output-dir", os.fspath(ja_leak),
+                        "--site-repo", SITE_REPO_URL,
+                        "--head-commit", "2" * 40,
+                        "--head-tree", "3" * 40,
+                        "--job-a-run-id", "leak-m1-1",
+                    ],
+                )
+                bs_leak = ws / "bs-leak.json"
+                bs_leak.write_bytes(
+                    _sign_jcs_attestation(
+                        {
+                            "schema_version": 1,
+                            "attestation_kind": "job-b-prime-first-release-bootstrap",
+                            "site_repo": SITE_REPO_URL,
+                            "head_commit": "2" * 40,
+                            "job_b_prime_run_id": "leak-bp-1",
+                            "tendcf_url": TENDCF_REPO_URL,
+                            "tendcf_branch": "master",
+                            "resolved_tendcf_rev": rev,
+                            "resolved_tendcf_tree": tree,
+                            "resolved_at": _TUF.format_utc_timestamp(NOW - datetime.timedelta(minutes=2)),
+                        },
+                        att_signer,
+                    )
+                )
+                jbp_leak_out = ws / "jbp-leak"
+                cap_stdout = io.StringIO()
+                cap_stderr = io.StringIO()
+                with (
+                    contextlib.redirect_stdout(cap_stdout),
+                    contextlib.redirect_stderr(cap_stderr),
+                    self.assertRaises(_RP.ReleasePipelineError) as leak_err,
+                ):
+                    _RP.run_job_b_prime(
+                        site_repo=SITE_REPO_URL,
+                        base_commit="1" * 40,
+                        head_commit="2" * 40,
+                        head_tree="3" * 40,
+                        job_b_prime_run_id="leak-bp-1",
+                        expected_job_a_run_id="leak-m1-1",
+                        expected_bootstrap_run_id="leak-bp-1",
+                        gate_tools_tendcf_rev=rev,
+                        expected_gate_tools_tree=tree,
+                        base_trust_root_path=tr_p,
+                        trusted_tuf_root_path=tuf_root_p,
+                        site_lock_path=paths_leak["lock"],
+                        manifest_path=ja_leak / "job-a-manifest.json",
+                        artifacts_dir=ja_leak,
+                        output_dir=jbp_leak_out,
+                        attestation_signer=att_signer,
+                        previous_release_version=0,
+                        first_release_bootstrap_path=bs_leak,
+                        plugins_toml_path=paths_leak["plugins"],
+                        pin_repos={"tendcf": ws / "tendcf-mirror"},
+                        host_private_values={host_key_a: ["host-a-only-val"], host_key_b: [host_b_secret]},
+                        now=NOW,
+                    )
+                self.assertIn("cross-host isolation failure", str(leak_err.exception))
+                self.assertNotIn(host_b_secret, str(leak_err.exception))
+                self.assertNotIn(host_b_secret, cap_stdout.getvalue())
+                self.assertNotIn(host_b_secret, cap_stderr.getvalue())
+                self.assertEqual(_scan_tree_for_sentinel(jbp_leak_out, host_b_secret), [])
 
 
 # ---------------------------------------------------------------------------
@@ -2087,7 +2595,7 @@ class TestAdversarialFailClosedRehearsal(unittest.TestCase):
 
 
 class TestCleanMachineReproducibility(unittest.TestCase):
-    """Compiling twice in two distinct clean temp workspaces yields byte-identical goals and projections."""
+    """Compiling twice in two distinct clean temp workspaces yields byte-identical goals, artifacts, and projections."""
 
     def test_two_clean_workspaces_produce_byte_identical_v11_goals_and_projections(self) -> None:
         _, owner_key = _ephemeral_keypair(bytes([0x71]) * 32)
@@ -2096,54 +2604,80 @@ class TestCleanMachineReproducibility(unittest.TestCase):
         logical_target_home = "/Users/rehearsal"
         tendcf_rev = "a" * 40
         tendcf_tree = "b" * 40
+        settings_bytes = b"mode = 'rehearsal-v1'\n"
+        expected_blob_hex = hashlib.sha256(settings_bytes).hexdigest()
+        expected_blob_rel = f"targets/blobs/sha256-{expected_blob_hex}"
 
         outputs: list[dict[str, bytes]] = []
         for label in ("workspace-alpha", "workspace-beta"):
-            with tempfile.TemporaryDirectory(prefix=f"tendcf-b13-repro-{label}-") as td:
-                ws = Path(td).resolve()
-                site_dir = ws / "site"
-                paths = _write_synthetic_site(
-                    site_dir,
-                    owner_key=owner_key,
-                    policy_sha=policy_sha,
-                    host_slug="rehearsal-mac",
-                    host_key=host_key,
-                    user_owner="rehearsal",
-                    user_group="staff",
-                    user_home=logical_target_home,
-                    tendcf_rev=tendcf_rev,
-                    tendcf_tree=tendcf_tree,
-                )
-                ja_out = ws / "job-a"
-                _run_compiler(
-                    ws,
-                    [
-                        "release", "compile-fleet",
-                        "--site", os.fspath(site_dir),
-                        "--fleet", os.fspath(paths["fleet"]),
-                        "--site-lock", os.fspath(paths["lock"]),
-                        "--output-dir", os.fspath(ja_out),
-                        "--site-repo", SITE_REPO_URL,
-                        "--head-commit", "c" * 40,
-                        "--head-tree", "d" * 40,
-                        "--job-a-run-id", "repro-run-1",
-                    ],
-                )
-                manifest_bytes = (ja_out / "job-a-manifest.json").read_bytes()
-                manifest = _TUF.parse_canonical_json_bytes(manifest_bytes, label="repro manifest")
-                goal_bytes = (ja_out / "targets" / "rehearsal-mac.goal.json").read_bytes()
-                goal_doc = _TUF.parse_canonical_json_bytes(goal_bytes, label="repro goal")
-                self.assertEqual(goal_doc["schema_version"], 11)
-                proj_bytes = _project_v11_goal(goal_doc, staged_root="/var/db/tendcf")
-                self.assertEqual(_PROJECTOR.validate_projection(proj_bytes, schema_version=11), [])
+            with _rehearsal_tempdir(f"tendcf-b13-repro-{label}-") as ws:
+                with _isolated_validator_env(ws):
+                    site_dir = ws / "site"
+                    paths = _write_synthetic_site(
+                        site_dir,
+                        owner_key=owner_key,
+                        policy_sha=policy_sha,
+                        host_slug="rehearsal-mac",
+                        host_key=host_key,
+                        user_owner="rehearsal",
+                        user_group="staff",
+                        user_home=logical_target_home,
+                        tendcf_rev=tendcf_rev,
+                        tendcf_tree=tendcf_tree,
+                        settings_content=settings_bytes,
+                    )
+                    ja_out = ws / "job-a"
+                    _run_compiler(
+                        ws,
+                        [
+                            "release", "compile-fleet",
+                            "--site", os.fspath(site_dir),
+                            "--fleet", os.fspath(paths["fleet"]),
+                            "--site-lock", os.fspath(paths["lock"]),
+                            "--output-dir", os.fspath(ja_out),
+                            "--site-repo", SITE_REPO_URL,
+                            "--head-commit", "c" * 40,
+                            "--head-tree", "d" * 40,
+                            "--job-a-run-id", "repro-run-1",
+                        ],
+                    )
+                    manifest_bytes = (ja_out / "job-a-manifest.json").read_bytes()
+                    manifest = _TUF.parse_canonical_json_bytes(manifest_bytes, label="repro manifest")
+                    goal_rel = "targets/rehearsal-mac.goal.json"
+                    policy_rel = "targets/policy-tree.tar"
+                    goal_bytes = (ja_out / goal_rel).read_bytes()
+                    goal_doc = _TUF.parse_canonical_json_bytes(goal_bytes, label="repro goal")
+                    self.assertEqual(goal_doc["schema_version"], 11)
+                    tree_entries = goal_doc["domains"]["rehearsal-files"]["entries"]["artifact-tree"]
+                    self.assertEqual(set(tree_entries.keys()), {"rehearsal-pack"})
+                    expected_tree_sha = tree_entries["rehearsal-pack"]["sha256"]
+                    expected_tree_rel = f"targets/trees/sha256-{expected_tree_sha.split(':', 1)[1]}.tar"
 
-                captured: dict[str, bytes] = {
-                    "job-a-manifest.json": manifest_bytes,
-                    "projection": proj_bytes,
-                }
-                for rel_art in sorted(manifest["artifacts"]):
-                    captured[rel_art] = (ja_out / rel_art).read_bytes()
-                outputs.append(captured)
+                    # Independently verify the expected artifact set against both manifest and on-disk files.
+                    expected_artifacts = {goal_rel, policy_rel, expected_blob_rel, expected_tree_rel}
+                    self.assertEqual(set(manifest["artifacts"].keys()), expected_artifacts)
+                    self.assertEqual(manifest["artifacts"][policy_rel]["sha256"], policy_sha)
+                    self.assertEqual(manifest["artifacts"][expected_blob_rel]["sha256"], f"sha256:{expected_blob_hex}")
+
+                    def _raise_walk_err(exc: OSError) -> None:
+                        raise exc
+
+                    actual_disk_files: set[str] = set()
+                    for dirpath, dirnames, filenames in os.walk(ja_out, onerror=_raise_walk_err):
+                        dirnames.sort()
+                        for fname in sorted(filenames):
+                            fpath = Path(dirpath) / fname
+                            self.assertFalse(fpath.is_symlink(), f"unexpected symlink in Job A output: {fpath}")
+                            actual_disk_files.add(fpath.relative_to(ja_out).as_posix())
+                    self.assertEqual(actual_disk_files, {"job-a-manifest.json"} | expected_artifacts)
+
+                    proj_bytes = _project_v11_goal(goal_doc, staged_root="/var/db/tendcf")
+                    self.assertEqual(_PROJECTOR.validate_projection(proj_bytes, schema_version=11), [])
+
+                    captured: dict[str, bytes] = {"projection": proj_bytes}
+                    for rel_file in sorted(actual_disk_files):
+                        captured[rel_file] = (ja_out / rel_file).read_bytes()
+                    outputs.append(captured)
 
         self.assertEqual(set(outputs[0].keys()), set(outputs[1].keys()))
         for key in sorted(outputs[0].keys()):
