@@ -247,22 +247,33 @@ def test_launchd_plist_migration_full_schema_and_name_only_env() -> None:
         "launchd": {"domain": "user-gui", "run_at_load": True, "keep_alive": False}
     }
 
-    # F6: Machine-checkable launchd-writers.yml delta emitted for adopted Darwin label.
+    # F6 / N2: Machine-checkable contract_version=2 launchd-writers.yml fragment emitted for adopted Darwin label.
     assert plan.adopt_entries["launchd_writers_delta"] == {
-        "contract_version": 1,
+        "advisory_legacy_writer_must_not_cover": True,
+        "contract_version": 2,
+        "domain": {
+            "comprehensive": False,
+            "description": "Stage 12 migrated scheduled jobs for domain 'sched-ops' on host 'workstation.example.invalid'.",
+            "opt_out_reason": "not-yet-migrated",
+        },
         "writers": [
             {
                 "label": "com.example.synthetic.backup",
-                "legacy_writer_must_not_cover": True,
                 "writer": "cfengine",
             }
         ],
     }
 
-    # Validate emitted Site Models and Goal File domains against real tendcf JSON Schemas.
+    # Validate emitted Site Models, launchd-writers fragment, and Goal File domains against real tendcf JSON Schemas.
     schemas = Schemas(SCHEMA_DIR)
     assert schemas.errors("services.schema.json", plan.adopt_entries["services_site_model"]) == []
     assert schemas.errors("user-scope.schema.json", plan.adopt_entries["user_scope_site_model"]) == []
+    lw_frag = {
+        "contract_version": plan.adopt_entries["launchd_writers_delta"]["contract_version"],
+        "domain": plan.adopt_entries["launchd_writers_delta"]["domain"],
+        "writers": plan.adopt_entries["launchd_writers_delta"]["writers"],
+    }
+    assert schemas.errors("launchd-writers.schema.json", lw_frag) == []
 
     goal_doc = _wrap_goal_file(
         supervisor="launchd",
@@ -1993,28 +2004,44 @@ def test_r1_f3_f4_systemd_oneshot_static_and_launchd_log_and_default_session() -
 def test_r1_f5_f7_f8_flag_pair_secrets_dup_plist_keys_and_manifest_hardening(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    # F5: Separate flag-value secret arguments in launchd and crontab refused without echoing value.
+    # F5: Separate flag-value and `=` secret arguments (including hyphenated flags tested individually)
+    # in launchd and crontab are refused without echoing values.
     pw_val = "plain" + "SecretPass99"
     key_val = "abcd1234" + "efgh5678"
-    plist_flag_secret = _plist_bytes(
-        {
-            "Label": "com.example.synthetic.flagsec",
-            "ProgramArguments": ["/usr/local/bin/tool", "--password", pw_val, "--api-key", key_val],
-            "RunAtLoad": True,
-        }
-    )
-    with pytest.raises(EmbeddedSecretError) as exc_l:
-        parse_launchd_plist(plist_flag_secret, source_path=MAC_AGENT_SRC, target=_darwin_target())
-    assert pw_val not in str(exc_l.value)
-    assert key_val not in str(exc_l.value)
-
-    with pytest.raises(EmbeddedSecretError) as exc_c:
-        parse_crontab(
-            f"0 3 * * * /usr/local/bin/tool --password {pw_val}\n",
-            source_path=MAC_CRON_SRC,
-            target=_darwin_target(),
+    for flag_args in (
+        ["--password", pw_val],
+        ["--api-key", key_val],
+        [f"--api-key={key_val}"],
+        ["--access-key", key_val],
+        ["--private-key", key_val],
+    ):
+        plist_flag_secret = _plist_bytes(
+            {
+                "Label": "com.example.synthetic.flagsec",
+                "ProgramArguments": ["/usr/local/bin/tool", *flag_args],
+                "RunAtLoad": True,
+            }
         )
-    assert pw_val not in str(exc_c.value)
+        with pytest.raises(EmbeddedSecretError) as exc_l:
+            parse_launchd_plist(plist_flag_secret, source_path=MAC_AGENT_SRC, target=_darwin_target())
+        assert pw_val not in str(exc_l.value)
+        assert key_val not in str(exc_l.value)
+
+    for cron_args in (
+        f"--password {pw_val}",
+        f"--api-key {key_val}",
+        f"--api-key={key_val}",
+        f"--access-key {key_val}",
+        f"--private-key {key_val}",
+    ):
+        with pytest.raises(EmbeddedSecretError) as exc_c:
+            parse_crontab(
+                f"0 3 * * * /usr/local/bin/tool {cron_args}\n",
+                source_path=MAC_CRON_SRC,
+                target=_darwin_target(),
+            )
+        assert pw_val not in str(exc_c.value)
+        assert key_val not in str(exc_c.value)
 
     # F7: Duplicate XML <key> in launchd plist refused with DuplicateScheduleError.
     dup_xml = (

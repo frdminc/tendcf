@@ -94,7 +94,7 @@ MAX_SERVICE_ID_LENGTH = 128
 ALLOWED_PLATFORMS: frozenset[str] = frozenset({"darwin", "linux"})
 ALLOWED_COVERAGES: frozenset[str] = frozenset({"not-yet-migrated", "comprehensive"})
 ALLOWED_SYSTEMD_RESTARTS: frozenset[str] = frozenset({"no", "on-failure", "always"})
-ALLOWED_SYSTEMD_TYPES: frozenset[str] = frozenset({"oneshot", "simple"})
+# Note: systemd user-scope schedules currently route to `not_migrated` until Linux user-scope channel exists.
 
 PLATFORM_TO_SITE_PLATFORM: Mapping[str, str] = {
     "darwin": "macos",
@@ -841,7 +841,7 @@ def _validate_executable_argv0(argv0: str, *, field_name: str, for_systemd: bool
 
 
 def _is_secret_env_key(key: str) -> bool:
-    upper = key.upper()
+    upper = key.upper().replace("-", "_")
     if upper == "PWD" or upper == "OLDPWD":
         return False
     tokens = set(re.split(r"[^A-Z0-9]+", upper))
@@ -2533,14 +2533,16 @@ def plan_schedule_migration(
             },
         }
 
-    # F6: Emit explicit `launchd-writers.yml` delta for adopted Darwin labels so N5
-    # single-writer handback is machine-checkable alongside checklist Steps 1 and 3.
+    # F6 / N2: Emit explicit `launchd-writers.yml` contract_version=2 fragment for adopted
+    # Darwin labels so N5 single-writer handback is schema-valid alongside checklist Steps 1 and 3.
+    # Note: exact labels under an existing site prefix still require operator merge review.
     launchd_writers_delta: dict[str, Any] = {
-        "contract_version": 1,
+        "advisory_legacy_writer_must_not_cover": True,
+        "contract_version": 2,
+        "domain": dict(domain_cov_site),
         "writers": [
             {
                 "label": uid,
-                "legacy_writer_must_not_cover": True,
                 "writer": "cfengine",
             }
             for uid in sorted(goal_service_entries, key=lambda s: s.encode("utf-8"))
