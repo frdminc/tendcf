@@ -2146,3 +2146,589 @@ def test_n2_cli_requires_user_and_exposes_secret_policy_and_user_scope_flags(
     assert "custom-files" in payload["site_model"]["user_scope"]["domains"]
     assert "custom-bundle" in payload["site_model"]["user_scope"]["bundles"]
     assert payload["site_model"]["user_scope"]["files"][0]["user"] == "bob"
+
+
+# ---------------------------------------------------------------------------
+# Regression tests: R2 Opus Low/Nit follow-ups (R2-L1..L5, R2-N1, R2-N2)
+# ---------------------------------------------------------------------------
+
+_SYNTH_GHS_TOKEN = "ghs_" + "ZYXWVUTSRQPONMLK" + "9876"
+_SYNTH_SK_TOKEN = "sk-" + "proj-" + "synthkey" + "1234567890"
+_SYNTH_SK_RAW = "sk-" + "synth0123456789ab"
+_SYNTH_AWS_KEY = "AKIA" + "SYNTH012" + "3456789A"
+_SYNTH_SLACK_TOKEN = "xoxb-" + "12345678" + "-synth99"
+_SYNTH_JWT_TOKEN = (
+    "eyJ" + "syntheticHDR" + "."
+    + "eyJ" + "syntheticPLD" + "."
+    + "sig" + "syntheticSIG99"
+)
+_SYNTH_HEX_PUBKEY = "0123456789abcdef" * 4
+_SYNTH_PRIV_PEM = (
+    "-----" + "BEGIN ED25519 PRIVATE KEY" + "-----\n"
+    "SYNTHETIC\n"
+    "-----" + "END ED25519 PRIVATE KEY" + "-----\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("raw_path", "must_not_contain"),
+    [
+        ("programs.prefix_" + _SYNTH_GH_TOKEN + ".enable", _SYNTH_GH_TOKEN),
+        ("programs.prefix" + _SYNTH_GH_TOKEN + ".enable", _SYNTH_GH_TOKEN),
+        ("programs.svc" + _SYNTH_GHS_TOKEN + ".enable", _SYNTH_GHS_TOKEN),
+        ("programs.prefix_" + _SYNTH_SK_RAW + ".enable", _SYNTH_SK_RAW),
+        ("programs.prefix" + _SYNTH_SK_TOKEN + ".enable", _SYNTH_SK_TOKEN),
+        ("programs.prefix" + _SYNTH_AWS_KEY + "_suf.enable", _SYNTH_AWS_KEY),
+        ("programs.prefix" + _SYNTH_SLACK_TOKEN + ".enable", _SYNTH_SLACK_TOKEN),
+        ("programs.prefix_" + _SYNTH_JWT_TOKEN + ".enable", "syntheticPLD"),
+    ],
+)
+def test_r2_l1_opaque_option_path_redacts_glued_secret_tokens(
+    raw_path: str,
+    must_not_contain: str,
+) -> None:
+    redacted = nix_importer._opaque_option_path(raw_path)
+    assert must_not_contain not in redacted
+    assert "<redacted-segment>" in redacted
+
+
+def test_r2_l1_opaque_option_path_preserves_benign_disk_and_task_names() -> None:
+    assert (
+        nix_importer._opaque_option_path("systemd.services.disk-full-guard-monitor.serviceConfig")
+        == "systemd.services.disk-full-guard-monitor.serviceConfig"
+    )
+    assert (
+        nix_importer._opaque_option_path("home.file..config/task-configuration/app.toml")
+        == "home.file..config/task-configuration/app.toml"
+    )
+
+
+@pytest.mark.parametrize(
+    ("platform", "scope", "snapshot", "sentinel"),
+    [
+        (
+            "linux",
+            "user",
+            {
+                "systemd": {
+                    "user": {
+                        "services": {
+                            "svc_" + _SYNTH_GH_TOKEN: {
+                                "serviceConfig": {"ExecStart": "/usr/local/bin/worker"}
+                            }
+                        }
+                    }
+                }
+            },
+            _SYNTH_GH_TOKEN,
+        ),
+        (
+            "linux",
+            "user",
+            {
+                "systemd": {
+                    "user": {
+                        "services": {
+                            "svc" + _SYNTH_AWS_KEY: {
+                                "serviceConfig": {"ExecStart": "/usr/local/bin/worker"}
+                            }
+                        }
+                    }
+                }
+            },
+            _SYNTH_AWS_KEY,
+        ),
+        (
+            "darwin",
+            "user",
+            {
+                "launchd": {
+                    "user": {
+                        "agents": {
+                            "agent_" + _SYNTH_SK_RAW: {
+                                "serviceConfig": {"ProgramArguments": ["/usr/local/bin/worker"]}
+                            }
+                        }
+                    }
+                }
+            },
+            _SYNTH_SK_RAW,
+        ),
+        (
+            "darwin",
+            "user",
+            {
+                "home": {
+                    "file": {
+                        ".config/safe/cfg.toml": {
+                            "target": ".config/dir_" + _SYNTH_GH_TOKEN + "/cfg.toml",
+                            "text": "ok = true\n",
+                        }
+                    }
+                }
+            },
+            _SYNTH_GH_TOKEN,
+        ),
+        (
+            "darwin",
+            "user",
+            {
+                "home": {
+                    "file": {
+                        ".config/dir_" + _SYNTH_SLACK_TOKEN + "/cfg.toml": {
+                            "text": "ok = true\n",
+                        }
+                    }
+                }
+            },
+            _SYNTH_SLACK_TOKEN,
+        ),
+        (
+            "linux",
+            "host",
+            {
+                "environment": {
+                    "etc": {
+                        "synth/file_" + _SYNTH_GH_TOKEN + ".conf": {
+                            "text": "ok = true\n",
+                        }
+                    }
+                }
+            },
+            _SYNTH_GH_TOKEN,
+        ),
+    ],
+)
+def test_r2_l1_secret_shaped_derived_names_and_paths_routed_through_secret_policy(
+    platform: str,
+    scope: str,
+    snapshot: dict[str, Any],
+    sentinel: str,
+) -> None:
+    with pytest.raises(SecretFieldRefusedError) as exc:
+        import_nix_snapshot(snapshot, platform=platform, scope=scope)
+    assert exc.value.code == "secret_field_refused"
+    assert sentinel not in str(exc.value)
+
+    res_nc = import_nix_snapshot(
+        snapshot,
+        options=ImportOptions(platform=platform, scope=scope, secret_policy="not_carried"),
+    )
+    assert res_nc.services_doc["services"] == []
+    assert res_nc.systemd_metadata == {}
+    assert res_nc.staged_files == {}
+    assert res_nc.user_scope_doc is None
+    assert any(e.reason == "secret_field_refused" for e in res_nc.not_carried)
+    assert sentinel not in res_nc.to_json()
+    assert sentinel not in res_nc.to_yaml()
+    assert res_nc.nix_module is not None
+    assert sentinel not in res_nc.nix_module
+
+
+_SYNTH_PW_PART = "synthpw" + "8842"
+
+
+@pytest.mark.parametrize(
+    ("label", "argv"),
+    [
+        ("curl-dash-u-sep", ["/usr/bin/curl", "-u", "alice:" + _SYNTH_PW_PART]),
+        ("curl-dash-u-glued", ["/usr/bin/curl", "-ualice:" + _SYNTH_PW_PART]),
+        ("curl-dash-u-eq", ["/usr/bin/curl", "-u=alice:" + _SYNTH_PW_PART]),
+        ("curl-dash-u-empty-user", ["/usr/bin/curl", "-u", ":" + _SYNTH_PW_PART]),
+        ("curl-user-sep", ["/usr/bin/curl", "--user", "alice:" + _SYNTH_PW_PART]),
+        ("curl-user-eq", ["/usr/bin/curl", "--user=alice:" + _SYNTH_PW_PART]),
+        ("curl-proxy-user-sep", ["/usr/bin/curl", "--proxy-user", "bob:" + _SYNTH_PW_PART]),
+        ("curl-proxy-user-eq", ["/usr/bin/curl", "--proxy-user=bob:" + _SYNTH_PW_PART]),
+        ("mysql-dash-p-glued", ["/usr/bin/mysql", "-u", "alice", "-p" + _SYNTH_PW_PART]),
+        ("mysql-dash-p-sep", ["/usr/bin/mysql", "-u", "alice", "-p", _SYNTH_PW_PART]),
+        ("mysql-dash-p-eq", ["/usr/bin/mysql", "-p=" + _SYNTH_PW_PART]),
+        ("mariadb-dash-p-glued", ["/usr/bin/mariadb", "-p" + _SYNTH_PW_PART]),
+        ("sshpass-dash-p-sep", ["/usr/bin/sshpass", "-p", _SYNTH_PW_PART, "ssh", "alice@host"]),
+        ("redis-cli-dash-a-sep", ["/usr/bin/redis-cli", "-a", _SYNTH_PW_PART]),
+        ("redis-cli-dash-a-glued", ["/usr/bin/redis-cli", "-a" + _SYNTH_PW_PART]),
+        ("redis-cli-dash-a-eq", ["/usr/bin/redis-cli", "-a=" + _SYNTH_PW_PART]),
+        ("pg-dump-dash-p-sep", ["/usr/bin/pg_dump", "-p", _SYNTH_PW_PART]),
+        ("pg-isready-dash-p-glued", ["/usr/bin/pg_isready", "-p" + _SYNTH_PW_PART]),
+    ],
+)
+def test_r2_l2_argv_short_flag_and_user_pass_creds_refused_without_echo(
+    label: str,
+    argv: list[str],
+) -> None:
+    snapshot = {
+        "systemd": {
+            "user": {
+                "services": {
+                    "client": {
+                        "serviceConfig": {"ExecStart": argv},
+                    }
+                }
+            }
+        }
+    }
+    with pytest.raises(SecretFieldRefusedError) as exc:
+        import_nix_snapshot(snapshot, platform="linux", scope="user")
+    assert exc.value.code == "secret_field_refused", label
+    assert _SYNTH_PW_PART not in str(exc.value), label
+
+    res_nc = import_nix_snapshot(
+        snapshot,
+        options=ImportOptions(platform="linux", scope="user", secret_policy="not_carried"),
+    )
+    assert res_nc.services_doc["services"] == [], label
+    assert _SYNTH_PW_PART not in res_nc.to_json(), label
+    assert any(e.reason == "secret_field_refused" for e in res_nc.not_carried), label
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["/usr/bin/curl", "-u", "alice"],
+        ["/usr/bin/curl", "--user", "alice"],
+        ["/usr/bin/curl", "-u", "alice:"],
+        ["/usr/bin/mysql", "-u", "alice", "-p"],
+        ["/usr/bin/mysql", "-u", "alice", "-p", ""],
+        ["/usr/bin/mysql", "-u", "alice", "-p", "-h", "db.example.invalid"],
+        ["/usr/bin/mysql", "--port=3306"],
+        ["/usr/bin/custom-server", "-p", "8080"],
+        ["/usr/bin/custom-server", "-a", "mode"],
+    ],
+)
+def test_r2_l2_non_secret_short_flags_allowed(argv: list[str]) -> None:
+    snapshot = {
+        "systemd": {
+            "user": {
+                "services": {
+                    "client": {"serviceConfig": {"ExecStart": argv}},
+                }
+            }
+        }
+    }
+    res = import_nix_snapshot(snapshot, platform="linux", scope="user")
+    assert [s["name"] for s in res.services_doc["services"]] == ["client"]
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["/usr/local/bin/app", "--password-file", "/run/secrets/db-pass"],
+        ["/usr/local/bin/app", "--token-file=/run/secrets/api-tok"],
+        ["/usr/local/bin/app", "--api_path", "/run/secrets/api"],
+        ["/usr/local/bin/app", "--auth-path=/run/secrets/auth"],
+        ["/usr/local/bin/app", "--credential_dir", "/var/lib/creds"],
+        ["/usr/local/bin/app", "--secret-dir=/run/secrets"],
+        ["/usr/local/bin/app", "--ssh-key", "/etc/ssh/id_ed25519"],
+        ["/usr/local/bin/app", "--ssh-key=/etc/ssh/id_ed25519"],
+        ["/usr/local/bin/app", "--public-key", _SYNTH_HEX_PUBKEY],
+    ],
+)
+def test_r2_l3_path_reference_flags_and_public_key_allowed(
+    argv: list[str],
+    schemas: Schemas,
+) -> None:
+    snapshot = {
+        "launchd": {
+            "user": {
+                "agents": {
+                    "runner": {
+                        "serviceConfig": {
+                            "Label": "com.example.synthetic.runner",
+                            "ProgramArguments": argv,
+                        }
+                    }
+                }
+            }
+        }
+    }
+    res = import_nix_snapshot(snapshot, platform="darwin", scope="user")
+    _validate_result_against_schemas(res, schemas)
+    assert [s["name"] for s in res.services_doc["services"]] == ["runner"]
+
+
+@pytest.mark.parametrize(
+    ("argv", "sentinel"),
+    [
+        (["/usr/local/bin/app", "--password-file", "rel/secret-val"], "secret-val"),
+        (["/usr/local/bin/app", "--ssh-key", "inline-key-value"], "inline-key-value"),
+        (["/usr/local/bin/app", "--password-file", "/run/secrets/" + _SYNTH_GH_TOKEN], _SYNTH_GH_TOKEN),
+    ],
+)
+def test_r2_l3_non_path_or_secret_bearing_path_flags_still_refused(
+    argv: list[str],
+    sentinel: str,
+) -> None:
+    snapshot = {
+        "launchd": {
+            "user": {
+                "agents": {
+                    "runner": {
+                        "serviceConfig": {
+                            "Label": "com.example.synthetic.runner",
+                            "ProgramArguments": argv,
+                        }
+                    }
+                }
+            }
+        }
+    }
+    with pytest.raises(SecretFieldRefusedError) as exc:
+        import_nix_snapshot(snapshot, platform="darwin", scope="user")
+    assert exc.value.code == "secret_field_refused"
+    assert sentinel not in str(exc.value)
+
+
+def test_r2_l3_public_key_material_allowed_but_private_or_secret_key_refused(
+    schemas: Schemas,
+) -> None:
+    safe_snapshot = {
+        "home": {
+            "file": {
+                ".config/synthetic/trust.toml": {
+                    "text": (
+                        f'public_key = "{_SYNTH_HEX_PUBKEY}"\n'
+                        f'ssh_public_key = "{_SYNTH_HEX_PUBKEY}"\n'
+                        f'auth_public_key = "{_SYNTH_HEX_PUBKEY}"\n'
+                    ),
+                },
+                ".config/synthetic/trust.json": {
+                    "text": json.dumps({"publicKey": _SYNTH_HEX_PUBKEY}),
+                },
+            }
+        },
+        "systemd": {
+            "user": {
+                "services": {
+                    "verifier": {
+                        "serviceConfig": {
+                            "ExecStart": "/usr/local/bin/verifier",
+                            "Environment": [f"PUBLIC_KEY={_SYNTH_HEX_PUBKEY}"],
+                        }
+                    }
+                }
+            }
+        },
+    }
+    res = import_nix_snapshot(safe_snapshot, platform="linux", scope="user")
+    _validate_result_against_schemas(res, schemas)
+    assert len(res.staged_files) == 2
+
+    priv_in_pubkey = {
+        "home": {
+            "file": {
+                ".config/synthetic/bad.json": {
+                    "text": json.dumps({"public_key": _SYNTH_PRIV_PEM}),
+                }
+            }
+        }
+    }
+    with pytest.raises(SecretFieldRefusedError) as exc1:
+        import_nix_snapshot(priv_in_pubkey, platform="linux", scope="user")
+    assert "SYNTHETIC" not in str(exc1.value)
+
+    secret_suffix = {
+        "home": {
+            "file": {
+                ".config/synthetic/bad2.toml": {
+                    "text": 'public_key_secret = "' + _SYNTH_PW_PART + '"\n',
+                }
+            }
+        }
+    }
+    with pytest.raises(SecretFieldRefusedError) as exc2:
+        import_nix_snapshot(secret_suffix, platform="linux", scope="user")
+    assert _SYNTH_PW_PART not in str(exc2.value)
+
+
+def test_r2_l4_single_writer_disclosure_covers_darwin_host_etc_and_linux_user_systemd(
+    schemas: Schemas,
+) -> None:
+    darwin_etc = import_nix_snapshot(
+        {"environment": {"etc": {"synthetic/app.conf": {"text": "mode = ok\n"}}}},
+        platform="darwin",
+        scope="host",
+    )
+    _validate_result_against_schemas(darwin_etc, schemas)
+    assert darwin_etc.single_writer_disclosure is not None
+    assert "Mode 1 single-writer" in darwin_etc.single_writer_disclosure
+
+    darwin_etc_refused = import_nix_snapshot(
+        {"environment": {"etc": {"sudoers.d/alice": {"text": "synthetic\n"}}}},
+        platform="darwin",
+        scope="host",
+    )
+    assert darwin_etc_refused.single_writer_disclosure is None
+
+    linux_user_svc = import_nix_snapshot(
+        {
+            "systemd": {
+                "user": {
+                    "services": {
+                        "hm-agent": {"serviceConfig": {"ExecStart": "/usr/local/bin/hm-agent"}}
+                    }
+                }
+            }
+        },
+        platform="linux",
+        scope="user",
+    )
+    _validate_result_against_schemas(linux_user_svc, schemas)
+    assert linux_user_svc.single_writer_disclosure is not None
+    assert "Mode 1 single-writer" in linux_user_svc.single_writer_disclosure
+
+    linux_host_only = import_nix_snapshot(
+        {
+            "systemd": {
+                "services": {
+                    "sys-svc": {"serviceConfig": {"ExecStart": "/usr/local/bin/sys-svc"}}
+                }
+            },
+            "environment": {"etc": {"synthetic/sys.conf": {"text": "ok = true\n"}}},
+        },
+        platform="linux",
+        scope="host",
+    )
+    _validate_result_against_schemas(linux_host_only, schemas)
+    assert linux_host_only.single_writer_disclosure is None
+
+
+@pytest.mark.parametrize(
+    "etc_rel",
+    [
+        "ld.so.preload",
+        "ld.so.conf",
+        "ld.so.conf.d/custom.conf",
+        "sudo.conf",
+        "doas.conf",
+        "polkit-1/rules.d/10-admin.rules",
+        "POLKIT-1/rules.d/20-upper.rules",
+        "security/limits.conf",
+        "systemd/system/evil.service",
+        "crontab",
+        "cron.d/job",
+        "profile",
+        "profile.d/env.sh",
+        "zshenv",
+        "zprofile",
+        "bashrc",
+        "BASHRC",
+        "krb5.keytab",
+    ],
+)
+def test_r2_l5_expanded_host_etc_refusal_floor(etc_rel: str) -> None:
+    snapshot = {"environment": {"etc": {etc_rel: {"text": "synthetic\n"}}}}
+    res = import_nix_snapshot(snapshot, platform="linux", scope="host")
+    assert res.user_scope_doc is None
+    assert res.staged_files == {}
+    assert [(e.option_path, e.reason) for e in res.not_carried] == [
+        (f"environment.etc.{etc_rel}", "privileged_scope_refused")
+    ]
+
+
+@pytest.mark.parametrize("reserved", ["device-trust", "supervision"])
+def test_r2_n1_reserved_privileged_names_refused_on_bundles(reserved: str) -> None:
+    with pytest.raises(NixImportError) as exc1:
+        import_nix_snapshot({}, platform="darwin", scope="user", bundle=reserved)
+    assert exc1.value.code == "reserved_privileged_name"
+
+    with pytest.raises(NixImportError) as exc2:
+        import_nix_snapshot({}, platform="darwin", scope="user", user_scope_bundle=reserved)
+    assert exc2.value.code == "reserved_privileged_name"
+
+
+def test_r2_n2_ownership_marker_sha256_refuses_hand_edited_managed_files(
+    tmp_path: Path,
+) -> None:
+    import hashlib
+
+    out_dir = tmp_path / "hashed-out"
+    snap1 = {
+        "home": {
+            "file": {
+                ".config/synthetic/a.toml": {"text": "a = 1\n"},
+            }
+        }
+    }
+    res1 = import_nix_snapshot(snap1, platform="darwin", scope="user")
+    write_import_output(res1, out_dir, output_format="yaml", write_nix=True)
+
+    marker = json.loads((out_dir / nix_importer.OUTPUT_OWNERSHIP_MARKER).read_text(encoding="utf-8"))
+    assert set(marker["managed_file_hashes"].keys()) == set(marker["managed_files"])
+    staged = out_dir / "files/home/.config/synthetic/a.toml"
+    expected_sha = hashlib.sha256(b"a = 1\n").hexdigest()
+    assert marker["managed_file_hashes"]["files/home/.config/synthetic/a.toml"] == expected_sha
+
+    # 1. Hand-edit a managed file that would be overwritten -> refused before any mutation.
+    staged.write_text("a = 999 # hand-edited\n", encoding="utf-8")
+    snap2 = {"home": {"file": {".config/synthetic/a.toml": {"text": "a = 2\n"}}}}
+    res2 = import_nix_snapshot(snap2, platform="darwin", scope="user")
+    with pytest.raises(NixImportError) as exc_overwrite:
+        write_import_output(res2, out_dir, output_format="yaml", write_nix=True)
+    assert exc_overwrite.value.code == "managed_file_modified"
+    assert staged.read_text(encoding="utf-8") == "a = 999 # hand-edited\n"
+
+    # 2. Hand-edit a stale managed file that would be removed -> refused before removal/write.
+    res_empty = import_nix_snapshot({}, platform="darwin", scope="user")
+    with pytest.raises(NixImportError) as exc_stale:
+        write_import_output(res_empty, out_dir, output_format="json", write_nix=False)
+    assert exc_stale.value.code == "managed_file_modified"
+    assert staged.read_text(encoding="utf-8") == "a = 999 # hand-edited\n"
+    assert not (out_dir / "services.json").exists()
+
+    # 3. Corrupted marker hash table fails closed with invalid_ownership_marker.
+    bad_out = tmp_path / "bad-marker"
+    bad_out.mkdir()
+    (bad_out / nix_importer.OUTPUT_OWNERSHIP_MARKER).write_text(
+        json.dumps(
+            {
+                "importer_version": 1,
+                "managed_files": ["services.yml"],
+                "managed_file_hashes": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(NixImportError) as exc_marker:
+        write_import_output(res_empty, bad_out, output_format="yaml")
+    assert exc_marker.value.code == "invalid_ownership_marker"
+
+
+def test_r2_n2_lone_regular_ds_store_allowed_without_clobbering_real_files(
+    tmp_path: Path,
+) -> None:
+    res = import_nix_snapshot({}, platform="darwin", scope="user")
+
+    # 1. Lone regular .DS_Store succeeds and remains untouched and unmanaged.
+    lone_dir = tmp_path / "lone-ds"
+    lone_dir.mkdir()
+    ds = lone_dir / ".DS_Store"
+    ds.write_bytes(b"synthetic-ds-store")
+    write_import_output(res, lone_dir, output_format="yaml")
+    assert ds.read_bytes() == b"synthetic-ds-store"
+    marker = json.loads((lone_dir / nix_importer.OUTPUT_OWNERSHIP_MARKER).read_text(encoding="utf-8"))
+    assert ".DS_Store" not in marker["managed_files"]
+    assert ".DS_Store" not in marker["managed_file_hashes"]
+    assert (lone_dir / "services.yml").is_file()
+
+    # 2. .DS_Store alongside a real file without marker still refuses.
+    mixed_dir = tmp_path / "mixed-ds"
+    mixed_dir.mkdir()
+    (mixed_dir / ".DS_Store").write_bytes(b"ds")
+    real = mixed_dir / "notes.txt"
+    real.write_text("keep\n", encoding="utf-8")
+    with pytest.raises(NixImportError) as exc_mixed:
+        write_import_output(res, mixed_dir, output_format="yaml")
+    assert exc_mixed.value.code == "unmanaged_output_dir"
+    assert real.read_text(encoding="utf-8") == "keep\n"
+    assert not (mixed_dir / "services.yml").exists()
+
+    # 3. Symlinked lone .DS_Store still refuses.
+    sym_target = tmp_path / "ds-target"
+    sym_target.write_bytes(b"target")
+    sym_dir = tmp_path / "sym-ds"
+    sym_dir.mkdir()
+    (sym_dir / ".DS_Store").symlink_to(sym_target)
+    with pytest.raises(NixImportError) as exc_sym:
+        write_import_output(res, sym_dir, output_format="yaml")
+    assert exc_sym.value.code == "unmanaged_output_dir"
+    assert sym_target.read_bytes() == b"target"
+    assert not (sym_dir / "services.yml").exists()
