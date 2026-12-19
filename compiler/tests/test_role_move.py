@@ -612,47 +612,75 @@ def test_shared_entries_and_shared_bundle_interlock_preserved_on_from_host(
         },
     )
 
-    plan = plan_role_move(
-        fleet,
-        "log-archive",
-        "host-a.example.invalid",
-        "host-b.example.invalid",
-        singleton=True,
-        schemas=schemas,
-    )
-    p1, p2 = plan.phases
-    p1_entries = p1.candidate.proposed_goal_file["domains"]["supervision"]["entries"]
-    # Exclusive entry tombstoned on host-a:
-    assert p1_entries["service"]["com.example.log-archive"] == {"state": "absent"}
-    # Shared service, remaining role service, and shared-bundle interlock STAY PRESENT on host-a!
-    assert p1_entries["service"]["com.example.shared-spool"]["state"] == "present"
-    assert p1_entries["service"]["com.example.backup-sink"]["state"] == "present"
-    assert p1_entries["interlock"]["archive-disk-ready"]["state"] == "present"
-
-    preserved_ids = {e["entry_id"] for e in p1.candidate.change_summary.preserved_shared}
-    assert "com.example.shared-spool" in preserved_ids
-    assert "archive-disk-ready" in preserved_ids
-
-    # Destination host-b gets log-archive, shared-spool, AND archive-disk-ready!
-    p2_entries = p2.candidate.proposed_goal_file["domains"]["supervision"]["entries"]
-    assert p2_entries["service"]["com.example.log-archive"]["state"] == "present"
-    assert p2_entries["service"]["com.example.shared-spool"]["state"] == "present"
-    assert p2_entries["interlock"]["archive-disk-ready"]["state"] == "present"
-
-    assert _cross_file_findings(schema_lint, p1.candidate.proposed_goal_file) == []
-    assert _cross_file_findings(schema_lint, p2.candidate.proposed_goal_file) == []
-
-    # Adversarial check: attempting to tombstone the shared entry is refused fail-closed!
-    bad_from = copy.deepcopy(p1.candidate.proposed_goal_file)
-    bad_from["domains"]["supervision"]["entries"]["service"]["com.example.shared-spool"] = {
-        "state": "absent"
-    }
-    with pytest.raises(RoleMoveError) as exc_info:
+    # F1: For a singleton role (no_dual_active), a shared service that must remain present on
+    # host-a while activating on host-b MUST be refused fail-closed!
+    with pytest.raises(RoleMoveError) as exc_singleton_shared:
         plan_role_move(
             fleet,
             "log-archive",
             "host-a.example.invalid",
             "host-b.example.invalid",
+            singleton=True,
+            schemas=schemas,
+        )
+    assert "singleton_shared_service_dual_active" in exc_singleton_shared.value.codes
+    assert "dual_active_detected" in exc_singleton_shared.value.codes
+
+    # For a non-singleton (stateless / cutover-paired) role, shared services and shared-bundle
+    # interlocks stay present on host-a while activating on host-b.
+    fleet_stateless = FleetSnapshot(
+        hosts=fleet.hosts,
+        roles={
+            "log-archive": FleetRole(
+                name="log-archive", main="host-a.example.invalid", singleton=False
+            ),
+            "backup-sink": FleetRole(name="backup-sink", main="host-a.example.invalid"),
+        },
+    )
+    plan = plan_role_move(
+        fleet_stateless,
+        "log-archive",
+        "host-a.example.invalid",
+        "host-b.example.invalid",
+        singleton=False,
+        transition_mode=TRANSITION_CUTOVER_PAIRED,
+        schemas=schemas,
+    )
+    p1_activate, p2_retire = plan.phases
+    p2_entries = p2_retire.candidate.proposed_goal_file["domains"]["supervision"]["entries"]
+    # Exclusive entry tombstoned on host-a:
+    assert p2_entries["service"]["com.example.log-archive"] == {"state": "absent"}
+    # Shared service, remaining role service, and shared-bundle interlock STAY PRESENT on host-a!
+    assert p2_entries["service"]["com.example.shared-spool"]["state"] == "present"
+    assert p2_entries["service"]["com.example.backup-sink"]["state"] == "present"
+    assert p2_entries["interlock"]["archive-disk-ready"]["state"] == "present"
+
+    preserved_ids = {e["entry_id"] for e in p2_retire.candidate.change_summary.preserved_shared}
+    assert "com.example.shared-spool" in preserved_ids
+    assert "archive-disk-ready" in preserved_ids
+
+    # Destination host-b gets log-archive, shared-spool, AND archive-disk-ready!
+    p1_entries = p1_activate.candidate.proposed_goal_file["domains"]["supervision"]["entries"]
+    assert p1_entries["service"]["com.example.log-archive"]["state"] == "present"
+    assert p1_entries["service"]["com.example.shared-spool"]["state"] == "present"
+    assert p1_entries["interlock"]["archive-disk-ready"]["state"] == "present"
+
+    assert _cross_file_findings(schema_lint, p1_activate.candidate.proposed_goal_file) == []
+    assert _cross_file_findings(schema_lint, p2_retire.candidate.proposed_goal_file) == []
+
+    # Adversarial check: attempting to tombstone the shared entry is refused fail-closed!
+    bad_from = copy.deepcopy(p2_retire.candidate.proposed_goal_file)
+    bad_from["domains"]["supervision"]["entries"]["service"]["com.example.shared-spool"] = {
+        "state": "absent"
+    }
+    with pytest.raises(RoleMoveError) as exc_info:
+        plan_role_move(
+            fleet_stateless,
+            "log-archive",
+            "host-a.example.invalid",
+            "host-b.example.invalid",
+            singleton=False,
+            transition_mode=TRANSITION_CUTOVER_PAIRED,
             proposed_from_goal=bad_from,
             schemas=schemas,
         )
@@ -1571,12 +1599,14 @@ def test_cli_plan_and_verify_roundtrip(tmp_path: Path) -> None:
     assert parsed["phases"][0]["action"] == "retire"
     assert parsed["phases"][1]["action"] == "activate"
 
-    # Verify via module subprocess (`python -m tendcf.role_move verify ...`).
+    # Verify via module subprocess (`python -B -m tendcf.role_move verify ...`).
     env = dict(os.environ)
     env["PYTHONPATH"] = str(COMPILER_ROOT)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     proc = subprocess.run(
         [
             sys.executable,
+            "-B",
             "-m",
             "tendcf.role_move",
             "verify",
@@ -3854,4 +3884,86 @@ def test_drain_gap_warning_includes_destination_consumer_and_skips_cutover_paire
         transition_mode=TRANSITION_CUTOVER_PAIRED,
         schemas=schemas,
     )
-    assert plan_paired.warnings == ()
+    assert not any("service:log-archive" in w for w in plan_paired.warnings)
+    assert any("expected_singleton=False" in w for w in plan_paired.warnings)
+
+
+def test_r2_roles_data_patch_unknown_role_entries_and_unrelated_idempotent_from_host(
+    schemas: Schemas,
+) -> None:
+    """R2 regressions: digest-bound roles_data_patch (F2), unknown role_entries (F3), unrelated idempotent from_host (F5)."""
+    fleet = _base_log_archive_fleet()
+    plan = plan_role_move(
+        fleet,
+        "log-archive",
+        "host-a.example.invalid",
+        "host-b.example.invalid",
+        singleton=True,
+        schemas=schemas,
+    )
+    assert plan.roles_data_patch == {
+        "apply_before_next_compile": True,
+        "new_backups": [],
+        "new_main": "host-b.example.invalid",
+        "old_backups": ["host-b.example.invalid"],
+        "old_main": "host-a.example.invalid",
+        "peers": [],
+        "role": "log-archive",
+    }
+    assert verify_role_move_plan(fleet, plan.to_dict(), schemas=schemas) == plan.plan_sha256
+
+    # F3: unknown role name in host.role_entries is refused fail-closed as invalid_fleet.
+    bad_hosts = dict(fleet.hosts)
+    src = bad_hosts["host-a.example.invalid"]
+    bad_hosts["host-a.example.invalid"] = FleetHost(
+        name=src.name,
+        platform=src.platform,
+        supervisor=src.supervisor,
+        key=src.key,
+        goal_file=src.goal_file,
+        role_entries={**dict(src.role_entries), "ghost-role": ()},
+        provides=src.provides,
+    )
+    with pytest.raises(RoleMoveError) as exc_ghost:
+        plan_role_move(
+            FleetSnapshot(hosts=bad_hosts, roles=fleet.roles),
+            "log-archive",
+            "host-a.example.invalid",
+            "host-b.example.invalid",
+            schemas=schemas,
+        )
+    assert "invalid_fleet" in exc_ghost.value.codes
+
+    # F3: nonexistent entry ref in direct_entries is refused fail-closed as invalid_fleet.
+    bad_hosts_ref = dict(fleet.hosts)
+    bad_hosts_ref["host-a.example.invalid"] = FleetHost(
+        name=src.name,
+        platform=src.platform,
+        supervisor=src.supervisor,
+        key=src.key,
+        goal_file=src.goal_file,
+        role_entries=src.role_entries,
+        direct_entries=(RoleEntryRef("supervision", "service", "com.example.does-not-exist"),),
+        provides=src.provides,
+    )
+    with pytest.raises(RoleMoveError) as exc_ref:
+        plan_role_move(
+            FleetSnapshot(hosts=bad_hosts_ref, roles=fleet.roles),
+            "log-archive",
+            "host-a.example.invalid",
+            "host-b.example.invalid",
+            schemas=schemas,
+        )
+    assert "invalid_fleet" in exc_ref.value.codes
+
+    # F5: allow_idempotent=True refuses an unrelated from_host (client-c never held log-archive).
+    with pytest.raises(RoleMoveError) as exc_idem:
+        plan_role_move(
+            fleet,
+            "log-archive",
+            "client-c.example.invalid",
+            "host-a.example.invalid",
+            allow_idempotent=True,
+            schemas=schemas,
+        )
+    assert "unrelated_from_host" in exc_idem.value.codes

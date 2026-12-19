@@ -34,14 +34,20 @@ control-node lockstep or split-brain"; ``architecture-DEFINITIVE-v3.md`` §7,
      shared with another remaining role or direct host declaration on
      ``from_host`` are preserved untouched.
 
-Emits RFC 8785 (JCS) canonical JSON with a deterministic ``plan_sha256`` digest
-and a standalone CLI (``python -m tendcf.role_move plan|verify ...``).
+Emits RFC 8785 (JCS) canonical JSON with a deterministic ``plan_sha256`` digest,
+an explicit digest-covered ``roles_data_patch`` (which MUST be applied to the
+Site Model's ``roles.yml`` before the next ordinary compile so the role is not
+re-activated on ``from_host``), and a standalone CLI
+(``python -m tendcf.role_move plan|verify ...``; not yet wired into ``tendcf``'s
+top-level ``cli.py``; phase ``prerequisites`` and ``completion_gates`` are
+declarative labels until a future executor binds them).
 """
 
 from __future__ import annotations
 
 import argparse
 import copy
+import errno
 import hashlib
 import json
 import os
@@ -217,6 +223,7 @@ class FleetSnapshot:
     hosts: Mapping[str, FleetHost]
     roles: Mapping[str, FleetRole]
     site_model: SiteModel | None = None
+    host_specs: Mapping[str, HostSpec] | None = None
 
 
 @dataclass(frozen=True)
@@ -373,6 +380,7 @@ class RoleMovePlan:
     warnings: tuple[str, ...]
     plan_sha256: str
     canonical_json: bytes
+    roles_data_patch: Mapping[str, Any] = field(default_factory=dict)
     portable_to_entries: Mapping[str, Mapping[str, Mapping[str, dict[str, Any]]]] | None = None
 
     def to_dict(self, *, include_digest: bool = True) -> dict[str, Any]:
@@ -385,6 +393,7 @@ class RoleMovePlan:
             "plan_schema_version": self.plan_schema_version,
             "privilege_flags": [f.to_dict() for f in self.privilege_flags],
             "role_name": self.role_name,
+            "roles_data_patch": copy.deepcopy(dict(self.roles_data_patch)),
             "singleton": self.singleton,
             "split_brain_invariant": self.split_brain_invariant,
             "to_host": self.to_host,
@@ -484,34 +493,64 @@ def _strict_json_loads(raw: str | bytes, *, label: str) -> Any:
 
 
 def _read_regular_file_bounded(path: Path, *, label: str) -> bytes:
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
-        st = os.lstat(path)
+        fd = os.open(os.fspath(path), flags)
     except OSError as exc:
+        if exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", errno.ELOOP)):
+            raise RoleMoveError(
+                [f"{label} must be a real non-symlink regular file: {path}"],
+                codes=("unsafe_path",),
+            ) from exc
         raise RoleMoveError(
-            [f"cannot inspect {label} {path}: {exc}"], codes=("io_error",)
+            [f"cannot open {label} {path}: {exc}"], codes=("io_error",)
         ) from exc
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        raise RoleMoveError(
-            [f"{label} must be a real non-symlink regular file: {path}"],
-            codes=("unsafe_path",),
-        )
-    if st.st_size > MAX_INPUT_BYTES:
-        raise RoleMoveError(
-            [f"{label} exceeds maximum size of {MAX_INPUT_BYTES} bytes: {path}"],
-            codes=("file_too_large",),
-        )
     try:
-        raw = path.read_bytes()
-    except OSError as exc:
-        raise RoleMoveError(
-            [f"cannot read {label} {path}: {exc}"], codes=("io_error",)
-        ) from exc
-    if len(raw) > MAX_INPUT_BYTES:
-        raise RoleMoveError(
-            [f"{label} exceeds maximum size of {MAX_INPUT_BYTES} bytes: {path}"],
-            codes=("file_too_large",),
-        )
-    return raw
+        try:
+            st = os.fstat(fd)
+        except OSError as exc:
+            raise RoleMoveError(
+                [f"cannot inspect {label} {path}: {exc}"], codes=("io_error",)
+            ) from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise RoleMoveError(
+                [f"{label} must be a real non-symlink regular file: {path}"],
+                codes=("unsafe_path",),
+            )
+        if st.st_size > MAX_INPUT_BYTES:
+            raise RoleMoveError(
+                [f"{label} exceeds maximum size of {MAX_INPUT_BYTES} bytes: {path}"],
+                codes=("file_too_large",),
+            )
+        chunks: list[bytes] = []
+        total = 0
+        try:
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_INPUT_BYTES:
+                    raise RoleMoveError(
+                        [f"{label} exceeds maximum size of {MAX_INPUT_BYTES} bytes: {path}"],
+                        codes=("file_too_large",),
+                    )
+                chunks.append(chunk)
+        except OSError as exc:
+            raise RoleMoveError(
+                [f"cannot read {label} {path}: {exc}"], codes=("io_error",)
+            ) from exc
+        return b"".join(chunks)
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def _write_output_file_atomic(out_path: Path, payload_bytes: bytes) -> None:
@@ -1675,6 +1714,42 @@ def _validate_fleet(fleet: FleetSnapshot, *, schemas: Schemas) -> None:
                 findings.append(f"host {hname!r}: invalid token {tok!r}")
                 codes.append("invalid_fleet")
 
+        host_domains = host.goal_file.get("domains") if isinstance(host.goal_file, dict) else None
+        for rk, rrefs in sorted(host.role_entries.items()):
+            if rk not in fleet.roles:
+                findings.append(
+                    f"host {hname!r}: role_entries references unknown role {rk!r}"
+                )
+                codes.append("invalid_fleet")
+            if isinstance(host_domains, dict) and not gf_findings:
+                for ref in rrefs:
+                    dom_obj = host_domains.get(ref.domain)
+                    ent = (
+                        (dom_obj.get("entries") or {}).get(ref.kind, {}).get(ref.entry_id)
+                        if isinstance(dom_obj, dict)
+                        else None
+                    )
+                    if not isinstance(ent, dict):
+                        findings.append(
+                            f"host {hname!r}: role_entries[{rk!r}] ref "
+                            f"{ref.domain}/{ref.kind}/{ref.entry_id!r} not found in baseline goal file"
+                        )
+                        codes.append("invalid_fleet")
+        if isinstance(host_domains, dict) and not gf_findings:
+            for ref in host.direct_entries:
+                dom_obj = host_domains.get(ref.domain)
+                ent = (
+                    (dom_obj.get("entries") or {}).get(ref.kind, {}).get(ref.entry_id)
+                    if isinstance(dom_obj, dict)
+                    else None
+                )
+                if not isinstance(ent, dict):
+                    findings.append(
+                        f"host {hname!r}: direct_entries ref "
+                        f"{ref.domain}/{ref.kind}/{ref.entry_id!r} not found in baseline goal file"
+                    )
+                    codes.append("invalid_fleet")
+
     for rname, role in sorted(fleet.roles.items()):
         if not isinstance(rname, str) or not IDENTIFIER_RE.match(rname) or len(rname) > MAX_IDENTIFIER_LENGTH:
             findings.append(f"invalid role name {rname!r}")
@@ -2191,7 +2266,11 @@ def build_fleet_from_site_model(
                     if isinstance(rendered, dict) and rendered.get("state") == "present":
                         us_ref = RoleEntryRef(domain=dom, kind=goal_kind, entry_id=eid)
                         if is_role:
-                            assert isinstance(rec_role, str)
+                            if not isinstance(rec_role, str):
+                                raise RoleMoveError(
+                                    [f"host {hname!r}: invalid non-string role {rec_role!r} in user_scope"],
+                                    codes=("invalid_fleet",),
+                                )
                             per_role_refs.setdefault(rec_role, []).append(us_ref)
                         if is_direct:
                             direct_refs.append(us_ref)
@@ -2255,7 +2334,12 @@ def build_fleet_from_site_model(
             service_provides=s_provs,
         )
 
-    fleet = FleetSnapshot(hosts=hosts, roles=roles, site_model=model)
+    fleet = FleetSnapshot(
+        hosts=hosts,
+        roles=roles,
+        site_model=model,
+        host_specs=dict(host_specs),
+    )
     _validate_fleet(fleet, schemas=effective_schemas)
     return fleet
 
@@ -3928,7 +4012,11 @@ def plan_role_move(
     # Trust-tier floor check (roles.schema.json: consented device must never acquire higher role).
     if role.trust_tier_required is not None:
         dst_tier = _extract_host_trust_tier(dst.goal_file)
-        assert dst_tier is not None
+        if dst_tier is None or dst_tier not in TRUST_TIER_RANK:
+            raise RoleMoveError(
+                [f"destination host {dst.name!r} baseline missing valid trust_tier"],
+                codes=("invalid_fleet",),
+            )
         if TRUST_TIER_RANK[dst_tier] < TRUST_TIER_RANK[role.trust_tier_required]:
             raise RoleMoveError(
                 [
@@ -3937,6 +4025,16 @@ def plan_role_move(
                 ],
                 codes=("trust_tier_insufficient",),
             )
+
+    roles_data_patch: dict[str, Any] = {
+        "apply_before_next_compile": role.main != to_host,
+        "new_backups": [h for h in role.backups if h != to_host],
+        "new_main": to_host,
+        "old_backups": list(role.backups),
+        "old_main": role.main,
+        "peers": list(role.peers),
+        "role": role_name,
+    }
 
     # Explicit idempotency check when role.main is already to_host.
     if role.main == to_host:
@@ -3981,13 +4079,46 @@ def plan_role_move(
             dst_retained=dst_retained,
             effective_singleton=effective_singleton,
         )
+        # Verify from_host is a credible prior holder (in backups/peers, listed in role_entries,
+        # or carrying an explicit absent tombstone for at least one exclusive role ref).
+        dst_exclusive = dst_owned - dst_retained
+        src_domains_idem = src.goal_file.get("domains") or {}
+        src_has_tombstone = any(
+            isinstance(
+                (src_domains_idem.get(ref.domain) or {})
+                .get("entries", {})
+                .get(ref.kind, {})
+                .get(ref.entry_id),
+                dict,
+            )
+            and (src_domains_idem.get(ref.domain) or {})
+            .get("entries", {})
+            .get(ref.kind, {})
+            .get(ref.entry_id, {})
+            .get("state")
+            == "absent"
+            for ref in dst_exclusive
+        )
+        if not (
+            from_host in role.backups
+            or from_host in role.peers
+            or role_name in src.role_entries
+            or src_has_tombstone
+        ):
+            raise RoleMoveError(
+                [
+                    f"source host {from_host!r} has no prior-holder evidence for role {role_name!r} "
+                    "(not in role backups/peers, no role_entries, and no absent tombstone)"
+                ],
+                codes=("unrelated_from_host", "not_converged"),
+            )
         if effective_singleton:
             _check_third_host_exclusivity(
                 fleet=fleet,
                 role=role,
                 from_host_name=from_host,
                 to_host_name=to_host,
-                active_exclusive_refs=dst_owned - dst_retained,
+                active_exclusive_refs=dst_exclusive,
                 active_supervisor=dst.supervisor,
             )
         _verify_interlocks_intact(
@@ -3996,6 +4127,12 @@ def plan_role_move(
             role_name=role.name,
             to_host_name=dst.name,
         )
+        idem_warnings: list[str] = []
+        if role.singleton is None and not effective_singleton:
+            idem_warnings.append(
+                f"role {role_name!r} does not pin singleton=false in fleet; "
+                "verify_role_move_plan requires expected_singleton=False / --no-singleton"
+            )
         return _finalize_plan(
             role_name=role_name,
             from_host=from_host,
@@ -4012,7 +4149,8 @@ def plan_role_move(
             interlocks_preserved=tuple(sorted(dst_interlocks)),
             peer_trust_advisories=(),
             privilege_flags=(),
-            warnings=(),
+            warnings=tuple(idem_warnings),
+            roles_data_patch=roles_data_patch,
         )
 
     if role.main != from_host:
@@ -4077,8 +4215,13 @@ def plan_role_move(
     shared_refs = role_owned_refs & retained_other_roles_refs
     exclusive_refs = role_owned_refs - shared_refs
 
-    # Refuse a singleton move if its singleton entry/service must stay on from_host (no retirement possible).
+    # Refuse a singleton move if any role-owned service stays active on from_host
+    # (which would leave that service dual-active on from_host and to_host under no_dual_active).
     if effective_singleton:
+        shared_services = sorted(
+            (r for r in shared_refs if r.kind == "service"),
+            key=lambda r: r.as_key(),
+        )
         has_any_exclusive_tombstoneable = any(
             r.kind in TOMBSTONEABLE_KINDS for r in exclusive_refs
         )
@@ -4092,6 +4235,18 @@ def plan_role_move(
                     "or another role on the source host (Phase 1 cannot establish absence)"
                 ],
                 codes=("singleton_cannot_retire", "dual_active_detected"),
+            )
+        if shared_services:
+            shared_desc = ", ".join(
+                f"{r.domain}/{r.kind}/{r.entry_id}" for r in shared_services
+            )
+            raise RoleMoveError(
+                [
+                    f"singleton role {role_name!r} cannot satisfy no_dual_active: shared "
+                    f"service(s) ({shared_desc}) remain active on {from_host!r} while "
+                    f"activating on {to_host!r}. Split shared services or declare singleton=false."
+                ],
+                codes=("singleton_shared_service_dual_active", "dual_active_detected"),
             )
         _check_third_host_exclusivity(
             fleet=fleet,
@@ -4156,6 +4311,11 @@ def plan_role_move(
         target_tree=target_tree,
         drain_then_activate=(resolved_mode == TRANSITION_DRAIN_THEN_ACTIVATE),
     )
+    if role.singleton is None and not effective_singleton:
+        warnings.append(
+            f"role {role_name!r} does not pin singleton=false in fleet; "
+            "verify_role_move_plan requires expected_singleton=False / --no-singleton"
+        )
 
     # Build (or verify caller-supplied) retire candidate for from_host and activate candidate for to_host.
     from_cov_override = validated_cov_overrides.get(from_host)
@@ -4266,6 +4426,115 @@ def plan_role_move(
         role_name=role.name,
         to_host_name=dst.name,
     )
+
+    # Post-construction split-brain invariant verification: under drain-then-activate
+    # (no_dual_active), NO role-owned service may be state='present' on BOTH endpoints.
+    if resolved_mode == TRANSITION_DRAIN_THEN_ACTIVATE:
+        from_doms_post = final_from_goal.get("domains") or {}
+        to_doms_post = final_to_goal.get("domains") or {}
+        for dom, kinds in sorted(target_tree.items()):
+            for eid in sorted(kinds.get("service") or {}):
+                f_ent = (
+                    (from_doms_post.get(dom) or {})
+                    .get("entries", {})
+                    .get("service", {})
+                    .get(eid)
+                )
+                t_ent = (
+                    (to_doms_post.get(dom) or {})
+                    .get("entries", {})
+                    .get("service", {})
+                    .get(eid)
+                )
+                if (
+                    isinstance(f_ent, dict)
+                    and f_ent.get("state") == "present"
+                    and isinstance(t_ent, dict)
+                    and t_ent.get("state") == "present"
+                ):
+                    raise RoleMoveError(
+                        [
+                            f"no_dual_active violated: {dom}/service/{eid!r} remains "
+                            f"state='present' on both {src.name!r} and {dst.name!r}"
+                        ],
+                        codes=("dual_active_detected",),
+                    )
+
+    # When built from a live SiteModel with HostSpecs (without ad-hoc portable or coverage overrides),
+    # cross-check that applying roles_data_patch and running compile_host matches our candidates
+    # (with only Phase 1 explicit E3 absent tombstones added on from_host).
+    if (
+        fleet.site_model is not None
+        and fleet.host_specs is not None
+        and src.name in fleet.host_specs
+        and dst.name in fleet.host_specs
+        and not used_explicit_portable
+        and not validated_cov_overrides
+    ):
+        edited_model = copy.deepcopy(fleet.site_model)
+        edited_role = (edited_model.roles.data.get("roles") or {}).get(role_name)
+        if isinstance(edited_role, dict):
+            edited_role["main"] = to_host
+            if isinstance(edited_role.get("backups"), list):
+                edited_role["backups"] = [h for h in edited_role["backups"] if h != to_host]
+        try:
+            compiled_from = compile_host(
+                edited_model,
+                fleet.host_specs[src.name],
+                schemas=effective_schemas,
+                tendcf_root=tendcf_root,
+            ).goal_file
+            compiled_to = compile_host(
+                edited_model,
+                fleet.host_specs[dst.name],
+                schemas=effective_schemas,
+                tendcf_root=tendcf_root,
+            ).goal_file
+        except CompileError as exc:
+            raise RoleMoveError(
+                [f"post-patch SiteModel compile_host failed: {f}" for f in exc.findings],
+                codes=("site_model_compile_mismatch",),
+            ) from exc
+        if final_to_goal != compiled_to:
+            raise RoleMoveError(
+                [
+                    f"activate candidate for {dst.name!r} diverges from compile_host() "
+                    f"after applying roles_data_patch (roles.{role_name}.main={to_host!r})"
+                ],
+                codes=("site_model_compile_mismatch",),
+            )
+        # Strip explicit Phase 1 E3 tombstones added by retire candidate (and supervision unit-writers
+        # retained solely to keep those Phase 1 tombstones schema-valid) and compare to compiled_from.
+        stripped_from = copy.deepcopy(final_from_goal)
+        s_doms = stripped_from.get("domains") or {}
+        c_doms = compiled_from.get("domains") or {}
+        for ref in sorted(exclusive_refs, key=lambda r: r.as_key()):
+            if ref.kind not in TOMBSTONEABLE_KINDS:
+                continue
+            dom_obj = s_doms.get(ref.domain)
+            if not isinstance(dom_obj, dict):
+                continue
+            kmap = (dom_obj.get("entries") or {}).get(ref.kind)
+            if isinstance(kmap, dict) and kmap.get(ref.entry_id) == {"state": "absent"}:
+                del kmap[ref.entry_id]
+                if not kmap and ref.kind not in (c_doms.get(ref.domain) or {}).get("entries", {}):
+                    del dom_obj["entries"][ref.kind]
+            if (
+                ref.domain == SUPERVISION_DOMAIN
+                and ref.domain not in c_doms
+                and set((dom_obj.get("entries") or {}).keys()) <= {"unit-writer"}
+            ):
+                del s_doms[ref.domain]
+            elif not dom_obj.get("entries") and ref.domain not in c_doms:
+                del s_doms[ref.domain]
+        if stripped_from != compiled_from:
+            raise RoleMoveError(
+                [
+                    f"retire candidate for {src.name!r} (modulo Phase 1 E3 tombstones) diverges "
+                    f"from compile_host() after applying roles_data_patch (roles.{role_name}.main={to_host!r})"
+                ],
+                codes=("site_model_compile_mismatch",),
+            )
 
     # Refuse any caller-supplied proposed_from_goal / proposed_to_goal that diverges from the
     # deterministic planner candidates (no extra tombstones, mutated argv, or injected units).
@@ -4393,6 +4662,7 @@ def plan_role_move(
         peer_trust_advisories=peer_advisories,
         privilege_flags=all_priv_flags,
         warnings=tuple(warnings),
+        roles_data_patch=roles_data_patch,
         portable_to_entries=(
             copy.deepcopy(target_tree) if used_explicit_portable else None
         ),
@@ -4413,6 +4683,7 @@ def _finalize_plan(
     peer_trust_advisories: tuple[PeerTrustAdvisory, ...],
     privilege_flags: tuple[PrivilegeFlag, ...],
     warnings: tuple[str, ...],
+    roles_data_patch: Mapping[str, Any],
     portable_to_entries: Mapping[str, Mapping[str, Mapping[str, dict[str, Any]]]] | None = None,
 ) -> RoleMovePlan:
     body: dict[str, Any] = {
@@ -4424,6 +4695,7 @@ def _finalize_plan(
         "plan_schema_version": PLAN_SCHEMA_VERSION,
         "privilege_flags": [f.to_dict() for f in privilege_flags],
         "role_name": role_name,
+        "roles_data_patch": copy.deepcopy(dict(roles_data_patch)),
         "singleton": singleton,
         "split_brain_invariant": split_brain_invariant,
         "to_host": to_host,
@@ -4460,6 +4732,7 @@ def _finalize_plan(
         warnings=warnings,
         plan_sha256=digest,
         canonical_json=raw_bytes,
+        roles_data_patch=copy.deepcopy(dict(roles_data_patch)),
         portable_to_entries=(
             copy.deepcopy(dict(portable_to_entries))
             if portable_to_entries is not None
