@@ -11,12 +11,19 @@ Implements the Stage 9 peer-pull delivery and content-check handshake boundary:
     they NEVER authorize applying a release, NEVER grant or synthesize owner
     consent (`E4`), NEVER advance durable `hwm.json`, and NEVER write live
     committed state or `host_specific.json`.
-  - Full TUF content-check handshake reusing `tools/tuf_release.py` primitives
+  - TUF delivery content-check handshake reusing `tools/tuf_release.py` primitives
     at an explicit UTC timestamp (`now_utc`): canonical RFC 8785 JCS, Ed25519
     threshold signatures, N->N+1 root rotation chains, freeze/expiry checks,
     emergency revocation, read-only local anti-rollback/equivocation floor,
-    pinned `host_id` (+ optional `host_key`) binding, `policy-tree.tar` pin
-    binding, and Schema v11 content-addressed blob/tree verification.
+    monotonic staging-channel anti-regression floor, pinned `host_id` (+ optional
+    `host_key`) binding, `policy-tree.tar` pin binding, and Schema v11
+    content-addressed blob/tree verification.
+    NOTE (D50 3-of-4 scope, F6): `peer_pull.py` verifies 3 of D50's 4 checks
+    (signed by trusted keys, fresh, names this device/target) and intentionally
+    does NOT perform the 4th check (owner approval record verification). That
+    enforcement stays strictly in `tools/tendcf_validate.py`; `status="staged"`
+    and `verify-bundle` success mean delivery-only candidate verification, NEVER
+    "handshake complete / authorized to apply".
   - Pluggable `PeerSource` transport protocol with safe local transports
     (`DirectoryPeerSource` using step-by-step `O_NOFOLLOW`/`O_DIRECTORY` +
     regular-file/single-link/size-cap checks, and `TarBundlePeerSource` using
@@ -294,6 +301,7 @@ class LocalStateFloor:
     min_snapshot_version: int = 0
     min_targets_version: int = 0
     min_release_version: int = 0
+    hwm_path: Path | None = None
 
     def __post_init__(self) -> None:
         if self.hwm is not None and not isinstance(self.hwm, _TUF.HighWaterMarkState):
@@ -321,21 +329,22 @@ class LocalStateFloor:
         """Load local `hwm.json` strictly read-only (`O_NOFOLLOW`, never creates lock or state files)."""
         _validate_nonneg_int(min_release_version, label="min_release_version")
         if hwm_path is None:
-            return cls(hwm=None, min_release_version=min_release_version)
+            return cls(hwm=None, min_release_version=min_release_version, hwm_path=None)
+        resolved_path = Path(hwm_path)
         try:
-            st = os.lstat(os.fspath(hwm_path))
+            st = os.lstat(os.fspath(resolved_path))
         except FileNotFoundError:
-            return cls(hwm=None, min_release_version=min_release_version)
+            return cls(hwm=None, min_release_version=min_release_version, hwm_path=resolved_path)
         except OSError as exc:
             raise PeerPolicyError("unable to stat read-only local hwm file") from exc
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
             raise PeerPolicyError("local hwm path must be a regular non-symlink file")
         try:
-            raw = _TUF.read_regular_file_nofollow(hwm_path, max_bytes=65536, label="local hwm.json")
+            raw = _TUF.read_regular_file_nofollow(resolved_path, max_bytes=65536, label="local hwm.json")
             hwm = _TUF.HighWaterMarkState.from_bytes(raw)
         except _TUF.TufReleaseError as exc:
             raise PeerPolicyError("corrupt or invalid local hwm.json") from exc
-        return cls(hwm=hwm, min_release_version=min_release_version)
+        return cls(hwm=hwm, min_release_version=min_release_version, hwm_path=resolved_path)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -687,6 +696,80 @@ class DirectoryPeerSource:
             os.close(dfd)
 
 
+def _prescan_raw_ustar_headers(
+    raw_bytes: bytes,
+    *,
+    max_headers: int,
+    max_total_payload: int,
+    allow_dirs: bool = False,
+) -> None:
+    """Walk raw 512-byte POSIX tar header blocks BEFORE `tarfile` sees them (F3 / Astra M1 parity).
+
+    Rejects GNU longname/longlink/sparse (`L`/`K`/`S`), PAX (`x`/`g`), symlinks (`2`),
+    hardlinks (`1`), device/fifo (`3`/`4`/`6`), legacy NUL typeflag, binary base-256 sizes,
+    bad checksums, truncated archives, non-zero post-EOF data, or header counts > `max_headers`
+    before `tarfile.TarInfo._proc_*` can recursively process extension headers.
+    """
+    n = len(raw_bytes)
+    if n < 512 or (n % 512) != 0:
+        raise PeerPullError("tar_unsafe", "peer tar size is not a non-empty multiple of 512-byte blocks")
+    allowed_types = (b"0", b"5") if allow_dirs else (b"0",)
+    zero_block = b"\x00" * 512
+    off = 0
+    headers = 0
+    total_payload = 0
+    saw_eof = False
+    while off < n:
+        blk = raw_bytes[off : off + 512]
+        if blk == zero_block:
+            rem = off + 512
+            while rem < n:
+                if raw_bytes[rem : rem + 512] != zero_block:
+                    raise PeerPullError("tar_unsafe", "peer tar contains non-zero trailing data after EOF")
+                rem += 512
+            saw_eof = True
+            break
+        headers += 1
+        if headers > max_headers:
+            raise PeerPullError("file_count_cap_exceeded", "peer tar exceeds raw header count cap")
+        raw_chksum = blk[148:156].rstrip(b"\x00 ").lstrip(b" ")
+        if not raw_chksum or any(b < ord("0") or b > ord("7") for b in raw_chksum):
+            raise PeerPullError("tar_unsafe", "peer tar has invalid header checksum field")
+        expected_chksum = int(raw_chksum.decode("ascii"), 8)
+        actual_chksum = sum(blk[:148]) + (8 * 32) + sum(blk[156:])
+        if actual_chksum != expected_chksum:
+            raise PeerPullError("tar_unsafe", "peer tar header checksum mismatch")
+        typeflag = blk[156:157]
+        if typeflag in (b"1", b"2"):
+            raise PeerPullError("symlink_refused", "link entry refused in peer tar")
+        if typeflag not in allowed_types:
+            raise PeerPullError("tar_unsafe", "peer tar contains disallowed extension or special header")
+        size_field = blk[124:136]
+        if size_field[0] & 0x80:
+            raise PeerPullError("tar_unsafe", "peer tar uses disallowed base-256 size encoding")
+        raw_size = size_field.rstrip(b"\x00 ").lstrip(b" ")
+        if not raw_size:
+            entry_size = 0
+        else:
+            if any(b < ord("0") or b > ord("7") for b in raw_size):
+                raise PeerPullError("tar_unsafe", "peer tar has invalid octal entry size")
+            entry_size = int(raw_size.decode("ascii"), 8)
+        if typeflag == b"5" and entry_size != 0:
+            raise PeerPullError("tar_unsafe", "peer tar directory entry has non-zero size")
+        if entry_size < 0 or entry_size > max_total_payload:
+            raise PeerPullError("bundle_size_cap_exceeded", "peer tar entry exceeds payload byte cap")
+        total_payload += entry_size
+        if total_payload > max_total_payload:
+            raise PeerPullError("bundle_size_cap_exceeded", "peer tar total payload exceeds byte cap")
+        padded = ((entry_size + 511) // 512) * 512
+        next_off = off + 512 + padded
+        if next_off > n:
+            raise PeerPullError("tar_unsafe", "peer tar entry truncated before archive end")
+        off = next_off
+    if not saw_eof:
+        raise PeerPullError("tar_unsafe", "peer tar missing zero-block EOF terminator")
+
+
 class TarBundlePeerSource:
     """Safe read-only `.tar` bundle `PeerSource` refusing symlinks, hardlinks, PAX, traversal, and oversizing."""
 
@@ -761,6 +844,17 @@ class TarBundlePeerSource:
             raw_tar = b"".join(chunks)
         finally:
             os.close(fd)
+
+        # F3 (Astra M1 parity): pre-scan raw 512-byte USTAR header blocks BEFORE `tarfile` sees
+        # them so GNU longname/longlink/sparse (`L`/`K`/`S`), PAX (`x`/`g`), base-256 sizes, bad
+        # checksums, non-zero trailing data, and deep extension chains fail closed as `tar_unsafe`
+        # without ever entering `tarfile.TarInfo._proc_*`.
+        _prescan_raw_ustar_headers(
+            raw_tar,
+            max_headers=self._max_members,
+            max_total_payload=self._max_archive_bytes,
+            allow_dirs=False,
+        )
 
         members: dict[str, bytes] = {}
         seen_names: set[str] = set()
@@ -1229,11 +1323,17 @@ def _assert_safe_staging_dir(staging_dir: Path, *, hwm_path: Path | None = None)
     if not raw or "\x00" in raw:
         raise PeerPolicyError("invalid staging_dir path")
 
-    # Refuse overlap with live hwm_path's directory or containing hwm_path.
+    # F2: Refuse overlap with live hwm_path's directory in BOTH directions (matching
+    # `tuf_release.assert_no_state_gens_overlap`), including staging nested inside `<state_dir>/...`.
     if hwm_path is not None:
         s_real = Path(os.path.realpath(raw))
         h_real = Path(os.path.realpath(os.fspath(hwm_path)))
-        if s_real == h_real or s_real == h_real.parent or h_real.is_relative_to(s_real):
+        if (
+            s_real == h_real
+            or s_real == h_real.parent
+            or h_real.is_relative_to(s_real)
+            or s_real.is_relative_to(h_real.parent)
+        ):
             raise PeerPolicyError("D50 refused: staging_dir must be disjoint from live state / hwm_path")
 
     try:
@@ -1304,7 +1404,7 @@ def _lock_staging_dir(
         parent = staging_dir.parent
         if not parent.exists():
             try:
-                parent.mkdir(parents=True, exist_ok=True)
+                parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             except OSError as exc:
                 raise PeerPullError("staging_error", "unable to create staging parent directory") from exc
         _ensure_private_dir(staging_dir)
@@ -1427,6 +1527,76 @@ def _up_to_date_rank(bundle: VerifiedBundle, staged_dir: str | None) -> tuple[in
     )
 
 
+def _bundle_version_tuple(bundle: VerifiedBundle) -> tuple[int, int, int, int]:
+    """Monotonic comparison tuple for verified TUF bundles (F1 anti-regression)."""
+    return (
+        bundle.targets_version,
+        bundle.snapshot_version,
+        bundle.timestamp_version,
+        bundle.root_version,
+    )
+
+
+def _read_staged_candidate_floor(
+    staging_dir: Path,
+    *,
+    host_id: str,
+) -> tuple[tuple[int, int, int, int], str, str] | None:
+    """Return `(version_tuple, cand_dir, receipt_path)` if `staging_dir` holds an intact candidate for `host_id`."""
+    receipt_path = staging_dir / CANDIDATE_RECEIPT_NAME
+    latest_link = staging_dir / LATEST_LINK_NAME
+    candidates_dir = staging_dir / CANDIDATES_SUBDIR_NAME
+    try:
+        st_s = os.lstat(os.fspath(staging_dir))
+        if stat.S_ISLNK(st_s.st_mode) or not stat.S_ISDIR(st_s.st_mode) or (st_s.st_mode & 0o077):
+            return None
+        raw_receipt = _TUF.read_regular_file_nofollow(
+            receipt_path, max_bytes=MAX_RECEIPT_BYTES, label="existing pull-receipt.json"
+        )
+        doc = _TUF.parse_canonical_json_bytes(raw_receipt, label="existing pull-receipt.json")
+    except (OSError, _TUF.TufReleaseError):
+        return None
+
+    if (
+        doc.get("schema_version") != RECEIPT_SCHEMA_VERSION
+        or doc.get("status") not in ("staged", "up-to-date")
+        or doc.get("delivery_only") is not True
+        or doc.get("host_id") != host_id
+    ):
+        return None
+
+    rv = doc.get("release_version")
+    sv = doc.get("snapshot_version")
+    tv = doc.get("timestamp_version")
+    rtv = doc.get("root_version")
+    if not all(isinstance(v, int) and not isinstance(v, bool) and v >= 1 for v in (rv, sv, tv, rtv)):
+        return None
+
+    try:
+        link_st = os.lstat(os.fspath(latest_link))
+        if not stat.S_ISLNK(link_st.st_mode):
+            return None
+        link_target = os.readlink(os.fspath(latest_link))
+    except OSError:
+        return None
+
+    prefix = f"{CANDIDATES_SUBDIR_NAME}/"
+    if not link_target.startswith(prefix):
+        return None
+    cand_name = link_target[len(prefix) :]
+    if "/" in cand_name or not CANDIDATE_DIR_NAME_RE.match(cand_name):
+        return None
+    cand_dir = candidates_dir / cand_name
+    try:
+        c_st = os.lstat(os.fspath(cand_dir))
+        if stat.S_ISLNK(c_st.st_mode) or not stat.S_ISDIR(c_st.st_mode) or (c_st.st_mode & 0o077):
+            return None
+    except OSError:
+        return None
+
+    return ((rv, sv, tv, rtv), os.fspath(cand_dir), os.fspath(receipt_path))
+
+
 def _check_existing_staged_candidate(staging_dir: Path, bundle: VerifiedBundle) -> str | None:
     """Return existing staged candidate path if `staging_dir` already holds an intact identical candidate."""
     receipt_path = staging_dir / CANDIDATE_RECEIPT_NAME
@@ -1511,7 +1681,7 @@ def _stage_verified_bundle(
     with lock_cm:
         parent = staging_dir.parent
         if not parent.exists():
-            parent.mkdir(parents=True, exist_ok=True)
+            parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         _ensure_private_dir(staging_dir)
         candidates_dir = staging_dir / CANDIDATES_SUBDIR_NAME
         _ensure_private_dir(candidates_dir)
@@ -1681,11 +1851,15 @@ def pull_from_peers(
         else LocalStateFloor.from_hwm_path(hwm_path)
     )
     staging_path = Path(staging_dir)
-    _assert_safe_staging_dir(staging_path, hwm_path=hwm_path)
+    effective_hwm_path = hwm_path if hwm_path is not None else eff_floor.hwm_path
+    _assert_safe_staging_dir(staging_path, hwm_path=effective_hwm_path)
 
     attempts: list[PeerAttempt] = []
     best_up_to_date: tuple[VerifiedBundle, str | None, str | None] | None = None
+    verified_candidates: list[VerifiedBundle] = []
 
+    # F1(b): Evaluate ALL reachable peers so a lagging peer listed earlier never beats a fresher
+    # verified release offered by a later peer.
     for idx, peer in enumerate(peers):
         fallback_peer_id = f"peer-{idx + 1}"
         try:
@@ -1742,42 +1916,97 @@ def pull_from_peers(
                 best_up_to_date[0], best_up_to_date[1]
             ):
                 best_up_to_date = (bundle, existing_staged, existing_receipt)
-            # Keep scanning later peers in case a subsequent peer has newer metadata or a newer release.
             continue
 
-        # Check 2 + Stage: serialize candidate checks, staging, promotion, receipt publication, and
-        # pruning under a staging-local exclusive flock so concurrent pulls cannot invalidate each other.
+        verified_candidates.append(bundle)
+
+    if verified_candidates:
+        # Select the highest-ranked verified candidate across all peers (preserving first-peer tie-break).
+        best_idx = 0
+        best_rank = _bundle_version_tuple(verified_candidates[0])
+        for c_idx in range(1, len(verified_candidates)):
+            cand_rank = _bundle_version_tuple(verified_candidates[c_idx])
+            if cand_rank > best_rank:
+                best_idx = c_idx
+                best_rank = cand_rank
+        best_bundle = verified_candidates[best_idx]
+
+        # Record superseded lower/duplicate verified peers in attempts for complete audit trail.
+        for c_idx, cand in enumerate(verified_candidates):
+            if c_idx == best_idx:
+                continue
+            cand_rank = _bundle_version_tuple(cand)
+            if cand_rank < best_rank:
+                attempts.append(
+                    PeerAttempt(
+                        peer_id=cand.peer_id,
+                        outcome="up-to-date",
+                        code="up_to_date",
+                        reason=f"release v{cand.release_version} superseded by fresher verified peer release v{best_bundle.release_version}",
+                        bytes_fetched=cand.bytes_fetched,
+                        files_fetched=cand.files_fetched,
+                    )
+                )
+            else:
+                attempts.append(
+                    PeerAttempt(
+                        peer_id=cand.peer_id,
+                        outcome="up-to-date",
+                        code="up_to_date",
+                        reason=f"release v{cand.release_version} duplicates selected peer release",
+                        bytes_fetched=cand.bytes_fetched,
+                        files_fetched=cand.files_fetched,
+                    )
+                )
+
+        # Check 2 + Monotonic Staging (F1(a)): serialize candidate floor checks, staging, promotion,
+        # receipt publication, and pruning under a staging-local exclusive flock so neither a lagging
+        # peer nor a reverse-order concurrent pull can regress or prune a newer staged candidate.
         with _lock_staging_dir(staging_path, shared=False, create=True):
-            existing_staged = _check_existing_staged_candidate(staging_path, bundle)
+            existing_staged = _check_existing_staged_candidate(staging_path, best_bundle)
             if existing_staged is not None:
                 existing_receipt = _existing_receipt_path(staging_path)
                 attempts.append(
                     PeerAttempt(
-                        peer_id=bundle.peer_id,
+                        peer_id=best_bundle.peer_id,
                         outcome="up-to-date",
                         code="up_to_date",
-                        reason=f"release v{bundle.release_version} already staged and verified",
-                        bytes_fetched=bundle.bytes_fetched,
-                        files_fetched=bundle.files_fetched,
+                        reason=f"release v{best_bundle.release_version} already staged and verified",
+                        bytes_fetched=best_bundle.bytes_fetched,
+                        files_fetched=best_bundle.files_fetched,
                     )
                 )
-                if best_up_to_date is None or _up_to_date_rank(bundle, existing_staged) > _up_to_date_rank(
+                if best_up_to_date is None or _up_to_date_rank(best_bundle, existing_staged) > _up_to_date_rank(
                     best_up_to_date[0], best_up_to_date[1]
                 ):
-                    best_up_to_date = (bundle, existing_staged, existing_receipt)
-                continue
-
-            # Fresh verified release or metadata refresh -> stage atomically into private staging_dir!
-            return _stage_verified_bundle(
-                staging_dir=staging_path,
-                bundle=bundle,
-                trusted_root_bytes=trusted_root_bytes,
-                local_floor=eff_floor,
-                revoked_versions=revoked_versions,
-                now_dt=now_dt,
-                prior_attempts=attempts,
-                _lock_held=True,
-            )
+                    best_up_to_date = (best_bundle, existing_staged, existing_receipt)
+            else:
+                staged_floor = _read_staged_candidate_floor(staging_path, host_id=clean_host_id)
+                if staged_floor is not None and best_rank < staged_floor[0]:
+                    attempts.append(
+                        PeerAttempt(
+                            peer_id=best_bundle.peer_id,
+                            outcome="rejected",
+                            code="rollback_detected",
+                            reason=(
+                                f"release v{best_bundle.release_version} regresses below already-staged "
+                                f"candidate v{staged_floor[0][0]}; refusing to overwrite or prune"
+                            ),
+                            bytes_fetched=best_bundle.bytes_fetched,
+                            files_fetched=best_bundle.files_fetched,
+                        )
+                    )
+                else:
+                    return _stage_verified_bundle(
+                        staging_dir=staging_path,
+                        bundle=best_bundle,
+                        trusted_root_bytes=trusted_root_bytes,
+                        local_floor=eff_floor,
+                        revoked_versions=revoked_versions,
+                        now_dt=now_dt,
+                        prior_attempts=attempts,
+                        _lock_held=True,
+                    )
 
     if best_up_to_date is not None:
         bundle, existing_staged, existing_receipt = best_up_to_date

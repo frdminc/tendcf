@@ -1165,7 +1165,7 @@ class TestPeerPullCLI(unittest.TestCase, _ReleaseFixtureMixin):
 
     def _run_cli(self, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [sys.executable, "-I", "-S", "-W", "error", str(REPO / "tools" / "peer_pull.py"), *args],
+            [sys.executable, "-I", "-S", "-B", "-W", "error", str(REPO / "tools" / "peer_pull.py"), *args],
             capture_output=True,
             text=True,
             check=False,
@@ -1439,7 +1439,9 @@ class TestMetadataRefreshAndStagingConcurrency(unittest.TestCase, _ReleaseFixtur
         self.assertEqual(res_multi.attempts[1].outcome, "staged")
 
         # Once durable HWM catches up to ref2, re-pulling into an unused staging dir is up-to-date (no write).
-        hwm_ref2_path = self.base / "hwm-ref2.json"
+        ref2_state_dir = self.base / "live-state-ref2"
+        ref2_state_dir.mkdir(mode=0o700)
+        hwm_ref2_path = ref2_state_dir / "hwm-ref2.json"
         hwm_ref2_path.write_bytes(TUF.jcs_bytes(ref2.next_high_water_mark.to_dict()))
         unused_stage = self.base / "staging-unused-after-commit"
         res_caught_up = PEER_PULL.pull_from_peers(
@@ -1458,7 +1460,9 @@ class TestMetadataRefreshAndStagingConcurrency(unittest.TestCase, _ReleaseFixtur
     def test_root_rotation_with_unchanged_targets_stages_against_committed_floor(self) -> None:
         m_rot = self.base / "mirror-root-rot"
         v1 = self._build_signed_mirror(m_rot, release_version=1, now=NOW)
-        hwm_v1_path = self.base / "device-hwm-v1.json"
+        rot_state_dir = self.base / "live-state-root-rot"
+        rot_state_dir.mkdir(mode=0o700)
+        hwm_v1_path = rot_state_dir / "device-hwm-v1.json"
         hwm_v1_bytes = TUF.jcs_bytes(v1.next_high_water_mark.to_dict())
         hwm_v1_path.write_bytes(hwm_v1_bytes)
 
@@ -1642,6 +1646,7 @@ class TestMetadataRefreshAndStagingConcurrency(unittest.TestCase, _ReleaseFixtur
             sys.executable,
             "-I",
             "-S",
+            "-B",
             "-W",
             "error",
             str(REPO / "tools" / "peer_pull.py"),
@@ -1692,6 +1697,102 @@ class TestMetadataRefreshAndStagingConcurrency(unittest.TestCase, _ReleaseFixtur
             )
         self.assertEqual(ctx.exception.code, "staging_error")
         self.assertEqual(outside_target.read_bytes(), b"untouched")
+
+    def test_r1_f1_f2_f3_monotonic_staging_bidirectional_overlap_and_ustar_prescan(self) -> None:
+        # F1(a): Stage v3 first, then pull from a lagging valid v2 peer -> MUST NOT regress or prune v3!
+        m_v2 = self.base / "f1-mirror-v2"
+        m_v3 = self.base / "f1-mirror-v3"
+        v2_res = self._build_signed_mirror(m_v2, release_version=2, now=NOW)
+        self._build_signed_mirror(m_v3, release_version=3, now=NOW)
+        staging = self.base / "f1-monotonic-staging"
+
+        res3 = PEER_PULL.pull_from_peers(
+            [PEER_PULL.DirectoryPeerSource("peer-v3", m_v3)],
+            trusted_root_bytes=self.root_v1_bytes,
+            host_id=self.host_id,
+            expected_host_key=self.host_kid,
+            staging_dir=staging,
+            now_utc=NOW,
+        )
+        self.assertEqual(res3.status, "staged")
+        self.assertEqual(res3.release_version, 3)
+        v3_dir = Path(res3.staged_dir)
+        self.assertTrue(v3_dir.is_dir())
+
+        res_reg = PEER_PULL.pull_from_peers(
+            [PEER_PULL.DirectoryPeerSource("peer-v2-lagging", m_v2)],
+            trusted_root_bytes=self.root_v1_bytes,
+            host_id=self.host_id,
+            expected_host_key=self.host_kid,
+            staging_dir=staging,
+            now_utc=NOW,
+        )
+        self.assertEqual(res_reg.status, "failed")
+        self.assertEqual(res_reg.attempts[-1].code, "rollback_detected")
+        # Staged v3 candidate and latest symlink MUST remain completely intact!
+        self.assertTrue(v3_dir.is_dir())
+        self.assertEqual((staging / PEER_PULL.LATEST_LINK_NAME).resolve(), v3_dir.resolve())
+        receipt = json.loads((staging / PEER_PULL.CANDIDATE_RECEIPT_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(receipt["release_version"], 3)
+
+        # F1(b): Peers ordered [v2, v3] -> MUST pick and stage v3 (fresher peer wins)!
+        staging_multi = self.base / "f1-highest-peer-staging"
+        res_hi = PEER_PULL.pull_from_peers(
+            [
+                PEER_PULL.DirectoryPeerSource("peer-v2-first", m_v2),
+                PEER_PULL.DirectoryPeerSource("peer-v3-second", m_v3),
+            ],
+            trusted_root_bytes=self.root_v1_bytes,
+            host_id=self.host_id,
+            expected_host_key=self.host_kid,
+            staging_dir=staging_multi,
+            now_utc=NOW,
+        )
+        self.assertEqual(res_hi.status, "staged")
+        self.assertEqual(res_hi.release_version, 3)
+        self.assertEqual(res_hi.peer_id, "peer-v3-second")
+
+        # F2: Bidirectional overlap — staging nested inside live state_dir (<state_dir>/peer-staging)
+        # MUST be refused via BOTH hwm_path= AND local_floor=LocalStateFloor.from_hwm_path(...)!
+        state_dir = self.base / "f2-live-state"
+        state_dir.mkdir(mode=0o700)
+        hwm_file = state_dir / "hwm.json"
+        hwm_file.write_bytes(TUF.jcs_bytes(v2_res.next_high_water_mark.to_dict()))
+        nested_staging = state_dir / "peer-staging"
+        with self.assertRaises(PEER_PULL.PeerPolicyError):
+            PEER_PULL.pull_from_peers(
+                [PEER_PULL.DirectoryPeerSource("peer-v2", m_v2)],
+                trusted_root_bytes=self.root_v1_bytes,
+                host_id=self.host_id,
+                expected_host_key=self.host_kid,
+                staging_dir=nested_staging,
+                hwm_path=hwm_file,
+                now_utc=NOW,
+            )
+        floor_with_path = PEER_PULL.LocalStateFloor.from_hwm_path(hwm_file)
+        with self.assertRaises(PEER_PULL.PeerPolicyError):
+            PEER_PULL.pull_from_peers(
+                [PEER_PULL.DirectoryPeerSource("peer-v2", m_v2)],
+                trusted_root_bytes=self.root_v1_bytes,
+                host_id=self.host_id,
+                expected_host_key=self.host_kid,
+                staging_dir=nested_staging,
+                local_floor=floor_with_path,
+                now_utc=NOW,
+            )
+
+        # F3: Raw USTAR pre-scan refuses GNU `L` longname header as `tar_unsafe` before tarfile sees it!
+        gnu_tar = self.base / "f3-gnu-longname.tar"
+        long_name = "targets/" + ("a" * 120) + ".bin"
+        with tarfile.open(gnu_tar, mode="w", format=tarfile.GNU_FORMAT) as tf:
+            ti = tarfile.TarInfo(name=long_name)
+            payload = b"hello"
+            ti.size = len(payload)
+            tf.addfile(ti, io.BytesIO(payload))
+        src_gnu = PEER_PULL.TarBundlePeerSource("peer-gnu-l", gnu_tar)
+        with self.assertRaises(PEER_PULL.PeerPullError) as ctx_f3:
+            src_gnu.list_root_updates()
+        self.assertEqual(ctx_f3.exception.code, "tar_unsafe")
 
 
 if __name__ == "__main__":
