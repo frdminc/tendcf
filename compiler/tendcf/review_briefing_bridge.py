@@ -47,6 +47,7 @@ import hmac
 import json
 import math
 import re
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -279,12 +280,19 @@ def _is_exact_bool(value: Any) -> bool:
     return type(value) is bool
 
 
+_INVISIBLE_UNICODE_CATEGORIES: frozenset[str] = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp", "Zs"})
+
+
 def _has_control_chars(text: str) -> bool:
     for ch in text:
         cp = ord(ch)
         if cp < 0x20 or cp == 0x7F or (0x80 <= cp <= 0x9F) or (0xD800 <= cp <= 0xDFFF) or cp in (0x2028, 0x2029):
             return True
     return False
+
+
+def _has_visible_char(text: str) -> bool:
+    return any(unicodedata.category(ch) not in _INVISIBLE_UNICODE_CATEGORIES for ch in text)
 
 
 def _verify_cross_module_constants() -> None:
@@ -562,7 +570,12 @@ def allocate_ai_deductions(
                 "invalid_ai_deduction",
                 f"ai_findings_applied[{idx}].deduction exceeds safe integer range",
             )
-        if not isinstance(f.reason, str) or not f.reason.strip() or _has_control_chars(f.reason):
+        if (
+            not isinstance(f.reason, str)
+            or not f.reason.strip()
+            or _has_control_chars(f.reason)
+            or not _has_visible_char(f.reason)
+        ):
             raise ReviewBriefingBridgeError(
                 "invalid_ai_finding",
                 f"ai_findings_applied[{idx}].reason must be a non-empty single-line string",
@@ -1170,7 +1183,12 @@ def _validate_score_result(
                 "invalid_ai_finding",
                 f"ai_findings_ignored[{idx}].key_path invalid",
             )
-        if not isinstance(ig.ignore_reason, str) or not ig.ignore_reason.strip() or _has_control_chars(ig.ignore_reason):
+        if (
+            not isinstance(ig.ignore_reason, str)
+            or not ig.ignore_reason.strip()
+            or _has_control_chars(ig.ignore_reason)
+            or not _has_visible_char(ig.ignore_reason)
+        ):
             raise ReviewBriefingBridgeError(
                 "invalid_ai_finding",
                 f"ai_findings_ignored[{idx}].ignore_reason invalid",
@@ -1571,7 +1589,12 @@ def _validate_and_reconcile_ai(
                     "prechange_review_binding_mismatch",
                     f"prechange_reviews[{idx}].proposed_sha256 is missing, malformed, or disagrees with diff",
                 )
-            if not isinstance(res.rationale, str) or not res.rationale.strip() or _has_control_chars(res.rationale):
+            if (
+                not isinstance(res.rationale, str)
+                or not res.rationale.strip()
+                or _has_control_chars(res.rationale)
+                or not _has_visible_char(res.rationale)
+            ):
                 raise ReviewBriefingBridgeError(
                     "invalid_prechange_review",
                     f"prechange_reviews[{idx}].rationale must be a non-empty single-line string",
@@ -1640,7 +1663,12 @@ def _validate_and_reconcile_ai(
                         "invalid_citation",
                         f"prechange_reviews[{idx}].flagged_hunks[{c_idx}] (domain, kind, entry_id) disagrees with diff",
                     )
-                if not isinstance(cit.reason, str) or not cit.reason.strip() or _has_control_chars(cit.reason):
+                if (
+                    not isinstance(cit.reason, str)
+                    or not cit.reason.strip()
+                    or _has_control_chars(cit.reason)
+                    or not _has_visible_char(cit.reason)
+                ):
                     raise ReviewBriefingBridgeError(
                         "invalid_citation",
                         f"prechange_reviews[{idx}].flagged_hunks[{c_idx}].reason invalid",
@@ -1674,6 +1702,13 @@ def _validate_and_reconcile_ai(
                 fam_verdict_tiers.setdefault(adapted.family, set()).add(_VERDICT_TO_TIER[res.verdict])
             validated_reviews.append((res, adapted.family, tuple(cite_paths)))
 
+        if validated_reviews:
+            for alloc in allocations:
+                if alloc.finding.family != "unknown":
+                    fam_verdict_tiers.setdefault(alloc.finding.family, set()).add(
+                        alloc.finding.tier or "caution"
+                    )
+
         # Cross-family verdict disagreement requires cap 70 in score_result (or tighter check_failed).
         fams = sorted(fam_verdict_tiers.items())
         for i, (fam_a, tiers_a) in enumerate(fams):
@@ -1690,6 +1725,19 @@ def _validate_and_reconcile_ai(
                             f"requires ceiling <= {CAP_AI_FAMILY_DISAGREEMENT} in score_result"
                         ),
                     )
+
+        validated_reviews.sort(
+            key=lambda item: (
+                item[1],
+                item[0].verdict.value,
+                tuple((c.key_path, c.reason.strip()) for c in item[0].flagged_hunks),
+                item[0].rationale.strip(),
+                item[0].risk_flags,
+                item[0].cross_family_verified,
+                item[0].reviewer_family.strip(),
+                item[0].author_family.strip(),
+            )
+        )
 
     # Match applied AI allocations to validated PrechangeReviewResult records without double-counting.
     matched_alloc_indices: set[int] = set()

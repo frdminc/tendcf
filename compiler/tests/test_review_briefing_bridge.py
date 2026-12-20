@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import itertools
 import json
 import os
 import subprocess
@@ -49,6 +50,7 @@ from tendcf.risk_score import (
     AIReviewReport,
     AppliedAIFinding,
     CheckStatus,
+    IgnoredAIFinding,
     ScoreResult,
     ai_review_from_prechange_result,
     score_goal_diff,
@@ -1288,12 +1290,67 @@ def test_determinism_under_permuted_orderings() -> None:
         "host": HOST_KEY,
         "schema_version": 11,
     }
-    r1 = _score(d1, domain_coverage={"dots": "comprehensive"})
-    r2 = _score(d2, domain_coverage={"dots": "comprehensive"})
-    disp1 = {"display_complete": False, "reasons": [{"code": "diff_lines_cap", "scope": "hunks", "count": 2}, {"code": "content_binary", "scope": "file", "count": 1}]}
-    disp2 = {"display_complete": False, "reasons": [{"code": "content_binary", "scope": "file", "count": 1}, {"code": "diff_lines_cap", "scope": "hunks", "count": 2}]}
-    b1 = build_review_briefing(d1, r1, display_completeness=disp1, domain_coverage={"dots": "comprehensive"})
-    b2 = build_review_briefing(d2, r2, display_completeness=disp2, domain_coverage={"dots": "comprehensive"})
+    kp_a = "hunks/dots/file//home/alice/a.txt"
+    seat_a = _make_prechange(
+        verdict=PrechangeVerdict.FLAG_HUNKS,
+        rationale="Seat A review rationale.",
+        reviewer_family="openai",
+        flagged_hunks=(
+            HunkCitation(key_path=kp_a, domain="dots", kind="file", entry_id="/home/alice/a.txt", reason="Shared citation."),
+        ),
+    )
+    seat_b = _make_prechange(
+        verdict=PrechangeVerdict.FLAG_HUNKS,
+        rationale="Seat B review rationale.",
+        reviewer_family="openai",
+        flagged_hunks=(
+            HunkCitation(key_path=kp_a, domain="dots", kind="file", entry_id="/home/alice/a.txt", reason="Shared citation."),
+        ),
+    )
+    rep_a = ai_review_from_prechange_result(
+        seat_a,
+        per_citation_deduction=20,
+        expected_host=HOST_KEY,
+        expected_baseline_sha256=BASE_SHA,
+        expected_proposed_sha256=PROP_SHA,
+    )
+    rep_b = ai_review_from_prechange_result(
+        seat_b,
+        per_citation_deduction=20,
+        expected_host=HOST_KEY,
+        expected_baseline_sha256=BASE_SHA,
+        expected_proposed_sha256=PROP_SHA,
+    )
+    r1 = _score(d1, ai_reviews=[rep_a, rep_b], domain_coverage={"dots": "comprehensive"})
+    r2 = _score(d2, ai_reviews=[rep_b, rep_a], domain_coverage={"dots": "comprehensive"})
+    disp1 = {
+        "display_complete": False,
+        "reasons": [
+            {"code": "diff_lines_cap", "scope": "hunks", "count": 2},
+            {"code": "content_binary", "scope": "file", "count": 1},
+        ],
+    }
+    disp2 = {
+        "display_complete": False,
+        "reasons": [
+            {"code": "content_binary", "scope": "file", "count": 1},
+            {"code": "diff_lines_cap", "scope": "hunks", "count": 2},
+        ],
+    }
+    b1 = build_review_briefing(
+        d1,
+        r1,
+        display_completeness=disp1,
+        prechange_reviews=[seat_a, seat_b],
+        domain_coverage={"dots": "comprehensive"},
+    )
+    b2 = build_review_briefing(
+        d2,
+        r2,
+        display_completeness=disp2,
+        prechange_reviews=[seat_b, seat_a],
+        domain_coverage={"dots": "comprehensive"},
+    )
     assert b1.briefing_sha256 == b2.briefing_sha256
     assert b1.json_text == b2.json_text
     assert b1.plain_text == b2.plain_text
@@ -1510,3 +1567,207 @@ def test_schema_v5_and_v11_tampered_score_without_cap_for_non_comp_domain_refuse
     with pytest.raises(ReviewBriefingBridgeError) as exc_nc:
         build_review_briefing(diff_v5, tampered, display_completeness=COMPLETE_DISPLAY)
     assert exc_nc.value.code == "score_coverage_mismatch"
+
+
+def test_f03_prechange_reviews_permutation_determinism_under_q7_cap() -> None:
+    diff = _ordinary_file_diff()
+    kp = "hunks/dots/file//home/alice/notes.txt"
+    seat_a = _make_prechange(
+        verdict=PrechangeVerdict.FLAG_HUNKS,
+        rationale="Seat A rationale.",
+        reviewer_family="openai",
+        flagged_hunks=(
+            HunkCitation(key_path=kp, domain="dots", kind="file", entry_id="/home/alice/notes.txt", reason="Same hunk."),
+        ),
+    )
+    seat_b = _make_prechange(
+        verdict=PrechangeVerdict.FLAG_HUNKS,
+        rationale="Seat B rationale.",
+        reviewer_family="openai",
+        flagged_hunks=(
+            HunkCitation(key_path=kp, domain="dots", kind="file", entry_id="/home/alice/notes.txt", reason="Same hunk."),
+        ),
+    )
+    seat_c = _make_prechange(
+        verdict=PrechangeVerdict.FLAG_HUNKS,
+        rationale="Seat C rationale.",
+        reviewer_family="anthropic",
+        flagged_hunks=(
+            HunkCitation(key_path=kp, domain="dots", kind="file", entry_id="/home/alice/notes.txt", reason="Same hunk."),
+        ),
+    )
+    reports = [
+        ai_review_from_prechange_result(
+            seat,
+            per_citation_deduction=20,
+            expected_host=HOST_KEY,
+            expected_baseline_sha256=BASE_SHA,
+            expected_proposed_sha256=PROP_SHA,
+        )
+        for seat in (seat_a, seat_b, seat_c)
+    ]
+    res = _score(diff, ai_reviews=reports, domain_coverage={"dots": "comprehensive"})
+    assert res.ai_deduction_capped is True
+    assert res.raw_ai_deduction == 60
+    assert res.ai_deduction == ADAPTER_AI_CAP
+
+    bundles = [
+        build_review_briefing(
+            diff,
+            res,
+            display_completeness=COMPLETE_DISPLAY,
+            prechange_reviews=list(perm),
+            domain_coverage={"dots": "comprehensive"},
+        )
+        for perm in itertools.permutations((seat_a, seat_b, seat_c))
+    ]
+    ref = bundles[0]
+    _assert_round_trip(ref)
+    for b in bundles[1:]:
+        assert b.document == ref.document
+        assert b.json_text == ref.json_text
+        assert b.plain_text == ref.plain_text
+        assert b.briefing_sha256 == ref.briefing_sha256
+
+
+def test_f04_cross_family_disagreement_across_score_allocations_and_prechange_reviews() -> None:
+    diff = _ordinary_file_diff()
+    kp = "hunks/dots/file//home/alice/notes.txt"
+    anthropic_flag = _make_prechange(
+        verdict=PrechangeVerdict.FLAG_HUNKS,
+        rationale="Anthropic flags hunk.",
+        author_family="openai",
+        reviewer_family="anthropic",
+        flagged_hunks=(
+            HunkCitation(key_path=kp, domain="dots", kind="file", entry_id="/home/alice/notes.txt", reason="Caution note."),
+        ),
+    )
+    openai_proceed = _make_prechange(
+        verdict=PrechangeVerdict.PROCEED_TO_OWNER_CONSENT,
+        rationale="OpenAI proceeds.",
+        author_family="anthropic",
+        reviewer_family="openai",
+    )
+
+    # ScoreResult computed with only Anthropic FLAG_HUNKS -> ceiling=95, no disagreement cap.
+    res_anthropic_only = _score(
+        diff,
+        ai_reviews=[anthropic_flag],
+        domain_coverage={"dots": "comprehensive"},
+    )
+    assert res_anthropic_only.mechanical_ceiling == 95
+    assert res_anthropic_only.score == 75
+
+    # Passing disagreeing OpenAI PROCEED_TO_OWNER_CONSENT in prechange_reviews must fail closed.
+    with pytest.raises(ReviewBriefingBridgeError) as exc_disagree:
+        build_review_briefing(
+            diff,
+            res_anthropic_only,
+            display_completeness=COMPLETE_DISPLAY,
+            prechange_reviews=[openai_proceed],
+            domain_coverage={"dots": "comprehensive"},
+        )
+    assert exc_disagree.value.code == "score_prechange_mismatch"
+
+    # When ScoreResult properly includes both disagreeing families (ceiling=70), bridge succeeds.
+    res_both = _score(
+        diff,
+        ai_reviews=[anthropic_flag, openai_proceed],
+        domain_coverage={"dots": "comprehensive"},
+    )
+    assert res_both.mechanical_ceiling == 70
+    bundle = build_review_briefing(
+        diff,
+        res_both,
+        display_completeness=COMPLETE_DISPLAY,
+        prechange_reviews=[openai_proceed],
+        domain_coverage={"dots": "comprehensive"},
+    )
+    _assert_round_trip(bundle)
+    assert bundle.document.safety_score.mechanical_ceiling == 70
+    assert bundle.document.safety_score.score <= 70
+
+
+@pytest.mark.parametrize("blank_like", ["\u200b", "\u200c\u200d", "\ufeff", " \u200b\u2060 "])
+def test_f05_invisible_unicode_format_only_ai_text_fields_refused(blank_like: str) -> None:
+    diff = _ordinary_file_diff()
+    kp = "hunks/dots/file//home/alice/notes.txt"
+
+    # 1. AppliedAIFinding.reason
+    bad_applied = AppliedAIFinding(
+        key_path=kp,
+        deduction=5,
+        reason=blank_like,
+        reviewer_id="r1",
+        model="claude-opus-4",
+        family="anthropic",
+        tier="notice",
+        untrusted=True,
+    )
+    with pytest.raises(ReviewBriefingBridgeError) as exc_app:
+        allocate_ai_deductions((bad_applied,))
+    assert exc_app.value.code == "invalid_ai_finding"
+
+    # 2. IgnoredAIFinding.ignore_reason
+    res_base = _score(diff, domain_coverage={"dots": "comprehensive"})
+    bad_ignored = IgnoredAIFinding(
+        key_path=None,
+        deduction=5,
+        ignore_reason=blank_like,
+        reviewer_id="r1",
+        model="claude-opus-4",
+        family="anthropic",
+    )
+    tampered_ig = copy.deepcopy(res_base)
+    object.__setattr__(tampered_ig, "ai_findings_ignored", (bad_ignored,))
+    with pytest.raises(ReviewBriefingBridgeError) as exc_ig:
+        build_review_briefing(
+            diff,
+            tampered_ig,
+            display_completeness=COMPLETE_DISPLAY,
+            domain_coverage={"dots": "comprehensive"},
+        )
+    assert exc_ig.value.code == "invalid_ai_finding"
+
+    # 3. PrechangeReviewResult.rationale
+    bad_rat = _make_prechange(
+        verdict=PrechangeVerdict.PROCEED_TO_OWNER_CONSENT,
+        rationale=blank_like,
+        reviewer_family="anthropic",
+    )
+    with pytest.raises(ReviewBriefingBridgeError) as exc_rat:
+        build_review_briefing(
+            diff,
+            res_base,
+            display_completeness=COMPLETE_DISPLAY,
+            prechange_reviews=[bad_rat],
+            domain_coverage={"dots": "comprehensive"},
+        )
+    assert exc_rat.value.code == "invalid_prechange_review"
+
+    # 4. HunkCitation.reason
+    valid_flag = _make_prechange(
+        verdict=PrechangeVerdict.FLAG_HUNKS,
+        reviewer_family="anthropic",
+        flagged_hunks=(
+            HunkCitation(key_path=kp, domain="dots", kind="file", entry_id="/home/alice/notes.txt", reason="Valid."),
+        ),
+    )
+    res_flag = _score(diff, ai_reviews=[valid_flag], domain_coverage={"dots": "comprehensive"})
+    bad_cit_pr = _make_prechange(
+        verdict=PrechangeVerdict.FLAG_HUNKS,
+        reviewer_family="anthropic",
+        flagged_hunks=(
+            HunkCitation(key_path=kp, domain="dots", kind="file", entry_id="/home/alice/notes.txt", reason=blank_like),
+        ),
+    )
+    with pytest.raises(ReviewBriefingBridgeError) as exc_cit:
+        build_review_briefing(
+            diff,
+            res_flag,
+            display_completeness=COMPLETE_DISPLAY,
+            prechange_reviews=[bad_cit_pr],
+            domain_coverage={"dots": "comprehensive"},
+        )
+    assert exc_cit.value.code == "invalid_citation"
+
