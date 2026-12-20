@@ -2347,8 +2347,14 @@ _SYNTH_PW_PART = "synthpw" + "8842"
         ("redis-cli-dash-a-sep", ["/usr/bin/redis-cli", "-a", _SYNTH_PW_PART]),
         ("redis-cli-dash-a-glued", ["/usr/bin/redis-cli", "-a" + _SYNTH_PW_PART]),
         ("redis-cli-dash-a-eq", ["/usr/bin/redis-cli", "-a=" + _SYNTH_PW_PART]),
-        ("pg-dump-dash-p-sep", ["/usr/bin/pg_dump", "-p", _SYNTH_PW_PART]),
-        ("pg-isready-dash-p-glued", ["/usr/bin/pg_isready", "-p" + _SYNTH_PW_PART]),
+        (
+            "pg-dump-pgpassword-env",
+            ["/usr/bin/env", "PG" + "PASSWORD=" + _SYNTH_PW_PART, "/usr/bin/pg_dump", "-p", "5432", "-a", "mydb"],
+        ),
+        (
+            "pg-isready-pgpassword-env",
+            ["/usr/bin/env", "PG" + "PASSWORD=" + _SYNTH_PW_PART, "/usr/bin/pg_isready", "-p5432"],
+        ),
     ],
 )
 def test_r2_l2_argv_short_flag_and_user_pass_creds_refused_without_echo(
@@ -2390,6 +2396,10 @@ def test_r2_l2_argv_short_flag_and_user_pass_creds_refused_without_echo(
         ["/usr/bin/mysql", "-u", "alice", "-p", ""],
         ["/usr/bin/mysql", "-u", "alice", "-p", "-h", "db.example.invalid"],
         ["/usr/bin/mysql", "--port=3306"],
+        ["/usr/bin/mysql", "-ualice", "-hdb.alpha.invalid", "-P3306"],
+        ["/usr/bin/pg_isready", "-h", "127.0.0.1", "-p", "5432"],
+        ["/usr/bin/pg_isready", "-p5432"],
+        ["/usr/bin/pg_dump", "-p", "5432", "-a", "mydb"],
         ["/usr/bin/custom-server", "-p", "8080"],
         ["/usr/bin/custom-server", "-a", "mode"],
     ],
@@ -2732,3 +2742,306 @@ def test_r2_n2_lone_regular_ds_store_allowed_without_clobbering_real_files(
     assert exc_sym.value.code == "unmanaged_output_dir"
     assert sym_target.read_bytes() == b"target"
     assert not (sym_dir / "services.yml").exists()
+
+
+# ---------------------------------------------------------------------------
+# Regression tests: R3 [F-01] L6 inline assignment redaction & [F-02] CLI scan
+# ---------------------------------------------------------------------------
+
+_SYNTH_DOTTED_A = "Alpha" + "7711"
+_SYNTH_DOTTED_B = "Bravo" + "8822"
+_SYNTH_DOTTED_SECRET = _SYNTH_DOTTED_A + "." + _SYNTH_DOTTED_B
+_SYNTH_B64_LIKE = "AlphaBravo" + "CharlieDelta" + "0123456"
+
+
+@pytest.mark.parametrize(
+    ("raw_path", "forbidden_parts"),
+    [
+        (
+            "launchd.user.agents." + "pass" + "word=" + _SYNTH_PW_PART,
+            (_SYNTH_PW_PART,),
+        ),
+        (
+            "launchd.user.agents." + "pass" + "word=" + _SYNTH_DOTTED_SECRET,
+            (_SYNTH_DOTTED_A, _SYNTH_DOTTED_B),
+        ),
+        (
+            "home.file.app.conf;" + "api_" + "key=" + _SYNTH_DOTTED_SECRET,
+            (_SYNTH_DOTTED_A, _SYNTH_DOTTED_B),
+        ),
+        (
+            "home.file..config/sub/" + "pass" + "word=" + _SYNTH_DOTTED_SECRET,
+            (_SYNTH_DOTTED_A, _SYNTH_DOTTED_B),
+        ),
+        (
+            "systemd.user.services.svc\n" + "pass" + "word=" + _SYNTH_DOTTED_SECRET,
+            (_SYNTH_DOTTED_A, _SYNTH_DOTTED_B),
+        ),
+        (
+            "launchd.user.agents.key=" + _SYNTH_B64_LIKE + "." + _SYNTH_DOTTED_B,
+            (_SYNTH_B64_LIKE, _SYNTH_DOTTED_B),
+        ),
+    ],
+)
+def test_f01_opaque_option_path_redacts_inline_key_secret_assignments(
+    raw_path: str,
+    forbidden_parts: tuple[str, ...],
+) -> None:
+    redacted = nix_importer._opaque_option_path(raw_path)
+    for part in forbidden_parts:
+        assert part not in redacted
+    assert "<redacted-segment>" in redacted
+
+
+@pytest.mark.parametrize(
+    ("platform", "scope", "snapshot", "forbidden_parts"),
+    [
+        (
+            "darwin",
+            "user",
+            {
+                "launchd": {
+                    "user": {
+                        "agents": {
+                            "pass" + "word=" + _SYNTH_DOTTED_SECRET: {
+                                "serviceConfig": {"ProgramArguments": ["/usr/local/bin/worker"]}
+                            }
+                        }
+                    }
+                }
+            },
+            (_SYNTH_DOTTED_A, _SYNTH_DOTTED_B),
+        ),
+        (
+            "linux",
+            "user",
+            {
+                "systemd": {
+                    "user": {
+                        "services": {
+                            "api_" + "key=" + _SYNTH_DOTTED_SECRET: {
+                                "serviceConfig": {"ExecStart": "/usr/local/bin/worker"}
+                            }
+                        }
+                    }
+                }
+            },
+            (_SYNTH_DOTTED_A, _SYNTH_DOTTED_B),
+        ),
+        (
+            "darwin",
+            "user",
+            {
+                "home": {
+                    "file": {
+                        "app.conf;" + "api_" + "key=" + _SYNTH_DOTTED_SECRET: {
+                            "text": "ok = true\n",
+                        }
+                    }
+                }
+            },
+            (_SYNTH_DOTTED_A, _SYNTH_DOTTED_B),
+        ),
+        (
+            "linux",
+            "host",
+            {
+                "environment": {
+                    "etc": {
+                        "synth/app.conf;" + "sec" + "ret=" + _SYNTH_DOTTED_SECRET: {
+                            "text": "ok = true\n",
+                        }
+                    }
+                }
+            },
+            (_SYNTH_DOTTED_A, _SYNTH_DOTTED_B),
+        ),
+    ],
+)
+def test_f01_secret_assignment_in_service_or_file_key_never_echoed(
+    platform: str,
+    scope: str,
+    snapshot: dict[str, Any],
+    forbidden_parts: tuple[str, ...],
+) -> None:
+    with pytest.raises(SecretFieldRefusedError) as exc:
+        import_nix_snapshot(snapshot, platform=platform, scope=scope)
+    assert exc.value.code == "secret_field_refused"
+    for part in forbidden_parts:
+        assert part not in str(exc.value)
+
+    res_nc = import_nix_snapshot(
+        snapshot,
+        options=ImportOptions(platform=platform, scope=scope, secret_policy="not_carried"),
+    )
+    assert any(e.reason == "secret_field_refused" for e in res_nc.not_carried)
+    json_out = res_nc.to_json()
+    yaml_out = res_nc.to_yaml()
+    for part in forbidden_parts:
+        assert part not in json_out
+        assert part not in yaml_out
+        if res_nc.nix_module is not None:
+            assert part not in res_nc.nix_module
+
+
+@pytest.mark.parametrize(
+    ("label", "argv", "sentinel"),
+    [
+        (
+            "env-mysql-dash-p",
+            ["/usr/bin/env", "mysql", "-u", "root", "-p" + _SYNTH_PW_PART],
+            _SYNTH_PW_PART,
+        ),
+        (
+            "env-flags-vars-mysql",
+            ["/usr/bin/env", "-i", "-u", "OLDVAR", "TZ=UTC", "--", "/usr/bin/mysql", "-p", _SYNTH_PW_PART],
+            _SYNTH_PW_PART,
+        ),
+        (
+            "timeout-redis-dash-a",
+            ["/usr/bin/timeout", "10", "/usr/bin/redis-cli", "-a", _SYNTH_PW_PART],
+            _SYNTH_PW_PART,
+        ),
+        (
+            "timeout-flags-mariadb",
+            ["/usr/bin/timeout", "-k", "5s", "--signal=TERM", "30s", "mariadb", "-p" + _SYNTH_PW_PART],
+            _SYNTH_PW_PART,
+        ),
+        (
+            "chained-wrappers-sshpass",
+            [
+                "/usr/bin/nice",
+                "-n",
+                "10",
+                "/usr/bin/nohup",
+                "/usr/bin/stdbuf",
+                "-oL",
+                "/usr/bin/ionice",
+                "-c",
+                "2",
+                "-n",
+                "7",
+                "sshpass",
+                "-p",
+                _SYNTH_PW_PART,
+                "ssh",
+                "alice@host.example.invalid",
+            ],
+            _SYNTH_PW_PART,
+        ),
+        (
+            "curl-bundled-fsslu-sep",
+            ["/usr/bin/curl", "-fsSLu", "alice:" + _SYNTH_PW_PART, "https://example.invalid"],
+            _SYNTH_PW_PART,
+        ),
+        (
+            "curl-bundled-ku-sep",
+            ["/usr/bin/curl", "-ku", "alice:" + _SYNTH_PW_PART, "https://example.invalid"],
+            _SYNTH_PW_PART,
+        ),
+        (
+            "curl-bundled-fsslu-glued",
+            ["/usr/bin/curl", "-fsSLualice:" + _SYNTH_PW_PART, "https://example.invalid"],
+            _SYNTH_PW_PART,
+        ),
+        (
+            "curl-bundled-ku-eq",
+            ["/usr/bin/curl", "-ku=alice:" + _SYNTH_PW_PART, "https://example.invalid"],
+            _SYNTH_PW_PART,
+        ),
+        (
+            "curl-double-dash-u-sep",
+            ["/usr/bin/curl", "--u", "alice:" + _SYNTH_PW_PART, "https://example.invalid"],
+            _SYNTH_PW_PART,
+        ),
+        (
+            "mysql-bundled-bnp-glued",
+            ["/usr/bin/mysql", "-BNp" + _SYNTH_PW_PART, "mydb"],
+            _SYNTH_PW_PART,
+        ),
+        (
+            "mysql-bundled-snp-sep",
+            ["/usr/bin/mysql", "-sNp", _SYNTH_PW_PART, "mydb"],
+            _SYNTH_PW_PART,
+        ),
+        (
+            "mysql-bundled-abnp-eq",
+            ["/usr/bin/mysql", "-ABNp=" + _SYNTH_PW_PART, "mydb"],
+            _SYNTH_PW_PART,
+        ),
+        (
+            "flag-pass",
+            ["/usr/local/bin/app", "--pass", _SYNTH_PW_PART],
+            _SYNTH_PW_PART,
+        ),
+        (
+            "flag-pwd",
+            ["/usr/local/bin/app", "--pwd", _SYNTH_PW_PART],
+            _SYNTH_PW_PART,
+        ),
+        (
+            "openssl-passin",
+            ["/usr/bin/openssl", "rsa", "-in", "/etc/ssl/key.pem", "-passin", "pass:" + _SYNTH_PW_PART],
+            _SYNTH_PW_PART,
+        ),
+        (
+            "flag-cookie",
+            ["/usr/bin/curl", "--cookie", "session=" + _SYNTH_PW_PART, "https://example.invalid"],
+            _SYNTH_PW_PART,
+        ),
+        (
+            "env-sshpass",
+            ["/usr/bin/env", "SSH" + "PASS=" + _SYNTH_PW_PART, "/usr/bin/ssh", "alice@host.example.invalid"],
+            _SYNTH_PW_PART,
+        ),
+        (
+            "env-dbpassword",
+            ["/usr/bin/env", "DB" + "PASSWORD=" + _SYNTH_PW_PART, "/usr/local/bin/worker"],
+            _SYNTH_PW_PART,
+        ),
+        (
+            "ssh-key-slash-prefixed-b64-padded",
+            ["/usr/local/bin/app", "--ssh-key", "/" + _SYNTH_B64_LIKE + "=="],
+            _SYNTH_B64_LIKE,
+        ),
+        (
+            "ssh-key-slash-prefixed-high-entropy",
+            ["/usr/local/bin/app", "--ssh-key", "/" + _SYNTH_B64_LIKE],
+            _SYNTH_B64_LIKE,
+        ),
+        (
+            "password-file-whitespace-smuggled-flag",
+            ["/usr/local/bin/app", "--password-file=/run/secrets/db --api-key=" + _SYNTH_PW_PART],
+            _SYNTH_PW_PART,
+        ),
+        (
+            "password-file-trailing-whitespace",
+            ["/usr/local/bin/app", "--password-file", "/run/secrets/db "],
+            "/run/secrets/db",
+        ),
+        (
+            "password-file-traversal",
+            ["/usr/local/bin/app", "--password-file", "/run/secrets/../db"],
+            "/run/secrets/../db",
+        ),
+    ],
+)
+def test_f02_cli_wrappers_clusters_tokens_and_strict_path_refs_refused(
+    label: str,
+    argv: list[str],
+    sentinel: str,
+) -> None:
+    snapshot = {
+        "systemd": {
+            "user": {
+                "services": {
+                    "client": {"serviceConfig": {"ExecStart": argv}},
+                }
+            }
+        }
+    }
+    with pytest.raises(SecretFieldRefusedError) as exc:
+        import_nix_snapshot(snapshot, platform="linux", scope="user")
+    assert exc.value.code == "secret_field_refused", label
+    assert sentinel not in str(exc.value), label
+

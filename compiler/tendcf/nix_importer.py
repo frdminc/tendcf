@@ -232,6 +232,16 @@ _SHELL_EXECUTABLES: frozenset[str] = frozenset(
 _PASSWORD_SHORT_FLAG_CLIENTS: frozenset[str] = frozenset(
     {"mysql", "mariadb", "sshpass", "redis-cli"}
 )
+_ARGV_WRAPPER_EXECUTABLES: frozenset[str] = frozenset(
+    {"env", "timeout", "nice", "nohup", "stdbuf", "ionice"}
+)
+_CURL_BOOL_SHORT_FLAGS: frozenset[str] = frozenset("fsSLkviINgG46qOJR")
+_PW_CLIENT_ARG_SHORT_FLAGS: dict[str, frozenset[str]] = {
+    "mysql": frozenset({"u", "h", "P", "D", "S", "e", "O"}),
+    "mariadb": frozenset({"u", "h", "P", "D", "S", "e", "O"}),
+    "sshpass": frozenset({"f", "d", "P"}),
+    "redis-cli": frozenset({"h", "n", "s", "u"}),
+}
 _PATH_REF_FLAG_SUFFIXES: tuple[str, ...] = ("-file", "_file", "-path", "_path", "-dir", "_dir")
 _PATH_REF_EXACT_FLAGS: frozenset[str] = frozenset({"ssh-key", "ssh_key"})
 
@@ -239,6 +249,7 @@ _PATH_REF_EXACT_FLAGS: frozenset[str] = frozenset({"ssh-key", "ssh_key"})
 _SECRET_KEY_TOKEN_RE = re.compile(
     r"(?:^|_)(?:"
     r"SECRET|SECRETS|TOKEN|TOKENS|PASSWORD|PASSWD|PASSPHRASE|"
+    r"PASS|PWD|PASSIN|COOKIE|COOKIES|PGPASSWORD|SSHPASS|DBPASSWORD|"
     r"APIKEY|PRIVKEY|CREDENTIAL|CREDENTIALS|BEARER|JWT|PAT|"
     r"DSN|DATABASE_URL|AUTH|AUTH_HEADER"
     r")(?:_|\Z)"
@@ -301,6 +312,14 @@ _NON_SECRET_UNQUOTED_LITERALS: frozenset[str] = frozenset({"true", "false", "nul
 _SECRET_FILE_ASSIGN_RE = re.compile(
     r"(?m)(?:^\s*(?:-\s+)?(?:export\s+)?|[{,\[;]\s*)"
     r"(?:(?:[A-Za-z0-9_-]+\.)*(?:\"([^\r\n\"]{1,128})\"|'([^\r\n']{1,128})')|([A-Za-z0-9_.-]{1,128}))"
+    r"\s*[:=]\s*"
+    r"(?:\"((?:[^\"\\\r\n]|\\.){1,})\"|'((?:[^'\\\r\n]|\\.){1,})'|([^\s\"'#,;}\]]{4,}))"
+)
+
+_OPAQUE_SECRET_ASSIGN_RE = re.compile(
+    r"(?m)(^\s*(?:-\s+)?(?:export\s+)?|[\s{,\[;/\]]+)"
+    r"((?:[A-Za-z0-9_.-]*\.)?)"
+    r"(?:\"([^\r\n\"]{1,128})\"|'([^\r\n']{1,128})'|([A-Za-z0-9_-]{1,128}))"
     r"\s*[:=]\s*"
     r"(?:\"((?:[^\"\\\r\n]|\\.){1,})\"|'((?:[^'\\\r\n]|\\.){1,})'|([^\s\"'#,;}\]]{4,}))"
 )
@@ -769,16 +788,67 @@ def _is_strict_bool(value: Any) -> bool:
     return isinstance(value, bool)
 
 
+def _redact_opaque_secret_assignments(text: str) -> str:
+    """Redact inline `key=secret` / `key:secret` assignments in option paths (including dotted values)."""
+    if "=" not in text and ":" not in text:
+        return text
+
+    def _replace(match: re.Match[str]) -> str:
+        raw_key = match.group(3) or match.group(4) or match.group(5)
+        if raw_key is None:
+            return match.group(0)
+        dot_prefix = match.group(2) or ""
+        full_key = f"{dot_prefix}{raw_key}" if match.group(5) is not None else raw_key
+        quoted_val = match.group(6) or match.group(7)
+        unquoted_val = match.group(8)
+        raw_val = quoted_val if quoted_val is not None else unquoted_val
+        if raw_val is None:
+            return match.group(0)
+        is_secret = False
+        if _looks_like_secret_key(raw_key) or _looks_like_secret_key(full_key):
+            if quoted_val is not None:
+                is_secret = bool(quoted_val.strip())
+            else:
+                is_secret = unquoted_val.lower() not in _NON_SECRET_UNQUOTED_LITERALS
+        elif any(
+            _is_high_entropy_key_assignment(raw_key, cand)
+            or _is_high_entropy_key_assignment(full_key, cand)
+            for cand in (raw_val, raw_val.replace(".", ""), *raw_val.split("."))
+        ):
+            is_secret = True
+        if not is_secret:
+            return match.group(0)
+        lead = match.group(1)
+        if dot_prefix:
+            prefix_parts = dot_prefix[:-1].split(".")
+            keep: list[str] = []
+            for part in prefix_parts:
+                if part and _looks_like_secret_key(part):
+                    break
+                keep.append(part)
+            if keep:
+                return f"{lead}{'.'.join(keep)}.<redacted-segment>"
+        return f"{lead}<redacted-segment>"
+
+    return _OPAQUE_SECRET_ASSIGN_RE.sub(_replace, text)
+
+
 def _opaque_option_path(path: str) -> str:
     """Bound and sanitize an option path for diagnostics (redacts secret-shaped segments per L6)."""
-    cleaned = _CONTROL_OR_NONCHAR_RE.sub("?", path)
+    pre_redacted = _redact_opaque_secret_assignments(path)
+    cleaned = _CONTROL_OR_NONCHAR_RE.sub("?", pre_redacted)
     segments = [
         "<redacted-segment>"
-        if (_looks_like_secret_value(seg) or any(p.search(seg) for p in _OPAQUE_SECRET_VALUE_PATTERNS))
+        if (
+            "<redacted-segment>" in seg
+            or _looks_like_secret_value(seg)
+            or _regex_file_assign_contains_secret(seg)
+            or any(p.search(seg) for p in _OPAQUE_SECRET_VALUE_PATTERNS)
+        )
         else seg
         for seg in cleaned.split(".")
     ]
-    rebuilt = ".".join(segments)
+    rebuilt = _redact_opaque_secret_assignments(".".join(segments))
     for pattern in _OPAQUE_SECRET_VALUE_PATTERNS:
         if pattern.search(rebuilt):
             rebuilt = pattern.sub("<redacted-segment>", rebuilt)
@@ -1141,56 +1211,192 @@ def _is_user_pass_value(value: str) -> bool:
 
 
 def _is_password_short_flag_client(exe_base: str) -> bool:
-    lower = exe_base.lower()
-    return lower in _PASSWORD_SHORT_FLAG_CLIENTS or lower.startswith("pg_")
+    return exe_base.lower() in _PASSWORD_SHORT_FLAG_CLIENTS
+
+
+def _unwrap_argv_executable_base(argv: list[str]) -> str:
+    """Scan past leading command wrappers (`env`, `timeout`, `nice`, `nohup`, `stdbuf`, `ionice`)."""
+    if not argv:
+        return ""
+    idx = 0
+    n = len(argv)
+    while idx < n:
+        base = os.path.basename(argv[idx])
+        lower = base.lower()
+        if lower not in _ARGV_WRAPPER_EXECUTABLES:
+            return base
+        idx += 1
+        if lower == "env":
+            while idx < n:
+                t = argv[idx]
+                if t == "--":
+                    idx += 1
+                    while idx < n and "=" in argv[idx] and not argv[idx].startswith("-"):
+                        idx += 1
+                    break
+                if t.startswith("--"):
+                    idx += 2 if t in {"--unset", "--chdir", "--split-string", "--argv0"} else 1
+                elif t.startswith("-") and len(t) > 1:
+                    cluster = t[1:]
+                    takes_next = False
+                    for pos, ch in enumerate(cluster):
+                        if ch in "uCSPa":
+                            takes_next = pos == len(cluster) - 1
+                            break
+                    idx += 2 if takes_next else 1
+                elif "=" in t:
+                    idx += 1
+                else:
+                    break
+        elif lower == "timeout":
+            while idx < n:
+                t = argv[idx]
+                if t == "--":
+                    idx += 1
+                    break
+                if t.startswith("--"):
+                    idx += 2 if t in {"--kill-after", "--signal"} else 1
+                elif t.startswith("-") and len(t) > 1:
+                    cluster = t[1:]
+                    takes_next = False
+                    for pos, ch in enumerate(cluster):
+                        if ch in "ks":
+                            takes_next = pos == len(cluster) - 1
+                            break
+                    idx += 2 if takes_next else 1
+                else:
+                    break
+            if idx < n:
+                idx += 1
+        elif lower == "nice":
+            while idx < n:
+                t = argv[idx]
+                if t == "--":
+                    idx += 1
+                    break
+                if t in {"-n", "--adjustment"}:
+                    idx += 2
+                elif t.startswith("-") and len(t) > 1:
+                    idx += 1
+                else:
+                    break
+        elif lower == "nohup":
+            if idx < n and argv[idx] == "--":
+                idx += 1
+        elif lower == "stdbuf":
+            while idx < n:
+                t = argv[idx]
+                if t == "--":
+                    idx += 1
+                    break
+                if t in {"-i", "-o", "-e", "--input", "--output", "--error"}:
+                    idx += 2
+                elif t.startswith("-") and len(t) > 1:
+                    idx += 1
+                else:
+                    break
+        elif lower == "ionice":
+            while idx < n:
+                t = argv[idx]
+                if t == "--":
+                    idx += 1
+                    break
+                if t.startswith("--"):
+                    idx += 2 if t in {"--class", "--classdata", "--pid", "--pgid", "--uid"} else 1
+                elif t.startswith("-") and len(t) > 1:
+                    cluster = t[1:]
+                    takes_next = False
+                    for pos, ch in enumerate(cluster):
+                        if ch in "cnpPu":
+                            takes_next = pos == len(cluster) - 1
+                            break
+                    idx += 2 if takes_next else 1
+                else:
+                    break
+    return os.path.basename(argv[0])
 
 
 def _is_path_reference_flag(flag_name: str, value: str) -> bool:
     """True iff a secret-named flag points to a clean absolute path rather than a literal secret."""
     lower_name = flag_name.lower()
-    if lower_name in _PATH_REF_EXACT_FLAGS or lower_name.endswith(_PATH_REF_FLAG_SUFFIXES):
-        return value.startswith("/") and not _carried_string_contains_secret(value)
-    return False
+    if not (lower_name in _PATH_REF_EXACT_FLAGS or lower_name.endswith(_PATH_REF_FLAG_SUFFIXES)):
+        return False
+    if not value or "=" in value or any(ch.isspace() for ch in value):
+        return False
+    try:
+        validated = _validate_abs_path(value, option_path=flag_name)
+    except UnsafePathError:
+        return False
+    if _carried_string_contains_secret(validated):
+        return False
+    segs = validated[1:].split("/")
+    return not (len(segs) == 1 and _is_high_entropy_key_assignment("key", segs[0]))
 
 
 def _argv_contains_secret(argv: list[str]) -> bool:
     """Scan command argv for inline secret values, headers, short-flag creds, or secret flag pairs."""
-    exe_base = os.path.basename(argv[0]) if argv else ""
+    exe_base = _unwrap_argv_executable_base(argv)
     is_pw_client = _is_password_short_flag_client(exe_base)
+    pw_arg_flags = _PW_CLIENT_ARG_SHORT_FLAGS.get(exe_base.lower(), frozenset())
 
     for idx, tok in enumerate(argv):
         if _looks_like_secret_value(tok):
             return True
         if tok.startswith("--") and "=" in tok and len(tok) > 3:
             flag_name, flag_val = tok[2:].split("=", 1)
-            if _is_path_reference_flag(flag_name, flag_val.strip()):
+            if _is_path_reference_flag(flag_name, flag_val):
                 continue
         elif tok.startswith("-") and not tok.startswith("--") and "=" in tok and len(tok) > 2:
             flag_name, flag_val = tok[1:].split("=", 1)
-            if _is_path_reference_flag(flag_name, flag_val.strip()):
+            if _is_path_reference_flag(flag_name, flag_val):
                 continue
         if _regex_file_assign_contains_secret(tok):
             return True
-        if tok == "-u":
-            if idx + 1 < len(argv):
-                next_tok = argv[idx + 1].strip()
-                if next_tok and not next_tok.startswith("-") and _is_user_pass_value(next_tok):
-                    return True
-            continue
-        if tok.startswith("-u") and not tok.startswith("--") and len(tok) > 2:
-            val = tok[2:].removeprefix("=")
-            if _is_user_pass_value(val.strip()):
-                return True
-        if is_pw_client:
-            if tok in {"-p", "-a"}:
+        if tok.startswith("-") and not tok.startswith("--") and len(tok) >= 2:
+            cluster = tok[1:]
+            if cluster == "u" or (cluster.isalpha() and cluster.endswith("u")):
                 if idx + 1 < len(argv):
                     next_tok = argv[idx + 1].strip()
-                    if next_tok and not next_tok.startswith("-"):
+                    if next_tok and not next_tok.startswith("-") and _is_user_pass_value(next_tok):
                         return True
                 continue
-            if tok.startswith(("-p", "-a")) and not tok.startswith("--") and len(tok) > 2:
-                val = tok[2:].removeprefix("=")
-                if val.strip():
+            if "=" in cluster:
+                c_head, _, c_val = cluster.partition("=")
+                if (
+                    (c_head == "u" or (c_head.isalpha() and c_head.endswith("u")))
+                    and _is_user_pass_value(c_val.strip())
+                ):
+                    return True
+            else:
+                u_pos = 0
+                while u_pos < len(cluster) and cluster[u_pos] in _CURL_BOOL_SHORT_FLAGS:
+                    u_pos += 1
+                if (
+                    u_pos < len(cluster)
+                    and cluster[u_pos] == "u"
+                    and u_pos + 1 < len(cluster)
+                    and _is_user_pass_value(cluster[u_pos + 1 :].removeprefix("=").strip())
+                ):
+                    return True
+        if is_pw_client and tok.startswith("-") and not tok.startswith("--") and len(tok) >= 2:
+            cluster = tok[1:]
+            pos = 0
+            while (
+                pos < len(cluster)
+                and cluster[pos].isalpha()
+                and cluster[pos] not in ("p", "a")
+                and cluster[pos] not in pw_arg_flags
+            ):
+                pos += 1
+            if pos < len(cluster) and cluster[pos] in ("p", "a"):
+                rest = cluster[pos + 1 :]
+                if not rest:
+                    if idx + 1 < len(argv):
+                        next_tok = argv[idx + 1].strip()
+                        if next_tok and not next_tok.startswith("-"):
+                            return True
+                    continue
+                if rest.removeprefix("=").strip():
                     return True
                 continue
         if tok.startswith("--") and len(tok) > 2:
@@ -1205,21 +1411,22 @@ def _argv_contains_secret(argv: list[str]) -> bool:
             if val_clean and val_clean.lower() not in _NON_SECRET_UNQUOTED_LITERALS:
                 if flag_name.lower() in {"user", "proxy-user", "u"} and _is_user_pass_value(val_clean):
                     return True
-                if _is_path_reference_flag(flag_name, val_clean):
+                if _is_path_reference_flag(flag_name, flag_val):
                     continue
                 if _looks_like_secret_key(flag_name) or _is_high_entropy_key_assignment(flag_name, val_clean):
                     return True
         else:
             if idx + 1 < len(argv):
-                next_tok = argv[idx + 1].strip()
+                raw_next_tok = argv[idx + 1]
+                next_tok = raw_next_tok.strip()
                 if (
                     next_tok
                     and not next_tok.startswith("-")
                     and next_tok.lower() not in _NON_SECRET_UNQUOTED_LITERALS
                 ):
-                    if body.lower() in {"user", "proxy-user"} and _is_user_pass_value(next_tok):
+                    if body.lower() in {"user", "proxy-user", "u"} and _is_user_pass_value(next_tok):
                         return True
-                    if _is_path_reference_flag(body, next_tok):
+                    if _is_path_reference_flag(body, raw_next_tok):
                         continue
                     if _looks_like_secret_key(body) or _is_high_entropy_key_assignment(body, next_tok):
                         return True
