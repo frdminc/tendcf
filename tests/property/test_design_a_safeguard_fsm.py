@@ -785,6 +785,7 @@ class DesignASafeguardOracle:
         self.last_seen_utc: datetime.datetime | None = None
         self.approval_seq: int = 1
         self.baseline_sha: str = initial_baseline_sha
+        self.applied_hwm: int = 1
         self.roles: dict[str, str] = dict(initial_roles)
 
     def effective_policy(self) -> dict[str, Any] | None:
@@ -1010,6 +1011,7 @@ class DesignASafeguardOracle:
         changed_domains: int,
         now_dt: datetime.datetime,
         hold_meta: dict[str, Any] | None = None,
+        release_version: int | None = None,
     ) -> _OracleOutcome:
         if self.disallow_standing_grants:
             return _OracleOutcome(False, "standing_grants_disallowed")
@@ -1096,6 +1098,8 @@ class DesignASafeguardOracle:
             return _OracleOutcome(True, decision="held", observed_expired=obs_exp, mutates_durable=True)
 
         self.baseline_sha = proposed_sha
+        if release_version is not None:
+            self.applied_hwm = max(self.applied_hwm, release_version)
         return _OracleOutcome(True, decision="applied", observed_expired=obs_exp, mutates_durable=True)
 
     def complete_hold(
@@ -1108,10 +1112,15 @@ class DesignASafeguardOracle:
     ) -> _OracleOutcome:
         if self.disallow_standing_grants:
             return _OracleOutcome(False, "standing_grants_disallowed")
-        if self.last_seen_utc is not None and now_dt < self.last_seen_utc:
-            return _OracleOutcome(False, "utc_clock_rollback")
         hold = self.pending_holds.get(proposed_sha)
         assert hold is not None
+        if hold.release_version < self.applied_hwm:
+            return _OracleOutcome(False, "tuf_error", mutates_durable=False)
+        if self.last_seen_utc is not None and now_dt < self.last_seen_utc:
+            return _OracleOutcome(False, "utc_clock_rollback")
+        # Note: `DV.complete_hold_for_device` enforces TUF anti-rollback (checked above) and
+        # display binding (`hold_display_mismatch`) before `ApprovalEnforcer`'s
+        # `baseline_changed_during_hold` check (`tools/approval_enforce.py:4843`).
         if hold.baseline_sha256 != self.baseline_sha:
             self.pending_holds.pop(proposed_sha, None)
             self._advance_utc(now_dt)
@@ -1160,6 +1169,7 @@ class DesignASafeguardOracle:
             return _OracleOutcome(False, code, observed_expired=obs_exp, mutates_durable=obs_exp)
         self.pending_holds.pop(proposed_sha, None)
         self.baseline_sha = proposed_sha
+        self.applied_hwm = max(self.applied_hwm, hold.release_version)
         self._advance_utc(now_dt)
         return _OracleOutcome(True, decision="applied", observed_expired=obs_exp, mutates_durable=True)
 
@@ -1277,6 +1287,7 @@ class DesignASafeguardDeviceFSM(RuleBasedStateMachine):
         self.sg_nonce_pool: list[str] = []
         self.consumed_sg_nonces: list[str] = []
         self.pending_escalations: list[tuple[str, dict[str, Any], bytes, dict[str, bytes], Path]] = []
+        self.pending_hold_rel_dirs: dict[str, Path] = {}
         self.captured_enrollments: list[tuple[bytes, str, int, dict[str, Any], bytes]] = []
         self.saw_safeguard_halt: bool = False
         self.saw_owner_key_required: bool = False
@@ -1686,6 +1697,9 @@ class DesignASafeguardDeviceFSM(RuleBasedStateMachine):
                 )
                 assert rep["grant_state"] == "revoked"
                 assert actor in self.oracle.owner_keys
+                self.pending_hold_rel_dirs = {
+                    h: p for h, p in self.pending_hold_rel_dirs.items() if h in self.oracle.pending_holds
+                }
             else:
                 with pytest.raises(DV.DeviceValidateError) as exc:
                     DV.enroll_standing_grant(
@@ -1820,6 +1834,7 @@ class DesignASafeguardDeviceFSM(RuleBasedStateMachine):
             }
             if display_confirmed
             else None,
+            release_version=rel_ver,
         )
 
         with _hermetic_env():
@@ -1847,6 +1862,8 @@ class DesignASafeguardDeviceFSM(RuleBasedStateMachine):
                     self.baseline_policy_tar = prop_pol
                     self.baseline_blobs = prop_blobs
                     self.pending_escalations.clear()
+                elif expected.decision == "held":
+                    self.pending_hold_rel_dirs[prop_sha] = rel_dir
                 elif expected.decision == "parked" and not expected.observed_expired:
                     assert _snapshot_durable(self.state, self.anchor.parent) == before_snap
                 elif expected.decision == "parked" and expected.observed_expired:
@@ -1934,12 +1951,7 @@ class DesignASafeguardDeviceFSM(RuleBasedStateMachine):
         prop_sha = sorted(self.oracle.pending_holds)[0]
         hold = self.oracle.pending_holds[prop_sha]
         self.now_mono += advance_mono_s
-        rel_dir = _get_or_build_release_dir(
-            version=hold.release_version,
-            goal_doc=hold.goal_doc,
-            policy_tar_bytes=self.baseline_policy_tar,
-            blobs=self.baseline_blobs,
-        )
+        rel_dir = self.pending_hold_rel_dirs[prop_sha]
         before_snap = _snapshot_durable(self.state, self.anchor.parent)
         _, before_store = self._read_cfg_and_store_readonly()
         expected = self.oracle.complete_hold(
@@ -1987,6 +1999,8 @@ class DesignASafeguardDeviceFSM(RuleBasedStateMachine):
                     assert _snapshot_durable(self.state, self.anchor.parent) == before_snap
                 elif expected.error_code == "safeguard_halt_needs_owner_expiry_recorded":
                     self._assert_durable_unchanged_except_clock(before_snap, before_store)
+        if prop_sha not in self.oracle.pending_holds:
+            self.pending_hold_rel_dirs.pop(prop_sha, None)
 
     # ------------------------------------------------------------------
     # Rule 6: Owner `per-change` accept escalation (after safeguard halt)
@@ -2039,7 +2053,9 @@ class DesignASafeguardDeviceFSM(RuleBasedStateMachine):
             prop_sha = AE.canonical_sha256(prop_goal)
             self.oracle.approval_seq = next_seq
             self.oracle.baseline_sha = prop_sha
+            self.oracle.applied_hwm = max(self.oracle.applied_hwm, int(prop["timestamp_version"]))
             self.oracle.pending_holds.pop(prop_sha, None)
+            self.pending_hold_rel_dirs.pop(prop_sha, None)
             self.oracle._advance_utc(self.now_utc)
             self.baseline_goal = prop_goal
             self.baseline_policy_tar = prop_pol
@@ -2167,6 +2183,9 @@ class DesignASafeguardDeviceFSM(RuleBasedStateMachine):
                 assert sg["scope"]["class"] == og.scope["class"]
                 assert sg["scope"]["covered_signers"] == og.scope["covered_signers"]
         assert set(snap["pending_holds"].keys()) == set(self.oracle.pending_holds.keys())
+        assert set(self.pending_hold_rel_dirs.keys()) == set(self.oracle.pending_holds.keys())
+        hwm_doc = json.loads((self.state / "hwm.json").read_text(encoding="utf-8"))
+        assert hwm_doc["timestamp_version"] == self.oracle.applied_hwm
 
 
 DesignASafeguardDeviceFSM.TestCase.settings = settings(
@@ -2579,6 +2598,84 @@ def test_interleaved_design_a_end_to_end_sequence() -> None:
         fsm.complete_pending_hold(45.0)
         fsm.revoke_standing_grant("grant-sg-b", 5, OWNER_KEY)
         fsm.enroll_standing_grant("grant-sg-b", "standing-approval", "ordinary", "c1", 3600, "next", OWNER_KEY)
+        fsm.safeguard_policy_and_standing_state_match_oracle()
+    finally:
+        fsm.teardown()
+
+
+def test_complete_pending_hold_after_policy_tree_change_reuses_hold_release_dir() -> None:
+    """Completing a `_POLICY_V1` hold after baseline switches to `_POLICY_V2` reuses the hold's release dir."""
+    fsm = DesignASafeguardDeviceFSM()
+    try:
+        fsm.init_device(start_pinned=False)
+        assert fsm.baseline_policy_tar == _POLICY_V1
+
+        fsm.enroll_standing_grant("grant-sg-hold", "hold-window", "ordinary", "c1", 3600, "next", OWNER_KEY)
+        # `ordinary_multi_entries` adds hold-only blobs absent from `fsm.baseline_blobs` and pins `_POLICY_V1`.
+        fsm.standing_application(0, "ordinary_multi_entries", COVERED_KEY, 0)
+        assert len(fsm.oracle.pending_holds) == 1
+        hold_prop_sha = next(iter(fsm.oracle.pending_holds))
+        hold = fsm.oracle.pending_holds[hold_prop_sha]
+        assert hold.goal_doc["domains"]["device-trust"]["entries"]["policy-tree"]["tree"]["sha256"] == _sha256_pref(
+            _POLICY_V1
+        )
+        hold_rel_dir = fsm.pending_hold_rel_dirs[hold_prop_sha]
+        assert hold_rel_dir.is_dir()
+
+        # Owner escalates and accepts an `r1_policy_tree` change switching baseline from `_POLICY_V1` to `_POLICY_V2`
+        # and advancing TUF `hwm` past `hold.release_version`.
+        base_sha = AE.canonical_sha256(fsm.baseline_goal)
+        v2_goal, v2_pol, v2_blobs, *_ = _build_proposal(
+            baseline_goal=fsm.baseline_goal,
+            baseline_policy_tar=fsm.baseline_policy_tar,
+            baseline_blobs=fsm.baseline_blobs,
+            scenario="r1_policy_tree",
+            rev=1,
+        )
+        assert v2_pol == _POLICY_V2
+        v2_ver = fsm._next_release_version()
+        v2_rel_dir = _get_or_build_release_dir(
+            version=v2_ver,
+            goal_doc=v2_goal,
+            policy_tar_bytes=v2_pol,
+            blobs=v2_blobs,
+        )
+        fsm.pending_escalations.append((base_sha, v2_goal, v2_pol, v2_blobs, v2_rel_dir))
+        fsm.owner_escalate_accept(OWNER_KEY)
+        assert fsm.baseline_policy_tar == _POLICY_V2
+        assert fsm.oracle.applied_hwm == v2_ver
+        assert hold.release_version < fsm.oracle.applied_hwm
+        assert fsm.pending_hold_rel_dirs[hold_prop_sha] == hold_rel_dir
+
+        # Reusing `hold_rel_dir` (`_POLICY_V1` + hold blobs) avoids `tuf_v11_target_error` and instead hits
+        # TUF anti-rollback (`tuf_error`: "timestamp rollback detected") before display binding / baseline checks,
+        # leaving durable state untouched and retaining the pending hold until revoked.
+        before_snap = _snapshot_durable(fsm.state, fsm.anchor.parent)
+        with _hermetic_env(), pytest.raises(DV.DeviceValidateError) as exc:
+            DV.complete_hold_for_device(
+                fsm.state,
+                release_source=hold_rel_dir,
+                hold_id=hold.hold_id,
+                record_rejects=False,
+                now=fsm.now_utc,
+                now_mono=fsm.now_mono + 45.0,
+                boot_epoch=fsm.boot_epoch,
+                allow_same_fs_anchor=True,
+            )
+        assert exc.value.code == "tuf_error"
+        assert exc.value.code != "tuf_v11_target_error"
+        assert "timestamp rollback detected" in str(exc.value)
+        assert _snapshot_durable(fsm.state, fsm.anchor.parent) == before_snap
+
+        fsm.complete_pending_hold(45.0)
+        assert hold_prop_sha in fsm.oracle.pending_holds
+        assert fsm.pending_hold_rel_dirs[hold_prop_sha] == hold_rel_dir
+        assert fsm.oracle.baseline_sha == AE.canonical_sha256(v2_goal)
+        fsm.safeguard_policy_and_standing_state_match_oracle()
+
+        fsm.revoke_standing_grant("grant-sg-hold", 2, OWNER_KEY)
+        assert fsm.oracle.pending_holds == {}
+        assert fsm.pending_hold_rel_dirs == {}
         fsm.safeguard_policy_and_standing_state_match_oracle()
     finally:
         fsm.teardown()
