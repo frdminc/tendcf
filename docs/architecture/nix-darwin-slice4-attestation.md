@@ -1,12 +1,16 @@
 # Stage 10 `nix-darwin` Slice 4: Isolated Builder Attestation and Exact-Closure Apply Design
 
-Date: 2026-12-18 · State 2 macOS client work · Slice 4 trust design and offline compiler verifier
+Date: 2026-12-20 · State 2 macOS client work · Slice 4 trust design and offline compiler verifier (zero-bump prep lane)
 
-**Status:** Normative Slice 4 trust-design specification and offline compiler verifier ([`compiler/tendcf/darwin_attest.py`](../../compiler/tendcf/darwin_attest.py), [`compiler/tests/test_darwin_attest.py`](../../compiler/tests/test_darwin_attest.py)) per [`nix-darwin-target-plan.md`](nix-darwin-target-plan.md) Slice 4 and [`master-implementation-plan-2026-12-10.md`](master-implementation-plan-2026-12-10.md) Phase 3.
+**Status:** Normative Slice 4 trust-design specification and offline compiler verifier ([`compiler/tendcf/darwin_attest.py`](../../compiler/tendcf/darwin_attest.py), [`compiler/tests/test_darwin_attest.py`](../../compiler/tests/test_darwin_attest.py)) per [`nix-darwin-target-plan.md`](nix-darwin-target-plan.md) Slice 4 (including the 2026-12-19 operator rulings, PR `#262`) and [`master-implementation-plan-2026-12-10.md`](master-implementation-plan-2026-12-10.md) Phase 1–2 item 5 (opportunistic zero-bump prep lane, permitted only while review pools are idle and never preempting `U2` or Android Stage 6) / Phase 3.
 
-**Not authorized for live activation:** This specification and its offline compiler verifier do **not** unlock privileged macOS apply. Live activation remains blocked until every Slice 4 and D1 gate in [`nix-darwin-target-plan.md`](nix-darwin-target-plan.md) passes: (1) two independent frontier reviews of this trust design (design-ruling tier), (2) separate [`AGENTS.md`](../../AGENTS.md) Rule 3 code reviews (two independent frontier reviews for root, trust-root, key, and handshake code), (3) disposable Tart macOS VM verification of the trust and exact-closure apply path, (4) explicit operator confirmation of D1 completion, and (5) all standing enforcement gates (`D45(3)` `tendcf-validate`, Q4/Q6 schema bump and separate device approval record contract, and D4 real-enrollment approval).
+**Optional per-host substrate (`#262` item 1):** `nix-darwin` is an **optional** per-host choice on macOS. Plain Macs retain zero Nix runtime and stand alone on native `tendcf` `launchd` management (`B6`, `map §12`). Nothing in Slice 4 makes `nix-darwin` mandatory on any host.
 
-**Zero `schema/` changes:** This PR makes **zero** edits under `schema/` and keeps [`schema/goal-file.schema.json`](../../schema/goal-file.schema.json) frozen at `schema_version: 11`. Local format counters in [`compiler/tendcf/darwin_attest.py`](../../compiler/tendcf/darwin_attest.py) (`attestation_version = 1`, `receipt_version = 1`, `keyring_version = 1`) are compiler/CLI contract versions, not `schema_version` bumps. See §6 for the future serialized `v13+` lock-binding boundary.
+**Mode 1 single-writer scope (`#262` item 2):** Slice 4 exact-closure activation targets **Mode 1** opt-in hosts only (`nix-darwin` owns typed `system.defaults.*` / `system.keyboard.*` and Homebrew Brewfile intent; `tendcf` owns user LaunchAgents, capsules, dotfiles, and owner-supplied Karabiner JSON; strict single writer per resource family validated at compile time via `launchd_ownership == "checked"` and again on device). **Mode 2** (`nix-darwin` + Home Manager co-writing user scope) is **rejected for enforcement** and stays passthrough-only under standing `D3`/`D12`. **Mode 3** (`tendcf`-owned Homebrew) is deferred while preserving its boundary. Any mixed-writer enforcement where `tendcf` writes non-Nix domains alongside `nix-darwin` additionally requires a dual-frontier-reviewed amendment to standing `D3` at the Stage 10 design review.
+
+**Not authorized for live activation:** This specification and its offline compiler verifier do **not** unlock privileged macOS apply. Live activation remains blocked until every Slice 4 and D1 gate in [`nix-darwin-target-plan.md`](nix-darwin-target-plan.md) passes: (1) two independent frontier reviews of this trust design (design-ruling tier), (2) separate [`AGENTS.md`](../../AGENTS.md) Rule 3 code reviews (two independent frontier reviews for root, trust-root, key, and handshake code), (3) disposable Tart macOS VM verification of the trust and exact-closure apply path, (4) explicit operator confirmation of D1 completion, (5) a dual-frontier-reviewed amendment to standing `D3` if `tendcf` co-writes non-Nix domains on the host (`#262` item 2), and (6) all standing enforcement gates (`D45(3)` `tendcf-validate`, Q4/Q6 schema bump and separate device approval record contract, and D4 real-enrollment approval).
+
+**Zero `schema/` changes:** This PR makes **zero** edits under `schema/` and keeps [`schema/goal-file.schema.json`](../../schema/goal-file.schema.json) frozen at `schema_version: 11`. Local format counters in [`compiler/tendcf/darwin_attest.py`](../../compiler/tendcf/darwin_attest.py) (`attestation_version = 1`, `receipt_version = 1`, `keyring_version = 1`) are compiler/CLI contract versions, not `schema_version` bumps. See §6 for the future serialized `v13+` / `v14+` / `v15+` lock-binding boundary (always strictly after Android Stage 6).
 
 ---
 
@@ -70,7 +74,7 @@ Slice 4 splits evaluation/build from privileged activation across a strict crypt
 | Root re-evaluation or `cf-execd` re-enablement | Attestation or caller attempts to invoke `darwin-rebuild switch --flake` as root or turn on `cf-execd` | Both signed attestation fields (`cf_execd_enabled: false`, `root_reevaluation_allowed: false`) and runtime flags/receipt fields fail closed on `true` (`cf-execd-violation`, `root-reevaluation-violation`). |
 | Unattested Homebrew cask elevation | Attestation claims Homebrew casks are part of the attested Nix closure or omits declared casks from `unattested_casks` | `homebrew_boundary.casks_excluded_from_closure` MUST be `true`; unknown keys (e.g. `attested_casks`) fail closed (`homebrew-cask-elevation-refused`); when a Slice 2 plan is supplied, `unattested_casks` MUST exactly match the plan's evaluated cask set. |
 | Duplicate JSON keys / non-finite numbers / type confusion | JSON parser discrepancy (`NaN`, `Infinity`, duplicate keys, `1.0` for `1`, `true` for `1`) | Strict UTF-8 JSON parser rejecting BOM, duplicate keys, non-finite constants, floats/booleans where exact ints are required, unknown fields, non-NFC Unicode, and control characters. |
-| Interrupted activation or stale generation replay | Profile advances ahead of live state on crash, or receipt replays an old generation ID | Receipt evaluator refuses success unless `build_succeeded=true`, `managed_state_verdict="clean"`, closure path & NAR digest match, and generation advances monotonically (or is an explicit same-closure repeat activation). |
+| Interrupted activation or stale generation replay | Profile advances ahead of live state on crash, or receipt replays an old generation ID | **Trust boundary (F3):** offline activation receipts are currently unauthenticated JSON and MUST NOT self-certify without caller-owned state; `evaluate_activation_receipt` requires caller-supplied generation anchoring (`min_generation_id` or `expected_generation_id`), requires `expected_previous_store_path` for `repeat_activation=true`, enforces `recorded_utc < attestation.expires_utc`, refuses unless `build_succeeded=true`, `managed_state_verdict="clean"`, and closure path/NAR match, and sets `requires_recovery=true` on any mutated profile, non-attested active closure, `cf-execd` violation, or root re-evaluation. Full live activation additionally requires a device-local/authenticated activator receipt boundary (distinct activator key + nonce/approval ID) before Stage 10 live apply. |
 | Unverified rollback claimed as recovery | Rollback receipt lacks verified target generation/store path/NAR digest or leaves live state `drifted`/`unverified` | Rollback certification requires `target_generation_id < failed_generation_id`, exact observed store path and NAR match against rollback target, and `managed_state_verdict="clean"`. |
 
 ---
@@ -83,12 +87,13 @@ The 2026-12-06 operator ruling D1 in [`nix-darwin-target-plan.md`](nix-darwin-ta
 
 1. **`cf-execd` MUST remain OFF.** There is no daemonized CFEngine execution loop on a nix-darwin host. Every attestation, verification call, and activation receipt asserts `cf_execd_enabled == false` and fails closed if `true`.
 2. **Exact-closure activation without root re-evaluation.** The privileged activation boundary NEVER runs `nix eval`, `nix build`, `nix flake update`, or `darwin-rebuild switch --flake`. It operates solely on a local `/nix/store/<hash>-darwin-system-<label>` closure whose NAR digest matches the verified `BuilderClosureAttestation` and separate owner approval record, held against garbage collection by an indirect GC root through activation.
-3. **Explicit root-equivalent disclosure.** Because nix-darwin activation executes module-generated scripts as root, owner approval must explicitly disclose root-equivalent activation and bind the exact `attestation_sha256`, `darwin_system_store_path`, and `closure_nar_sha256`.
+3. **Explicit root-equivalent owner approval (Design A governance boundary, F5).** Because nix-darwin activation executes module-generated scripts as root, owner approval MUST be **owner-authenticated** via local Touch ID (`map §12`) with explicit root-equivalent disclosure and **Unattested external installs** disclosure (`#262` item 3), binding `attestation_sha256`, `evaluation_sha256`, `darwin_system_store_path`, and `closure_nar_sha256`. Under `AGENTS.md` hold (b) and Design A (`#248`/`#249`), root-equivalent closure activation and builder-key enrollment/rotation/revocation are permanently owner-authenticated and can **never** be authorized by a delegated AI `covered-signer` key under `SafeguardPolicy`.
 4. **Mandatory review and confirmation gates before any live apply:**
    - Two independent frontier reviews of this trust design (design-ruling tier);
    - Separate [`AGENTS.md`](../../AGENTS.md) Rule 3 code reviews of signer, verifier, approval-binding, and apply-path code (two independent frontier reviews for root, trust-root, key, and handshake code);
    - Disposable Tart macOS VM verification covering wrong host, moved input, failed build, interrupted activation, repeat activation, and explicit rollback;
    - Explicit operator confirmation that all D1 conditions are met;
+   - Dual-frontier-reviewed amendment to standing `D3` before `tendcf` writes non-Nix domains alongside `nix-darwin` on a Mode 1 host (`#262` item 2; Mode 2 remains permanently rejected for enforcement);
    - All standing enforcement gates: `D45(3)` (`tendcf-validate` in `map §15`), Q4/Q6 (`schema-v4-reconciliation-2026-10-31.md` schema bump and separate device approval record contract), and D4 real-enrollment approval (`map §14`).
 5. **D4 workstation and Karabiner isolation.** Operator Macs stay inventory-only until separate explicit D4 enrollment approval. Private Karabiner JSON stays outside every flake input, Nix derivation, builder attestation, activation receipt, log, and the Nix store.
 
@@ -102,8 +107,8 @@ Slice 4 enforces a hard cryptographic and structural boundary:
 
 1. **Never elevated to attested status.** `homebrew_boundary.casks_excluded_from_closure` MUST be exact boolean `true`. Any attestation that sets `casks_excluded_from_closure: false` or includes any key claiming attested/verified casks (such as `attested_casks` or `elevated_casks`) is refused fail-closed (`homebrew-cask-elevation-refused`).
 2. **Explicit unattested inventory.** Every cask declared in the evaluated configuration MUST appear in `homebrew_boundary.unattested_casks` as a sorted, deduplicated list of validated cask tokens (`^[a-z0-9][a-z0-9@._+-]{0,127}\Z`). When verified against a Slice 2 `darwin_target.py` plan, `unattested_casks` MUST equal the plan's evaluated `homebrew.casks` names exactly so no cask can be hidden from reviewer visibility.
-3. **Inert activation defaults.** Rehearsal and apply preserve inert Homebrew flags (`auto_update: false`, `upgrade: false`, `cleanup: "none"`). When a Slice 2 plan carries `homebrew_on_activation`, non-inert settings are refused fail-closed.
-4. **Receipt enforcement.** Every post-activation receipt MUST assert `homebrew_casks_attested: false`; claiming `true` is refused fail-closed. Any future mechanism that automates Homebrew cask installation requires a separate design ruling to either pin and cryptographically verify payloads or obtain explicit unattested-surface owner consent (D3 lead wording).
+3. **Inert activation defaults.** Rehearsal and apply preserve inert Homebrew flags (`auto_update: false`, `upgrade: false`, `cleanup: "none"`). Slice 2 plans verified by `darwin_attest.py` MUST carry inert `homebrew_on_activation` and duplicate-free `homebrew.casks` entries, as well as `launchd_ownership == "checked"` (standalone `ExpectedBinding` without a Slice 2 plan is non-approval-grade).
+4. **Receipt enforcement & 2026-12-19 Homebrew cask ruling (`#262` item 3).** Every post-activation receipt MUST assert `homebrew_casks_attested: false`; claiming `true` is refused fail-closed. Per [`nix-darwin-target-plan.md`](nix-darwin-target-plan.md) Operator rulings (2026-12-19) item 3: Homebrew casks are `pinned` by default with a per-cask `floating` override, floating happens at authoring time via signed lock-refresh PRs (never unreviewed during activation), installed versions are tracked in a post-Stage-7 receipt ledger, and an explicit **Unattested external installs** disclosure is mandatory even for pinned casks. Per-cask mode, version, and digest fields are deferred to the future Stage 10 wire schema (`§6`).
 
 ---
 
@@ -139,6 +144,7 @@ Every top-level and nested key is closed (`additionalProperties: false`); unknow
 | `darwin_configuration_attr` | `^[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z` | Explicit `darwinConfigurations.<attr>` key |
 | `flake_tree_sha256` | `^[0-9a-f]{64}\Z` | SHA-256 Git tree digest of immutable flake directory |
 | `flake_lock_sha256` | `^[0-9a-f]{64}\Z` | SHA-256 digest of exact `flake.lock` bytes |
+| `evaluation_sha256` | `^[0-9a-f]{64}\Z` | SHA-256 digest of normalized Slice 2 evaluated option summary (D3 lead wording: binds evaluated result; matched against recomputed plan `binding.evaluation_sha256` and `binding_sha256`) |
 | `darwin_system_store_path` | `/nix/store/<32-nixbase32>-darwin-system(?:-[A-Za-z0-9][A-Za-z0-9._+-]{0,127})?\Z` | Exact system closure path; zero `..`, whitespace, or control chars |
 | `closure_nar_sha256` | `^[0-9a-f]{64}\Z` | SHA-256 of canonical closure NAR |
 | `closure_path_count` | exact int `1..1_000_000` | Exact number of store paths in the attested closure |
@@ -149,9 +155,13 @@ Every top-level and nested key is closed (`additionalProperties: false`); unknow
 
 The verifier computes `attestation_sha256 = sha256(RFC8785_JCS(doc))` over the full verified document so downstream owner approvals and activation receipts bind to one unique cryptographic identifier.
 
-### 4.3 Trusted builder keyring (`keyring_version = 1`)
+### 4.3 Trusted builder keyring and governance (`keyring_version = 1`)
 
-The builder keyring binds each `builder_id` to one or more canonical `ed25519:<64hex>` public keys (supporting rotation). Keyring loading validates every enrolled key up front and fails closed on empty keyrings, malformed keys, or small-order torsion points. A key enrolled for `builder-a` cannot authenticate an attestation claiming `builder_id = "builder-b"`.
+The builder keyring binds each `builder_id` to one or more canonical `ed25519:<64hex>` public keys (supporting rotation). Keyring loading validates every enrolled key up front and fails closed on empty keyrings, malformed keys, small-order torsion points, or the same public key enrolled under two different `builder_id`s (`keyring-duplicate-key`). A key enrolled for `builder-a` cannot authenticate an attestation claiming `builder_id = "builder-b"`.
+
+**Governance and key separation (Design A / Hold (b), F5):**
+- In this offline verifier slice, `--keyring` is a local JSON file; in live Stage 10 enforcement, builder-key enrollment, rotation, and revocation are **owner-authenticated governance** (signed by the owner via local Touch ID and never self-approved by an AI or delegated `covered-signer` under `AGENTS.md` hold (b) and `#248`/`#249`).
+- Builder signing keys MUST be cryptographically disjoint from proposer keys, Job A/B release-signing keys, owner approval keys, and AI `covered-signer` keys. A builder key attests ONLY evaluation and closure digests; it never signs owner approvals.
 
 ---
 
@@ -193,17 +203,17 @@ The builder keyring binds each `builder_id` to one or more canonical `ed25519:<6
 1. **Universal binding and policy guards (all statuses):**
    - `host_id`, `system_arch`, `darwin_configuration_attr`, and `attestation_sha256` MUST match the `VerifiedAttestation` in constant time.
    - `cf_execd_enabled == false`, `root_reevaluation_performed == false`, and `homebrew_casks_attested == false`.
-   - `recorded_utc` MUST be valid RFC 3339 UTC, not earlier than `attestation.issued_utc`, and not ahead of `now_utc` (defaulting to current UTC when omitted) by more than 60 seconds.
+   - `recorded_utc` MUST be valid RFC 3339 UTC, within `[attestation.issued_utc, attestation.expires_utc)`, and not ahead of `now_utc` (defaulting to current UTC when omitted) by more than 60 seconds.
 2. **Certified forward activation (`status = "activated"` -> `certified_success = true`):**
+   - **Caller-owned anchor requirement (F3):** Because offline activation receipts are unauthenticated JSON, certification REQUIRES caller-owned generation anchoring (`expected_generation_id` or `min_generation_id`, else `missing-generation-anchor`) and, for `repeat_activation == true`, caller-supplied `expected_previous_store_path` matching `attestation.darwin_system_store_path` (else `missing-previous-store-path-anchor`). Full live Stage 10 activation additionally requires an authenticated/device-local activator receipt boundary (distinct activator key + nonce/approval ID) before certifying live runs.
    - `build_succeeded == true`.
    - `activated_store_path == attestation.darwin_system_store_path`.
    - `observed_closure_nar_sha256 == attestation.closure_nar_sha256`.
    - `managed_state_verdict == "clean"` (from Slice 3 [`darwin_drift.py`](../../compiler/tendcf/darwin_drift.py) observation; `"drifted"` or `"unverified"` MUST refuse certification — for example, a LaunchAgent remaining unregistered under upstream [nix-darwin#1926](https://github.com/nix-darwin/nix-darwin/issues/1926) yields `"drifted"` and refuses success).
    - **Monotonic generation vs. repeat idempotency:**
      - Fresh activation (`repeat_activation == false`): `profile_generation_id > previous_generation_id` (stale or replayed `profile_generation_id <= previous_generation_id` is refused).
-     - Repeat activation (`repeat_activation == true`): `profile_generation_id >= previous_generation_id`, and when `expected_previous_store_path` is provided it MUST equal `attestation.darwin_system_store_path` (a closure change cannot masquerade as a repeat activation). Repeat activation still requires `managed_state_verdict == "clean"` to certify success.
-   - Optional caller bounds (`expected_generation_id`, `min_generation_id`) must hold.
-   - Any failure downgrades the evaluation to `status = "refused"` with `certified_success = false` and typed diagnostics.
+     - Repeat activation (`repeat_activation == true`): `profile_generation_id >= previous_generation_id` AND `expected_previous_store_path == attestation.darwin_system_store_path` (a closure change cannot masquerade as a repeat activation). Repeat activation still requires `managed_state_verdict == "clean"` to certify success.
+   - Any failure downgrades the evaluation to `status = "refused"` with `certified_success = false`, typed diagnostics, and `requires_recovery = true` whenever the receipt shows a non-attested active closure/NAR, `cf_execd_enabled=true`, `root_reevaluation_performed=true`, non-clean managed state, or profile ahead of live state (F4).
 3. **Interrupted activation (`status = "interrupted"`):**
    - Never certifies success (`certified_success = false`, `requires_recovery = true`).
    - Requires an explicit `interruption_stage` (`"profile-updated-pre-activation" | "mid-activation" | "post-check-failed"`).
@@ -214,19 +224,19 @@ The builder keyring binds each `builder_id` to one or more canonical `ed25519:<6
    - `rollback.residual_notes` may record non-reverted side effects (such as omitted defaults keys or Homebrew casks retained under `cleanup = "none"`), keeping recovery honest without misreporting residual state as verified removal.
    - Any unverified rollback (e.g., `managed_state_verdict != "clean"`, wrong target generation, or store-path/NAR mismatch) fails closed to `status = "refused"`, `rollback_verified = false`, `requires_recovery = true`.
 5. **Explicit refusal (`status = "refused"`):**
-   - Always yields `certified_success = false`, `rollback_verified = false`, carrying a bounded non-empty `refusal_reason`.
+   - Always yields `certified_success = false`, `rollback_verified = false`, carrying a bounded non-empty `refusal_reason`. If a `refused` receipt nevertheless reports a mutated `profile_generation_id != previous_generation_id` (contradicting zero host mutation) or a policy violation (`cf_execd_enabled=true` / `root_reevaluation_performed=true`), `evaluate_activation_receipt` emits `refused-receipt-mutated-profile` and sets `requires_recovery = true` (F4).
 
 ---
 
-## 6. Schema Versioning Boundary (`v13+` Post-Android `v12`)
+## 6. Schema Versioning Boundary (`v13+` / `v14+` / `v15+`, Strictly Post-Android Stage 6)
 
-This PR makes **zero** modifications to `schema/`. Per the monotonic schema allocation contract in [`master-implementation-plan-2026-12-10.md`](master-implementation-plan-2026-12-10.md) §1 and [`nix-darwin-target-plan.md`](nix-darwin-target-plan.md):
+This PR makes **zero** modifications to `schema/`. Per the monotonic schema allocation contract (`D1`), [`map §12` 2026-12-11 erratum item 4](architecture-DEFINITIVE-v3.md#12-platforms), [`master-implementation-plan-2026-12-10.md`](master-implementation-plan-2026-12-10.md) §1, and [`nix-darwin-target-plan.md`](nix-darwin-target-plan.md) Operator rulings (2026-12-19) item 4 (priority stays strictly behind Android Stage 6 regardless of version number):
 
 | Schema version | Scope | Status |
 | --- | --- | --- |
 | `v11` | Frozen macOS user-scope baseline (`schema/goal-file.schema.json`, `schema/approval-record.schema.json`) | Active (`master`) |
-| `v12` | Stage 6 Android (`profile` + `agent` id; shifts to `v13+` only if a standalone P-256 `sig_alg` or rotation-only recovery-scope bump lands first) | Reserved |
-| `v13+` | Future Stage 10 `nix-darwin` Slice 4 serialized lock-binding and device approval-record contract (or `v14+` if an intervening bump consumes `v12`) | Future schema PR |
+| `v12` | Stage 6 Android (`profile` + `agent` id; shifts monotonically to `v13+` only if a standalone P-256 `sig_alg` or rotation-only recovery-scope bump lands first) | Reserved (Android priority) |
+| `v13+` / `v14+` / `v15+` | Future Stage 10 `nix-darwin` Slice 4 serialized lock-binding and device approval-record contract (shifts monotonically to `v14+` or `v15+` if one or both of standalone A2 P-256 and recovery-scope bumps land before Darwin; never lands ahead of Android Stage 6) | Future schema PR |
 
 When the future `v13+` schema PR is drafted (requiring its own two-frontier schema design review under Q4/Q6 in [`schema-v4-reconciliation-2026-10-31.md`](schema-v4-reconciliation-2026-10-31.md)), it will carry:
 

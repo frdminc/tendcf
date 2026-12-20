@@ -67,6 +67,7 @@ def _sample_attestation_unsigned(
     config_attr: str = "tendcf-darwin-spike",
     flake_tree_sha256: str | None = None,
     flake_lock_sha256: str | None = None,
+    evaluation_sha256: str | None = None,
     store_path: str = STORE_PATH,
     closure_nar_sha256: str | None = None,
     closure_path_count: int = 1482,
@@ -89,6 +90,7 @@ def _sample_attestation_unsigned(
         "darwin_configuration_attr": config_attr,
         "flake_tree_sha256": flake_tree_sha256 or _sha256_label("flake-tree-v1"),
         "flake_lock_sha256": flake_lock_sha256 or _sha256_label("flake-lock-v1"),
+        "evaluation_sha256": evaluation_sha256 or _sha256_label("evaluation-summary-v1"),
         "darwin_system_store_path": store_path,
         "closure_nar_sha256": closure_nar_sha256 or _sha256_label("closure-nar-v1"),
         "closure_path_count": closure_path_count,
@@ -108,6 +110,7 @@ def _expected_from_doc(doc: dict[str, Any]) -> da.ExpectedBinding:
         darwin_configuration_attr=doc["darwin_configuration_attr"],
         flake_tree_sha256=doc["flake_tree_sha256"],
         flake_lock_sha256=doc["flake_lock_sha256"],
+        evaluation_sha256=doc["evaluation_sha256"],
         darwin_system_store_path=doc["darwin_system_store_path"],
         closure_nar_sha256=doc["closure_nar_sha256"],
         unattested_casks=tuple(doc["homebrew_boundary"]["unattested_casks"]),
@@ -145,9 +148,9 @@ def _build_real_slice2_plan(tmp_path: Path, *, hash_len: int = 64, casks: list[s
             "system.keyboard": [{"path": ["enableKeyMapping"], "value": True}],
             "launchd.agents": [
                 {
-                    "scope": "user-agent",
-                    "attr": "tendcf-drift-probe",
-                    "label": "org.tendcf.spike.drift-probe",
+                    "scope": "system-agent",
+                    "attr": "nixos-drift-probe",
+                    "label": "org.nixos.spike.drift-probe",
                     "program_arguments": ["/usr/bin/true"],
                     "run_at_load": False,
                 }
@@ -156,13 +159,19 @@ def _build_real_slice2_plan(tmp_path: Path, *, hash_len: int = 64, casks: list[s
         },
     }
     sel = dt.Selection("tendcf-darwin-spike", "aarch64-darwin", "tendcf-darwin-spike")
+    writers = [
+        ("prefix", "org.nixos.", "nix-darwin"),
+        ("label", "org.tendcf.execd", "tendcf-install"),
+    ]
     plan = dt.build_plan(
         selection=sel,
         target_bytes=json.dumps(target_doc).encode("utf-8"),
         flake_dir=flake_dir,
         evaluation_bytes=json.dumps(eval_doc).encode("utf-8"),
+        launchd_writers=writers,
     )
     assert plan["status"] == "preview", plan["diagnostics"]
+    assert plan["launchd_ownership"] == "checked"
     return plan
 
 
@@ -258,6 +267,7 @@ class TestValidAttestation:
             config_attr=binding["darwin_configuration"],
             flake_tree_sha256=binding["flake_source_tree"],
             flake_lock_sha256=binding["flake_lock_sha256"],
+            evaluation_sha256=binding["evaluation_sha256"],
             store_path=binding["system_closure"],
             closure_nar_sha256=nar_digest,
             unattested_casks=["karabiner-elements", "rectangle"],
@@ -706,6 +716,7 @@ class TestAdversarialAttestationRefusals:
             pub_id,
             flake_tree_sha256=binding["flake_source_tree"],
             flake_lock_sha256=binding["flake_lock_sha256"],
+            evaluation_sha256=binding["evaluation_sha256"],
             unattested_casks=["rectangle"],
         )
         with pytest.raises(da.DarwinAttestationError) as exc3:
@@ -812,6 +823,7 @@ class TestActivationReceiptEvaluation:
         res_ok = da.evaluate_activation_receipt(
             repeat_ok,
             verified_attestation=verified,
+            min_generation_id=4,
             expected_previous_store_path=STORE_PATH,
             now_utc=_now(),
         )
@@ -1006,6 +1018,7 @@ class TestDarwinAttestCli:
             config_attr=binding["darwin_configuration"],
             flake_tree_sha256=binding["flake_source_tree"],
             flake_lock_sha256=binding["flake_lock_sha256"],
+            evaluation_sha256=binding["evaluation_sha256"],
             store_path=binding["system_closure"],
             closure_nar_sha256=nar,
             unattested_casks=["rectangle"],
@@ -1475,6 +1488,7 @@ class TestAdditionalBoundaryHardening:
             pub_id,
             flake_tree_sha256=binding["flake_source_tree"],
             flake_lock_sha256=binding["flake_lock_sha256"],
+            evaluation_sha256=binding["evaluation_sha256"],
         )
         with pytest.raises(da.DarwinAttestationError) as exc_hb:
             da.verify_builder_attestation(
@@ -1581,11 +1595,13 @@ class TestAdditionalBoundaryHardening:
         assert res_rb_fut.rollback_verified is False
         assert any(d.code == "receipt-future-timestamp" for d in res_rb_fut.diagnostics)
 
-        # Valid recent receipt (>= issued_utc and <= current UTC) certifies cleanly without now_utc.
+        # Valid recent receipt (>= issued_utc and <= current UTC) certifies cleanly without now_utc
+        # when caller-anchored with min_generation_id (F3).
         recent_str = (now_real - datetime.timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
         res_ok = da.evaluate_activation_receipt(
             _sample_receipt(verified, recorded_utc=recent_str),
             verified_attestation=verified,
+            min_generation_id=4,
         )
         assert res_ok.status == "activated"
         assert res_ok.certified_success is True
@@ -1599,3 +1615,161 @@ class TestAdditionalBoundaryHardening:
                 now_utc=datetime.datetime(2026, 12, 18, 12, 0, 0),
             )
         assert exc_naive.value.code == "timestamp-invalid"
+
+
+def test_r1_f1_f2_f3_f4_f5_l1_l2_hardening(tmp_path: Path) -> None:
+    seed, pub_id = _ephemeral_builder_identity()
+    plan = _build_real_slice2_plan(tmp_path, hash_len=64, casks=["rectangle"])
+    binding = plan["binding"]
+    nar = _sha256_label("r1-closure-nar")
+    unsigned = _sample_attestation_unsigned(
+        pub_id,
+        host_id=binding["target_id"],
+        system_arch=binding["system"],
+        config_attr=binding["darwin_configuration"],
+        flake_tree_sha256=binding["flake_source_tree"],
+        flake_lock_sha256=binding["flake_lock_sha256"],
+        evaluation_sha256=binding["evaluation_sha256"],
+        store_path=binding["system_closure"],
+        closure_nar_sha256=nar,
+        unattested_casks=["rectangle"],
+    )
+    signed = _sign_attestation(unsigned, seed)
+
+    # F1a: Tampered plan binding_sha256 refused via recomputation
+    bad_bsha_plan = copy.deepcopy(plan)
+    bad_bsha_plan["binding"]["binding_sha256"] = "f" * 64
+    with pytest.raises(da.DarwinAttestationError) as exc_f1a:
+        da.verify_builder_attestation(
+            signed, trusted_builder_keys={"darwin-builder-1": pub_id}, now_utc=_now(), expected_plan=bad_bsha_plan
+        )
+    assert exc_f1a.value.code == "plan-binding-digest-mismatch"
+
+    # F1b: Plan with different evaluated result (recomputed binding_sha256) refused by signed evaluation_sha256
+    alt_eval_plan = copy.deepcopy(plan)
+    alt_eval_sha = _sha256_label("tampered-eval-summary")
+    alt_eval_plan["evaluation"]["summary_sha256"] = alt_eval_sha
+    alt_eval_plan["binding"]["evaluation_sha256"] = alt_eval_sha
+    b_no_hash = {k: v for k, v in alt_eval_plan["binding"].items() if k != "binding_sha256"}
+    alt_eval_plan["binding"]["binding_sha256"] = hashlib.sha256(rfc8785.dumps(b_no_hash)).hexdigest()
+    with pytest.raises(da.DarwinAttestationError) as exc_f1b:
+        da.verify_builder_attestation(
+            signed, trusted_builder_keys={"darwin-builder-1": pub_id}, now_utc=_now(), expected_plan=alt_eval_plan
+        )
+    assert exc_f1b.value.code == "evaluation-digest-mismatch"
+
+    # F2: launchd_ownership != 'checked' refused; duplicate casks & missing homebrew_on_activation refused
+    unchecked_plan = copy.deepcopy(plan)
+    unchecked_plan["launchd_ownership"] = "not-checked"
+    with pytest.raises(da.DarwinAttestationError) as exc_f2:
+        da.verify_builder_attestation(
+            signed, trusted_builder_keys={"darwin-builder-1": pub_id}, now_utc=_now(), expected_plan=unchecked_plan
+        )
+    assert exc_f2.value.code == "launchd-ownership-not-checked"
+
+    dup_cask_plan = copy.deepcopy(plan)
+    dup_cask_plan["evaluation"]["summary"]["families"]["homebrew.casks"] = [
+        {"name": "rectangle"},
+        {"name": "rectangle"},
+    ]
+    with pytest.raises(da.DarwinAttestationError) as exc_l4a:
+        da.verify_builder_attestation(
+            signed, trusted_builder_keys={"darwin-builder-1": pub_id}, now_utc=_now(), expected_plan=dup_cask_plan
+        )
+    assert exc_l4a.value.code == "plan-duplicate-cask"
+
+    no_hb_plan = copy.deepcopy(plan)
+    del no_hb_plan["evaluation"]["summary"]["homebrew_on_activation"]
+    with pytest.raises(da.DarwinAttestationError) as exc_l4b:
+        da.verify_builder_attestation(
+            signed, trusted_builder_keys={"darwin-builder-1": pub_id}, now_utc=_now(), expected_plan=no_hb_plan
+        )
+    assert exc_l4b.value.code == "homebrew-activation-not-inert"
+
+    # F5 (P13): Same builder key enrolled under two different builders refused
+    with pytest.raises(da.DarwinAttestationError) as exc_f5:
+        da.normalize_trusted_builder_keys({"builder-a": pub_id, "builder-b": pub_id})
+    assert exc_f5.value.code == "keyring-duplicate-key"
+
+    verified = da.verify_builder_attestation(
+        signed, trusted_builder_keys={"darwin-builder-1": pub_id}, now_utc=_now(), expected_plan=plan
+    )
+
+    # L2: Hand-constructed VerifiedAttestation refused
+    with pytest.raises(da.DarwinAttestationError) as exc_l2:
+        da.VerifiedAttestation(
+            attestation=verified.attestation,
+            attestation_sha256="0" * 64,
+            verified_at_utc="2026-12-18T12:00:00Z",
+        )
+    assert exc_l2.value.code == "attestation-unverified"
+
+    # F3: Unanchored receipt (no min/expected_generation_id) and repeat without expected_previous_store_path refused
+    res_no_anchor = da.evaluate_activation_receipt(
+        _sample_receipt(verified), verified_attestation=verified, now_utc=_now()
+    )
+    assert res_no_anchor.certified_success is False
+    assert any(d.code == "missing-generation-anchor" for d in res_no_anchor.diagnostics)
+
+    res_rep_no_prev = da.evaluate_activation_receipt(
+        _sample_receipt(verified, profile_generation_id=3, previous_generation_id=3, repeat_activation=True),
+        verified_attestation=verified,
+        min_generation_id=3,
+        now_utc=_now(),
+    )
+    assert res_rep_no_prev.certified_success is False
+    assert any(d.code == "missing-previous-store-path-anchor" for d in res_rep_no_prev.diagnostics)
+
+    # L1: Receipt recorded after attestation expires_utc refused
+    res_post_exp = da.evaluate_activation_receipt(
+        _sample_receipt(verified, recorded_utc="2026-12-19T11:30:00Z"),
+        verified_attestation=verified,
+        min_generation_id=4,
+        now_utc="2026-12-19T11:35:00Z",
+    )
+    assert res_post_exp.certified_success is False
+    assert any(d.code == "receipt-after-attestation-expiry" for d in res_post_exp.diagnostics)
+
+    # F4: requires_recovery=True on wrong active closure, cf_execd=true, root_reevaluation=true,
+    # and refused receipt with mutated profile generation!
+    res_wrong_closure = da.evaluate_activation_receipt(
+        _sample_receipt(verified, activated_store_path=PRIOR_STORE_PATH),
+        verified_attestation=verified,
+        min_generation_id=4,
+        now_utc=_now(),
+    )
+    assert res_wrong_closure.status == "refused"
+    assert res_wrong_closure.requires_recovery is True
+
+    res_cf = da.evaluate_activation_receipt(
+        _sample_receipt(verified, cf_execd_enabled=True),
+        verified_attestation=verified,
+        min_generation_id=4,
+        now_utc=_now(),
+    )
+    assert res_cf.requires_recovery is True
+
+    res_re = da.evaluate_activation_receipt(
+        _sample_receipt(verified, root_reevaluation_performed=True),
+        verified_attestation=verified,
+        min_generation_id=4,
+        now_utc=_now(),
+    )
+    assert res_re.requires_recovery is True
+
+    res_ref_mut = da.evaluate_activation_receipt(
+        _sample_receipt(
+            verified,
+            status="refused",
+            build_succeeded=False,
+            profile_generation_id=9,
+            previous_generation_id=3,
+            activated_store_path=None,
+            observed_closure_nar_sha256=None,
+            refusal_reason="mutated",
+        ),
+        verified_attestation=verified,
+        now_utc=_now(),
+    )
+    assert res_ref_mut.requires_recovery is True
+    assert any(d.code == "refused-receipt-mutated-profile" for d in res_ref_mut.diagnostics)

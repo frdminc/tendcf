@@ -40,7 +40,7 @@ import re
 import sys
 import unicodedata
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -118,6 +118,7 @@ _ATTESTATION_TOP_KEYS = frozenset(
         "darwin_configuration_attr",
         "flake_tree_sha256",
         "flake_lock_sha256",
+        "evaluation_sha256",
         "darwin_system_store_path",
         "closure_nar_sha256",
         "closure_path_count",
@@ -208,6 +209,7 @@ class BuilderClosureAttestation:
     darwin_configuration_attr: str
     flake_tree_sha256: str
     flake_lock_sha256: str
+    evaluation_sha256: str
     darwin_system_store_path: str
     closure_nar_sha256: str
     closure_path_count: int
@@ -230,6 +232,7 @@ class BuilderClosureAttestation:
             "darwin_configuration_attr": self.darwin_configuration_attr,
             "flake_tree_sha256": self.flake_tree_sha256,
             "flake_lock_sha256": self.flake_lock_sha256,
+            "evaluation_sha256": self.evaluation_sha256,
             "darwin_system_store_path": self.darwin_system_store_path,
             "closure_nar_sha256": self.closure_nar_sha256,
             "closure_path_count": self.closure_path_count,
@@ -242,16 +245,25 @@ class BuilderClosureAttestation:
 
 @dataclass(frozen=True)
 class ExpectedBinding:
-    """Explicit expected target/flake/closure parameters when verifying an attestation."""
+    """Explicit expected target/flake/closure parameters when verifying an attestation.
+
+    Note (F2): Standalone ``ExpectedBinding`` without a Slice 2 ``expected_plan`` is
+    non-approval-grade because it does not carry the Slice 2 ``launchd_ownership == "checked"``
+    single-writer check.
+    """
 
     host_id: str
     system_arch: str
     darwin_configuration_attr: str
     flake_tree_sha256: str
     flake_lock_sha256: str
+    evaluation_sha256: str | None = None
     darwin_system_store_path: str | None = None
     closure_nar_sha256: str | None = None
     unattested_casks: tuple[str, ...] | None = None
+
+
+_VERIFIED_TOKEN = object()
 
 
 @dataclass(frozen=True)
@@ -262,6 +274,14 @@ class VerifiedAttestation:
     attestation_sha256: str
     verified_at_utc: str
     plan_binding_sha256: str | None = None
+    _token: object = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self._token is not _VERIFIED_TOKEN:
+            raise DarwinAttestationError(
+                "attestation-unverified",
+                "VerifiedAttestation can only be constructed by verify_builder_attestation",
+            )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -278,6 +298,7 @@ class VerifiedAttestation:
             "darwin_configuration_attr": self.attestation.darwin_configuration_attr,
             "flake_tree_sha256": self.attestation.flake_tree_sha256,
             "flake_lock_sha256": self.attestation.flake_lock_sha256,
+            "evaluation_sha256": self.attestation.evaluation_sha256,
             "darwin_system_store_path": self.attestation.darwin_system_store_path,
             "closure_nar_sha256": self.attestation.closure_nar_sha256,
             "closure_path_count": self.attestation.closure_path_count,
@@ -566,6 +587,7 @@ def normalize_trusted_builder_keys(
         raise DarwinAttestationError("keyring-malformed", f"trusted_builder_keys exceeds {MAX_BUILDERS} builders")
 
     out: dict[str, tuple[str, ...]] = {}
+    global_seen: dict[str, str] = {}
     for builder_id, raw_keys in trusted_builder_keys.items():
         _require_pattern(builder_id, BUILDER_ID_RE, field="keyring.builder_id", code="keyring-malformed")
         if isinstance(raw_keys, str):
@@ -593,7 +615,13 @@ def normalize_trusted_builder_keys(
                 raise DarwinAttestationError(
                     "keyring-malformed", f"builder {builder_id!r} lists duplicate key {key_id!r}"
                 )
+            if key_id in global_seen:
+                raise DarwinAttestationError(
+                    "keyring-duplicate-key",
+                    f"key {key_id!r} is enrolled under multiple builders ({global_seen[key_id]!r} and {builder_id!r})",
+                )
             seen.add(key_id)
+            global_seen[key_id] = builder_id
             validated.append(key_id)
         out[builder_id] = tuple(validated)
     return out
@@ -731,6 +759,7 @@ def parse_builder_attestation(raw: bytes | Mapping[str, Any]) -> tuple[BuilderCl
     )
     flake_tree_sha256 = _require_pattern(doc["flake_tree_sha256"], SHA256_RE, field="flake_tree_sha256")
     flake_lock_sha256 = _require_pattern(doc["flake_lock_sha256"], SHA256_RE, field="flake_lock_sha256")
+    evaluation_sha256 = _require_pattern(doc["evaluation_sha256"], SHA256_RE, field="evaluation_sha256")
     darwin_system_store_path = validate_darwin_store_path(doc["darwin_system_store_path"])
     closure_nar_sha256 = _require_pattern(doc["closure_nar_sha256"], SHA256_RE, field="closure_nar_sha256")
     closure_path_count = _require_exact_int(
@@ -774,6 +803,7 @@ def parse_builder_attestation(raw: bytes | Mapping[str, Any]) -> tuple[BuilderCl
         darwin_configuration_attr=darwin_configuration_attr,
         flake_tree_sha256=flake_tree_sha256,
         flake_lock_sha256=flake_lock_sha256,
+        evaluation_sha256=evaluation_sha256,
         darwin_system_store_path=darwin_system_store_path,
         closure_nar_sha256=closure_nar_sha256,
         closure_path_count=closure_path_count,
@@ -796,6 +826,8 @@ def _validate_expected_binding(expected: ExpectedBinding) -> None:
     )
     _require_pattern(expected.flake_tree_sha256, SHA256_RE, field="expected_binding.flake_tree_sha256")
     _require_pattern(expected.flake_lock_sha256, SHA256_RE, field="expected_binding.flake_lock_sha256")
+    if expected.evaluation_sha256 is not None:
+        _require_pattern(expected.evaluation_sha256, SHA256_RE, field="expected_binding.evaluation_sha256")
     if expected.darwin_system_store_path is not None:
         validate_darwin_store_path(expected.darwin_system_store_path, field="expected_binding.darwin_system_store_path")
     if expected.closure_nar_sha256 is not None:
@@ -814,63 +846,117 @@ def _extract_plan_binding(expected_plan: Mapping[str, Any]) -> tuple[ExpectedBin
         raise DarwinAttestationError(
             "plan-refused", f"expected_plan status is {expected_plan.get('status')!r}; cannot verify against refused plan"
         )
+    # F2 (#262 item 2): Approval-grade plan verification requires single-writer launchd ownership check.
+    if expected_plan.get("launchd_ownership") != "checked":
+        raise DarwinAttestationError(
+            "launchd-ownership-not-checked",
+            f"expected_plan launchd_ownership is {expected_plan.get('launchd_ownership')!r}; "
+            "'checked' against site launchd-writers is required (2026-12-19 #262 Mode 1 single-writer invariant)",
+        )
     binding = expected_plan.get("binding")
     if not isinstance(binding, Mapping):
         raise DarwinAttestationError("plan-invalid", "expected_plan is missing a binding object")
     binding_sha = _require_pattern(binding.get("binding_sha256"), SHA256_RE, field="plan.binding.binding_sha256")
+    target_id = _require_pattern(binding.get("target_id"), TARGET_ID_RE, field="plan.binding.target_id")
+    system_arch = binding.get("system")
+    if type(system_arch) is not str or system_arch not in SYSTEMS:
+        raise DarwinAttestationError("system-arch-invalid", f"plan.binding.system must be one of {list(SYSTEMS)}")
+    darwin_configuration = _require_pattern(
+        binding.get("darwin_configuration"), CONFIGURATION_RE, field="plan.binding.darwin_configuration"
+    )
     source_tree = binding.get("flake_source_tree")
     if type(source_tree) is not str or not SHA256_RE.match(source_tree):
         raise DarwinAttestationError(
             "plan-tree-not-sha256",
             "expected_plan.binding.flake_source_tree must be a 64-char SHA-256 Git tree digest for Slice 4 attestation",
         )
+    lock_sha = _require_pattern(
+        binding.get("flake_lock_sha256"), SHA256_RE, field="plan.binding.flake_lock_sha256"
+    )
+    system_closure = validate_darwin_store_path(
+        binding.get("system_closure"), field="plan.binding.system_closure"
+    )
+    eval_sha = _require_pattern(
+        binding.get("evaluation_sha256"), SHA256_RE, field="plan.binding.evaluation_sha256"
+    )
+
+    # F1: Recompute Slice 2 binding_sha256 from the 7 canonical binding fields and fail closed on mismatch!
+    recomputed_binding_payload = {
+        "target_id": target_id,
+        "system": system_arch,
+        "darwin_configuration": darwin_configuration,
+        "flake_source_tree": source_tree,
+        "flake_lock_sha256": lock_sha,
+        "system_closure": system_closure,
+        "evaluation_sha256": eval_sha,
+    }
+    recomputed_binding_sha = hashlib.sha256(rfc8785.dumps(recomputed_binding_payload)).hexdigest()
+    if not _ct_equal_ascii(binding_sha, recomputed_binding_sha):
+        raise DarwinAttestationError(
+            "plan-binding-digest-mismatch",
+            f"expected_plan.binding.binding_sha256 {binding_sha} does not match recomputed digest "
+            f"{recomputed_binding_sha}",
+        )
 
     evaluation = expected_plan.get("evaluation")
     summary = evaluation.get("summary") if isinstance(evaluation, Mapping) else None
     if not isinstance(summary, Mapping):
         raise DarwinAttestationError("plan-invalid", "expected_plan is missing evaluation.summary")
-
-    hb_act = summary.get("homebrew_on_activation")
-    if hb_act is not None:
-        if not isinstance(hb_act, Mapping):
-            raise DarwinAttestationError("plan-invalid", "expected_plan homebrew_on_activation must be a mapping")
-        if (
-            hb_act.get("auto_update") is not False
-            or hb_act.get("upgrade") is not False
-            or hb_act.get("cleanup") != HOMEBREW_CLEANUP_INERT
-        ):
+    summary_sha = evaluation.get("summary_sha256")
+    if summary_sha is not None:
+        _require_pattern(summary_sha, SHA256_RE, field="plan.evaluation.summary_sha256")
+        if not _ct_equal_ascii(summary_sha, eval_sha):
             raise DarwinAttestationError(
-                "homebrew-activation-not-inert",
-                "expected_plan homebrew_on_activation must keep auto_update=false, upgrade=false, cleanup='none'",
+                "plan-binding-digest-mismatch",
+                "expected_plan.evaluation.summary_sha256 does not match plan.binding.evaluation_sha256",
             )
+
+    # L4: Require explicit inert homebrew_on_activation when present (and fail closed if missing/non-inert).
+    hb_act = summary.get("homebrew_on_activation")
+    if not isinstance(hb_act, Mapping):
+        raise DarwinAttestationError(
+            "homebrew-activation-not-inert",
+            "expected_plan evaluation.summary.homebrew_on_activation must be present with inert settings",
+        )
+    if (
+        hb_act.get("auto_update") is not False
+        or hb_act.get("upgrade") is not False
+        or hb_act.get("cleanup") != HOMEBREW_CLEANUP_INERT
+    ):
+        raise DarwinAttestationError(
+            "homebrew-activation-not-inert",
+            "expected_plan homebrew_on_activation must keep auto_update=false, upgrade=false, cleanup='none'",
+        )
 
     families = summary.get("families")
     raw_casks = families.get("homebrew.casks") if isinstance(families, Mapping) else None
     if not isinstance(raw_casks, list):
         raise DarwinAttestationError("plan-invalid", "expected_plan is missing evaluation.summary.families.homebrew.casks")
     cask_names: list[str] = []
+    seen_casks: set[str] = set()
     for item in raw_casks:
         if not isinstance(item, Mapping) or type(item.get("name")) is not str:
             raise DarwinAttestationError("plan-invalid", "expected_plan homebrew.casks entry missing name")
-        cask_names.append(_require_pattern(item["name"], CASK_RE, field="plan.homebrew.casks[].name"))
+        cname = _require_pattern(item["name"], CASK_RE, field="plan.homebrew.casks[].name")
+        if cname in seen_casks:
+            raise DarwinAttestationError(
+                "plan-duplicate-cask", f"expected_plan homebrew.casks contains duplicate cask {cname!r}"
+            )
+        seen_casks.add(cname)
+        cask_names.append(cname)
 
     expected = ExpectedBinding(
-        host_id=_require_pattern(binding.get("target_id"), TARGET_ID_RE, field="plan.binding.target_id"),
-        system_arch=str(binding.get("system")),
-        darwin_configuration_attr=_require_pattern(
-            binding.get("darwin_configuration"), CONFIGURATION_RE, field="plan.binding.darwin_configuration"
-        ),
+        host_id=target_id,
+        system_arch=system_arch,
+        darwin_configuration_attr=darwin_configuration,
         flake_tree_sha256=source_tree,
-        flake_lock_sha256=_require_pattern(
-            binding.get("flake_lock_sha256"), SHA256_RE, field="plan.binding.flake_lock_sha256"
-        ),
-        darwin_system_store_path=validate_darwin_store_path(
-            binding.get("system_closure"), field="plan.binding.system_closure"
-        ),
-        unattested_casks=tuple(sorted(set(cask_names))),
+        flake_lock_sha256=lock_sha,
+        evaluation_sha256=eval_sha,
+        darwin_system_store_path=system_closure,
+        unattested_casks=tuple(sorted(cask_names)),
     )
     _validate_expected_binding(expected)
-    return expected, binding_sha
+    return expected, recomputed_binding_sha
 
 
 def _check_binding_match(att: BuilderClosureAttestation, expected: ExpectedBinding) -> None:
@@ -899,6 +985,13 @@ def _check_binding_match(att: BuilderClosureAttestation, expected: ExpectedBindi
         raise DarwinAttestationError(
             "flake-lock-mismatch",
             f"attestation flake_lock_sha256 {att.flake_lock_sha256} does not match expected {expected.flake_lock_sha256}",
+        )
+    if expected.evaluation_sha256 is not None and not _ct_equal_ascii(
+        att.evaluation_sha256, expected.evaluation_sha256
+    ):
+        raise DarwinAttestationError(
+            "evaluation-digest-mismatch",
+            f"attestation evaluation_sha256 {att.evaluation_sha256} does not match expected {expected.evaluation_sha256}",
         )
     if expected.darwin_system_store_path is not None and not _ct_equal_ascii(
         att.darwin_system_store_path, expected.darwin_system_store_path
@@ -1035,6 +1128,7 @@ def verify_builder_attestation(
         attestation_sha256=canonical_attestation_sha256(raw_doc),
         verified_at_utc=now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
         plan_binding_sha256=plan_binding_sha,
+        _token=_VERIFIED_TOKEN,
     )
 
 
@@ -1311,10 +1405,16 @@ def evaluate_activation_receipt(
 
     recorded_dt = _parse_utc_timestamp(receipt.recorded_utc, field="receipt.recorded_utc")
     issued_dt = _parse_utc_timestamp(att.issued_utc, field="attestation.issued_utc")
+    expires_dt = _parse_utc_timestamp(att.expires_utc, field="attestation.expires_utc")
     if recorded_dt < issued_dt:
         add_diag(
             "receipt-predates-attestation",
             f"receipt recorded_utc {receipt.recorded_utc!r} predates attestation issued_utc {att.issued_utc!r}",
+        )
+    if recorded_dt >= expires_dt:
+        add_diag(
+            "receipt-after-attestation-expiry",
+            f"receipt recorded_utc {receipt.recorded_utc!r} is at/after attestation expires_utc {att.expires_utc!r}",
         )
     if (recorded_dt - now_dt).total_seconds() > max_future_skew_seconds:
         add_diag(
@@ -1327,20 +1427,23 @@ def evaluate_activation_receipt(
         and receipt.profile_generation_id > receipt.previous_generation_id
         and receipt.managed_state_verdict != "clean"
     )
+    policy_mutated_host = receipt.cf_execd_enabled or receipt.root_reevaluation_performed
 
     if receipt.status == "activated":
         if not receipt.build_succeeded:
             add_diag("build-failed", "cannot certify activation success when build_succeeded=false")
-        if receipt.activated_store_path is None or not _ct_equal_ascii(
+        wrong_store_path = receipt.activated_store_path is None or not _ct_equal_ascii(
             receipt.activated_store_path, att.darwin_system_store_path
-        ):
+        )
+        if wrong_store_path:
             add_diag(
                 "store-path-mismatch",
                 f"activated_store_path {receipt.activated_store_path!r} != attested {att.darwin_system_store_path!r}",
             )
-        if receipt.observed_closure_nar_sha256 is None or not _ct_equal_ascii(
+        wrong_nar = receipt.observed_closure_nar_sha256 is None or not _ct_equal_ascii(
             receipt.observed_closure_nar_sha256, att.closure_nar_sha256
-        ):
+        )
+        if wrong_nar:
             add_diag(
                 "closure-nar-mismatch",
                 f"observed_closure_nar_sha256 {receipt.observed_closure_nar_sha256!r} != "
@@ -1352,6 +1455,15 @@ def evaluate_activation_receipt(
                 f"post-activation managed_state_verdict is {receipt.managed_state_verdict!r}; 'clean' is required",
             )
         assert receipt.profile_generation_id is not None
+        # F3: Offline unauthenticated receipts require caller-owned generation anchoring
+        # (min_generation_id or expected_generation_id) so a replayed/self-reported receipt
+        # cannot self-certify without caller state.
+        if expected_generation_id is None and min_generation_id is None:
+            add_diag(
+                "missing-generation-anchor",
+                "certifying an unauthenticated activation receipt requires caller-supplied "
+                "expected_generation_id or min_generation_id",
+            )
         if expected_generation_id is not None and receipt.profile_generation_id != expected_generation_id:
             add_diag(
                 "generation-mismatch",
@@ -1369,9 +1481,13 @@ def evaluate_activation_receipt(
                     f"repeat activation generation {receipt.profile_generation_id} regressed below "
                     f"previous_generation_id {receipt.previous_generation_id}",
                 )
-            if expected_previous_store_path is not None and not _ct_equal_ascii(
-                expected_previous_store_path, att.darwin_system_store_path
-            ):
+            if expected_previous_store_path is None:
+                add_diag(
+                    "missing-previous-store-path-anchor",
+                    "repeat_activation=true requires caller-supplied expected_previous_store_path "
+                    "to prove same-closure repeat activation",
+                )
+            elif not _ct_equal_ascii(expected_previous_store_path, att.darwin_system_store_path):
                 add_diag(
                     "repeat-activation-closure-changed",
                     f"repeat_activation=true requires previous store path {expected_previous_store_path!r} "
@@ -1402,11 +1518,20 @@ def evaluate_activation_receipt(
                 repeat_activation=receipt.repeat_activation,
                 diagnostics=(),
             )
+        # F4: Report requires_recovery=True whenever the receipt shows a non-attested active closure,
+        # cf-execd enabled, root re-evaluation, or profile ahead of live state.
+        activated_needs_recovery = (
+            profile_ahead
+            or policy_mutated_host
+            or wrong_store_path
+            or wrong_nar
+            or receipt.managed_state_verdict != "clean"
+        )
         return ReceiptEvaluation(
             status="refused",
             certified_success=False,
             rollback_verified=False,
-            requires_recovery=profile_ahead,
+            requires_recovery=activated_needs_recovery,
             profile_ahead_of_live_state=profile_ahead,
             host_id=receipt.host_id,
             attestation_sha256=receipt.attestation_sha256,
@@ -1525,12 +1650,22 @@ def evaluate_activation_receipt(
             diagnostics=tuple(diags),
         )
 
-    # status == "refused"
+    # status == "refused": F4 requires_recovery=True if profile mutated or policy invariant violated!
+    refused_mutated_profile = (
+        receipt.profile_generation_id is not None
+        and receipt.profile_generation_id != receipt.previous_generation_id
+    )
+    if refused_mutated_profile:
+        add_diag(
+            "refused-receipt-mutated-profile",
+            f"refused receipt reports mutated profile_generation_id {receipt.profile_generation_id} "
+            f"(previous {receipt.previous_generation_id}); REFUSED must mean zero host mutation",
+        )
     return ReceiptEvaluation(
         status="refused",
         certified_success=False,
         rollback_verified=False,
-        requires_recovery=profile_ahead,
+        requires_recovery=(profile_ahead or policy_mutated_host or refused_mutated_profile),
         profile_ahead_of_live_state=profile_ahead,
         host_id=receipt.host_id,
         attestation_sha256=receipt.attestation_sha256,
@@ -1558,6 +1693,7 @@ def _add_common_binding_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--darwin-configuration", default=None, help="expected darwin_configuration_attr")
     parser.add_argument("--flake-tree-sha256", default=None, help="expected 64-hex flake tree SHA-256")
     parser.add_argument("--flake-lock-sha256", default=None, help="expected 64-hex flake.lock SHA-256")
+    parser.add_argument("--evaluation-sha256", default=None, help="expected 64-hex Slice 2 evaluation summary SHA-256")
     parser.add_argument("--store-path", default=None, help="expected /nix/store/...-darwin-system-... path")
     parser.add_argument("--closure-nar-sha256", default=None, help="expected 64-hex closure NAR SHA-256")
     parser.add_argument(
@@ -1633,6 +1769,7 @@ def _build_expected_binding_from_args(args: argparse.Namespace) -> ExpectedBindi
         darwin_configuration_attr=args.darwin_configuration,
         flake_tree_sha256=args.flake_tree_sha256,
         flake_lock_sha256=args.flake_lock_sha256,
+        evaluation_sha256=args.evaluation_sha256,
         darwin_system_store_path=args.store_path,
         closure_nar_sha256=args.closure_nar_sha256,
     )
