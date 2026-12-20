@@ -1248,7 +1248,7 @@ def scenarios(rec: lib.Recorder, host: LinuxSystemdHost) -> None:
     # 7. Mode 000 inventory as root (real Linux CAP_DAC_OVERRIDE behavior vs unprivileged fixture)
     # Reset systemd's StartLimitBurst (5 starts / 10s) before rapid scenario 7 restarts.
     rec.scenario("unreadable-inventory-mode-000-as-root", "real-linux-vm-root-dac-override")
-    host.reset_start_limit()
+    host.reset_start_limit(best_effort=True)
     host.drift_unit()
     host.chmod_inventory("000")
     m0_obs = host.observe("HARNESS ACTION: drift unit and chmod 000 host_specific.json")
@@ -1337,7 +1337,7 @@ def scenarios(rec: lib.Recorder, host: LinuxSystemdHost) -> None:
 
     # 9. Real scheduled cf-execd --once (no -K) across ifelapsed lock window + tendcf-execd.service enable
     rec.scenario("scheduled-cf-execd-once-and-ifelapsed", "real-linux-vm-cf-execd")
-    host.reset_start_limit()
+    host.reset_start_limit(best_effort=True)
     host.drift_unit()
     ex1_drift = host.observe("HARNESS ACTION: drift unit before first cf-execd --once")
     host.last_systemd = ex1_drift["systemd"]

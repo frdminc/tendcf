@@ -109,6 +109,7 @@ class FakeLinuxSystemdGuest:
         self.next_mono = 500_000
         self.execd_calls = 0
         self.apply_calls = 0
+        self.reset_failed_calls = 0
         self.tombstone = False
         self.commands: list[list[str]] = []
         self.workdir_reset_called = False
@@ -379,12 +380,18 @@ class FakeLinuxSystemdGuest:
                     return obs1_linux.CmdResult(0, ("loaded\n" if self.execd_loaded else "not-found\n"), "")
                 return obs1_linux.CmdResult(0, "not-found\n", "")
             if "reset-failed" in argv:
-                if not self.fail_cleanup and self.reset_failed_rc == 0:
+                self.reset_failed_calls += 1
+                rc = (
+                    self.reset_failed_rc
+                    if self.reset_failed_rc != 0
+                    else (0 if self.canary_loaded else 5)
+                )
+                if not self.fail_cleanup and rc == 0:
                     self.canary_failed = False
                 return obs1_linux.CmdResult(
-                    self.reset_failed_rc,
+                    rc,
                     "",
-                    "" if self.reset_failed_rc == 0 else "Unit tendcf.canary.service not loaded.\n",
+                    "" if rc == 0 else "Unit tendcf.canary.service not loaded.\n",
                 )
             if "stop" in argv and obs1_linux.CANARY_UNIT in argv:
                 if not self.fail_cleanup:
@@ -1339,6 +1346,102 @@ class TestLinuxVmObs1(unittest.TestCase):
         compile(obs1_linux.LINUX_DRIFT_UNIT_PY, "LINUX_DRIFT_UNIT_PY", "exec")
         compile(obs1_linux.LINUX_WRITE_INV_PY, "LINUX_WRITE_INV_PY", "exec")
 
+    def test_pre_scenario_reset_failed_runs_before_all_ten_scenarios(self) -> None:
+        # Scenario 1 runs before tendcf.canary.service is loaded, so FakeLinuxSystemdGuest
+        # returns exit 5 on call 1 and 0 on calls 2..10; best_effort=True must be active
+        # across all 10 scenarios (including Scenarios 7 and 9).
+        guest = FakeLinuxSystemdGuest(self.golden, self.good_inv, self.pin)
+        guest.inv_bytes = self.good_inv
+        clock = FakeClock()
+        rec = obs1_linux.lib.Recorder("test-obs1", [], {"environment_class": "unit-test"})
+        host = obs1_linux.LinuxSystemdHost(
+            rec,
+            prefix=obs1_linux.DEFAULT_PREFIX,
+            installer=str(obs1_linux.LINUX_INSTALLER),
+            workdir="/opt/tendcf/var/libntech",
+            golden_unit_bytes=self.golden,
+            good_inventory_bytes=self.good_inv,
+            absent_inventory_path=str(obs1_linux.LINUX_CANARY_DIR / "host_specific-absent.json"),
+            cf_agent_is_pinned=True,
+            ifelapsed_wait_s=0.0,
+            drain_timeout_s=5.0,
+            run_cmd=guest.run_cmd,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+            cgroup_root=Path("/nonexistent-cg-root"),
+        )
+        obs1_linux.scenarios(rec, host)
+        self.assertEqual(len(rec.doc["scenarios"]), 10)
+        self.assertEqual(guest.reset_failed_calls, 10)
+        self.assertEqual(
+            sum(1 for sc in rec.doc["scenarios"] for c in sc["checks"] if not c["ok"]), 0
+        )
+
+        for idx, sc in enumerate(rec.doc["scenarios"], start=1):
+            with self.subTest(scenario=sc["name"]):
+                first_step = sc["steps"][0]
+                self.assertIn("reset systemd start-limit counter", first_step["step"])
+                self.assertIs(first_step["best_effort"], True)
+                self.assertEqual(first_step["exit_status"], 5 if idx == 1 else 0)
+
+        # Even if systemctl reset-failed returns non-zero (rc=5) before Scenarios 7 and 9,
+        # all 10 scenarios must still execute without raising StepFail.
+        guest_rc5 = FakeLinuxSystemdGuest(
+            self.golden, self.good_inv, self.pin, reset_failed_rc=5
+        )
+        guest_rc5.inv_bytes = self.good_inv
+        rec_rc5 = obs1_linux.lib.Recorder("test-obs1-rc5", [], {"environment_class": "unit-test"})
+        host_rc5 = obs1_linux.LinuxSystemdHost(
+            rec_rc5,
+            prefix=obs1_linux.DEFAULT_PREFIX,
+            installer=str(obs1_linux.LINUX_INSTALLER),
+            workdir="/opt/tendcf/var/libntech",
+            golden_unit_bytes=self.golden,
+            good_inventory_bytes=self.good_inv,
+            absent_inventory_path=str(obs1_linux.LINUX_CANARY_DIR / "host_specific-absent.json"),
+            cf_agent_is_pinned=True,
+            ifelapsed_wait_s=0.0,
+            drain_timeout_s=5.0,
+            run_cmd=guest_rc5.run_cmd,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+            cgroup_root=Path("/nonexistent-cg-root"),
+        )
+        obs1_linux.scenarios(rec_rc5, host_rc5)
+        self.assertEqual(len(rec_rc5.doc["scenarios"]), 10)
+        self.assertEqual(guest_rc5.reset_failed_calls, 10)
+
+    def test_reset_start_limit_best_effort_vs_strict_and_interrupt(self) -> None:
+        rec = obs1_linux.lib.Recorder("test-reset", [], {"environment_class": "unit-test"})
+        rec.scenario("s1", "unit-test")
+
+        def _raise_step_fail(_argv: list[str], **_kw: Any) -> obs1_linux.CmdResult:
+            raise obs1_linux.StepFail("timeout")
+
+        host = obs1_linux.LinuxSystemdHost(
+            rec,
+            prefix=obs1_linux.DEFAULT_PREFIX,
+            installer=str(obs1_linux.LINUX_INSTALLER),
+            workdir="/opt/tendcf/var/libntech",
+            golden_unit_bytes=self.golden,
+            good_inventory_bytes=self.good_inv,
+            absent_inventory_path=str(obs1_linux.LINUX_CANARY_DIR / "host_specific-absent.json"),
+            cf_agent_is_pinned=True,
+            run_cmd=_raise_step_fail,
+        )
+        host.reset_start_limit(best_effort=True)
+        self.assertIn("StepFail", rec.doc["scenarios"][0]["steps"][-1]["error"])
+        with self.assertRaises(obs1_linux.StepFail):
+            host.reset_start_limit(best_effort=False)
+
+        def _raise_interrupted(_argv: list[str], **_kw: Any) -> obs1_linux.CmdResult:
+            raise obs1_linux.Interrupted("sigint")
+
+        host.run_cmd = _raise_interrupted
+        with self.assertRaises(obs1_linux.Interrupted):
+            host.reset_start_limit(best_effort=True)
+
 
 if __name__ == "__main__":
     unittest.main()
+
