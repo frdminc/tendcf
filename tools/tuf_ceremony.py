@@ -13,9 +13,10 @@ Implements `docs/architecture/stage15-tuf-ceremony-runbook.md` and
     devices (and by default on all tiers), verifies expected fingerprint in constant time
     (`hmac.compare_digest`) without echoing untrusted candidate identity on mismatch, enforces
     the offline-root quorum floor (`roles.root.threshold >= min_root_threshold`, default `2`,
-    with `< 2` forbidden on `consented`), verifies `root.roles.root.threshold` distinct Ed25519
-    signatures, enforces `expires > now_utc`, and atomically writes `0o600` `root.json` and
-    `ceremony-receipt.json` into a private `0o700` directory only after all checks pass.
+    with `< 2` forbidden on `consented`), enforces root/emergency key disjointness (§9.11),
+    verifies `root.roles.root.threshold` distinct Ed25519 signatures, enforces
+    `expires > now_utc`, and atomically writes `0o600` `ceremony-receipt.json` and `root.json`
+    (with `root.json` committed last) into a private `0o700` directory only after all checks pass.
   - Chained root rotation verification (`verify_root_rotation`): preserves the offline-root
     quorum floor (`roles.root.threshold >= min_root_threshold`, default `2`) on BOTH `current`
     and `next` roots, enforces `next.version == current.version + 1` (rejecting rollbacks,
@@ -366,6 +367,21 @@ def _check_root_quorum_floor(
         )
 
 
+def _check_root_emergency_disjoint(verified_root: Any, *, label: str) -> None:
+    """Refuse any overlap between offline `roles.root` keys and `roles.emergency` keys (§9.11)."""
+    emergency_role = verified_root.roles.get("emergency")
+    if emergency_role is None:
+        return
+    overlap = sorted(set(verified_root.roles["root"].keyids) & set(emergency_role.keyids))
+    if overlap:
+        raise TufCeremonyError(
+            f"{label} v{verified_root.version} shares key(s) {overlap!r} between offline "
+            "roles.root and roles.emergency; root keys must stay disjoint from online and "
+            "emergency roles (§9.11)",
+            code="root_emergency_key_overlap",
+        )
+
+
 def compute_root_fingerprint(
     root_bytes: bytes,
     *,
@@ -376,6 +392,7 @@ def compute_root_fingerprint(
     min_thresh = _validate_min_root_threshold(min_root_threshold)
     signed, sigs, verified = _parse_root_or_raise(root_bytes, label="root.json")
     if verify_signatures:
+        _check_root_emergency_disjoint(verified, label="root.json")
         _check_root_quorum_floor(
             verified.roles["root"],
             min_root_threshold=min_thresh,
@@ -440,7 +457,20 @@ def _ensure_private_out_dir_dfd(out_dir: Path) -> int:
             raise TufCeremonyError(f"out_dir {out_dir} exists and is not a directory", code="filesystem_error")
     else:
         try:
-            out_dir.parent.mkdir(parents=True, exist_ok=True)
+            missing_ancestors: list[Path] = []
+            cur_parent = out_dir.parent
+            while not cur_parent.exists():
+                missing_ancestors.append(cur_parent)
+                next_parent = cur_parent.parent
+                if next_parent == cur_parent:
+                    break
+                cur_parent = next_parent
+            for anc in reversed(missing_ancestors):
+                try:
+                    os.mkdir(os.fspath(anc), 0o700)
+                except FileExistsError:
+                    continue
+                os.chmod(os.fspath(anc), 0o700)
             os.mkdir(raw_path, 0o700)
         except OSError as exc:
             raise TufCeremonyError(f"cannot create out_dir {out_dir}: {exc}", code="filesystem_error") from exc
@@ -610,7 +640,8 @@ def bootstrap_trust_root(
                 code="fingerprint_mismatch",
             )
 
-    # Enforce offline-root quorum floor BEFORE trusting self-signatures (§9.11).
+    # Enforce root/emergency key disjointness and offline-root quorum floor BEFORE trusting self-signatures (§9.11).
+    _check_root_emergency_disjoint(verified_root, label="bootstrap root.json")
     _check_root_quorum_floor(
         verified_root.roles["root"],
         min_root_threshold=min_thresh,
@@ -656,18 +687,55 @@ def bootstrap_trust_root(
     receipt_bytes = _TUF.jcs_bytes(receipt.to_receipt_dict())
 
     # All cryptographic and policy checks passed; perform atomic 0o700/0o600 writes.
+    # Commit `ceremony-receipt.json` BEFORE `root.json` so `root.json` is the final commit point:
+    # if any `os.replace` fails, the pinned `root.json` is NEVER left modified on a REFUSED result.
     dfd = _ensure_private_out_dir_dfd(out_path)
     tmp_root: str | None = None
     tmp_receipt: str | None = None
+    prior_receipt_bytes: bytes | None = None
+    had_prior_receipt = False
+    receipt_replaced = False
     try:
         _check_target_slot_at_dfd(dfd, "root.json", overwrite=overwrite)
         _check_target_slot_at_dfd(dfd, "ceremony-receipt.json", overwrite=overwrite)
+        if overwrite:
+            rflags = (
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            try:
+                rfd = os.open("ceremony-receipt.json", rflags, dir_fd=dfd)
+            except FileNotFoundError:
+                rfd = -1
+            if rfd >= 0:
+                try:
+                    rst = os.fstat(rfd)
+                    if stat.S_ISREG(rst.st_mode) and rst.st_size <= _TUF.MAX_METADATA_BYTES:
+                        chunks: list[bytes] = []
+                        total = 0
+                        while True:
+                            chunk = os.read(rfd, 65536)
+                            if not chunk:
+                                break
+                            total += len(chunk)
+                            if total > _TUF.MAX_METADATA_BYTES:
+                                break
+                            chunks.append(chunk)
+                        if total <= _TUF.MAX_METADATA_BYTES:
+                            prior_receipt_bytes = b"".join(chunks)
+                            had_prior_receipt = True
+                finally:
+                    os.close(rfd)
+
         tmp_root = _stage_private_file_at_dfd(dfd, "root.json", verified_root.raw_bytes)
         tmp_receipt = _stage_private_file_at_dfd(dfd, "ceremony-receipt.json", receipt_bytes)
-        os.replace(tmp_root, "root.json", src_dir_fd=dfd, dst_dir_fd=dfd)
-        tmp_root = None
         os.replace(tmp_receipt, "ceremony-receipt.json", src_dir_fd=dfd, dst_dir_fd=dfd)
         tmp_receipt = None
+        receipt_replaced = True
+        os.replace(tmp_root, "root.json", src_dir_fd=dfd, dst_dir_fd=dfd)
+        tmp_root = None
         _TUF._durable_fsync_dir_fd(dfd)
     except TufCeremonyError:
         for leftover in (tmp_root, tmp_receipt):
@@ -682,6 +750,25 @@ def bootstrap_trust_root(
             if leftover is not None:
                 try:
                     os.unlink(leftover, dir_fd=dfd)
+                except OSError:
+                    pass
+        if receipt_replaced and tmp_root is not None:
+            # `root.json` was never modified; best-effort restore/remove non-authoritative receipt.
+            if had_prior_receipt and prior_receipt_bytes is not None:
+                restore_tmp: str | None = None
+                try:
+                    restore_tmp = _stage_private_file_at_dfd(dfd, "ceremony-receipt.json", prior_receipt_bytes)
+                    os.replace(restore_tmp, "ceremony-receipt.json", src_dir_fd=dfd, dst_dir_fd=dfd)
+                    restore_tmp = None
+                except OSError:
+                    if restore_tmp is not None:
+                        try:
+                            os.unlink(restore_tmp, dir_fd=dfd)
+                        except OSError:
+                            pass
+            else:
+                try:
+                    os.unlink("ceremony-receipt.json", dir_fd=dfd)
                 except OSError:
                     pass
         raise TufCeremonyError(
@@ -724,6 +811,7 @@ def verify_root_rotation(
     cur_signed, cur_sigs, cur_root = _parse_root_or_raise(
         current_root_bytes, label="current root.json"
     )
+    _check_root_emergency_disjoint(cur_root, label="current root.json")
     _check_root_quorum_floor(
         cur_root.roles["root"],
         min_root_threshold=min_thresh,
@@ -761,6 +849,7 @@ def verify_root_rotation(
             code="root_expired",
         )
 
+    _check_root_emergency_disjoint(nxt_root, label="next root.json")
     _check_root_quorum_floor(
         nxt_root.roles["root"],
         min_root_threshold=min_thresh,

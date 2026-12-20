@@ -3,9 +3,9 @@
 **Status:** Stage 15–16 ceremony specification, operator/owner runbook, and reference pure-stdlib verification harness ([`tools/tuf_ceremony.py`](../../tools/tuf_ceremony.py), [`tests/release/test_tuf_ceremony.py`](../../tests/release/test_tuf_ceremony.py)), building directly on [`tools/tuf_release.py`](../../tools/tuf_release.py) and [`architecture-DEFINITIVE-v3.md`](architecture-DEFINITIVE-v3.md) (map §9.11, map §10, map §13 Stages 15–16, map §14.4, `D41`, `D42`, `DC-20`) and [`change-process.md`](change-process.md).
 
 > **Premium-Token Residue & Review Gate (`map §14.4`, Standing Rule 3):**
-> `map §14.4` (*"TUF-subset ceremony + recovery runbook, including the first-run fingerprint check"*) is **premium-token residue** and touches trust-root, key, and handshake security boundaries. Under [`docs/agents/review-rule-3.md`](../agents/review-rule-3.md) (operator ruling `O2`, 2026-11-14), this runbook and [`tools/tuf_ceremony.py`](../../tools/tuf_ceremony.py) **MUST complete lead Rule 3 two-frontier cross-model review** (independent frontier pair) **and** a live offline hardware-token ceremony rehearsal before any production onboarding or `consented` device enrollment uses them. Hermetic software tests alone do not clear production onboarding.
+> `map §14.4` (*"TUF-subset ceremony + recovery runbook, including the first-run fingerprint check"*) is **premium-token residue** and touches trust-root, key, and handshake security boundaries. Under [`docs/agents/review-rule-3.md`](../agents/review-rule-3.md) (operator ruling `O2`, 2026-11-14), this runbook and [`tools/tuf_ceremony.py`](../../tools/tuf_ceremony.py) **MUST complete lead Rule 3 two-frontier cross-model review** (independent frontier pair), **explicit operator rulings on the proposed `map §14.4` answers in §1.2, §3.3, and §4.1**, **and** a live offline hardware-token ceremony rehearsal before any production onboarding or `consented` device enrollment uses them. Hermetic software tests alone do not clear production onboarding.
 
-**Zero `schema/` bump:** This runbook and harness operate strictly on the existing canonical RFC 8785 JCS TUF `root.json` wire format enforced by [`tools/tuf_release.py`](../../tools/tuf_release.py) (`spec_version = "1.0.31"`, domain-separated Ed25519 signatures, offline root / online role key disjointness).
+**Zero `schema/` bump:** This runbook and harness operate strictly on the existing canonical RFC 8785 JCS TUF `root.json` wire format enforced by [`tools/tuf_release.py`](../../tools/tuf_release.py) (`spec_version = "1.0.31"`, domain-separated Ed25519 signatures, offline root / online role key disjointness). The emitted `ceremony-receipt.json` is an **unsigned, non-authoritative local audit record** (never a trust input to `tendcf-validate` or `tuf_release.py`). Note on naming: "ceremony" here refers exclusively to the TUF root metadata ceremony — it is distinct from `ceremony_keys` / `attestation_keys` in [`schema/site-trust-root.schema.json`](../../schema/site-trust-root.schema.json) (Gate 5 ceremony markers), and offline TUF root keys should remain separate from those keys as well.
 
 ---
 
@@ -16,13 +16,15 @@
 1. **Device owners (non-admin, `consented` tier — map §10, map §13 Stages 15–16):** Follow **§2** once at first-run enrollment to pin a site's TUF trust root using out-of-band fingerprint confirmation, and **§3.3** only if a catastrophic loss-of-quorum re-bootstrap is ever required. No shell administration or manual hex comparison is required when using machine-assisted fingerprint verification (`--expected-fingerprint-file`) or the checksummed Short Authentication String (`SAS`).
 2. **Site operators:** Follow **§1.2** when provisioning 2-of-3 offline root keys, **§2** when publishing out-of-band root fingerprints, **§3** for scheduled or compromise-driven `vN -> vN+1` root rotations, and **§4** for `D42` emergency restrictive revocations.
 
-### 1.2 Answering `map §14.4` open question 1: physical separation of 2-of-3 offline root keys
+### 1.2 Proposed answer to `map §14.4` open question 1 (pending operator ruling): physical separation of 2-of-3 offline root keys
 
-`map §9.11` asks whether a 2-of-3 ceremony held by one operator means anything if all three keys live on the same machine that also compiles and signs releases. **It does not.** Storing all three root keys on the build or signing host collapses 2-of-3 into a single online compromise domain.
+> **Status: Proposed answer — pending explicit operator ruling (`map §9.11`, `map §14.4`).** This section proposes a custody and key-separation policy for operator confirmation; it is not yet a settled ruling.
 
-For production onboarding (after two-frontier review), the 2-of-3 offline root floor requires:
+`map §9.11` asks whether a 2-of-3 ceremony held by one operator means anything if all three keys live on the same machine that also compiles and signs releases. Under this proposal, **it does not**: storing all three root keys on the build or signing host collapses 2-of-3 into a single online compromise domain.
 
-- **Disjoint root vs. online keys (enforced mechanically by [`tools/tuf_release.py`](../../tools/tuf_release.py)):** No key ID in `roles.root.keyids` may appear in `roles.targets`, `roles.snapshot`, or `roles.timestamp`.
+For production onboarding (after two-frontier review and operator sign-off), the proposed 2-of-3 offline root floor requires:
+
+- **Disjoint root vs. online and emergency keys:** No key ID in `roles.root.keyids` may appear in `roles.targets`, `roles.snapshot`, `roles.timestamp` (enforced mechanically by [`tools/tuf_release.py`](../../tools/tuf_release.py)), or `roles.emergency` (enforced mechanically by [`tools/tuf_ceremony.py`](../../tools/tuf_ceremony.py) with `code="root_emergency_key_overlap"` across `bootstrap`, `fingerprint --verify-signatures`, `verify-rotation`, and `verify-emergency-restriction`). Online roles (`targets`, `snapshot`, `timestamp`) are currently permitted by `tuf_release.py` to share keys in lab fixtures; requiring pairwise disjointness among online roles is left as an explicit deployment choice.
 - **Three physically separated offline signing Custody Slots (`R1`, `R2`, `R3`):**
   - `R1` (primary offline hardware token, e.g., YubiKey / air-gapped Ed25519 signer) kept in the operator's primary safe.
   - `R2` (secondary offline hardware token) kept in a physically separate location (e.g., off-site safe or trusted co-custodian).
@@ -44,7 +46,8 @@ Under `D41` (map §9.11, map §15):
 - **Strict default across all tiers:** Even for `managed` and `operator` tiers, `bootstrap_trust_root` requires `expected_fingerprint` by default unless a non-consented lab caller explicitly opts in with `allow_unverified_tofu=True`.
 - **Offline-root quorum floor (`map §9.11`):** `bootstrap_trust_root` enforces `roles.root.threshold >= min_root_threshold` (default `2`) across all tiers, refusing self-signed `1-of-1` or `1-of-3` roots (`code="root_quorum_floor_violated"`). On `consented` devices, relaxing `min_root_threshold < 2` is unconditionally forbidden.
 - **No untrusted identity echo on mismatch:** On `fingerprint_mismatch`, the error intentionally withholds the untrusted candidate root's SHA-256 and SAS so an operator cannot be steered into copying an attacker-supplied fingerprint into a retry.
-- **Fail closed before touching disk:** All fingerprint, canonical-JSON, quorum-floor, threshold-signature, and expiry checks execute in memory **before** `out_dir` is created or any byte is written to disk. On any refusal, zero files are created or modified.
+- **Fail closed before touching disk, with `root.json` committed last:** All fingerprint, canonical-JSON, root/emergency key-separation, quorum-floor, threshold-signature, and expiry checks execute in memory **before** `out_dir` is created or any byte is written to disk. During the atomic commit phase, `ceremony-receipt.json` is staged and replaced before `root.json` so `root.json` is the final commit point; if any `os.replace` fails, the pinned `root.json` is never left modified on a `REFUSED` result (and the non-authoritative receipt is best-effort restored or removed).
+- **Production CLI integration boundary (non-admin safety):** `tools/tuf_ceremony.py` exposes `--trust-tier`, `--allow-unverified-tofu`, `--min-root-threshold`, and `--now` for standalone verification and hermetic tests. Any production device integration (`tendcf-validate` / `tendcf-agent`) MUST derive the trust tier from enrolled device state rather than caller CLI flags, MUST NOT expose `--allow-unverified-tofu`, `--min-root-threshold < 2`, or `--now` to `consented` device owners, and MUST use a trusted parent state path.
 
 ### 2.2 Deterministic root fingerprint and checksummed SAS format (`DC-20`)
 
@@ -56,7 +59,7 @@ Every canonical RFC 8785 JCS `root.json` (`raw_bytes == jcs_dumps(doc)`) has one
    - Domain-separated 128-bit body: `body = SHA-256(b"tendcf-tuf-root-sas-v1\x00" || SHA-256(root_bytes))[:16]` (full avalanche over all 256 bits of `root_bytes`, preserving 128-bit offline second-preimage resistance).
    - 16-bit self-checksum group: `check = SHA-256(b"tendcf-tuf-root-sas-check-v1\x00" || body)[:2]`.
    - Wire representation: `TENDCF-ROOT-v1:XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX:CCCC` (8 groups of 4 uppercase hex chars + `:CCCC` check group).
-   - **Typo detection:** Before comparing against a candidate `root.json`, the verifier recomputes `:CCCC` from the 8 body groups. A single mistyped character immediately fails closed (`code="invalid_fingerprint_format"`) rather than looking like an ambiguous mismatch.
+   - **Typo detection:** Before comparing against a candidate `root.json`, the verifier recomputes `:CCCC` from the 8 body groups. A single mistyped character is caught immediately with probability `1 - 2^-16` (`code="invalid_fingerprint_format"`), and any residual 16-bit check collision still fails closed on the full 128-bit SAS compare (`code="fingerprint_mismatch"`).
    - **No weak prefixes:** Truncated hex prefixes (e.g., 8-char short hashes) are strictly refused.
 
 ### 2.3 Machine-assisted out-of-band confirmation steps (`DC-20`)
@@ -105,7 +108,7 @@ python3 -I -S tools/tuf_ceremony.py bootstrap \
 3. Computed fingerprint matches the out-of-band `expected_fingerprint` in constant time (`hmac.compare_digest`). On mismatch (`code="fingerprint_mismatch"`), the harness withholds the untrusted candidate's SHA-256 and SAS so operators are never steered to retry with an attacker-supplied identity.
 4. `roles.root.threshold` meets the offline-root quorum floor (`>= min_root_threshold`, default `2`; a declared `1-of-1` or `1-of-3` root is refused with `code="root_quorum_floor_violated"` even if self-signed and fingerprint-matched), and valid distinct Ed25519 signatures from authorized `roles.root.keyids` meet `roles.root.threshold` (e.g., `2-of-3`; a single signature on a threshold-2 root or duplicate-key root is refused with `code="threshold_not_met"` or `code="duplicate_signature_keyid"`).
 5. `now_utc < root.expires` (expired root is refused with `code="root_expired"`).
-6. Only after checks 1–5 pass does the harness create/lock `out_dir` as owner-only `0o700` (refusing symlinks and group/world-writable directories) and atomically stage + fsync + replace `root.json` (`0o600`) and `ceremony-receipt.json` (`0o600`).
+6. Only after checks 1–5 pass does the harness create/lock `out_dir` (and any missing ancestors) as owner-only `0o700` (refusing symlinks and group/world-writable `out_dir`) and atomically stage + fsync + replace `ceremony-receipt.json` (`0o600`, non-authoritative audit record) followed by `root.json` (`0o600`, committed last).
 
 **Failure handling:** If bootstrap exits non-zero (`fingerprint_mismatch`, `root_quorum_floor_violated`, `threshold_not_met`, `root_expired`, `invalid_fingerprint_format`), **stop immediately**. Do not retry with `--allow-unverified-tofu` or `--min-root-threshold 1` (both are unconditionally refused on `consented` anyway), and do not accept a different fingerprint sent over the same untrusted channel that delivered `candidate-1.root.json` (`fingerprint_mismatch` intentionally withholds the candidate identity). Contact the operator out of band to confirm whether a mirror attack or file corruption occurred.
 
@@ -138,33 +141,37 @@ python3 -I -S tools/tuf_ceremony.py verify-rotation \
 4. **Publish immutably (`DC-20`):**
    - Publish `2.root.json` alongside retained `1.root.json` in the release store (never delete prior `k.root.json` files).
    - Re-sign `snapshot.json` and `timestamp.json` if any online role key changed.
-   - Devices verify the chain via `verify_root_chain` / `verify_tuf_release` in [`tools/tuf_release.py`](../../tools/tuf_release.py) and advance their durable high-water mark (`HighWaterMarkState`).
+   - Devices verify the chain via `verify_root_chain` / `verify_tuf_release` in [`tools/tuf_release.py`](../../tools/tuf_release.py) and advance their durable high-water mark (`HighWaterMarkState`). **Current scope limit:** today, `tools/tuf_ceremony.py` enforces the offline-root quorum floor (`min_root_threshold >= 2`) and root/emergency key disjointness **operator-side before publishing**; `tools/tuf_release.verify_root_chain` does not yet enforce the quorum floor or root/emergency disjointness on devices (tracked as a required device-runtime follow-up in §6 item 4 before production onboarding).
 
 ### 3.2 Single-key compromise recovery (2-of-3 survives)
 
 If one offline root key (e.g., `R3`) is lost, damaged, or suspected compromised:
 
-1. **Immediate containment (`D42` optional fast path, §4):** Using the two intact keys `{R1, R2}`, issue a strictly restrictive `vN+1` removing `R3` (`{R1, R2}`, threshold stays `2`, zero new keys added). Consented devices accept this revocation without waiting for owner install consent.
+1. **Immediate containment (`D42` proposed fast path, §4 — pending operator ruling & device integration):** Using the two intact keys `{R1, R2}`, issue a strictly restrictive `vN+1` removing `R3` (`{R1, R2}`, threshold stays `2`, zero new keys added). **Operator-side verification is implemented today** (`verify-emergency-restriction`); after operator sign-off on §4.1 and device-runtime integration (§6 item 4), consented devices will accept this strictly restrictive revocation without waiting for owner install consent.
 2. **Replacement rotation (`vN+1 -> vN+2` or direct `vN -> vN+1`):** Provision a fresh offline hardware token `R4` in a separate custody slot, sign `next` (`{R1, R2, R4}`, threshold `2`) with `{R1, R2, R4}`, verify with `verify-rotation`, and publish.
 3. **Audit & retire:** Permanently zeroize/destroy `R3` if physically in hand and record the rotation ceremony receipt in the site's audit log.
 
-### 3.3 Answering `map §14.4` open question 2: loss-of-quorum supervised re-bootstrap boundary
+### 3.3 Proposed answer to `map §14.4` open question 2 (pending operator ruling): loss-of-quorum supervised re-bootstrap boundary
+
+> **Status: Proposed answer — pending explicit operator ruling (`map §9.11`, `map §14.4`).** This section proposes the supervised re-bootstrap boundary for operator confirmation; it is not yet a settled ruling.
 
 If **2 or more** of the 3 offline root keys are simultaneously lost or compromised, **in-band TUF recovery is intentionally impossible**:
 
 - **Why:** Any mechanism that allowed a device to accept a new trust root without a valid `vN` quorum would let a network attacker hijack the fleet without compromising the offline root.
 - **Safety property during outage:** Existing devices remain running their last approved baseline; they refuse any unverified releases and remain protected by their durable high-water mark. They become *unupdatable*, never silently hijacked.
-- **Supervised re-bootstrap boundary:** Recovery MUST be performed **out of band** as a fresh **§2 (`D41`) first-run ceremony**:
+- **Proposed supervised re-bootstrap boundary:** Recovery MUST be performed **out of band** as a fresh **§2 (`D41`) first-run ceremony**:
   1. The operator generates a brand-new 2-of-3 offline root (`v1` of the new trust chain) on fresh hardware tokens and publishes its out-of-band fingerprint (`sha256` + checksummed `sas`) with an explicit incident notice explaining why the prior root lost quorum.
-  2. Each device owner explicitly acknowledges the incident on their device and runs `bootstrap` with `--overwrite` and the new out-of-band `--expected-fingerprint` / `--expected-fingerprint-file` (still enforcing `D41` — TOFU remains forbidden on `consented` devices!).
-  3. The device archives the previous `root.json` and `ceremony-receipt.json` for audit forensics before resetting its high-water mark to the new trust chain.
+  2. Before overwriting anything on the device, archive the previous `root.json` and `ceremony-receipt.json` into a separate forensic archive directory (because `bootstrap --overwrite` replaces both files in place and does not archive them automatically).
+  3. Each device owner explicitly acknowledges the incident on their device and runs `bootstrap` with `--overwrite` and the new out-of-band `--expected-fingerprint` / `--expected-fingerprint-file` (still enforcing `D41` — TOFU remains forbidden on `consented` devices!), then resets the device high-water mark to the new trust chain.
   4. **Never** automate loss-of-quorum re-bootstrap via an online release, push message, or advisor prompt.
 
 ---
 
 ## 4. `D42` Emergency Restrictive Metadata Ceremony
 
-### 4.1 Core `D42` invariant (map §9.11, map §15)
+### 4.1 Proposed `D42` root-restriction consent rule (map §9.11, map §15 — pending operator ruling & device integration)
+
+> **Status: Proposed extension & operator-side check only.** `D42` in `map §15` explicitly covers *"revocation, 'do not apply releases signed by K,' freeze detection, and high-water rejection."* Extending that consent-free rule to strictly restrictive TUF `root.json` rotations is proposed here for explicit operator confirmation during two-frontier review. In addition, `verify_emergency_restriction` currently runs **operator-side only**; no device-side `D42` root-rotation fast path exists in `tendcf-validate` yet (§6 item 4).
 
 Under `D42`:
 
@@ -172,7 +179,7 @@ Under `D42`:
 
 On a `consented` device, owner consent gates **widening** or **installing** changes. When an online release key (`targets`, `snapshot`, `timestamp`), an `emergency` key, or a single compromised root key must be revoked urgently, waiting for every sleeping device owner to click "accept" leaves devices exposed to a compromised signer.
 
-Therefore, a device MAY apply an emergency root update `vN -> vN+1` **without** owner install-consent **if and only if** [`verify_emergency_restriction`](../../tools/tuf_ceremony.py) proves structurally that the update is **strictly restrictive**.
+Under this proposal (once ruled on by the operator and wired into device runtime), a device MAY apply an emergency root update `vN -> vN+1` **without** owner install-consent **if and only if** [`verify_emergency_restriction`](../../tools/tuf_ceremony.py) proves structurally that the update is **strictly restrictive**.
 
 ### 4.2 Structural proof enforced by `verify_emergency_restriction`
 
@@ -231,4 +238,4 @@ Exit code `0` confirms `strictly_restrictive: true` and `requires_owner_consent:
 1. **Two-frontier Rule 3 review required (`map §14.4`):** This document and [`tools/tuf_ceremony.py`](../../tools/tuf_ceremony.py) have been verified only by hermetic software unit tests using ephemeral runtime Ed25519 keys. They MUST pass lead Rule 3 two-frontier cross-model review before production use.
 2. **Physical hardware-token rehearsal:** Real air-gapped signing via `CommandSigner` / YubiKey / HSM tokens and physical split-custody storage procedures have not yet been rehearsed on live hardware.
 3. **Clean-machine non-admin rehearsal (`map §13` Stages 15–16, ruling `B13`):** Before declaring State 3, a clean machine with only public docs must rehearse first-run enrollment end to end.
-4. **Device-runtime integration:** Wiring `ceremony-receipt.json` and `verify_emergency_restriction` directly into `tendcf-validate` / Android `tendcf-agent` consent flows is a follow-up integration step after two-frontier sign-off on this ceremony contract.
+4. **Device-runtime integration (required before production onboarding):** Wiring `verify_emergency_restriction` into `tendcf-validate` / Android `tendcf-agent` consent flows — **and enforcing the offline-root quorum floor (`roles.root.threshold >= 2`) plus root/emergency key disjointness directly inside `tools/tuf_release.verify_root_chain`** (today enforced operator-side only by `tools/tuf_ceremony.py`) — is a required follow-up after operator rulings on §1.2/§3.3/§4.1 and two-frontier sign-off on this ceremony contract.

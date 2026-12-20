@@ -18,6 +18,7 @@ All Ed25519 keys are generated ephemerally at runtime via `os.urandom(32)` (zero
 from __future__ import annotations
 
 import datetime
+import errno
 import hashlib
 import importlib.util
 import json
@@ -28,6 +29,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent.parent
 
@@ -189,8 +191,16 @@ class TufCeremonyTests(unittest.TestCase):
                     now_utc=NOW,
                     out_dir=out_dir,
                 )
-            self.assertEqual(ctx.exception.code, "invalid_fingerprint_format")
+            self.assertIn(ctx.exception.code, ("invalid_fingerprint_format", "fingerprint_mismatch"))
             self.assertFalse(out_dir.exists())
+
+            # Deterministic SAS check-group mismatch (guaranteed non-colliding body flip).
+            fixed_sas = _CEREMONY._compute_sas_from_sha256_bytes(bytes(range(32)))
+            f_pref, f_body, f_chk = fixed_sas.split(":")
+            f_flip = "0" if f_body[0] != "0" else "1"
+            with self.assertRaises(_CEREMONY.TufCeremonyError) as ctx_det:
+                _CEREMONY._parse_expected_fingerprint(f"{f_pref}:{f_flip}{f_body[1:]}:{f_chk}")
+            self.assertEqual(ctx_det.exception.code, "invalid_fingerprint_format")
 
     # ------------------------------------------------------------------
     # 2. D41 First-Run Trust-Root Bootstrap Tests
@@ -1107,7 +1117,7 @@ class TufCeremonyTests(unittest.TestCase):
 
             # 1. fingerprint
             res_fp = subprocess.run(
-                [sys.executable, "-I", "-S", "-W", "error", os.fspath(script), "fingerprint", "--root", os.fspath(r1_path), "--verify-signatures", "--json"],
+                [sys.executable, "-I", "-S", "-B", "-W", "error", os.fspath(script), "fingerprint", "--root", os.fspath(r1_path), "--verify-signatures", "--json"],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -1123,7 +1133,7 @@ class TufCeremonyTests(unittest.TestCase):
             out_dir = td_p / "enrolled"
             res_bs = subprocess.run(
                 [
-                    sys.executable, "-I", "-S", "-W", "error", os.fspath(script),
+                    sys.executable, "-I", "-S", "-B", "-W", "error", os.fspath(script),
                     "bootstrap",
                     "--root", os.fspath(r1_path),
                     "--expected-fingerprint-file", os.fspath(fp_file),
@@ -1145,7 +1155,7 @@ class TufCeremonyTests(unittest.TestCase):
             refused_dir = td_p / "refused-tofu"
             res_tofu = subprocess.run(
                 [
-                    sys.executable, "-I", "-S", "-W", "error", os.fspath(script),
+                    sys.executable, "-I", "-S", "-B", "-W", "error", os.fspath(script),
                     "bootstrap",
                     "--root", os.fspath(r1_path),
                     "--trust-tier", "consented",
@@ -1177,7 +1187,7 @@ class TufCeremonyTests(unittest.TestCase):
             )
             res_rot = subprocess.run(
                 [
-                    sys.executable, "-I", "-S", "-W", "error", os.fspath(script),
+                    sys.executable, "-I", "-S", "-B", "-W", "error", os.fspath(script),
                     "verify-rotation",
                     "--current-root", os.fspath(r1_path),
                     "--next-root", os.fspath(r2_rot_path),
@@ -1194,7 +1204,7 @@ class TufCeremonyTests(unittest.TestCase):
             # 5. verify-emergency-restriction refuses the key-adding rotation above
             res_em_fail = subprocess.run(
                 [
-                    sys.executable, "-I", "-S", "-W", "error", os.fspath(script),
+                    sys.executable, "-I", "-S", "-B", "-W", "error", os.fspath(script),
                     "verify-emergency-restriction",
                     "--current-root", os.fspath(r1_path),
                     "--next-root", os.fspath(r2_rot_path),
@@ -1227,7 +1237,7 @@ class TufCeremonyTests(unittest.TestCase):
             )
             res_em_ok = subprocess.run(
                 [
-                    sys.executable, "-I", "-S", "-W", "error", os.fspath(script),
+                    sys.executable, "-I", "-S", "-B", "-W", "error", os.fspath(script),
                     "verify-emergency-restriction",
                     "--current-root", os.fspath(r1_path),
                     "--next-root", os.fspath(r2_em_path),
@@ -1255,7 +1265,7 @@ class TufCeremonyTests(unittest.TestCase):
             other_fp = _CEREMONY.compute_root_fingerprint(other_root)
             res_mm = subprocess.run(
                 [
-                    sys.executable, "-I", "-S", "-W", "error", os.fspath(script),
+                    sys.executable, "-I", "-S", "-B", "-W", "error", os.fspath(script),
                     "bootstrap",
                     "--root", os.fspath(r1_path),
                     "--expected-fingerprint", other_fp.sas,
@@ -1293,7 +1303,7 @@ class TufCeremonyTests(unittest.TestCase):
             quorum_dir = td_p / "refused-quorum"
             res_q = subprocess.run(
                 [
-                    sys.executable, "-I", "-S", "-W", "error", os.fspath(script),
+                    sys.executable, "-I", "-S", "-B", "-W", "error", os.fspath(script),
                     "bootstrap",
                     "--root", os.fspath(r1_1of1_path),
                     "--expected-fingerprint", r1_1of1_fp.sha256_prefixed,
@@ -1313,7 +1323,7 @@ class TufCeremonyTests(unittest.TestCase):
             # Consented CLI also refuses --min-root-threshold 1
             res_q_relax = subprocess.run(
                 [
-                    sys.executable, "-I", "-S", "-W", "error", os.fspath(script),
+                    sys.executable, "-I", "-S", "-B", "-W", "error", os.fspath(script),
                     "bootstrap",
                     "--root", os.fspath(r1_1of1_path),
                     "--expected-fingerprint", r1_1of1_fp.sha256_prefixed,
@@ -1347,7 +1357,7 @@ class TufCeremonyTests(unittest.TestCase):
             )
             res_rot_drop = subprocess.run(
                 [
-                    sys.executable, "-I", "-S", "-W", "error", os.fspath(script),
+                    sys.executable, "-I", "-S", "-B", "-W", "error", os.fspath(script),
                     "verify-rotation",
                     "--current-root", os.fspath(r1_path),
                     "--next-root", os.fspath(r2_drop1_path),
@@ -1360,6 +1370,142 @@ class TufCeremonyTests(unittest.TestCase):
             )
             self.assertEqual(res_rot_drop.returncode, 1)
             self.assertEqual(json.loads(res_rot_drop.stdout)["code"], "root_quorum_floor_violated")
+
+    def test_r1_b2_failed_overwrite_never_modifies_pinned_root(self) -> None:
+        # Prepare a second distinct valid root (v2) to attempt overwriting v1.
+        root_v2 = _TUF.build_root_metadata(
+            version=2,
+            expires=self.exp_v1,
+            roles=self.roles_v1,
+            signers=(self.r1_s, self.r2_s),
+        )
+        fp1 = _CEREMONY.compute_root_fingerprint(self.root_v1)
+        fp2 = _CEREMONY.compute_root_fingerprint(root_v2)
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "trust-root"
+            _CEREMONY.bootstrap_trust_root(
+                self.root_v1,
+                expected_fingerprint=fp1.sha256,
+                trust_tier="consented",
+                now_utc=NOW,
+                out_dir=out_dir,
+            )
+            old_root = (out_dir / "root.json").read_bytes()
+            old_receipt = (out_dir / "ceremony-receipt.json").read_bytes()
+
+            real_replace = os.replace
+            calls = {"count": 0}
+
+            def failing_on_root_replace(src, dst, *args, **kwargs):
+                calls["count"] += 1
+                if dst == "root.json":
+                    raise OSError(errno.EIO, "injected root replace failure")
+                return real_replace(src, dst, *args, **kwargs)
+
+            with mock.patch.object(os, "replace", side_effect=failing_on_root_replace):
+                with self.assertRaises(_CEREMONY.TufCeremonyError) as ctx:
+                    _CEREMONY.bootstrap_trust_root(
+                        root_v2,
+                        expected_fingerprint=fp2.sha256,
+                        trust_tier="consented",
+                        now_utc=NOW,
+                        out_dir=out_dir,
+                        overwrite=True,
+                    )
+            self.assertEqual(ctx.exception.code, "filesystem_error")
+            self.assertGreaterEqual(calls["count"], 2)
+            # Pinned root.json MUST be untouched, receipt restored, and zero temp files left behind.
+            self.assertEqual((out_dir / "root.json").read_bytes(), old_root)
+            self.assertEqual((out_dir / "ceremony-receipt.json").read_bytes(), old_receipt)
+            self.assertEqual(sorted(os.listdir(out_dir)), ["ceremony-receipt.json", "root.json"])
+
+            # First-run injected failure on root.json replace leaves no root.json, no receipt, no tmp.
+            fresh_dir = Path(td) / "fresh-fail"
+            with mock.patch.object(os, "replace", side_effect=failing_on_root_replace):
+                with self.assertRaises(_CEREMONY.TufCeremonyError) as ctx2:
+                    _CEREMONY.bootstrap_trust_root(
+                        self.root_v1,
+                        expected_fingerprint=fp1.sha256,
+                        trust_tier="consented",
+                        now_utc=NOW,
+                        out_dir=fresh_dir,
+                    )
+            self.assertEqual(ctx2.exception.code, "filesystem_error")
+            self.assertFalse((fresh_dir / "root.json").exists())
+            self.assertFalse((fresh_dir / "ceremony-receipt.json").exists())
+            self.assertEqual(os.listdir(fresh_dir), [])
+
+    def test_r1_b3_root_emergency_key_overlap_refused(self) -> None:
+        # Root sharing R1 with roles.emergency MUST be refused everywhere.
+        roles_overlap = {
+            **self.roles_v1,
+            "emergency": _TUF.TufRoleSpec(keyids=(self.r1_k,), threshold=1),
+        }
+        root_overlap_v1 = _TUF.build_root_metadata(
+            version=1,
+            expires=self.exp_v1,
+            roles=roles_overlap,
+            signers=(self.r1_s, self.r2_s),
+        )
+        root_overlap_v2 = _TUF.build_root_metadata(
+            version=2,
+            expires=self.exp_v1,
+            roles=roles_overlap,
+            signers=(self.r1_s, self.r2_s),
+        )
+        fp_ov = _CEREMONY.compute_root_fingerprint(root_overlap_v1, verify_signatures=False)
+
+        with self.assertRaises(_CEREMONY.TufCeremonyError) as ctx_fp:
+            _CEREMONY.compute_root_fingerprint(root_overlap_v1, verify_signatures=True)
+        self.assertEqual(ctx_fp.exception.code, "root_emergency_key_overlap")
+
+        with tempfile.TemporaryDirectory() as td:
+            for tier in ("consented", "managed", "operator"):
+                out_dir = Path(td) / f"overlap-{tier}"
+                with self.assertRaises(_CEREMONY.TufCeremonyError) as ctx_bs:
+                    _CEREMONY.bootstrap_trust_root(
+                        root_overlap_v1,
+                        expected_fingerprint=fp_ov.sha256,
+                        trust_tier=tier,
+                        now_utc=NOW,
+                        out_dir=out_dir,
+                    )
+                self.assertEqual(ctx_bs.exception.code, "root_emergency_key_overlap")
+                self.assertFalse(out_dir.exists())
+
+        with self.assertRaises(_CEREMONY.TufCeremonyError) as ctx_rot_nxt:
+            _CEREMONY.verify_root_rotation(self.root_v1, root_overlap_v2, now_utc=NOW)
+        self.assertEqual(ctx_rot_nxt.exception.code, "root_emergency_key_overlap")
+
+        root_clean_v2 = _TUF.build_root_metadata(
+            version=2,
+            expires=self.exp_v1,
+            roles=self.roles_v1,
+            signers=(self.r1_s, self.r2_s),
+        )
+        with self.assertRaises(_CEREMONY.TufCeremonyError) as ctx_rot_cur:
+            _CEREMONY.verify_root_rotation(root_overlap_v1, root_clean_v2, now_utc=NOW)
+        self.assertEqual(ctx_rot_cur.exception.code, "root_emergency_key_overlap")
+
+        with self.assertRaises(_CEREMONY.TufCeremonyError) as ctx_em:
+            _CEREMONY.verify_emergency_restriction(root_overlap_v1, root_clean_v2, now_utc=NOW)
+        self.assertEqual(ctx_em.exception.code, "root_emergency_key_overlap")
+
+        # Distinct non-overlapping emergency key is accepted cleanly.
+        _em_s, em_k = _mk_ephemeral_signer()
+        roles_disjoint = {
+            **self.roles_v1,
+            "emergency": _TUF.TufRoleSpec(keyids=(em_k,), threshold=1),
+        }
+        root_disjoint_v1 = _TUF.build_root_metadata(
+            version=1,
+            expires=self.exp_v1,
+            roles=roles_disjoint,
+            signers=(self.r1_s, self.r2_s),
+        )
+        fp_ok = _CEREMONY.compute_root_fingerprint(root_disjoint_v1, verify_signatures=True)
+        self.assertEqual(fp_ok.version, 1)
 
 
 if __name__ == "__main__":
