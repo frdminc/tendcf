@@ -31,6 +31,7 @@ bumps under ``schema/``.
 from __future__ import annotations
 
 import argparse
+import contextvars
 import datetime
 import hashlib
 import hmac
@@ -57,7 +58,9 @@ from .darwin_target import (
     SYSTEMS,
     TARGET_ID_RE,
     DarwinTargetError,
+    canonical_bytes,
     read_file_bytes,
+    typed_value,
 )
 from .ed25519_verify import (
     Ed25519VerificationError,
@@ -264,6 +267,9 @@ class ExpectedBinding:
 
 
 _VERIFIED_TOKEN = object()
+_ALLOW_VERIFIED_CONSTRUCTION: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_tendcf_allow_verified_attestation_construction", default=False
+)
 
 
 @dataclass(frozen=True)
@@ -274,14 +280,15 @@ class VerifiedAttestation:
     attestation_sha256: str
     verified_at_utc: str
     plan_binding_sha256: str | None = None
-    _token: object = field(default=None, repr=False, compare=False)
+    _token: object = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        if self._token is not _VERIFIED_TOKEN:
+        if not _ALLOW_VERIFIED_CONSTRUCTION.get():
             raise DarwinAttestationError(
                 "attestation-unverified",
                 "VerifiedAttestation can only be constructed by verify_builder_attestation",
             )
+        object.__setattr__(self, "_token", _VERIFIED_TOKEN)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -856,6 +863,23 @@ def _extract_plan_binding(expected_plan: Mapping[str, Any]) -> tuple[ExpectedBin
     binding = expected_plan.get("binding")
     if not isinstance(binding, Mapping):
         raise DarwinAttestationError("plan-invalid", "expected_plan is missing a binding object")
+    expected_binding_keys = frozenset(
+        {
+            "binding_sha256",
+            "target_id",
+            "system",
+            "darwin_configuration",
+            "flake_source_tree",
+            "flake_lock_sha256",
+            "system_closure",
+            "evaluation_sha256",
+        }
+    )
+    extra_binding_keys = sorted(set(binding.keys()) - expected_binding_keys)
+    if extra_binding_keys:
+        raise DarwinAttestationError(
+            "plan-invalid", f"expected_plan.binding has unexpected keys: {', '.join(extra_binding_keys)}"
+        )
     binding_sha = _require_pattern(binding.get("binding_sha256"), SHA256_RE, field="plan.binding.binding_sha256")
     target_id = _require_pattern(binding.get("target_id"), TARGET_ID_RE, field="plan.binding.target_id")
     system_arch = binding.get("system")
@@ -903,13 +927,14 @@ def _extract_plan_binding(expected_plan: Mapping[str, Any]) -> tuple[ExpectedBin
     if not isinstance(summary, Mapping):
         raise DarwinAttestationError("plan-invalid", "expected_plan is missing evaluation.summary")
     summary_sha = evaluation.get("summary_sha256")
-    if summary_sha is not None:
-        _require_pattern(summary_sha, SHA256_RE, field="plan.evaluation.summary_sha256")
-        if not _ct_equal_ascii(summary_sha, eval_sha):
-            raise DarwinAttestationError(
-                "plan-binding-digest-mismatch",
-                "expected_plan.evaluation.summary_sha256 does not match plan.binding.evaluation_sha256",
-            )
+    if summary_sha is None:
+        raise DarwinAttestationError("plan-invalid", "expected_plan.evaluation.summary_sha256 is required")
+    _require_pattern(summary_sha, SHA256_RE, field="plan.evaluation.summary_sha256")
+    if not _ct_equal_ascii(summary_sha, eval_sha):
+        raise DarwinAttestationError(
+            "plan-binding-digest-mismatch",
+            "expected_plan.evaluation.summary_sha256 does not match plan.binding.evaluation_sha256",
+        )
 
     # L4: Require explicit inert homebrew_on_activation when present (and fail closed if missing/non-inert).
     hb_act = summary.get("homebrew_on_activation")
@@ -944,6 +969,46 @@ def _extract_plan_binding(expected_plan: Mapping[str, Any]) -> tuple[ExpectedBin
             )
         seen_casks.add(cname)
         cask_names.append(cname)
+
+    # N2: Recompute evaluation_sha256 from evaluation.summary using Slice 2's typed-v1 digest input
+    # so the human-readable summary (launchd.agents, system.defaults, homebrew_on_activation, etc.)
+    # is cryptographically authenticated against the builder-signed evaluation_sha256!
+    assert isinstance(families, Mapping)
+    try:
+        typed_families: dict[str, Any] = {}
+        for fam_name, fam_items in families.items():
+            if not isinstance(fam_name, str) or not isinstance(fam_items, list):
+                raise DarwinAttestationError("plan-invalid", "expected_plan evaluation.summary.families entry malformed")
+            if fam_name in ("system.defaults", "system.keyboard"):
+                typed_list = []
+                for item in fam_items:
+                    if not isinstance(item, Mapping) or "value" not in item:
+                        raise DarwinAttestationError(
+                            "plan-invalid", f"expected_plan evaluation.summary.families.{fam_name} entry missing value"
+                        )
+                    typed_list.append({**item, "value": typed_value(item["value"])})
+                typed_families[fam_name] = typed_list
+            else:
+                typed_families[fam_name] = fam_items
+        digest_input = {
+            **summary,
+            "families": typed_families,
+            "value_encoding": "typed-v1",
+        }
+        recomputed_eval_sha = hashlib.sha256(canonical_bytes(digest_input)).hexdigest()
+    except DarwinAttestationError:
+        raise
+    except Exception as exc:
+        raise DarwinAttestationError(
+            "plan-evaluation-digest-mismatch",
+            f"unable to compute canonical typed-v1 evaluation digest from plan summary: {exc}",
+        ) from exc
+    if not _ct_equal_ascii(recomputed_eval_sha, eval_sha):
+        raise DarwinAttestationError(
+            "plan-evaluation-digest-mismatch",
+            f"expected_plan evaluation.summary digest {recomputed_eval_sha} does not match "
+            f"plan.binding.evaluation_sha256 {eval_sha}",
+        )
 
     expected = ExpectedBinding(
         host_id=target_id,
@@ -1123,13 +1188,16 @@ def verify_builder_attestation(
                 f"attestation closure_nar_sha256 {att.closure_nar_sha256} does not match expected {exp_nar}",
             )
 
-    return VerifiedAttestation(
-        attestation=att,
-        attestation_sha256=canonical_attestation_sha256(raw_doc),
-        verified_at_utc=now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        plan_binding_sha256=plan_binding_sha,
-        _token=_VERIFIED_TOKEN,
-    )
+    tok = _ALLOW_VERIFIED_CONSTRUCTION.set(True)
+    try:
+        return VerifiedAttestation(
+            attestation=att,
+            attestation_sha256=canonical_attestation_sha256(raw_doc),
+            verified_at_utc=now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            plan_binding_sha256=plan_binding_sha,
+        )
+    finally:
+        _ALLOW_VERIFIED_CONSTRUCTION.reset(tok)
 
 
 # --------------------------------------------------------------------------- #
@@ -1568,6 +1636,17 @@ def evaluate_activation_receipt(
         assert receipt.rollback is not None
         assert receipt.profile_generation_id is not None
         rb = receipt.rollback
+        if expected_rollback_store_path is None or expected_rollback_closure_nar_sha256 is None:
+            add_diag(
+                "missing-rollback-anchor",
+                "status='rolled_back' requires caller-supplied expected_rollback_store_path and "
+                "expected_rollback_closure_nar_sha256; offline receipts cannot self-certify rollback",
+            )
+        if expected_generation_id is not None and rb.target_generation_id != expected_generation_id:
+            add_diag(
+                "rollback-generation-mismatch",
+                f"rollback target_generation_id {rb.target_generation_id} != expected {expected_generation_id}",
+            )
         if rb.target_generation_id >= rb.failed_generation_id:
             add_diag(
                 "rollback-not-backward",

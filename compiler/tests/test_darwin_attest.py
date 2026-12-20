@@ -1182,12 +1182,39 @@ class TestDarwinAttestCli:
                 str(plan_path),
                 "--receipt",
                 str(rec_rb_path),
+                "--expected-rollback-store-path",
+                PRIOR_STORE_PATH,
+                "--expected-rollback-closure-nar-sha256",
+                prior_nar,
                 "--now-utc",
                 "2026-12-18T12:00:00Z",
             ]
         )
         assert rc_rb_default == 1
         assert json.loads(capsys.readouterr().out)["rollback_verified"] is True
+
+        # Unanchored rollback CLI must fail closed even with --allow-verified-rollback (N1).
+        rc_rb_unanchored = da.main(
+            [
+                "verify-receipt",
+                "--attestation",
+                str(att_path),
+                "--keyring",
+                str(keyring_path),
+                "--plan",
+                str(plan_path),
+                "--receipt",
+                str(rec_rb_path),
+                "--allow-verified-rollback",
+                "--now-utc",
+                "2026-12-18T12:00:00Z",
+            ]
+        )
+        assert rc_rb_unanchored == 1
+        out_rb_unanchored = json.loads(capsys.readouterr().out)
+        assert out_rb_unanchored["rollback_verified"] is False
+        assert out_rb_unanchored["requires_recovery"] is True
+        assert any(d["code"] == "missing-rollback-anchor" for d in out_rb_unanchored["diagnostics"])
 
         rc_rb_allowed = da.main(
             [
@@ -1645,9 +1672,22 @@ def test_r1_f1_f2_f3_f4_f5_l1_l2_hardening(tmp_path: Path) -> None:
         )
     assert exc_f1a.value.code == "plan-binding-digest-mismatch"
 
-    # F1b: Plan with different evaluated result (recomputed binding_sha256) refused by signed evaluation_sha256
+    # F1b: Internally consistent plan with different evaluated result (recomputed evaluation_sha256
+    # & binding_sha256) is refused by the builder-signed evaluation_sha256!
     alt_eval_plan = copy.deepcopy(plan)
-    alt_eval_sha = _sha256_label("tampered-eval-summary")
+    alt_eval_plan["evaluation"]["summary"]["families"]["system.defaults"][0]["value"] = False
+    alt_summary = alt_eval_plan["evaluation"]["summary"]
+    alt_typed_fams = {
+        k: (
+            [{**item, "value": dt.typed_value(item["value"])} for item in v]
+            if k in ("system.defaults", "system.keyboard")
+            else v
+        )
+        for k, v in alt_summary["families"].items()
+    }
+    alt_eval_sha = hashlib.sha256(
+        dt.canonical_bytes({**alt_summary, "families": alt_typed_fams, "value_encoding": "typed-v1"})
+    ).hexdigest()
     alt_eval_plan["evaluation"]["summary_sha256"] = alt_eval_sha
     alt_eval_plan["binding"]["evaluation_sha256"] = alt_eval_sha
     b_no_hash = {k: v for k, v in alt_eval_plan["binding"].items() if k != "binding_sha256"}
@@ -1773,3 +1813,129 @@ def test_r1_f1_f2_f3_f4_f5_l1_l2_hardening(tmp_path: Path) -> None:
     )
     assert res_ref_mut.requires_recovery is True
     assert any(d.code == "refused-receipt-mutated-profile" for d in res_ref_mut.diagnostics)
+
+
+def test_r2_n1_n2_m1_m3_hardening(tmp_path: Path) -> None:
+    import dataclasses
+
+    seed, pub_id = _ephemeral_builder_identity()
+    plan = _build_real_slice2_plan(tmp_path, hash_len=64, casks=["rectangle"])
+    binding = plan["binding"]
+    nar = _sha256_label("r2-closure-nar")
+    unsigned = _sample_attestation_unsigned(
+        pub_id,
+        host_id=binding["target_id"],
+        system_arch=binding["system"],
+        config_attr=binding["darwin_configuration"],
+        flake_tree_sha256=binding["flake_source_tree"],
+        flake_lock_sha256=binding["flake_lock_sha256"],
+        evaluation_sha256=binding["evaluation_sha256"],
+        store_path=binding["system_closure"],
+        closure_nar_sha256=nar,
+        unattested_casks=["rectangle"],
+    )
+    signed = _sign_attestation(unsigned, seed)
+
+    # N2 (F1c): Tampering evaluation.summary.families.launchd.agents without touching digests MUST fail!
+    tampered_agent_plan = copy.deepcopy(plan)
+    tampered_agent_plan["evaluation"]["summary"]["families"]["launchd.agents"][0]["program_arguments"] = [
+        "/bin/sh",
+        "-c",
+        "id",
+    ]
+    with pytest.raises(da.DarwinAttestationError) as exc_f1c:
+        da.verify_builder_attestation(
+            signed, trusted_builder_keys={"darwin-builder-1": pub_id}, now_utc=_now(), expected_plan=tampered_agent_plan
+        )
+    assert exc_f1c.value.code == "plan-evaluation-digest-mismatch"
+
+    # N2 (F1c2): Appending a system.defaults entry without touching digests MUST fail!
+    tampered_defaults_plan = copy.deepcopy(plan)
+    tampered_defaults_plan["evaluation"]["summary"]["families"]["system.defaults"].append(
+        {"path": ["finder", "AppleShowAllFiles"], "value": True}
+    )
+    with pytest.raises(da.DarwinAttestationError) as exc_f1c2:
+        da.verify_builder_attestation(
+            signed,
+            trusted_builder_keys={"darwin-builder-1": pub_id},
+            now_utc=_now(),
+            expected_plan=tampered_defaults_plan,
+        )
+    assert exc_f1c2.value.code == "plan-evaluation-digest-mismatch"
+
+    # N2 (F1d): Missing evaluation.summary_sha256 MUST fail!
+    missing_sum_sha_plan = copy.deepcopy(plan)
+    del missing_sum_sha_plan["evaluation"]["summary_sha256"]
+    with pytest.raises(da.DarwinAttestationError) as exc_f1d:
+        da.verify_builder_attestation(
+            signed,
+            trusted_builder_keys={"darwin-builder-1": pub_id},
+            now_utc=_now(),
+            expected_plan=missing_sum_sha_plan,
+        )
+    assert exc_f1d.value.code == "plan-invalid"
+
+    # M3 (F1e): Extra unexpected key in plan.binding MUST fail!
+    extra_binding_plan = copy.deepcopy(plan)
+    extra_binding_plan["binding"]["extra_unverified"] = "nope"
+    with pytest.raises(da.DarwinAttestationError) as exc_m3:
+        da.verify_builder_attestation(
+            signed, trusted_builder_keys={"darwin-builder-1": pub_id}, now_utc=_now(), expected_plan=extra_binding_plan
+        )
+    assert exc_m3.value.code == "plan-invalid"
+
+    verified = da.verify_builder_attestation(
+        signed, trusted_builder_keys={"darwin-builder-1": pub_id}, now_utc=_now(), expected_plan=plan
+    )
+
+    # M1 (L2b): dataclasses.replace(verified, ...) MUST fail closed!
+    with pytest.raises(da.DarwinAttestationError) as exc_m1:
+        dataclasses.replace(verified, attestation_sha256="0" * 64)
+    assert exc_m1.value.code == "attestation-unverified"
+
+    # N1 (F3g): Unanchored rolled_back receipt MUST NOT self-certify rollback_verified or clear requires_recovery!
+    prior_nar = _sha256_label("r2-prior-nar")
+    rb_receipt = _sample_receipt(
+        verified,
+        status="rolled_back",
+        profile_generation_id=3,
+        previous_generation_id=4,
+        activated_store_path=PRIOR_STORE_PATH,
+        observed_closure_nar_sha256=prior_nar,
+        managed_state_verdict="clean",
+        rollback={
+            "target_generation_id": 3,
+            "failed_generation_id": 4,
+            "target_store_path": PRIOR_STORE_PATH,
+            "target_closure_nar_sha256": prior_nar,
+        },
+    )
+    res_unanchored = da.evaluate_activation_receipt(rb_receipt, verified_attestation=verified, now_utc=_now())
+    assert res_unanchored.status == "refused"
+    assert res_unanchored.rollback_verified is False
+    assert res_unanchored.requires_recovery is True
+    assert any(d.code == "missing-rollback-anchor" for d in res_unanchored.diagnostics)
+
+    # Anchored with only one of the two rollback anchors STILL fails closed.
+    res_half = da.evaluate_activation_receipt(
+        rb_receipt,
+        verified_attestation=verified,
+        expected_rollback_store_path=PRIOR_STORE_PATH,
+        now_utc=_now(),
+    )
+    assert res_half.status == "refused"
+    assert res_half.rollback_verified is False
+    assert res_half.requires_recovery is True
+    assert any(d.code == "missing-rollback-anchor" for d in res_half.diagnostics)
+
+    # Anchored with BOTH caller expectations certifies clean rollback.
+    res_anchored = da.evaluate_activation_receipt(
+        rb_receipt,
+        verified_attestation=verified,
+        expected_rollback_store_path=PRIOR_STORE_PATH,
+        expected_rollback_closure_nar_sha256=prior_nar,
+        now_utc=_now(),
+    )
+    assert res_anchored.status == "rolled_back"
+    assert res_anchored.rollback_verified is True
+    assert res_anchored.requires_recovery is False
