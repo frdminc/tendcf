@@ -40,6 +40,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Protocol, Sequence
 
@@ -50,11 +51,16 @@ def _load_sibling_tool(module_name: str, filename: str) -> Any:
     if spec is None or spec.loader is None:
         raise RuntimeError(f"unable to load sibling tool {tool_path}")
     mod = importlib.util.module_from_spec(spec)
+    had_prev = spec.name in sys.modules
+    prev = sys.modules.get(spec.name)
     sys.modules[spec.name] = mod
     try:
         spec.loader.exec_module(mod)
     except BaseException:
-        sys.modules.pop(spec.name, None)
+        if had_prev:
+            sys.modules[spec.name] = prev  # type: ignore[assignment]
+        elif sys.modules.get(spec.name) is mod:
+            sys.modules.pop(spec.name, None)
         raise
     return mod
 
@@ -62,6 +68,7 @@ def _load_sibling_tool(module_name: str, filename: str) -> Any:
 _PROJECTOR = _load_sibling_tool("_tendcf_tuf_projector", "projector.py")
 _APPROVAL = _load_sibling_tool("_tendcf_tuf_approval", "approval_enforce.py")
 _V11_CONTRACT_CACHE: Any | None = None
+_V11_CONTRACT_LOCK = threading.Lock()
 
 TUF_SPEC_VERSION = "1.0.31"
 MAX_SAFE_INT = 2**53 - 1
@@ -1145,16 +1152,20 @@ def _validate_target_entry_bounds(tpath: str, raw_len: Any, raw_digest: Any) -> 
 def _get_v11_contract() -> Any:
     """Lazily load and cache sibling `v11_contract.py` only on Schema v11 paths (keeps standalone v9 bundles intact)."""
     global _V11_CONTRACT_CACHE
-    if _V11_CONTRACT_CACHE is None:
-        try:
-            _V11_CONTRACT_CACHE = _load_sibling_tool("_tendcf_v11_contract", "v11_contract.py")
-        except TufReleaseError:
-            raise
-        except Exception as exc:
-            raise TufReleaseError(
-                f"REFUSED: Schema v11 support requires sibling v11_contract.py: {exc}"
-            ) from exc
-    return _V11_CONTRACT_CACHE
+    cached = _V11_CONTRACT_CACHE
+    if cached is not None:
+        return cached
+    with _V11_CONTRACT_LOCK:
+        if _V11_CONTRACT_CACHE is None:
+            try:
+                _V11_CONTRACT_CACHE = _load_sibling_tool("_tendcf_tuf_v11_contract", "v11_contract.py")
+            except TufReleaseError:
+                raise
+            except Exception as exc:
+                raise TufReleaseError(
+                    f"REFUSED: Schema v11 support requires sibling v11_contract.py: {exc}"
+                ) from exc
+        return _V11_CONTRACT_CACHE
 
 
 def verify_v11_goal_targets(
