@@ -50,7 +50,7 @@ jobs:
       # openssh-server supplies the real ssh.service the fixture rows name;
       # kmod.service, hwclock.service and the dpkg database ship with the image.
       - name: Unit classifier S1, pure-logic tests
-        run: python3 -m unittest discover -s tests/unit_classifier -p 'test_[!f]*.py' -v   # pure-logic non-root tests; excludes test_fixtures.py (avoid test_f* for non-fixture tests)
+        run: python3 -m unittest discover -s tests/unit_classifier -p 'test_*.py' -v   # pure-logic non-root tests; test_fixtures.py skips cleanly via @unittest.skipUnless(GATE, SKIP)
       - name: Unit classifier S1, openssh-server for the ssh.service rows
         run: |
           sudo apt-get update -q
