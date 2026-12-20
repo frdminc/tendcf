@@ -175,22 +175,27 @@ class TestTufReleaseContractCache(unittest.TestCase):
             wrapped_loader.assert_called_once_with("_tendcf_tuf_v11_contract", "v11_contract.py")
 
         # Also prove in a clean `-I -S -B` subprocess via CPython audit events that
-        # `v11_contract.py` is compiled 0 times on import and strictly once across
-        # repeated `verify_v11_goal_targets` invocations.
+        # `v11_contract.py` is executed 0 times on import and strictly once across
+        # repeated `verify_v11_goal_targets` invocations (tracking `exec` instead of
+        # `compile` so pre-existing `.pyc` caches do not yield 0 compiles; `-B` only
+        # suppresses writing bytecode, not reading it).
         probe = (
             "import importlib.util, json, pathlib, sys\n"
             "repo = pathlib.Path(sys.argv[1])\n"
             "v11_file = str((repo / 'tools' / 'v11_contract.py').resolve())\n"
+            "execs = []\n"
             "compiles = []\n"
             "def hook(event, args):\n"
-            "    if event == 'compile' and len(args) >= 2 and str(args[1]) == v11_file:\n"
+            "    if event == 'exec' and len(args) >= 1 and getattr(args[0], 'co_filename', None) == v11_file:\n"
+            "        execs.append(str(args[0].co_filename))\n"
+            "    elif event == 'compile' and len(args) >= 2 and str(args[1]) == v11_file:\n"
             "        compiles.append(str(args[1]))\n"
             "sys.addaudithook(hook)\n"
             "spec = importlib.util.spec_from_file_location('_probe_tuf', repo / 'tools' / 'tuf_release.py')\n"
             "tuf = importlib.util.module_from_spec(spec)\n"
             "sys.modules['_probe_tuf'] = tuf\n"
             "spec.loader.exec_module(tuf)\n"
-            "assert len(compiles) == 0, f'expected lazy import, got {compiles}'\n"
+            "assert len(execs) == 0 and len(compiles) == 0, f'expected lazy import, got execs={execs} compiles={compiles}'\n"
             "goal_raw = (repo / 'examples' / 'v11' / 'goal-file.json').read_bytes()\n"
             "goal_doc = json.loads(goal_raw)\n"
             "tuf_doc = json.loads((repo / 'examples' / 'v11' / 'tuf-targets.json').read_text(encoding='utf-8'))\n"
@@ -207,8 +212,9 @@ class TestTufReleaseContractCache(unittest.TestCase):
             "    req = tuf.verify_v11_goal_targets(goal_doc, tmap, goal_raw=goal_raw)\n"
             "    assert len(req) == 2\n"
             "assert all(m is mods[0] for m in mods)\n"
-            "assert len(compiles) == 1, f'expected 1 compile of v11_contract.py, got {len(compiles)}'\n"
-            "print('AUDIT_COMPILE_ONCE_OK')\n"
+            "assert len(execs) == 1, f'expected 1 exec of v11_contract.py, got {len(execs)}'\n"
+            "assert len(compiles) <= 1, f'expected <=1 compile of v11_contract.py, got {len(compiles)}'\n"
+            "print('AUDIT_EXEC_ONCE_OK')\n"
         )
         res = subprocess.run(
             [sys.executable, "-I", "-S", "-B", "-W", "error", "-c", probe, str(REPO)],
@@ -217,7 +223,7 @@ class TestTufReleaseContractCache(unittest.TestCase):
             check=False,
         )
         self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
-        self.assertIn("AUDIT_COMPILE_ONCE_OK", res.stdout)
+        self.assertIn("AUDIT_EXEC_ONCE_OK", res.stdout)
 
     def test_missing_v11_contract_fails_closed_without_poisoning_cache_or_clobbering_sys_modules(self) -> None:
         with tempfile.TemporaryDirectory() as td:
