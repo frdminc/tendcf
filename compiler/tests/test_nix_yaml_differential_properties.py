@@ -71,7 +71,6 @@ import pytest
 import rfc8785
 import yaml
 
-from tendcf import nix_importer
 from tendcf.compile import (
     CompileError,
     HostSpec,
@@ -88,7 +87,6 @@ from tendcf.nix_importer import (
     SINGLE_WRITER_DISCLOSURE_TEXT,
     ImportOptions,
     NixImportError,
-    NixImportResult,
     PrivilegedPathError,
     SecretFieldRefusedError,
     UnsafePathError,
