@@ -1794,6 +1794,117 @@ class TestMetadataRefreshAndStagingConcurrency(unittest.TestCase, _ReleaseFixtur
             src_gnu.list_root_updates()
         self.assertEqual(ctx_f3.exception.code, "tar_unsafe")
 
+    def test_r2_n1_root_version_monotonic_floor_selection_and_private_ancestors(self) -> None:
+        # Build a valid root v1 -> v2 rotation that replaces online signing keys.
+        new_r1, new_r1_k, _ = _fresh_ed25519()
+        new_r2, new_r2_k, _ = _fresh_ed25519()
+        new_tgt, new_tgt_k, _ = _fresh_ed25519()
+        new_snap, new_snap_k, _ = _fresh_ed25519()
+        new_ts, new_ts_k, _ = _fresh_ed25519()
+        roles_v2 = {
+            "root": TUF.TufRoleSpec(keyids=(new_r1_k, new_r2_k), threshold=2),
+            "targets": TUF.TufRoleSpec(keyids=(new_tgt_k,), threshold=1),
+            "snapshot": TUF.TufRoleSpec(keyids=(new_snap_k,), threshold=1),
+            "timestamp": TUF.TufRoleSpec(keyids=(new_ts_k,), threshold=1),
+        }
+        root_v2 = TUF.build_root_metadata(
+            version=2,
+            expires=NOW + datetime.timedelta(days=365),
+            roles=roles_v2,
+            signers=[self.root_s1, self.root_s2, new_r1, new_r2],
+        )
+
+        # Mirror A: targets v3 under rotated root v2.
+        m_rot_v3 = self.base / "r2n1-rot-v3"
+        self._build_signed_mirror(
+            m_rot_v3,
+            release_version=3,
+            root_bytes=root_v2,
+            tgt_signers=[new_tgt],
+            snap_signers=[new_snap],
+            ts_signers=[new_ts],
+            now=NOW,
+        )
+        (m_rot_v3 / "2.root.json").write_bytes(root_v2)
+
+        # Mirror B: higher targets v4 still signed under old root v1 (compromised old online key scenario).
+        m_old_v4 = self.base / "r2n1-old-v4"
+        self._build_signed_mirror(m_old_v4, release_version=4, now=NOW)
+
+        # 1. Stage v3/root2 first; subsequent pull of v4/root1 MUST be refused as rollback_detected
+        #    and MUST NOT overwrite or prune the root-v2 staged candidate.
+        staging = self.base / "r2n1-staging"
+        res_rot = PEER_PULL.pull_from_peers(
+            [PEER_PULL.DirectoryPeerSource("peer-rot-v3", m_rot_v3)],
+            trusted_root_bytes=self.root_v1_bytes,
+            host_id=self.host_id,
+            expected_host_key=self.host_kid,
+            staging_dir=staging,
+            now_utc=NOW,
+        )
+        self.assertEqual(res_rot.status, "staged")
+        self.assertEqual(res_rot.root_version, 2)
+        self.assertEqual(res_rot.release_version, 3)
+        rot_dir = Path(res_rot.staged_dir)
+        self.assertTrue((rot_dir / "2.root.json").is_file())
+
+        res_reg = PEER_PULL.pull_from_peers(
+            [PEER_PULL.DirectoryPeerSource("peer-old-v4", m_old_v4)],
+            trusted_root_bytes=self.root_v1_bytes,
+            host_id=self.host_id,
+            expected_host_key=self.host_kid,
+            staging_dir=staging,
+            now_utc=NOW,
+        )
+        self.assertEqual(res_reg.status, "failed")
+        self.assertEqual(res_reg.attempts[-1].code, "rollback_detected")
+        self.assertTrue(rot_dir.is_dir())
+        self.assertEqual((staging / PEER_PULL.LATEST_LINK_NAME).resolve(), rot_dir.resolve())
+        receipt = json.loads((staging / PEER_PULL.CANDIDATE_RECEIPT_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(receipt["root_version"], 2)
+        self.assertEqual(receipt["release_version"], 3)
+
+        # 2. Mixed one-pull [v4/root1, v3/root2] -> MUST select v3/root2 (root rotation outranks old-root targets).
+        staging_mix = self.base / "r2n1-mixed-staging"
+        res_mix = PEER_PULL.pull_from_peers(
+            [
+                PEER_PULL.DirectoryPeerSource("peer-old-v4", m_old_v4),
+                PEER_PULL.DirectoryPeerSource("peer-rot-v3", m_rot_v3),
+            ],
+            trusted_root_bytes=self.root_v1_bytes,
+            host_id=self.host_id,
+            expected_host_key=self.host_kid,
+            staging_dir=staging_mix,
+            now_utc=NOW,
+        )
+        self.assertEqual(res_mix.status, "staged")
+        self.assertEqual(res_mix.peer_id, "peer-rot-v3")
+        self.assertEqual(res_mix.root_version, 2)
+        self.assertEqual(res_mix.release_version, 3)
+
+        # 3. R2-L1: Creating nested staging directory under umask 000 must set 0o700 on every new ancestor.
+        nested_staging = self.base / "r2l1-um0" / "a" / "b" / "staging"
+        old_umask = os.umask(0)
+        try:
+            res_um = PEER_PULL.pull_from_peers(
+                [PEER_PULL.DirectoryPeerSource("peer-old-v4", m_old_v4)],
+                trusted_root_bytes=self.root_v1_bytes,
+                host_id=self.host_id,
+                expected_host_key=self.host_kid,
+                staging_dir=nested_staging,
+                now_utc=NOW,
+            )
+        finally:
+            os.umask(old_umask)
+        self.assertEqual(res_um.status, "staged")
+        for created in (
+            self.base / "r2l1-um0",
+            self.base / "r2l1-um0" / "a",
+            self.base / "r2l1-um0" / "a" / "b",
+            nested_staging,
+        ):
+            self.assertEqual(stat.S_IMODE(os.lstat(created).st_mode), 0o700, msg=str(created))
+
 
 if __name__ == "__main__":
     unittest.main()

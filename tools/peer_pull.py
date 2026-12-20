@@ -1388,6 +1388,29 @@ def _ensure_private_dir(path: Path) -> None:
         raise PeerPullError("staging_error", "staging directory permissions are not private 0o700")
 
 
+def _ensure_private_parents(parent: Path) -> None:
+    """Create missing ancestor directories with explicit `0o700` permissions regardless of umask."""
+    missing: list[Path] = []
+    cur = parent
+    while not cur.exists():
+        missing.append(cur)
+        nxt = cur.parent
+        if nxt == cur:
+            break
+        cur = nxt
+    for ancestor in reversed(missing):
+        try:
+            os.mkdir(os.fspath(ancestor), 0o700)
+        except FileExistsError:
+            continue
+        except OSError as exc:
+            raise PeerPullError("staging_error", "unable to create staging parent directory") from exc
+        try:
+            os.chmod(os.fspath(ancestor), 0o700)
+        except OSError as exc:
+            raise PeerPullError("staging_error", "unable to secure staging parent directory") from exc
+
+
 @contextlib.contextmanager
 def _lock_staging_dir(
     staging_dir: Path,
@@ -1403,10 +1426,7 @@ def _lock_staging_dir(
     if create:
         parent = staging_dir.parent
         if not parent.exists():
-            try:
-                parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            except OSError as exc:
-                raise PeerPullError("staging_error", "unable to create staging parent directory") from exc
+            _ensure_private_parents(parent)
         _ensure_private_dir(staging_dir)
 
     try:
@@ -1519,8 +1539,8 @@ def _bundle_matches_committed_hwm(bundle: VerifiedBundle, hwm: Any) -> bool:
 
 def _up_to_date_rank(bundle: VerifiedBundle, staged_dir: str | None) -> tuple[int, int, int, int, int]:
     return (
-        bundle.targets_version,
         bundle.root_version,
+        bundle.targets_version,
         bundle.snapshot_version,
         bundle.timestamp_version,
         1 if staged_dir is not None else 0,
@@ -1528,12 +1548,12 @@ def _up_to_date_rank(bundle: VerifiedBundle, staged_dir: str | None) -> tuple[in
 
 
 def _bundle_version_tuple(bundle: VerifiedBundle) -> tuple[int, int, int, int]:
-    """Monotonic comparison tuple for verified TUF bundles (F1 anti-regression)."""
+    """Root-first monotonic version tuple `(root, targets, snapshot, timestamp)` (F1 / R2-N1)."""
     return (
+        bundle.root_version,
         bundle.targets_version,
         bundle.snapshot_version,
         bundle.timestamp_version,
-        bundle.root_version,
     )
 
 
@@ -1594,7 +1614,7 @@ def _read_staged_candidate_floor(
     except OSError:
         return None
 
-    return ((rv, sv, tv, rtv), os.fspath(cand_dir), os.fspath(receipt_path))
+    return ((rtv, rv, sv, tv), os.fspath(cand_dir), os.fspath(receipt_path))
 
 
 def _check_existing_staged_candidate(staging_dir: Path, bundle: VerifiedBundle) -> str | None:
@@ -1942,7 +1962,11 @@ def pull_from_peers(
                         peer_id=cand.peer_id,
                         outcome="up-to-date",
                         code="up_to_date",
-                        reason=f"release v{cand.release_version} superseded by fresher verified peer release v{best_bundle.release_version}",
+                        reason=(
+                            f"release v{cand.release_version} (root v{cand.root_version}) superseded by "
+                            f"fresher verified peer release v{best_bundle.release_version} "
+                            f"(root v{best_bundle.root_version})"
+                        ),
                         bytes_fetched=cand.bytes_fetched,
                         files_fetched=cand.files_fetched,
                     )
@@ -1982,15 +2006,18 @@ def pull_from_peers(
                     best_up_to_date = (best_bundle, existing_staged, existing_receipt)
             else:
                 staged_floor = _read_staged_candidate_floor(staging_path, host_id=clean_host_id)
-                if staged_floor is not None and best_rank < staged_floor[0]:
+                if staged_floor is not None and any(c < s for c, s in zip(best_rank, staged_floor[0], strict=True)):
                     attempts.append(
                         PeerAttempt(
                             peer_id=best_bundle.peer_id,
                             outcome="rejected",
                             code="rollback_detected",
                             reason=(
-                                f"release v{best_bundle.release_version} regresses below already-staged "
-                                f"candidate v{staged_floor[0][0]}; refusing to overwrite or prune"
+                                f"candidate (root v{best_rank[0]}, targets v{best_rank[1]}, "
+                                f"snapshot v{best_rank[2]}, timestamp v{best_rank[3]}) regresses below "
+                                f"already-staged candidate (root v{staged_floor[0][0]}, targets v{staged_floor[0][1]}, "
+                                f"snapshot v{staged_floor[0][2]}, timestamp v{staged_floor[0][3]}); "
+                                "refusing to overwrite or prune"
                             ),
                             bytes_fetched=best_bundle.bytes_fetched,
                             files_fetched=best_bundle.files_fetched,
