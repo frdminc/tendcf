@@ -1555,6 +1555,38 @@ class AdvisorSlotTestCase(unittest.TestCase):
         self.assertEqual(v_explicit.reason_code, "advisor_invalid_response")
         self.assertIn("future", v_explicit.detail)
 
+        # 5) R2 N1: Revocation offer expiring while transport stalls/fails MUST return `deny`
+        # (`advisor_offer_expired`, handoff=None), NEVER `revocation_permitted` for a dead nonce!
+        rev_offer = ADVISOR_SLOT.AdmissionOffer.from_device_artifacts(
+            baseline_goal=self.baseline_goal,
+            proposed_goal=self.proposed_goal,
+            goal_diff=self.goal_diff,
+            host_id=self.host_id,
+            expires_utc=self.expires_utc,
+            operation_kind="revocation",
+        )
+        for exc_cls in (
+            ADVISOR_SLOT.AdvisorTimeoutError,
+            ADVISOR_SLOT.AdvisorUnavailableError,
+            ADVISOR_SLOT.AdvisorResponseOversizedError,
+        ):
+            clock[0] = datetime.datetime(2026, 12, 18, 12, 14, 59, tzinfo=datetime.timezone.utc)
+
+            def _stall_then_fail(_offer_bytes: bytes, _exc_cls: type[Exception] = exc_cls) -> bytes:
+                clock[0] = datetime.datetime(2026, 12, 18, 12, 15, 2, tzinfo=datetime.timezone.utc)
+                raise _exc_cls("simulated transport failure after offer expiry")
+
+            client_n1 = ADVISOR_SLOT.AdvisorSlotClient(
+                ADVISOR_SLOT.CallableAdvisorTransport(_stall_then_fail),
+                self.registry,
+            )
+            v_n1 = client_n1.consult(
+                rev_offer, caller_asserted_restrictive_revocation=True
+            )
+            self.assertEqual(v_n1.decision, "deny")
+            self.assertEqual(v_n1.reason_code, "advisor_offer_expired")
+            self.assertIsNone(v_n1.executor_handoff)
+
     def test_cli_consult_socket_omitted_now_utc_refreshes_clock_after_response(self) -> None:
         td = self._make_temp_socket_dir()
         offer_path = td / "live-offer.json"

@@ -1850,6 +1850,24 @@ class AdvisorSlotClient:
                 detail=f"admission offer expires_utc exceeds MAX_OFFER_TTL_SECONDS ({MAX_OFFER_TTL_SECONDS}s)",
             )
 
+        def _transport_fail(reason_code: str, detail: str) -> AdvisorVerdict:
+            # R2 N1: Re-read clock after transport failure when now_utc was omitted so an offer
+            # that expired while the transport stalled/failed ALWAYS returns `deny` (`advisor_offer_expired`),
+            # never emitting a D42 revocation handoff for a dead nonce.
+            post_now_dt = explicit_now_dt if explicit_now_dt is not None else _coerce_now_utc(None)
+            if post_now_dt >= offer_expires_dt:
+                return _deny_verdict(
+                    offer,
+                    reason_code="advisor_offer_expired",
+                    detail=f"admission offer expired at {offer.expires_utc} during transport failure ({reason_code})",
+                )
+            return _failure_verdict(
+                offer,
+                reason_code=reason_code,
+                detail=detail,
+                caller_asserted_restrictive_revocation=caller_asserted_restrictive_revocation,
+            )
+
         offer_bytes = offer.to_wire_bytes()
         try:
             raw_response = self._transport.send_offer(
@@ -1858,33 +1876,13 @@ class AdvisorSlotClient:
                 max_response_bytes=self._max_response_bytes,
             )
         except AdvisorTimeoutError as exc:
-            return _failure_verdict(
-                offer,
-                reason_code="advisor_timeout",
-                detail=str(exc),
-                caller_asserted_restrictive_revocation=caller_asserted_restrictive_revocation,
-            )
+            return _transport_fail("advisor_timeout", str(exc))
         except AdvisorResponseOversizedError as exc:
-            return _failure_verdict(
-                offer,
-                reason_code="advisor_invalid_response",
-                detail=str(exc),
-                caller_asserted_restrictive_revocation=caller_asserted_restrictive_revocation,
-            )
+            return _transport_fail("advisor_invalid_response", str(exc))
         except AdvisorUnavailableError as exc:
-            return _failure_verdict(
-                offer,
-                reason_code="advisor_unavailable",
-                detail=str(exc),
-                caller_asserted_restrictive_revocation=caller_asserted_restrictive_revocation,
-            )
+            return _transport_fail("advisor_unavailable", str(exc))
         except AdvisorTransportError as exc:
-            return _failure_verdict(
-                offer,
-                reason_code="advisor_unavailable",
-                detail=str(exc),
-                caller_asserted_restrictive_revocation=caller_asserted_restrictive_revocation,
-            )
+            return _transport_fail("advisor_unavailable", str(exc))
 
         return verify_advisor_response(
             raw_response,
