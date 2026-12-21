@@ -637,7 +637,9 @@ class ArchOmarchyReadOnlyEnforcement(unittest.TestCase):
         forbidden = (
             ["pacman", "-S", "openssh"],
             ["pacman", "-Syu"],
+            ["pacman", "-Sy"],
             ["pacman", "-Sy", "snapper"],
+            ["pacman", "--dbpath", DEFAULT_DBPATH, "-Sy", "openssh"],
             ["pacman", "-R", "openssh"],
             ["pacman", "-Rns", "openssh"],
             ["pacman", "-U", "/tmp/tendcf-1.0-1-x86_64.pkg.tar.zst"],
@@ -645,6 +647,8 @@ class ArchOmarchyReadOnlyEnforcement(unittest.TestCase):
             ["pacman", "--dbpath", DEFAULT_DBPATH, "-R", "openssh"],
             ["pacman", "--dbpath", DEFAULT_DBPATH, "-U", "/tmp/pkg.tar.zst"],
             ["pacman", "-Q"],
+            ["pacman", "-Qm"],
+            ["pacman", "--dbpath", DEFAULT_DBPATH, "-Qm"],
             ["pacman", "-Qi", "openssh"],
             ["pacman", "-Ql", "openssh"],
             ["pacman", "--dbpath", DEFAULT_DBPATH, "-Ql", "openssh"],
@@ -653,6 +657,9 @@ class ArchOmarchyReadOnlyEnforcement(unittest.TestCase):
             ["pacman", "--dbpath", "-S", "-Qo", "--", "/usr/bin/pacman"],
             ["pacman", "--dbpath", "", "-Qo", "--", "/usr/bin/pacman"],
             ["pacman", "--dbpath", "/tmp/db\x00bad", "-Qo", "--", "/usr/bin/pacman"],
+            ["yay", "-S", "aur-helper-pkg"],
+            ["paru", "-S", "aur-helper-pkg"],
+            ["makepkg", "-si"],
             ["omarchy", "update"],
             ["snapper", "create"],
             ["limine-update"],
@@ -697,9 +704,32 @@ class ArchOmarchyReadOnlyEnforcement(unittest.TestCase):
             if tool == "pacman":
                 self.assertEqual(rest[:2], ("--dbpath", "/tmp/arch-alpm"), argv)
                 rest = rest[2:]
+                self.assertNotIn("-Qm", rest, argv)
                 if rest[:1] == ("-Ql",):
                     self.assertEqual(rest, ("-Ql",), argv)
             self.assertTrue(any(rest[:len(p)] == p for p in uc.ALLOWED_COMMANDS[tool]), argv)
+
+    def test_foreign_aur_package_classified_like_repo_and_never_runs_qm(self):
+        # Foreign/AUR packages installed via pacman -U reside in the local ALPM DB:
+        # declared owners are clean, undeclared owners surface as extra (rule 8),
+        # and the classifier never invokes pacman -Qm.
+        env = FakeArchEnv(pacman_dbpath="/tmp/arch-alpm")
+        env.pacman_unit("aur-declared.service", "custom-aur-pkg")
+        env.pacman_unit("aur-undeclared.service", "foreign-unlisted-pkg")
+
+        out = uc.classify(env, make_claims(pkgs=["custom-aur-pkg"]))
+        self.assertEqual(out["summary"]["extra_scan"], "complete", out["incomplete"])
+        self.assertEqual(out["summary"]["extra_entries"], 1)
+        self.assertEqual(unit_entry(out, "aur-declared.service")["verdict"], "clean")
+        self.assertEqual(
+            (unit_entry(out, "aur-undeclared.service")["verdict"],
+             unit_entry(out, "aur-undeclared.service")["rule"]),
+            ("extra", 8),
+        )
+        self.assertFalse(
+            any("-Qm" in argv for argv in env.commands),
+            env.commands,
+        )
 
 
 class ArchOmarchyFailClosed(unittest.TestCase):

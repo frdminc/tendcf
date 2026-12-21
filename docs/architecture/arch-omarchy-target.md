@@ -51,7 +51,7 @@ Not changed in this slice: `tools/unit_classifier.py`,
 
 | Subsystem | Authority | Typical paths | `tendcf` system-scope | `tendcf` user-scope | Preserved invariant |
 | --- | --- | --- | --- | --- | --- |
-| Base OS and Omarchy packages | `pacman` / ALPM, `omarchy update` | `/var/lib/pacman/local/`, `/usr/bin/`, `/usr/lib/systemd/system/`, package-shipped `/etc/systemd/system/*.d/*.conf`, vendor aliases/masks | Read-only ownership queries (`pacman -Qo --`, `pacman -Ql`); vendor units covered by `unit-package` claims | None | Never invoke `pacman -S`/`-R`/`-U`; never overwrite or compete with package-owned units or files |
+| Base OS and Omarchy packages | `pacman` / ALPM, `omarchy update` | `/var/lib/pacman/local/`, `/usr/bin/`, `/usr/lib/systemd/system/`, package-shipped `/etc/systemd/system/*.d/*.conf`, `/etc/pacman.d/hooks/`, `/usr/share/libalpm/hooks/`, vendor aliases/masks | Read-only ownership queries (`pacman -Qo --`, `pacman -Ql`); vendor units covered by `unit-package` claims | None | Never invoke `pacman -S`/`-Sy`/`-R`/`-U`/`-Qm` or AUR helpers (`yay`/`paru`/`makepkg`); never install/edit pacman hooks or overwrite package-owned units |
 | Bootloader and UKI | Limine, initramfs/UKI tooling | EFI System Partition, Limine config, UKIs, boot entries | Forbidden (no service/policy actuation) | None | Boot entries and UKI regeneration stay outside `tendcf` |
 | Snapshots and rollback | Snapper, Btrfs | `/.snapshots/`, `/etc/snapper/` | Forbidden (no policy mutation of Snapper state) | None | Opt-in destructive tests take rollback snapshots externally before running |
 | Desktop session | Hyprland, Omarchy defaults, `systemd --user` | `~/.config/*`, `~/.local/*`, `~/.config/systemd/user/`, `/usr/lib/systemd/user/` | Out of scope (`unit_classifier.py` queries system manager only, never `--user`) | Deferred (see §2.3) | User desktop configuration is never modified by system-scope scans or probes |
@@ -85,6 +85,29 @@ Not changed in this slice: `tools/unit_classifier.py`,
   `systemd`, `runit`, and `nixos` hosts. Extending user-scope management to
   Arch/Omarchy desktop files requires a separate design and a counted
   `schema_version` bump.
+
+### 2.4 Arch-specific fail-closed boundaries (AUR, foreign packages, partial upgrades, pacman hooks)
+
+Without settling any future schema bump or privileged-enforcement ruling, the
+Arch/Omarchy target contract preserves four fail-closed Arch boundaries:
+
+- **AUR helpers forbidden:** `yay`, `paru`, and `makepkg` are outside
+  `ALLOWED_COMMANDS` (`Env.run()` refuses them with `PermissionError`).
+  `tendcf` never invokes AUR helpers or builds/installs AUR packages.
+- **Foreign packages (`pacman -U` / AUR):** packages installed locally via
+  `pacman -U` or an AUR helper still reside in the local ALPM database, so
+  `pacman -Qo --` and `pacman -Ql` classify them identically to repository
+  packages. Undeclared foreign package owners surface as `extra` (rule 8), and
+  the classifier never runs `pacman -Qm` (refused by `ALLOWED_COMMANDS`).
+- **Partial upgrades forbidden:** `tendcf` never runs `pacman -Sy` or partial
+  package-database syncs (`-Sy`, `-Sy <pkg>`, `-S`, `-Syu`, `-R`, `-U` are all
+  refused by `ALLOWED_COMMANDS`); only read-only `-Qo --` and exact `-Ql` are
+  permitted.
+- **Pacman / `libalpm` hooks forbidden:** `tendcf` policy, classifiers, and
+  installers must not install, modify, or delete hooks under
+  `/etc/pacman.d/hooks/` or `/usr/share/libalpm/hooks/`, because package
+  transactions execute hooks that can reload `systemd`, rebuild initramfs/UKIs,
+  or trigger Snapper snapshots outside `tendcf`'s consent boundary.
 
 ## 3. Portable CFEngine fork artifact and packaging plan
 
@@ -152,8 +175,11 @@ From [`linux-targets.md`](linux-targets.md) §3 step 7 (live finding on
    the same `/opt/tendcf` layout and `tendcf-execd.service`. If adopted later,
    it must preserve `/opt/tendcf` root ownership, keep `LD_LIBRARY_PATH=/opt/tendcf/lib`
    on `tendcf-execd.service` (unless depending on Arch's system `librsync`/`libb2`),
-   and declare ownership explicitly so `unit_classifier.py` classifies the
-   packaged `tendcf-execd.service` cleanly rather than as a competing writer.
+   declare ownership explicitly so `unit_classifier.py` classifies the
+   packaged `tendcf-execd.service` cleanly rather than as a competing writer,
+   and account for `libalpm` hook side effects (installing no custom pacman
+   hooks and avoiding silent systemd/UKI/Snapper hook mutations outside
+   operator consent).
 3. **Rolling-release ABI note:** Arch Linux tracks current `glibc`, `openssl`,
    and `pcre2` without fixed release branches. Portable artifacts should be
    rebuilt periodically against current Arch base images and verified via `ldd`
