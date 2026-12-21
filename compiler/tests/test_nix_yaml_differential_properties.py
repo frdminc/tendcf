@@ -1273,7 +1273,10 @@ def test_darwin_environment_etc_host_scope_jcs_yaml_twin_parity(
 
     assert res_a.to_canonical_json_bytes() == res_b.to_canonical_json_bytes()
     assert res_a.to_yaml() == res_b.to_yaml()
-    assert res_a.single_writer_disclosure is None
+    has_carried_darwin_etc = any(k.startswith("files/etc/") for k in res_a.staged_files)
+    assert res_a.single_writer_disclosure == (
+        SINGLE_WRITER_DISCLOSURE_TEXT if has_carried_darwin_etc else None
+    )
     if res_a.user_scope_doc is not None:
         assert "symlinks" not in res_a.user_scope_doc
 
