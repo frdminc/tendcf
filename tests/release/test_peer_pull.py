@@ -1905,6 +1905,91 @@ class TestMetadataRefreshAndStagingConcurrency(unittest.TestCase, _ReleaseFixtur
         ):
             self.assertEqual(stat.S_IMODE(os.lstat(created).st_mode), 0o700, msg=str(created))
 
+    def test_s1_r1_f1_f2_corrupt_missing_receipt_and_no_hwm_equivocation(self) -> None:
+        # F1: Corrupt or missing pull-receipt.json while `latest` and candidate exist MUST fail closed
+        # with `staging_error` and MUST NOT allow a lagging peer to overwrite or prune v3.
+        m_v2 = self.base / "s1f1-v2"
+        m_v3 = self.base / "s1f1-v3"
+        self._build_signed_mirror(m_v2, release_version=2, now=NOW)
+        self._build_signed_mirror(m_v3, release_version=3, now=NOW)
+        staging = self.base / "s1f1-staging"
+
+        res3 = PEER_PULL.pull_from_peers(
+            [PEER_PULL.DirectoryPeerSource("peer-v3", m_v3)],
+            trusted_root_bytes=self.root_v1_bytes,
+            host_id=self.host_id,
+            expected_host_key=self.host_kid,
+            staging_dir=staging,
+            now_utc=NOW,
+        )
+        self.assertEqual(res3.status, "staged")
+        v3_dir = Path(res3.staged_dir)
+        receipt_file = staging / PEER_PULL.CANDIDATE_RECEIPT_NAME
+        saved_receipt = receipt_file.read_bytes()
+
+        # F1(a): Non-canonical / corrupt pull-receipt.json -> fail closed, v3 intact!
+        receipt_file.write_bytes(b"{  \"corrupt\": true }\n")
+        with self.assertRaises(PEER_PULL.PeerPullError) as ctx_corrupt:
+            PEER_PULL.pull_from_peers(
+                [PEER_PULL.DirectoryPeerSource("peer-v2", m_v2)],
+                trusted_root_bytes=self.root_v1_bytes,
+                host_id=self.host_id,
+                expected_host_key=self.host_kid,
+                staging_dir=staging,
+                now_utc=NOW,
+            )
+        self.assertEqual(ctx_corrupt.exception.code, "staging_error")
+        self.assertTrue(v3_dir.is_dir())
+        self.assertEqual((staging / PEER_PULL.LATEST_LINK_NAME).resolve(), v3_dir.resolve())
+
+        # F1(b): Deleted pull-receipt.json while `latest` remains -> fail closed, v3 intact!
+        receipt_file.unlink()
+        with self.assertRaises(PEER_PULL.PeerPullError) as ctx_missing:
+            PEER_PULL.pull_from_peers(
+                [PEER_PULL.DirectoryPeerSource("peer-v2", m_v2)],
+                trusted_root_bytes=self.root_v1_bytes,
+                host_id=self.host_id,
+                expected_host_key=self.host_kid,
+                staging_dir=staging,
+                now_utc=NOW,
+            )
+        self.assertEqual(ctx_missing.exception.code, "staging_error")
+        self.assertTrue(v3_dir.is_dir())
+        self.assertEqual((staging / PEER_PULL.LATEST_LINK_NAME).resolve(), v3_dir.resolve())
+        receipt_file.write_bytes(saved_receipt)
+
+        # F2: Without any committed HWM, a second validly signed v1 bundle with different content/digest
+        # MUST be refused as `equivocation_detected` and MUST NOT replace or prune the staged v1!
+        m_eq_a = self.base / "s1f2-eq-a"
+        m_eq_b = self.base / "s1f2-eq-b"
+        self._build_signed_mirror(m_eq_a, release_version=1, blob_payload=b"payload-A", now=NOW)
+        self._build_signed_mirror(m_eq_b, release_version=1, blob_payload=b"payload-B", now=NOW)
+        staging_eq = self.base / "s1f2-eq-staging"
+
+        res_a = PEER_PULL.pull_from_peers(
+            [PEER_PULL.DirectoryPeerSource("peer-a", m_eq_a)],
+            trusted_root_bytes=self.root_v1_bytes,
+            host_id=self.host_id,
+            expected_host_key=self.host_kid,
+            staging_dir=staging_eq,
+            now_utc=NOW,
+        )
+        self.assertEqual(res_a.status, "staged")
+        cand_a_dir = Path(res_a.staged_dir)
+
+        res_b = PEER_PULL.pull_from_peers(
+            [PEER_PULL.DirectoryPeerSource("peer-b", m_eq_b)],
+            trusted_root_bytes=self.root_v1_bytes,
+            host_id=self.host_id,
+            expected_host_key=self.host_kid,
+            staging_dir=staging_eq,
+            now_utc=NOW,
+        )
+        self.assertEqual(res_b.status, "failed")
+        self.assertEqual(res_b.attempts[-1].code, "equivocation_detected")
+        self.assertTrue(cand_a_dir.is_dir())
+        self.assertEqual((staging_eq / PEER_PULL.LATEST_LINK_NAME).resolve(), cand_a_dir.resolve())
+
 
 if __name__ == "__main__":
     unittest.main()

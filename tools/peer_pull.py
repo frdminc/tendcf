@@ -1561,21 +1561,45 @@ def _read_staged_candidate_floor(
     staging_dir: Path,
     *,
     host_id: str,
-) -> tuple[tuple[int, int, int, int], str, str] | None:
-    """Return `(version_tuple, cand_dir, receipt_path)` if `staging_dir` holds an intact candidate for `host_id`."""
+) -> tuple[tuple[int, int, int, int], dict[str, str], str, str] | None:
+    """Return `(version_tuple, metadata_digests, cand_dir, receipt_path)` if `staging_dir` holds an intact candidate.
+
+    Fail closed (F1): if `latest` or `pull-receipt.json` is present in `staging_dir` but corrupt,
+    unreadable, inconsistent, or missing its counterpart, raise `PeerPullError("staging_error", ...)`
+    instead of returning `None` so an intact staged candidate can never be overwritten or pruned.
+    """
     receipt_path = staging_dir / CANDIDATE_RECEIPT_NAME
     latest_link = staging_dir / LATEST_LINK_NAME
     candidates_dir = staging_dir / CANDIDATES_SUBDIR_NAME
     try:
         st_s = os.lstat(os.fspath(staging_dir))
-        if stat.S_ISLNK(st_s.st_mode) or not stat.S_ISDIR(st_s.st_mode) or (st_s.st_mode & 0o077):
-            return None
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise PeerPullError("staging_error", "unable to inspect staging directory") from exc
+    if stat.S_ISLNK(st_s.st_mode) or not stat.S_ISDIR(st_s.st_mode) or (st_s.st_mode & 0o077):
+        raise PeerPullError("staging_error", "staging directory failed private directory check")
+
+    has_latest = os.path.lexists(os.fspath(latest_link))
+    has_receipt = os.path.lexists(os.fspath(receipt_path))
+    if not has_latest and not has_receipt:
+        return None
+    if not has_latest or not has_receipt:
+        raise PeerPullError(
+            "staging_error",
+            "incomplete staging state (latest or pull-receipt.json missing); refusing to overwrite or prune",
+        )
+
+    try:
         raw_receipt = _TUF.read_regular_file_nofollow(
             receipt_path, max_bytes=MAX_RECEIPT_BYTES, label="existing pull-receipt.json"
         )
         doc = _TUF.parse_canonical_json_bytes(raw_receipt, label="existing pull-receipt.json")
-    except (OSError, _TUF.TufReleaseError):
-        return None
+    except (OSError, _TUF.TufReleaseError) as exc:
+        raise PeerPullError(
+            "staging_error",
+            "existing pull-receipt.json is unreadable or corrupt; refusing to overwrite or prune",
+        ) from exc
 
     if (
         doc.get("schema_version") != RECEIPT_SCHEMA_VERSION
@@ -1583,38 +1607,66 @@ def _read_staged_candidate_floor(
         or doc.get("delivery_only") is not True
         or doc.get("host_id") != host_id
     ):
-        return None
+        raise PeerPullError(
+            "staging_error",
+            "existing pull-receipt.json failed schema or host_id validation; refusing to overwrite or prune",
+        )
 
     rv = doc.get("release_version")
     sv = doc.get("snapshot_version")
     tv = doc.get("timestamp_version")
     rtv = doc.get("root_version")
     if not all(isinstance(v, int) and not isinstance(v, bool) and v >= 1 for v in (rv, sv, tv, rtv)):
-        return None
+        raise PeerPullError(
+            "staging_error",
+            "existing pull-receipt.json has invalid TUF version numbers; refusing to overwrite or prune",
+        )
+
+    raw_digests = doc.get("metadata_digests")
+    if not isinstance(raw_digests, dict):
+        raise PeerPullError(
+            "staging_error",
+            "existing pull-receipt.json missing metadata_digests; refusing to overwrite or prune",
+        )
+    staged_digests: dict[str, str] = {}
+    for role in ("root", "targets", "snapshot", "timestamp"):
+        val = raw_digests.get(role)
+        if not isinstance(val, str) or not val.startswith("sha256:") or len(val) != 71:
+            raise PeerPullError(
+                "staging_error",
+                f"existing pull-receipt.json has invalid metadata_digests[{role!r}]; refusing to overwrite or prune",
+            )
+        hex_part = val[7:]
+        if not all(ch in "0123456789abcdef" for ch in hex_part):
+            raise PeerPullError(
+                "staging_error",
+                f"existing pull-receipt.json has non-hex metadata_digests[{role!r}]; refusing to overwrite or prune",
+            )
+        staged_digests[role] = val
 
     try:
         link_st = os.lstat(os.fspath(latest_link))
         if not stat.S_ISLNK(link_st.st_mode):
-            return None
+            raise PeerPullError("staging_error", "staging latest entry is not a symlink; refusing to overwrite")
         link_target = os.readlink(os.fspath(latest_link))
-    except OSError:
-        return None
+    except OSError as exc:
+        raise PeerPullError("staging_error", "unable to inspect staging latest symlink") from exc
 
     prefix = f"{CANDIDATES_SUBDIR_NAME}/"
     if not link_target.startswith(prefix):
-        return None
+        raise PeerPullError("staging_error", "staging latest symlink target is outside candidates/")
     cand_name = link_target[len(prefix) :]
     if "/" in cand_name or not CANDIDATE_DIR_NAME_RE.match(cand_name):
-        return None
+        raise PeerPullError("staging_error", "staging latest symlink points to an invalid candidate name")
     cand_dir = candidates_dir / cand_name
     try:
         c_st = os.lstat(os.fspath(cand_dir))
         if stat.S_ISLNK(c_st.st_mode) or not stat.S_ISDIR(c_st.st_mode) or (c_st.st_mode & 0o077):
-            return None
-    except OSError:
-        return None
+            raise PeerPullError("staging_error", "staged candidate directory failed private directory check")
+    except OSError as exc:
+        raise PeerPullError("staging_error", "staged candidate directory referenced by latest is missing/unreadable") from exc
 
-    return ((rtv, rv, sv, tv), os.fspath(cand_dir), os.fspath(receipt_path))
+    return ((rtv, rv, sv, tv), staged_digests, os.fspath(cand_dir), os.fspath(receipt_path))
 
 
 def _check_existing_staged_candidate(staging_dir: Path, bundle: VerifiedBundle) -> str | None:
@@ -1701,7 +1753,7 @@ def _stage_verified_bundle(
     with lock_cm:
         parent = staging_dir.parent
         if not parent.exists():
-            parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            _ensure_private_parents(parent)
         _ensure_private_dir(staging_dir)
         candidates_dir = staging_dir / CANDIDATES_SUBDIR_NAME
         _ensure_private_dir(candidates_dir)
@@ -2024,16 +2076,49 @@ def pull_from_peers(
                         )
                     )
                 else:
-                    return _stage_verified_bundle(
-                        staging_dir=staging_path,
-                        bundle=best_bundle,
-                        trusted_root_bytes=trusted_root_bytes,
-                        local_floor=eff_floor,
-                        revoked_versions=revoked_versions,
-                        now_dt=now_dt,
-                        prior_attempts=attempts,
-                        _lock_held=True,
-                    )
+                    # F2: Detect same-version different-digest TUF equivocation against the staged floor
+                    # even when no committed HWM file is supplied yet.
+                    equivocated_role: tuple[str, int] | None = None
+                    if staged_floor is not None:
+                        staged_versions, staged_digests = staged_floor[0], staged_floor[1]
+                        cand_digests = best_bundle.metadata_digests()
+                        for role, cand_v, staged_v in zip(
+                            ("root", "targets", "snapshot", "timestamp"),
+                            best_rank,
+                            staged_versions,
+                            strict=True,
+                        ):
+                            if cand_v == staged_v and not hmac.compare_digest(
+                                cand_digests[role], staged_digests[role]
+                            ):
+                                equivocated_role = (role, cand_v)
+                                break
+                    if equivocated_role is not None:
+                        eq_role, eq_v = equivocated_role
+                        attempts.append(
+                            PeerAttempt(
+                                peer_id=best_bundle.peer_id,
+                                outcome="rejected",
+                                code="equivocation_detected",
+                                reason=(
+                                    f"candidate {eq_role} v{eq_v} metadata digest differs from already-staged "
+                                    f"{eq_role} v{eq_v}; refusing equivocating replacement"
+                                ),
+                                bytes_fetched=best_bundle.bytes_fetched,
+                                files_fetched=best_bundle.files_fetched,
+                            )
+                        )
+                    else:
+                        return _stage_verified_bundle(
+                            staging_dir=staging_path,
+                            bundle=best_bundle,
+                            trusted_root_bytes=trusted_root_bytes,
+                            local_floor=eff_floor,
+                            revoked_versions=revoked_versions,
+                            now_dt=now_dt,
+                            prior_attempts=attempts,
+                            _lock_held=True,
+                        )
 
     if best_up_to_date is not None:
         bundle, existing_staged, existing_receipt = best_up_to_date
