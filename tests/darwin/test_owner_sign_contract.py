@@ -427,12 +427,12 @@ class PerChangePositiveTests(HelperBase):
 
     def test_unsafe_characters_in_briefing_are_shown_escaped_never_raw(self) -> None:
         rec, brief = self.fx.per_change("update-accept")
-        evil = "A\x1b[31mB\x7fC\x85D‮E​F G﻿HI J\x00K"
+        evil = "A\x1b[31mB\x7fC\x85D\u202eE\u200bF\u00a0G\ufeffH\ue000I\u2028J\x00K"
         brief["summary"] = [evil]
         rec["briefing_sha256"] = AE.canonical_sha256(brief)
         out = self.ok(self.check(rec, brief))
         shown = out["display_text"] + out["touch_id_reason"] + out["confirm_phrase"]
-        self.assertIsNone(re.search("[\x00-\x09\x0b-\x1f\x7f-\x9f ​-‏ -‮﻿]", shown), repr(shown))
+        self.assertIsNone(re.search("[\x00-\x09\x0b-\x1f\x7f-\x9f\u00a0\u200b-\u200f\u2028-\u202e\ufeff\ue000]", shown), repr(shown))
         for esc in ("1B", "7F", "85", "202E", "200B", "A0", "FEFF", "E000", "2028", "0"):
             self.assertIn("\\u{" + esc + "}", out["display_text"])
 
@@ -786,10 +786,7 @@ class RepertoireDifferentialTests(HelperBase):
                        0x2029, 0x2066, 0x2069, 0xFEFF, 0xFFFE, 0xFFFF, 0xE000, 0xF8FF, 0xF0000, 0x10FFFF))
 
         def one(cp: int) -> tuple[int, bool | None, Result | None]:
-            try:
-                return cp, self._python_unsafe(chr(cp)), self._helper(chr(cp))
-            except Exception:  # the repo's own JCS may refuse to serialise some code points; those are not comparable
-                return cp, None, None
+            return cp, self._python_unsafe(chr(cp)), self._helper(chr(cp))
 
         unsafe_seen = safe_seen = skipped = 0
         ordered = sorted(points)
@@ -825,10 +822,7 @@ class RepertoireDifferentialTests(HelperBase):
         saw_refusal = saw_accept = 0
 
         def one(s: str) -> tuple[str, bool | None, Result | None]:
-            try:
-                return s, self._python_unsafe(s), self._helper(s)
-            except Exception:
-                return s, None, None
+            return s, self._python_unsafe(s), self._helper(s)
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
             for s, py_unsafe, res in pool.map(one, samples):
@@ -1008,7 +1002,7 @@ class GovernanceTests(HelperBase):
                         self.assertIn(V11C.SAFEGUARD_R9_DISCLOSURE_TEXT, out["display_text"])
                     # Negative control: signed by a key that is not the owner -> the same real device refuses.
                     wrong = self.sign_placeholder_record(out, seed=bytes([0x43]) * 32)
-                    with U1._env(), self.assertRaises(Exception):
+                    with U1._env(), self.assertRaises(DV.DeviceValidateError):
                         DV.apply_safeguard_policy_update(fx.dev.state, record_bytes=wrong, now=FX.NOW, **fx.dev._anc_kw())
                     signed = self.sign_placeholder_record(out)
                     with U1._env():
