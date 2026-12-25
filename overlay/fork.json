@@ -3,7 +3,7 @@
   "core": {
     "repo": "https://github.com/frdminc/core",
     "branch": "tendcf-integration",
-    "commit": "403faf88f83ecac541cb435c91fb8c99ae2f96b6"
+    "commit": "5eb77ea7defd8c8fbe94ff6c979bdfe2d917df04"
   },
   "libntech": {
     "repo": "https://github.com/frdminc/libntech"
