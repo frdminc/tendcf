@@ -61,14 +61,25 @@ trap cleanup EXIT
     --timestamp=none \
     "${TMP_BIN}"
 
-# Verify codesign signature & hardened runtime flags immediately before publish
-SIGN_INFO="$(/usr/bin/codesign -dvv "${TMP_BIN}" 2>&1)"
-if ! printf '%s\n' "${SIGN_INFO}" | grep -q 'flags=.*runtime'; then
+# Verify the signature and the hardened-runtime flag immediately before publish. Every status is checked: a codesign failure
+# must stop the build, never be masked (an earlier version swallowed the entitlements dump status).
+if ! /usr/bin/codesign --verify --strict --verbose=2 "${TMP_BIN}" 2>/dev/null; then
+    echo "REFUSED: codesign --verify --strict failed on the built binary" >&2
+    exit 1
+fi
+if ! SIGN_INFO="$(/usr/bin/codesign -dvv "${TMP_BIN}" 2>&1)"; then
+    echo "REFUSED: codesign -dvv failed on the built binary" >&2
+    exit 1
+fi
+if ! printf '%s\n' "${SIGN_INFO}" | grep -Eq '^CodeDirectory .*flags=0x[0-9a-f]+\([^)]*runtime[^)]*\)'; then
     echo "REFUSED: hardened runtime flag missing after codesign" >&2
     exit 1
 fi
 
-ENTITLEMENTS="$(/usr/bin/codesign -d --entitlements :- "${TMP_BIN}" 2>/dev/null || true)"
+if ! ENTITLEMENTS="$(/usr/bin/codesign -d --entitlements :- "${TMP_BIN}" 2>/dev/null)"; then
+    echo "REFUSED: codesign could not dump the entitlements of the built binary" >&2
+    exit 1
+fi
 for forbidden in \
     "com.apple.security.get-task-allow" \
     "com.apple.security.cs.allow-dyld-environment-variables" \
@@ -89,4 +100,4 @@ trap - EXIT
 SHA256="$(/usr/bin/shasum -a 256 "${OUT}" | awk '{print $1}')"
 echo "Built & hardened-runtime signed: ${OUT}"
 echo "SHA-256: ${SHA256}"
-/usr/bin/codesign -dv --verbose=2 "${OUT}" 2>&1 | grep -E '^(Executable|Identifier|Format|CodeDirectory|Signature)' || true
+/usr/bin/codesign -dv --verbose=2 "${OUT}" 2>&1 | grep -E '^(Executable|Identifier|Format|CodeDirectory|Signature)'

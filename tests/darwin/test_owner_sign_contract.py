@@ -1,434 +1,1425 @@
 #!/usr/bin/env python3
-"""Contract & native-Darwin H2/negative tests for deploy/darwin/owner-sign/tendcf-owner-sign.
+"""Contract tests for `deploy/darwin/owner-sign/tendcf-owner-sign` (PR #231, map §12 Ruling A Branch A1).
 
-On Linux CI: verifies static source invariants, build/probe script contracts, and JCS/v11
-schema alignment with tools/approval_enforce.py.
-On native macOS (Darwin): compiles the hardened-runtime Swift binary via build.sh, verifies
-H2 codesign/entitlement/DYLD hardening, initializes a throwaway .biometryCurrentSet SE key
-(when Secure Enclave is present), and verifies every fail-closed policy and TTY refusal
-(standing-*, missing/mismatched briefing_sha256, incomplete display, non-canonical JSON,
-duplicate keys, host/signer mismatch, SSH refusal, and piped/non-TTY refusal).
+Three layers, each judged by the repo's REAL validators and REAL tool output (never hand-made look-alikes):
+
+1. Static / parity (any OS): the helper's embedded Unicode-14 range table, R9 disclosure text and display-gap enums equal
+   `tools/v11_contract.py`; the real-tool fixtures are accepted by `tools/approval_enforce.py` (shape AND signature).
+2. Native helper, SE-free (macOS only): the helper is built by `build.sh` and `check-transaction` (a read-only dry run of the
+   exact validation, display and signing-payload code `sign` uses) is exercised with real `propose_release`,
+   `issue_enrollment_nonce_for_device` and `issue_safeguard_update_nonce` output. Its signing payload is signed with a THROWAWAY
+   test seed and the result must be accepted by `approval_enforce` and by the real device (`accept_release`,
+   `enroll_standing_grant`, `apply_safeguard_policy_update`). Every refusal has a negative test asserting the specific check
+   named on stderr, so removing the check fails the test; each is paired with the unmutated positive control.
+3. Opt-in Secure Enclave tests (`TENDCF_OWNER_SIGN_RUN_SE_TESTS=1`, operator only): they create a throwaway SE key. Nothing in
+   this file ever types the confirmation phrase, so no test can raise a Touch ID prompt.
 """
 
 from __future__ import annotations
 
+import base64
+import concurrent.futures
+import copy
+import fcntl
 import hashlib
+import itertools
 import json
 import os
-import pathlib
 import platform
-import shutil
+import pty
+import re
+import select
 import stat
 import subprocess
 import sys
 import tempfile
+import termios
+import time
+import unicodedata
 import unittest
+from pathlib import Path
+from typing import Any, Callable
 
-REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
-OWNER_SIGN_DIR = REPO_ROOT / "deploy" / "darwin" / "owner-sign"
-SWIFT_SRC = OWNER_SIGN_DIR / "tendcf-owner-sign.swift"
-BUILD_SH = OWNER_SIGN_DIR / "build.sh"
-H1_PROBE_SH = OWNER_SIGN_DIR / "h1_probe.sh"
-README_MD = OWNER_SIGN_DIR / "README.md"
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+sys.path.insert(0, str(HERE))
+import owner_sign_fixtures as FX  # noqa: E402  (real-tool fixtures; imports the repo's own validators)
 
-sys.path.insert(0, str(REPO_ROOT / "tools"))
-import approval_enforce as ae  # noqa: E402
+AE = FX.AE
+DV = FX.DV
+V11C = FX.V11C
+U1 = FX.U1
 
+OWNER_DIR = REPO / "deploy" / "darwin" / "owner-sign"
+SWIFT = OWNER_DIR / "tendcf-owner-sign.swift"
+BUILD_SH = OWNER_DIR / "build.sh"
+PROBE_SH = OWNER_DIR / "h1_probe.sh"
+README = OWNER_DIR / "README.md"
+CHECK_YML = REPO / ".github" / "workflows" / "check.yml"
 
-def _make_briefing_and_proposal(
-    host_key: str,
-    signer_key: str,
-    *,
-    complete: bool = True,
-    verdict: str = "accept",
-    record_kind: str = "per-change",
-    ceremony_class: str = "baseline",
-    include_briefing_sha: bool = True,
-    override_briefing_sha: str | None = None,
-    refused: list[str] | None = None,
-    baseline_sha256: str | None = None,
-) -> tuple[bytes, bytes, str]:
-    proposed_sha = "2" * 64
-    nonce = "contract-test-throwaway-nonce-0123456789"
-    briefing_doc: dict[str, object] = {
-        "schema_version": 11,
-        "host": host_key,
-        "host_id": "test-host-owner-sign",
-        "old_release_version": None if baseline_sha256 is None else 1,
-        "new_release_version": 1 if baseline_sha256 is None else 2,
-        "targets_sha256": "3" * 64,
-        "policy_tar_sha256": "4" * 64,
-        "projection_sha256": "5" * 64,
-        "baseline_sha256": baseline_sha256,
-        "proposed_sha256": proposed_sha,
-        "ceremony_class": ceremony_class,
-        "is_first_adoption": baseline_sha256 is None,
-        "consent_tier": "strict",
-        "local_yes_required": True,
-        "initial_scope": {"managed_domains": ["file"]} if baseline_sha256 is None else None,
-        "diff": None,
-        "summary": [
-            f"Host: test-host-owner-sign ({host_key})",
-            "Release: v0 -> v1 (contract test)",
-        ],
-        "v11_briefing": {
-            "display_completeness": {
-                "complete": complete,
-                "gaps": [] if complete else [{"kind": "truncated_file", "path": "x", "omitted": 1}],
-            }
-        },
-        "is_readoption": False,
-        "updates_recovery_owners": False,
-    }
-    brief_bytes = ae.jcs_dumps(briefing_doc)
-    brief_sha = hashlib.sha256(brief_bytes).hexdigest()
+IS_DARWIN = platform.system() == "Darwin"
+RUN_SE = os.environ.get("TENDCF_OWNER_SIGN_RUN_SE_TESTS") == "1"
 
-    if record_kind == "per-change":
-        prop_doc: dict[str, object] = {
-            "schema_version": 11,
-            "record_kind": "per-change",
-            "host": host_key,
-            "signer": signer_key,
-            "sig_alg": "ed25519",
-            "proposed_sha256": proposed_sha,
-            "nonce": nonce,
-            "approval_seq": 1,
-            "verdict": verdict,
-            "ceremony_class": ceremony_class,
-        }
-        if baseline_sha256 is not None:
-            prop_doc["baseline_sha256"] = baseline_sha256
-        if include_briefing_sha:
-            prop_doc["briefing_sha256"] = override_briefing_sha or brief_sha
-        if refused is not None:
-            prop_doc["refused"] = refused
-    elif record_kind == "standing-enrollment":
-        prop_doc = {
-            "schema_version": 11,
-            "record_kind": "standing-enrollment",
-            "host": host_key,
-            "signer": signer_key,
-            "sig_alg": "ed25519",
-            "grant_id": "g1",
-            "generation": 1,
-            "grant_state": "active",
-            "nonce": nonce,
-            "mode": "standing-approval",
-            "covered_signers": ["ed25519:" + "9" * 64],
-            "class": "ordinary",
-            "developer_mode": False,
-            "not_after": "2027-01-01T00:00:00Z",
-        }
-    else:
-        prop_doc = {
-            "schema_version": 11,
-            "record_kind": "standing-application",
-            "host": host_key,
-            "signer": signer_key,
-            "sig_alg": "ed25519",
-            "grant_id": "g1",
-            "generation": 1,
-            "application_seq": 1,
-            "enrollment_nonce": nonce,
-            "baseline_sha256": "1" * 64,
-            "proposed_sha256": proposed_sha,
-            "ceremony_class": "ordinary",
-        }
-    prop_bytes = ae.jcs_dumps(prop_doc)
-    return brief_bytes, prop_bytes, brief_sha
+HOST = FX.HOST_KEY
+OWNER = FX.OWNER_KEY
+SEED = FX.SEED_OWNER
+PLACEHOLDER = "ed25519-sig:" + "0" * 128
+RC_USAGE, RC_HARDEN, RC_JSON, RC_POLICY, RC_TTY, RC_CRYPTO, RC_IO = 2, 3, 4, 5, 6, 7, 8
+
+_COUNTER = itertools.count(1)  # next() is atomic in CPython: safe across the worker threads below
 
 
-class OwnerSignStaticContractTests(unittest.TestCase):
-    """Cross-platform static checks enforcing map §12 Ruling A Branch A1 invariants."""
+def jcs(obj: Any) -> bytes:
+    return AE.jcs_dumps(obj)
 
-    def test_required_files_exist_and_executable(self) -> None:
-        for p in (SWIFT_SRC, BUILD_SH, H1_PROBE_SH, README_MD):
-            self.assertTrue(p.is_file(), f"missing {p}")
-        for sh in (BUILD_SH, H1_PROBE_SH):
-            mode = sh.stat().st_mode
-            self.assertTrue(mode & stat.S_IXUSR, f"{sh} must be executable")
 
-    def test_swift_source_hard_invariants(self) -> None:
-        src = SWIFT_SRC.read_text(encoding="utf-8")
-        # Mandatory Ruling A Branch A1 invariants
-        required_tokens = [
-            "RLIMIT_CORE",
-            "memset_s",
-            "touchIDAuthenticationAllowableReuseDuration = 0",
-            'localizedFallbackTitle = ""',
-            ".biometryCurrentSet",
-            ".deviceOwnerAuthenticationWithBiometrics",
-            "biometryType == .touchID",
-            "tcgetpgrp",
-            "/dev/tty",
-            "SSH_CONNECTION",
-            "DYLD_",
-            "display_completeness",
-            "briefing_sha256",
-            "per-change",
-            "ed25519-sig:",
-            "F_FULLFSYNC",
-            "O_NOFOLLOW",
+def _swift_text() -> str:
+    return SWIFT.read_text(encoding="utf-8")
+
+
+def _region(name: str) -> str:
+    text = _swift_text()
+    m = re.search(rf"// BEGIN GENERATED: {re.escape(name)}[^\n]*\n(.*?)// END GENERATED: {re.escape(name)}", text, re.S)
+    assert m, f"generated region {name} missing"
+    return m.group(1)
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# Shared, lazily built resources (one build and one fixture device for the whole module)
+# --------------------------------------------------------------------------------------------------------------------
+
+_SHARED: dict[str, Any] = {}
+
+
+def shared_work_dir() -> Path:
+    if "td" not in _SHARED:
+        td = tempfile.TemporaryDirectory(prefix="tendcf-owner-sign-test-")
+        _SHARED["td"] = td
+        Path(td.name).chmod(0o700)
+    return Path(_SHARED["td"].name).resolve()
+
+
+def shared_binary() -> Path:
+    if "binary" not in _SHARED:
+        out = shared_work_dir() / "tendcf-owner-sign"
+        cp = subprocess.run([str(BUILD_SH), "--out", str(out)], capture_output=True, text=True, timeout=3600, check=False)
+        if cp.returncode != 0:
+            raise AssertionError(f"build.sh failed rc={cp.returncode}\n{cp.stdout}\n{cp.stderr}")
+        _SHARED["binary"] = out
+    return _SHARED["binary"]
+
+
+def shared_unhardened_binary() -> Path:
+    if "unhardened" not in _SHARED:
+        out = shared_work_dir() / "tendcf-owner-sign-unhardened"
+        cp = subprocess.run(["/usr/bin/swiftc", "-O", "-warnings-as-errors", "-o", str(out), str(SWIFT)], capture_output=True, text=True, timeout=3600, check=False)
+        if cp.returncode != 0:
+            raise AssertionError(f"unhardened build failed:\n{cp.stderr}")
+        _SHARED["unhardened"] = out
+    return _SHARED["unhardened"]
+
+
+def shared_fixtures() -> FX.RealFixtures:
+    if "fx" not in _SHARED:
+        _SHARED["fx"] = FX.RealFixtures()
+    return _SHARED["fx"]
+
+
+def tearDownModule() -> None:  # noqa: N802
+    fx = _SHARED.pop("fx", None)
+    if fx is not None:
+        fx.close()
+    td = _SHARED.pop("td", None)
+    if td is not None:
+        td.cleanup()
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# 1. Static / parity / fixture validity (any OS)
+# --------------------------------------------------------------------------------------------------------------------
+
+
+class StaticAndParityTests(unittest.TestCase):
+    def test_required_tokens_present(self) -> None:
+        text = _swift_text()
+        required = [
+            # custody
+            "SecureEnclave.P256.KeyAgreement", ".biometryCurrentSet", ".privateKeyUsage", "touchIDAuthenticationAllowableReuseDuration = 0",
+            "localizedFallbackTitle", ".deviceOwnerAuthenticationWithBiometrics", "AES.GCM", "hkdfDerivedSymmetricKey",
+            # durability / no-overwrite
+            "F_FULLFSYNC", "renameatx_np", "O_NOFOLLOW",
+            # hardening
+            "RLIMIT_CORE", "DYLD_", "mlock", "wipeSecretsAndExit", "SIGTSTP",
+            # console checks: each is named so a refusal says which check fired
+            "CGSessionCopyCurrentDictionary", "tcgetpgrp", "SSH_CONNECTION", "PASEO_AGENT_ID", "CLAUDECODE",
+            "ssh-ancestor", "console-session", "foreground-pgrp", "tty-identity", "stdin-tty", "stderr-tty", "controlling-tty",
+            "agent-env", "ssh-env",
+            # policy
+            "check-transaction", "E4 refused", "kUnicode14SafeRangesFlat", "kR9DisclosureText", "precomposedStringWithCanonicalMapping",
+            "N6/E10 refused", "N2 refused", "tendcf-safeguard-policy-update-v1",
         ]
-        for tok in required_tokens:
-            self.assertIn(tok, src, f"missing mandatory Ruling A invariant token: {tok!r}")
+        for tok in required:
+            with self.subTest(token=tok):
+                self.assertIn(tok, text)
 
-        # Forbidden daemon / socket / XPC / Keychain / passcode-fallback / ADE tokens
-        forbidden_tokens = [
-            "NSXPCConnection",
-            "SecItemAdd",
-            "SecItemCopyMatching",
-            ".deviceOwnerAuthentication)",  # allows passcode fallback!
-            ".userPresence",
-            "sudo-ask",
-            "approval-gate",
-            "com.apple.security.get-task-allow",
+    def test_forbidden_tokens_absent(self) -> None:
+        text = _swift_text()
+        # No shelling out, no network, no daemon/XPC, no keychain item, no test back-doors in the security binary.
+        forbidden = [
+            "NSTask", "posix_spawn", "execv", "system(", "popen(", "URLSession", "socket(", "NSXPCConnection", "SecItemAdd",
+            "kSecAttrAccessGroup", "get-task-allow", "TENDCF_TEST", "TENDCF_SKIP", "TENDCF_ALLOW_SIMULATED", "debugPrint", "NSLog(",
         ]
-        for tok in forbidden_tokens:
-            self.assertNotIn(tok, src, f"forbidden token found in owner-sign helper: {tok!r}")
+        for tok in forbidden:
+            with self.subTest(token=tok):
+                self.assertNotIn(tok, text)
 
-    def test_build_script_enforces_hardened_runtime_and_no_dangerous_entitlements(self) -> None:
-        txt = BUILD_SH.read_text(encoding="utf-8")
-        self.assertIn("--options runtime", txt)
-        self.assertIn("--identifier org.tendcf.owner-sign", txt)
-        self.assertIn("-warnings-as-errors", txt)
-        self.assertIn("com.apple.security.get-task-allow", txt)
-        self.assertIn("com.apple.security.cs.allow-dyld-environment-variables", txt)
-        self.assertIn("com.apple.security.cs.disable-library-validation", txt)
+    def test_unicode_range_table_parity_with_v11_contract(self) -> None:
+        body = _region("unicode14-safe-ranges")
+        nums = [int(x, 16) for x in re.findall(r"0x([0-9A-Fa-f]+)", body)]
+        expected = [n for lo, hi in V11C.UNICODE_14_SAFE_RANGES for n in (lo, hi)]
+        self.assertEqual(len(nums), len(expected))
+        self.assertEqual(nums, expected)
 
-    def test_h1_probe_enforces_o1_safety_rails(self) -> None:
-        txt = H1_PROBE_SH.read_text(encoding="utf-8")
-        self.assertIn("id -u", txt)
-        self.assertIn("mktemp -d", txt)
-        self.assertIn("trap cleanup EXIT", txt)
-        self.assertIn("verify_record_signature", txt)
+    def test_r9_disclosure_text_parity(self) -> None:
+        m = re.search(r'kR9DisclosureText = "(.*)"\s*$', _region("r9-disclosure"), re.M)
+        self.assertIsNotNone(m)
+        assert m is not None
+        self.assertEqual(m.group(1), V11C.SAFEGUARD_R9_DISCLOSURE_TEXT)
+        self.assertEqual(hashlib.sha256(m.group(1).encode()).hexdigest(), V11C.SAFEGUARD_R9_DISCLOSURE_SHA256)
+
+    def test_display_gap_enum_parity(self) -> None:
+        text = _swift_text()
+        for var, py in (("kDisplayGapCodes", V11C.DISPLAY_GAP_CODES), ("kDisplayGapScopes", V11C.DISPLAY_GAP_SCOPES)):
+            m = re.search(rf"private let {var}: Set<String> = \[(.*?)\]", text, re.S)
+            self.assertIsNotNone(m, var)
+            assert m is not None
+            self.assertEqual(set(re.findall(r'"([a-z_]+)"', m.group(1))), set(py), var)
+        self.assertEqual(V11C.DISPLAY_GAP_MAX_COUNT, 2**31)
+        self.assertIn("kDisplayGapMaxCount: Int64 = 2_147_483_648", text)
+
+    def test_safeguard_constants_parity(self) -> None:
+        text = _swift_text()
+        self.assertIn('"' + V11C.SAFEGUARD_UPDATE_DOMAIN_SEP.rstrip("\n"), text)
+        for cat in (V11C.SAFEGUARD_DESTRUCTIVE, V11C.SAFEGUARD_MASS_BLAST_RADIUS, V11C.SAFEGUARD_PRIVILEGE_SURFACE):
+            self.assertIn(f'"{cat}"', text)
+        self.assertIn(f"kSafeguardUpdateMaxBytes = {V11C.SAFEGUARD_UPDATE_MAX_BYTES}", text)
+        self.assertIn(f"kSafeguardPolicyMaxBytes = {V11C.SAFEGUARD_MAX_POLICY_BYTES}", text)
+
+    def test_build_script_contract(self) -> None:
+        text = BUILD_SH.read_text(encoding="utf-8")
+        for tok in ("--options runtime", "--force", "--sign -", "-warnings-as-errors", "--verify --strict", "get-task-allow",
+                    "allow-dyld-environment-variables", "disable-library-validation", "allow-jit", "allow-unsigned-executable-memory",
+                    "trap cleanup EXIT"):
+            with self.subTest(token=tok):
+                self.assertIn(tok, text)
+        self.assertNotIn("|| true", text, "a codesign failure must never be masked")
+        self.assertTrue(os.access(BUILD_SH, os.X_OK), "build.sh must be executable")
+
+    def test_probe_script_contract(self) -> None:
+        text = PROBE_SH.read_text(encoding="utf-8")
+        for tok in ("id -u", "mktemp -d", "trap cleanup EXIT", "verify_record_signature", "validate_approval_record_shape",
+                    "owner_sign_fixtures.py", "--help", "get-task-allow", "DYLD_INSERT_LIBRARIES", "lldb"):
+            with self.subTest(token=tok):
+                self.assertIn(tok, text)
+        self.assertTrue(os.access(PROBE_SH, os.X_OK), "h1_probe.sh must stay runnable for the operator")
+
+    def test_ci_shellchecks_owner_sign_scripts(self) -> None:
+        yml = CHECK_YML.read_text(encoding="utf-8")
+        self.assertRegex(yml, r"shellcheck [^\n]*deploy/darwin/owner-sign/\*\.sh")
+        self.assertIn("unittest discover -s tests/darwin", yml)
+
+    def test_readme_does_not_overclaim(self) -> None:
+        text = README.read_text(encoding="utf-8")
+        for stale in ("renders the complete non-truncated canonical briefing directly to `/dev/tty`", "wipes helper-controlled secret buffers with `memset_s`"):
+            self.assertNotIn(stale, text)
+        for must in ("best-effort", "check-transaction", "standing-application", "not defended"):
+            self.assertIn(must, text)
 
 
-@unittest.skipUnless(platform.system() == "Darwin", "native macOS Swift/codesign/SE tests require Darwin")
-class OwnerSignNativeDarwinTests(unittest.TestCase):
-    """Native Apple Silicon macOS build, H2 hardened-runtime, and fail-closed refusal tests."""
-
-    tmpdir: tempfile.TemporaryDirectory[str]
-    bin_path: pathlib.Path
-    blob_path: pathlib.Path
-    host_key: str
-    signer_key: str
+class FixtureValidityTests(unittest.TestCase):
+    """The real-tool fixtures are well-formed under the real validators when signed with the throwaway test seed."""
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.tmpdir = tempfile.TemporaryDirectory(prefix="tendcf-owner-sign-test-")
-        work = pathlib.Path(cls.tmpdir.name)
-        cls.bin_path = work / "tendcf-owner-sign"
-        cls.blob_path = work / "owner.key.json"
-        cls.host_key = "ed25519:" + "1" * 64
+        cls.fx = shared_fixtures()
 
-        res = subprocess.run(
-            [str(BUILD_SH), "--out", str(cls.bin_path)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if res.returncode != 0:
-            raise AssertionError(f"build.sh failed (rc={res.returncode}):\n{res.stdout}\n{res.stderr}")
+    def _sign(self, rec: dict[str, Any]) -> dict[str, Any]:
+        payload = AE.signing_payload_bytes({**rec, "signature": PLACEHOLDER})
+        return {**rec, "signature": "ed25519-sig:" + FX.SIGNER.sign(SEED, payload).hex()}
 
-        init_res = subprocess.run(
-            [str(cls.bin_path), "init", "--blob", str(cls.blob_path), "--host", cls.host_key],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if init_res.returncode != 0:
-            raise unittest.SkipTest(f"Secure Enclave init unavailable in this Darwin environment: {init_res.stderr}")
-        cls.signer_key = json.loads(init_res.stdout)["key_id"]
+    def test_per_change_cases_accepted_by_real_validators(self) -> None:
+        for case in FX.CASES:
+            with self.subTest(case=case):
+                rec, brief = self.fx.per_change(case)
+                self.assertEqual(AE.canonical_sha256(brief), rec.get("briefing_sha256"))
+                signed = self._sign(rec)
+                AE.validate_approval_record_shape(signed)
+                AE.verify_record_signature(signed)
+
+    def test_governance_fixtures_accepted_by_real_validators(self) -> None:
+        fx = FX.RealFixtures()
+        try:
+            with U1._env():
+                en = FX.enrollment_active_record(fx.dev)
+        finally:
+            fx.close()
+        for rec in (en, FX.enrollment_revoked_record()):
+            with self.subTest(state=rec["grant_state"]):
+                signed = self._sign(rec)
+                AE.validate_approval_record_shape(signed)
+                AE.verify_record_signature(signed)
+
+    def test_signature_check_is_not_vacuous(self) -> None:
+        rec, _ = self.fx.per_change("update-accept")
+        signed = self._sign(rec)
+        signed["approval_seq"] += 1
+        with self.assertRaises(AE.SignatureError):
+            AE.verify_record_signature(signed)
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# 2. Native helper tests (macOS only; no Secure Enclave, no Touch ID, no dialogs)
+# --------------------------------------------------------------------------------------------------------------------
+
+
+class Result:
+    def __init__(self, cp: subprocess.CompletedProcess[bytes]) -> None:
+        self.rc = cp.returncode
+        self.out = cp.stdout.decode("utf-8", "replace")
+        self.err = cp.stderr.decode("utf-8", "replace")
+
+    def json(self) -> dict[str, Any]:
+        return json.loads(self.out)
+
+
+def _clean_env(**extra: str) -> dict[str, str]:
+    env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": os.environ.get("HOME", "/var/empty"), "LANG": "en_US.UTF-8"}
+    env.update(extra)
+    return env
+
+
+@unittest.skipUnless(IS_DARWIN, "native helper tests need macOS (swiftc, codesign)")
+class HelperBase(unittest.TestCase):
+    binary: Path
+    work: Path
+    fx: FX.RealFixtures
 
     @classmethod
-    def tearDownClass(cls) -> None:
-        if hasattr(cls, "tmpdir"):
-            cls.tmpdir.cleanup()
+    def setUpClass(cls) -> None:
+        cls.binary = shared_binary()
+        cls.fx = shared_fixtures()
+        cls.work = Path(tempfile.mkdtemp(prefix="cls-", dir=shared_work_dir())).resolve()
+        cls.work.chmod(0o700)
 
-    def _run_sign(
+    # -- plumbing -------------------------------------------------------------------------------------------------
+    @classmethod
+    def _path(cls, suffix: str = ".json") -> Path:
+        return cls.work / f"f{next(_COUNTER)}{suffix}"
+
+    def run_helper(self, *args: str, env: dict[str, str] | None = None, binary: Path | None = None) -> Result:
+        cp = subprocess.run(
+            [str(binary or self.binary), *args], stdin=subprocess.DEVNULL, capture_output=True, env=env or _clean_env(),
+            timeout=120, check=False,
+        )
+        return Result(cp)
+
+    def check(
         self,
-        brief_bytes: bytes,
-        prop_bytes: bytes,
+        prop: Any | None,
+        brief: Any | None = None,
         *,
-        host_key: str | None = None,
-        signer_key: str | None = None,
-        env_extra: dict[str, str] | None = None,
-    ) -> tuple[subprocess.CompletedProcess[str], pathlib.Path]:
-        work = pathlib.Path(tempfile.mkdtemp(dir=self.tmpdir.name))
-        brief_p = work / "briefing.jcs.json"
-        prop_p = work / "proposal.jcs.json"
-        out_p = work / "signed.jcs.json"
-        brief_p.write_bytes(brief_bytes)
-        prop_p.write_bytes(prop_bytes)
-        env = dict(os.environ)
-        env.pop("SSH_CONNECTION", None)
-        env.pop("SSH_TTY", None)
-        env.pop("SSH_CLIENT", None)
-        if env_extra:
-            env.update(env_extra)
-        proc = subprocess.run(
-            [
-                str(self.bin_path),
-                "sign",
-                "--blob",
-                str(self.blob_path),
-                "--host",
-                host_key or self.host_key,
-                "--signer",
-                signer_key or self.signer_key,
-                "--proposal",
-                str(prop_p),
-                "--briefing",
-                str(brief_p),
-                "--out",
-                str(out_p),
-            ],
-            input="accept\n",
-            capture_output=True,
-            text=True,
-            env=env,
-            check=False,
-        )
-        return proc, out_p
+        host: str = HOST,
+        signer: str | None = None,
+        raw_prop: bytes | None = None,
+        raw_brief: bytes | None = None,
+    ) -> Result:
+        pp = self._path(".proposal.json")
+        pp.write_bytes(raw_prop if raw_prop is not None else jcs(prop))
+        args = ["check-transaction", "--host", host, "--signer", signer or (prop or {}).get("signer", OWNER), "--proposal", str(pp)]
+        if raw_brief is not None or brief is not None:
+            bp = self._path(".briefing.json")
+            bp.write_bytes(raw_brief if raw_brief is not None else jcs(brief))
+            args += ["--briefing", str(bp)]
+        return self.run_helper(*args)
 
-    def test_h2_codesign_hardened_runtime_and_entitlements(self) -> None:
-        dvv = subprocess.run(
-            ["/usr/bin/codesign", "-dvv", str(self.bin_path)],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        combined = dvv.stdout + dvv.stderr
-        self.assertIn("flags=0x10002(adhoc,runtime)", combined)
-        self.assertIn("Identifier=org.tendcf.owner-sign", combined)
+    def refused(self, res: Result, rc: int, needle: str) -> None:
+        self.assertEqual(res.rc, rc, f"expected rc {rc}: {res.err!r} {res.out[:200]!r}")
+        self.assertIn(needle, res.err)
+        self.assertEqual(res.out, "", "a refusal must print nothing on stdout")
 
-        ent = subprocess.run(
-            ["/usr/bin/codesign", "-d", "--entitlements", ":-", str(self.bin_path)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        ent_txt = ent.stdout + ent.stderr
-        for bad in (
-            "com.apple.security.get-task-allow",
-            "com.apple.security.cs.allow-dyld-environment-variables",
-            "com.apple.security.cs.disable-library-validation",
+    def ok(self, res: Result) -> dict[str, Any]:
+        self.assertEqual(res.rc, 0, res.err)
+        return res.json()
+
+    def sign_placeholder_record(self, out: dict[str, Any], seed: bytes = SEED) -> bytes:
+        """Sign the helper's reported payload with a throwaway seed; return the assembled record bytes."""
+        payload = bytes.fromhex(out["signing_payload_hex"])
+        sig = "ed25519-sig:" + FX.SIGNER.sign(seed, payload).hex()
+        text = out["signed_record_with_placeholder_signature"]
+        self.assertEqual(text.count(out["placeholder_signature"]), 1)
+        return text.replace(out["placeholder_signature"], sig).encode()
+
+    def synthetic_blob(self, signer: str = OWNER, host: str = HOST, mode: int = 0o600) -> Path:
+        """A structurally valid but cryptographically meaningless key blob. It holds no key; `sign` can never get past it."""
+        def b64(n: int) -> str:
+            return base64.b64encode(bytes([7]) * n).decode()
+
+        blob = {
+            "format_version": 1, "purpose": "tendcf-v11-owner-ed25519-se-wrap", "host": host, "key_id": signer,
+            "se_public_key_x963_b64": b64(65), "se_private_key_blob_b64": b64(40), "ephemeral_public_key_x963_b64": b64(65),
+            "salt_b64": b64(32), "aes_gcm_combined_b64": b64(12 + 32 + 16),
+        }
+        p = self._path(".blob.json")
+        p.write_bytes(jcs(blob))
+        p.chmod(mode)
+        return p
+
+    def sign_args(self, blob: Path, rec: dict[str, Any], brief: dict[str, Any] | None, out: Path, *, signer: str = OWNER, host: str = HOST) -> list[str]:
+        pp = self._path(".proposal.json")
+        pp.write_bytes(jcs(rec))
+        args = ["sign", "--blob", str(blob), "--host", host, "--signer", signer, "--proposal", str(pp), "--out", str(out)]
+        if brief is not None:
+            bp = self._path(".briefing.json")
+            bp.write_bytes(jcs(brief))
+            args += ["--briefing", str(bp)]
+        return args
+
+
+# -- positive: payload and assembled records equal what the repo's own tools produce ------------------------------------
+
+
+class PerChangePositiveTests(HelperBase):
+    def test_every_real_case_matches_validator_payload_and_signs_to_identical_bytes(self) -> None:
+        for case in FX.CASES:
+            with self.subTest(case=case):
+                rec, brief = self.fx.per_change(case)
+                out = self.ok(self.check(rec, brief))
+                self.assertEqual(out["kind"], "per-change")
+                self.assertTrue(out["sign_permitted"])
+                self.assertEqual(out["confirm_phrase"], rec["verdict"])
+                self.assertEqual(out["briefing_sha256"], rec["briefing_sha256"])
+                # The payload the helper would sign is exactly what the validator verifies against.
+                self.assertEqual(bytes.fromhex(out["signing_payload_hex"]), AE.signing_payload_bytes({**rec, "signature": PLACEHOLDER}))
+                signed = self.sign_placeholder_record(out)
+                parsed = json.loads(signed)
+                AE.validate_approval_record_shape(parsed)
+                AE.verify_record_signature(parsed)
+                # Byte-identical to the repo's own signing path (deterministic Ed25519 over canonical bytes).
+                self.assertEqual(signed, U1._H._sign_approval_record(rec, SEED))
+
+    def test_display_shows_what_is_being_signed(self) -> None:
+        rec, brief = self.fx.per_change("update-reject")
+        out = self.ok(self.check(rec, brief))
+        text = out["display_text"]
+        for needle in (rec["proposed_sha256"], rec["briefing_sha256"], rec["nonce"], "Display Complete: yes", "Verdict:          reject",
+                       "Refused (reasons you are signing):", rec["refused"][0], f"-> v{brief['new_release_version']}", brief["host_id"]):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, text)
+        # The full canonical briefing is rendered, not a summary of it.
+        self.assertIn(jcs(brief).decode(), text)
+        self.assertRegex(out["touch_id_reason"], r"^tendcf reject \S+ v\d+ prop=[0-9a-f]{12} nonce=\S{1,12} brief=[0-9a-f]{12}$")
+
+    def test_first_adoption_has_null_old_release_version(self) -> None:
+        rec, brief = self.fx.per_change("first-accept")
+        self.assertIsNone(brief["old_release_version"], "fixture should be a real first adoption")
+        out = self.ok(self.check(rec, brief))
+        self.assertIn("<none: first adoption>", out["display_text"])
+
+    def test_unsafe_characters_in_briefing_are_shown_escaped_never_raw(self) -> None:
+        rec, brief = self.fx.per_change("update-accept")
+        evil = "A\x1b[31mB\x7fC\x85D‮E​F G﻿HI J\x00K"
+        brief["summary"] = [evil]
+        rec["briefing_sha256"] = AE.canonical_sha256(brief)
+        out = self.ok(self.check(rec, brief))
+        shown = out["display_text"] + out["touch_id_reason"] + out["confirm_phrase"]
+        self.assertIsNone(re.search("[\x00-\x09\x0b-\x1f\x7f-\x9f ​-‏ -‮﻿]", shown), repr(shown))
+        for esc in ("1B", "7F", "85", "202E", "200B", "A0", "FEFF", "E000", "2028", "0"):
+            self.assertIn("\\u{" + esc + "}", out["display_text"])
+
+    def test_negative_control_unsafe_in_proposal_is_refused_not_shown(self) -> None:
+        rec, brief = self.fx.per_change("update-reject")
+        rec["refused"] = ["bad\x1b[2Jreason"]
+        self.refused(self.check(rec, brief), RC_POLICY, "outside the Unicode 14.0 safe repertoire")
+
+
+# -- negative: per-change ---------------------------------------------------------------------------------------------
+
+
+Mut = Callable[[dict[str, Any], dict[str, Any]], None]
+
+
+def _drop(key: str) -> Mut:
+    return lambda rec, brief: rec.pop(key)
+
+
+def _set(key: str, value: Any) -> Mut:
+    return lambda rec, brief: rec.__setitem__(key, value)
+
+
+def _bset(key: str, value: Any) -> Mut:
+    return lambda rec, brief: brief.__setitem__(key, value)
+
+
+def _vb(key: str, value: Any) -> Mut:
+    return lambda rec, brief: brief["v11_briefing"].__setitem__(key, value)
+
+
+def _vb_drop(key: str) -> Mut:
+    return lambda rec, brief: brief["v11_briefing"].pop(key)
+
+
+def _gap(code: str = "diff_lines_cap", scope: str = "file", count: int = 3) -> dict[str, Any]:
+    return {"complete": False, "reasons": [{"code": code, "count": count, "scope": scope}]}
+
+
+def _flip_last(s: str) -> str:
+    return s[:-1] + ("0" if s[-1] != "0" else "1")
+
+
+# (name, case, mutate, rebind-briefing-sha, stderr needle)
+PER_CHANGE_NEGATIVES: list[tuple[str, str, Mut, bool, str]] = [
+    # hash formats: the original sha256: bug class
+    ("proposed-bare-hex", "update-accept", lambda r, b: r.__setitem__("proposed_sha256", r["proposed_sha256"][7:]), False, "proposal.proposed_sha256"),
+    ("proposed-uppercase", "update-accept", lambda r, b: r.__setitem__("proposed_sha256", "sha256:" + r["proposed_sha256"][7:].upper()), False, "proposal.proposed_sha256"),
+    ("proposed-short", "update-accept", lambda r, b: r.__setitem__("proposed_sha256", r["proposed_sha256"][:-2]), False, "proposal.proposed_sha256"),
+    ("baseline-bare-hex", "update-accept", lambda r, b: r.__setitem__("baseline_sha256", r["baseline_sha256"][7:]), False, "proposal.baseline_sha256"),
+    ("baseline-non-string", "update-accept", _set("baseline_sha256", 7), False, "baseline_sha256 must be a string"),
+    ("briefing-sha-bare-hex", "update-accept", lambda r, b: r.__setitem__("briefing_sha256", r["briefing_sha256"][7:]), False, "briefing_sha256"),
+    ("briefing-sha-mismatch", "update-accept", lambda r, b: r.__setitem__("briefing_sha256", _flip_last(r["briefing_sha256"])), False, "does not match canonical briefing"),
+    ("briefing-sha-int", "update-accept", _set("briefing_sha256", 5), False, "briefing_sha256 must be a string"),
+    ("briefing-sha-null", "update-accept", _set("briefing_sha256", None), False, "briefing_sha256 must be a string"),
+    ("briefing-sha-list", "update-accept", _set("briefing_sha256", ["x"]), False, "briefing_sha256 must be a string"),
+    ("briefing-sha-missing-on-accept", "update-accept", _drop("briefing_sha256"), False, "required on every accept"),
+    ("briefing-sha-missing-first-accept", "first-accept", _drop("briefing_sha256"), False, "required on every accept"),
+    ("briefing-tampered-after-binding", "update-accept", lambda r, b: b.__setitem__("summary", b["summary"] + ["extra line"]), False, "does not match canonical briefing"),
+    ("briefing-tampered-extra-key", "update-accept", lambda r, b: b["v11_briefing"].__setitem__("note", "x"), False, "does not match canonical briefing"),
+    # briefing <-> proposal bindings (hash re-bound so only the binding check can fire)
+    ("briefing-host-mismatch", "update-accept", _bset("host", "ed25519:" + "1" * 64), True, "briefing.host does not match"),
+    ("briefing-proposed-mismatch", "update-accept", _bset("proposed_sha256", "sha256:" + "1" * 64), True, "briefing.proposed_sha256 does not match"),
+    ("briefing-ceremony-mismatch", "update-accept", lambda r, b: b.__setitem__("ceremony_class", "baseline" if b["ceremony_class"] != "baseline" else "privileged"), True, "briefing.ceremony_class does not match"),
+    ("briefing-baseline-mismatch", "update-accept", _bset("baseline_sha256", "sha256:" + "2" * 64), True, "briefing.baseline_sha256 does not match"),
+    ("briefing-baseline-non-string", "update-accept", _bset("baseline_sha256", 5), True, "baseline_sha256 must be a sha256 string or null"),
+    ("briefing-schema-version", "update-accept", _bset("schema_version", 10), True, "briefing.schema_version must be 11"),
+    ("briefing-host-id-missing", "update-accept", lambda r, b: b.pop("host_id"), True, "briefing.host_id"),
+    ("briefing-host-id-esc", "update-accept", _bset("host_id", "mac\x1b[2J"), True, "briefing.host_id"),
+    ("briefing-host-id-empty", "update-accept", _bset("host_id", ""), True, "briefing.host_id"),
+    ("briefing-host-id-non-string", "update-accept", _bset("host_id", 7), True, "briefing.host_id"),
+    ("new-release-version-missing", "update-accept", lambda r, b: b.pop("new_release_version"), True, "new_release_version"),
+    ("new-release-version-negative", "update-accept", _bset("new_release_version", -1), True, "new_release_version"),
+    ("new-release-version-string", "update-accept", _bset("new_release_version", "2"), True, "new_release_version"),
+    ("new-release-version-bool", "update-accept", _bset("new_release_version", True), True, "new_release_version"),
+    ("old-release-version-string", "update-accept", _bset("old_release_version", "1"), True, "old_release_version"),
+    ("old-release-version-negative", "update-accept", _bset("old_release_version", -3), True, "old_release_version"),
+    ("old-release-version-missing", "update-accept", lambda r, b: b.pop("old_release_version"), True, "old_release_version"),
+    ("v11-briefing-missing", "update-accept", lambda r, b: b.pop("v11_briefing"), True, "v11_briefing is missing"),
+    ("truncated-missing", "update-accept", _vb_drop("briefing_truncated"), True, "briefing_truncated must be a boolean"),
+    ("truncated-string", "update-accept", _vb("briefing_truncated", "false"), True, "briefing_truncated must be a boolean"),
+    ("truncated-int", "update-accept", _vb("briefing_truncated", 0), True, "briefing_truncated must be a boolean"),
+    ("truncated-true-on-accept", "update-accept", _vb("briefing_truncated", True), True, "briefing_truncated == false"),
+    ("completeness-missing", "update-accept", _vb_drop("display_completeness"), True, "display_completeness"),
+    ("completeness-incomplete-on-accept", "update-accept", _vb("display_completeness", _gap()), True, "accept requires display_completeness.complete == true"),
+    ("summary-not-list", "update-accept", _bset("summary", "text"), True, "briefing.summary must be a list of strings"),
+    ("summary-non-string-item", "update-accept", _bset("summary", ["ok", 3]), True, "briefing.summary must be a list of strings"),
+    # record fields
+    ("schema-version-10", "update-accept", _set("schema_version", 10), True, "schema_version must be 11"),
+    ("schema-version-12", "update-accept", _set("schema_version", 12), True, "schema_version must be 11"),
+    ("schema-version-string", "update-accept", _set("schema_version", "11"), True, "schema_version must be 11"),
+    ("schema-version-bool", "update-accept", _set("schema_version", True), True, "schema_version must be 11"),
+    ("sig-alg-other", "update-accept", _set("sig_alg", "p256"), True, "sig_alg must be 'ed25519'"),
+    ("extra-field", "update-accept", _set("covered_signers", [OWNER]), True, "disallowed field"),
+    ("signature-present", "update-accept", _set("signature", PLACEHOLDER), True, "disallowed field 'signature'"),
+    ("approval-seq-negative", "update-accept", _set("approval_seq", -1), True, "approval_seq"),
+    ("approval-seq-string", "update-accept", _set("approval_seq", "2"), True, "approval_seq"),
+    ("approval-seq-bool", "update-accept", _set("approval_seq", True), True, "approval_seq"),
+    ("verdict-unknown", "update-accept", _set("verdict", "approve"), True, "verdict must be accept, reject, or withdraw"),
+    ("verdict-missing", "update-accept", _drop("verdict"), True, "missing required field 'verdict'"),
+    ("ceremony-class-unknown", "update-accept", _set("ceremony_class", "bogus"), True, "ceremony_class"),
+    ("nonce-too-short", "update-accept", _set("nonce", "a" * 21), True, "length must be 22..128"),
+    ("nonce-too-long", "update-accept", _set("nonce", "a" * 129), True, "length must be 22..128"),
+    ("nonce-space", "update-accept", _set("nonce", "a" * 21 + " "), True, "printable ASCII"),
+    ("nonce-non-ascii", "update-accept", _set("nonce", "a" * 21 + "é"), True, "printable ASCII"),
+    ("record-kind-unknown", "update-accept", _set("record_kind", "per-changes"), True, "E4 refused: unsupported record kind"),
+    ("record-kind-missing", "update-accept", _drop("record_kind"), True, "E4 refused: unsupported record kind"),
+    ("host-key-uppercase", "update-accept", _set("host", "ed25519:" + HOST[8:].upper()), True, "proposal.host"),
+    ("signer-key-short", "update-accept", _set("signer", OWNER[:-2]), True, "--signer must be"),
+    # reject / withdraw semantics
+    ("reject-without-refused", "update-reject", _drop("refused"), True, "requires non-empty string array 'refused'"),
+    ("reject-empty-refused", "update-reject", _set("refused", []), True, "requires non-empty string array 'refused'"),
+    ("reject-non-string-refused", "update-reject", _set("refused", ["ok", 1]), True, "requires non-empty string array 'refused'"),
+    ("accept-with-refused", "update-accept", _set("refused", ["x"]), True, "only permitted when verdict is 'reject'"),
+    ("withdraw-with-refused", "update-withdraw", _set("refused", ["x"]), True, "only permitted when verdict is 'reject'"),
+    # malformed (as opposed to merely incomplete) display data is refused even for a reject
+    ("reject-malformed-completeness", "update-reject", _vb("display_completeness", {"complete": True}), True, "display_completeness"),
+    ("reject-truncated-not-bool", "update-reject", _vb("briefing_truncated", None), True, "briefing_truncated must be a boolean"),
+    ("reject-briefing-sha-wrong", "update-reject", lambda r, b: r.__setitem__("briefing_sha256", "sha256:" + "3" * 64), False, "does not match canonical briefing"),
+]
+
+# Non-canonical display_completeness documents; each must also be rejected by the repo's own parser (parity).
+COMPLETENESS_MALFORMED: list[tuple[str, Any]] = [
+    ("extra-key", {"complete": True, "reasons": [], "x": 1}),
+    ("missing-reasons", {"complete": True}),
+    ("complete-int", {"complete": 1, "reasons": []}),
+    ("complete-string", {"complete": "true", "reasons": []}),
+    ("reasons-not-list", {"complete": True, "reasons": {}}),
+    ("complete-true-with-reasons", {"complete": True, "reasons": _gap()["reasons"]}),
+    ("complete-false-without-reasons", {"complete": False, "reasons": []}),
+    ("unknown-code", _gap(code="made_up_code")),
+    ("unknown-scope", _gap(scope="everywhere")),
+    ("count-zero", _gap(count=0)),
+    ("count-negative", _gap(count=-1)),
+    ("count-too-big", _gap(count=2**31 + 1)),
+    ("count-string", _gap(count="3")),  # type: ignore[arg-type]
+    ("reason-extra-key", {"complete": False, "reasons": [{"code": "diff_lines_cap", "count": 1, "scope": "file", "x": 1}]}),
+    ("reason-missing-key", {"complete": False, "reasons": [{"code": "diff_lines_cap", "scope": "file"}]}),
+    ("duplicate-pair", {"complete": False, "reasons": [{"code": "diff_lines_cap", "count": 1, "scope": "file"}, {"code": "diff_lines_cap", "count": 2, "scope": "file"}]}),
+    ("unsorted", {"complete": False, "reasons": [{"code": "diff_lines_cap", "count": 1, "scope": "tree"}, {"code": "diff_lines_cap", "count": 1, "scope": "file"}]}),
+    ("not-object", [True, []]),
+    ("null", None),
+]
+
+
+class PerChangeNegativeTests(HelperBase):
+    def test_unmutated_cases_are_accepted(self) -> None:
+        """Positive control for every negative below: the same records, untouched, pass."""
+        for case in FX.CASES:
+            with self.subTest(case=case):
+                rec, brief = self.fx.per_change(case)
+                self.assertTrue(self.ok(self.check(rec, brief))["sign_permitted"])
+
+    def test_every_per_change_refusal_names_its_check(self) -> None:
+        for name, case, mutate, rebind, needle in PER_CHANGE_NEGATIVES:
+            with self.subTest(name=name):
+                rec, brief = self.fx.per_change(case)
+                mutate(rec, brief)
+                if rebind and isinstance(rec.get("briefing_sha256"), str):
+                    rec["briefing_sha256"] = AE.canonical_sha256(brief)
+                self.refused(self.check(rec, brief), RC_POLICY, needle)
+
+    def test_malformed_display_completeness_refused_and_parity_with_python(self) -> None:
+        for name, doc in COMPLETENESS_MALFORMED:
+            for case in ("update-accept", "update-reject"):
+                with self.subTest(name=name, case=case):
+                    with self.assertRaises(V11C.DisplayCompletenessError):
+                        V11C.DisplayCompleteness.from_doc(doc)
+                    rec, brief = self.fx.per_change(case)
+                    brief["v11_briefing"]["display_completeness"] = copy.deepcopy(doc)
+                    rec["briefing_sha256"] = AE.canonical_sha256(brief)
+                    self.refused(self.check(rec, brief), RC_POLICY, "display_completeness")
+
+    def test_incomplete_display_is_refused_on_accept_but_shown_on_reject_and_withdraw(self) -> None:
+        gap = _gap()
+        V11C.DisplayCompleteness.from_doc(gap)  # the gap document itself is canonical
+        for case, shown in (("update-reject", True), ("update-withdraw", True), ("update-accept", False)):
+            with self.subTest(case=case):
+                rec, brief = self.fx.per_change(case)
+                brief["v11_briefing"]["display_completeness"] = copy.deepcopy(gap)
+                rec["briefing_sha256"] = AE.canonical_sha256(brief)
+                res = self.check(rec, brief)
+                if shown:
+                    out = self.ok(res)
+                    self.assertIn("Display Complete: NO - gaps:", out["display_text"])
+                    self.assertIn("diff_lines_cap", out["display_text"])
+                else:
+                    self.refused(res, RC_POLICY, "accept requires display_completeness.complete == true")
+        for case, shown in (("update-reject", True), ("update-accept", False)):
+            with self.subTest(case=case, truncated=True):
+                rec, brief = self.fx.per_change(case)
+                brief["v11_briefing"]["briefing_truncated"] = True
+                rec["briefing_sha256"] = AE.canonical_sha256(brief)
+                res = self.check(rec, brief)
+                if shown:
+                    self.assertIn("truncated flag set", self.ok(res)["display_text"])
+                else:
+                    self.refused(res, RC_POLICY, "briefing_truncated == false")
+
+    def test_briefing_sha_not_required_on_reject_but_bound_when_present(self) -> None:
+        rec, brief = self.fx.per_change("update-reject")
+        rec.pop("briefing_sha256")
+        out = self.ok(self.check(rec, brief))
+        self.assertIsNone(out["briefing_sha256"])
+        self.assertIn("<not bound by this record>", out["display_text"])
+
+    def test_pinned_identity_mismatches(self) -> None:
+        rec, brief = self.fx.per_change("update-accept")
+        other = "ed25519:" + "9" * 64
+        self.refused(self.check(rec, brief, signer=other), RC_POLICY, "proposal.signer does not match pinned --signer")
+        self.refused(self.check(rec, brief, host=other), RC_POLICY, "proposal.host does not match pinned --host")
+        # The device host key may never be the signer, even when both pins agree with the record.
+        host_signer = copy.deepcopy(rec)
+        host_signer["signer"] = HOST
+        self.refused(self.check(host_signer, brief, signer=HOST), RC_POLICY, "device host key may never be signer")
+        for bad in ("ed25519:" + "A" * 64, "ed25519:" + "a" * 63, "rsa:" + "a" * 64, "ed25519:"):
+            with self.subTest(pin=bad):
+                self.assertEqual(self.check(rec, brief, host=bad).rc, RC_POLICY)
+                self.assertEqual(self.check(rec, brief, signer=bad).rc, RC_POLICY)
+        self.assertEqual(self.check(rec, brief, host="").rc, RC_USAGE)
+
+    def test_per_change_requires_briefing_and_governance_takes_none(self) -> None:
+        rec, brief = self.fx.per_change("update-accept")
+        self.refused(self.check(rec, None), RC_USAGE, "requires --briefing")
+        self.refused(self.check(FX.enrollment_revoked_record(), brief), RC_USAGE, "takes no --briefing")
+
+
+# -- strict JSON / JCS --------------------------------------------------------------------------------------------------
+
+
+class StrictJsonTests(HelperBase):
+    def _base(self) -> tuple[dict[str, Any], dict[str, Any], bytes]:
+        rec, brief = self.fx.per_change("update-accept")
+        return rec, brief, jcs(rec)
+
+    def test_canonical_control_passes(self) -> None:
+        _, brief, raw = self._base()
+        self.ok(self.check(None, brief, raw_prop=raw, signer=OWNER))
+
+    def test_non_canonical_or_malformed_proposals_refused(self) -> None:
+        rec, brief, raw = self._base()
+        text = raw.decode()
+        seq = f'"approval_seq":{rec["approval_seq"]}'
+        self.assertIn(seq, text)
+        nonce = '"nonce":"' + rec["nonce"] + '"'
+        self.assertIn(nonce, text)
+        reordered = json.dumps(dict(reversed(list(rec.items()))), separators=(",", ":"), ensure_ascii=False).encode()
+        self.assertNotEqual(reordered, raw)
+        cases: list[tuple[str, bytes, set[int], str]] = [
+            ("trailing-newline", raw + b"\n", {RC_JSON, RC_POLICY}, ""),
+            ("leading-space", b" " + raw, {RC_JSON, RC_POLICY}, ""),
+            ("pretty", json.dumps(rec, indent=1, sort_keys=True).encode(), {RC_POLICY}, "not byte-identical canonical"),
+            ("reordered-keys", reordered, {RC_POLICY}, "not byte-identical canonical"),
+            ("duplicate-key", raw.replace(b'"verdict":"accept"', b'"verdict":"accept","verdict":"accept"'), {RC_JSON}, "duplicate object key"),
+            ("float-fraction", text.replace(seq, seq + ".0").encode(), {RC_JSON}, "integers only"),
+            ("float-exponent", text.replace(seq, seq + "e0").encode(), {RC_JSON}, "integers only"),
+            ("negative-zero", text.replace(seq, '"approval_seq":-0').encode(), {RC_JSON}, "-0"),
+            ("leading-zero", text.replace(seq, '"approval_seq":02').encode(), {RC_JSON}, "leading zero"),
+            ("int64-overflow", text.replace(seq, '"approval_seq":9223372036854775808').encode(), {RC_JSON}, "Int64"),
+            ("beyond-js-safe-int", text.replace(seq, '"approval_seq":9007199254740993').encode(), {RC_JSON}, "safe JCS range"),
+            ("escaped-ascii", text.replace(nonce, '"nonce":"\\u0061' + rec["nonce"][1:] + '"').encode(), {RC_POLICY}, "not byte-identical canonical"),
+            ("lone-high-surrogate", text.replace(nonce, '"nonce":"\\ud800' + rec["nonce"][1:] + '"').encode(), {RC_JSON}, "surrogate"),
+            ("lone-low-surrogate", text.replace(nonce, '"nonce":"\\udc00' + rec["nonce"][1:] + '"').encode(), {RC_JSON}, "surrogate"),
+            ("invalid-utf8", raw.replace(b'"verdict"', b'"verd\xffct"'), {RC_JSON}, "UTF-8"),
+            ("bom", b"\xef\xbb\xbf" + raw, {RC_JSON, RC_POLICY}, ""),
+            ("unescaped-control", raw.replace(b'"verdict":"accept"', b'"verdict":"acc\tept"'), {RC_JSON}, "control byte"),
+            ("depth-bomb", b'{"a":' + b"[" * 200 + b"]" * 200 + b"}", {RC_JSON}, "nesting"),
+            ("not-an-object", b"[1]", {RC_POLICY}, "root must be a JSON object"),
+            ("empty", b"", {RC_JSON}, ""),
+            ("literal-typo", raw.replace(b'"verdict":"accept"', b'"verdict":tru'), {RC_JSON}, ""),
+        ]
+        for name, blob, rcs, needle in cases:
+            with self.subTest(name=name):
+                res = self.check(None, brief, raw_prop=blob, signer=OWNER)
+                self.assertIn(res.rc, rcs, f"{res.rc} {res.err!r}")
+                self.assertIn(needle, res.err)
+                self.assertEqual(res.out, "")
+
+    def test_non_canonical_briefing_refused(self) -> None:
+        rec, brief, raw = self._base()
+        braw = jcs(brief)
+        ver = f'"new_release_version":{brief["new_release_version"]}'.encode()
+        self.assertIn(ver, braw)
+        for name, blob, rcs in (
+            ("pretty", json.dumps(brief, indent=1).encode(), {RC_POLICY}),
+            ("duplicate-key", braw.replace(b'"summary"', b'"summary":[],"summary"', 1), {RC_JSON}),
+            ("float", braw.replace(ver, ver + b".0"), {RC_JSON}),
+            ("trailing", braw + b" ", {RC_JSON, RC_POLICY}),
         ):
-            self.assertNotIn(bad, ent_txt)
+            with self.subTest(name=name):
+                res = self.check(None, None, raw_prop=raw, raw_brief=blob, signer=OWNER)
+                self.assertIn(res.rc, rcs, res.err)
+                self.assertEqual(res.out, "")
 
-    def test_blob_permissions_0600_and_verify_blob(self) -> None:
-        self.assertEqual(stat.S_IMODE(self.blob_path.stat().st_mode), 0o600)
-        res = subprocess.run(
-            [str(self.bin_path), "verify-blob", "--blob", str(self.blob_path), "--host", self.host_key],
-            capture_output=True,
-            text=True,
-            check=True,
+    def test_input_files_must_be_plain_regular_files(self) -> None:
+        _, brief, raw = self._base()
+        bp = self._path(".briefing.json")
+        bp.write_bytes(jcs(brief))
+        real = self._path(".proposal.json")
+        real.write_bytes(raw)
+        link = self._path(".link.json")
+        link.symlink_to(real)
+        args = ["check-transaction", "--host", HOST, "--signer", OWNER, "--briefing", str(bp)]
+        self.assertEqual(self.run_helper(*args, "--proposal", str(real)).rc, 0)
+        self.refused(self.run_helper(*args, "--proposal", str(link)), RC_IO, "proposal")
+        self.refused(self.run_helper(*args, "--proposal", str(self.work)), RC_IO, "not a regular file")
+        self.refused(self.run_helper(*args, "--proposal", str(self.work / "does-not-exist.json")), RC_IO, "cannot open proposal")
+
+    def test_usage_errors(self) -> None:
+        for args, needle in (
+            ((), "subcommand required"),
+            (("frobnicate",), "unknown subcommand"),
+            (("check-transaction", "--host", HOST), "check-transaction accepts"),
+            (("check-transaction", "--host", HOST, "--host", HOST, "--signer", OWNER, "--proposal", "/x"), "duplicate flag"),
+            (("check-transaction", "--host", HOST, "--signer", OWNER, "--proposal", "/x", "--bogus", "1"), "check-transaction accepts"),
+            (("sign", "--host", HOST), "sign accepts"),
+            (("init", "--blob", "/x", "--host", HOST, "--extra", "1"), "init accepts strictly"),
+            (("verify-blob", "--blob", "/x"), "verify-blob accepts strictly"),
+        ):
+            with self.subTest(args=args):
+                self.refused(self.run_helper(*args), RC_USAGE, needle)
+
+
+# -- repertoire + NFC: differential against the repo's own check ------------------------------------------------------------
+
+
+class RepertoireDifferentialTests(HelperBase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls.base_rec, cls.base_brief = cls.fx.per_change("update-reject")
+
+    def _rec_with(self, text: str) -> dict[str, Any]:
+        rec = copy.deepcopy(self.base_rec)
+        rec["refused"] = ["x" + text + "y"]
+        return rec
+
+    def _helper(self, text: str) -> Result:
+        return self.check(self._rec_with(text), self.base_brief)
+
+    def _python_unsafe(self, text: str) -> bool:
+        return V11C.check_v11_repertoire_and_nfc(self._rec_with(text)) is not None
+
+    def test_range_edges_agree_with_v11_contract(self) -> None:
+        points: set[int] = set()
+        for lo, hi in V11C.UNICODE_14_SAFE_RANGES:
+            points.update((lo, hi, lo - 1, hi + 1))
+        points = {p for p in points if 0x20 <= p <= 0x10FFFF and not 0xD800 <= p <= 0xDFFF}
+        # Plus every control / C1 / format / private-use class the review named.
+        points.update((0x00, 0x08, 0x09, 0x0A, 0x0D, 0x1B, 0x7F, 0x80, 0x85, 0x9F, 0xA0, 0xAD, 0x200B, 0x200E, 0x202A, 0x202E, 0x2028,
+                       0x2029, 0x2066, 0x2069, 0xFEFF, 0xFFFE, 0xFFFF, 0xE000, 0xF8FF, 0xF0000, 0x10FFFF))
+
+        def one(cp: int) -> tuple[int, bool | None, Result | None]:
+            try:
+                return cp, self._python_unsafe(chr(cp)), self._helper(chr(cp))
+            except Exception:  # the repo's own JCS may refuse to serialise some code points; those are not comparable
+                return cp, None, None
+
+        unsafe_seen = safe_seen = skipped = 0
+        ordered = sorted(points)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            for cp, py_unsafe, res in pool.map(one, ordered):
+                if res is None or py_unsafe is None:
+                    skipped += 1
+                    continue
+                if py_unsafe:
+                    unsafe_seen += 1
+                    self.assertEqual(res.rc, RC_POLICY, f"U+{cp:04X} is unsafe in Python but helper rc={res.rc} {res.err!r}")
+                    self.assertTrue(
+                        "safe repertoire" in res.err or "not NFC" in res.err or "canonical RFC 8785" in res.err, f"U+{cp:04X}: {res.err!r}"
+                    )
+                else:
+                    safe_seen += 1
+                    self.assertEqual(res.rc, 0, f"U+{cp:04X} is safe in Python but helper refused: {res.err!r}")
+        self.assertGreater(unsafe_seen, 500)
+        self.assertGreater(safe_seen, 500)
+        self.assertLess(skipped, 20)
+
+    def test_repertoire_refusal_is_for_the_repertoire_reason(self) -> None:
+        """Not a side effect of canonical-form differences: the named scalar is reported as outside the table."""
+        for cp in (0x1B, 0x7F, 0x85, 0x202E, 0x200B, 0xE000, 0x2028):
+            with self.subTest(cp=hex(cp)):
+                self.refused(self._helper(chr(cp)), RC_POLICY, f"U+{cp:X} outside the Unicode 14.0 safe repertoire")
+
+    def test_nfc_agrees_with_python(self) -> None:
+        samples = ["é", "é", "가", "한", "ä́", "Å", "Å", "ﬁ", "ẋ̣"]
+        cps = [c for c in range(0x80, 0x30000) if not 0xD800 <= c < 0xE000 and not unicodedata.is_normalized("NFC", chr(c))]
+        samples += [chr(c) for c in cps[:: max(1, len(cps) // 150)]]
+        samples = list(dict.fromkeys(samples))
+        saw_refusal = saw_accept = 0
+
+        def one(s: str) -> tuple[str, bool | None, Result | None]:
+            try:
+                return s, self._python_unsafe(s), self._helper(s)
+            except Exception:
+                return s, None, None
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            for s, py_unsafe, res in pool.map(one, samples):
+                if res is None or py_unsafe is None:
+                    continue
+                if py_unsafe:
+                    saw_refusal += 1
+                    self.assertEqual(res.rc, RC_POLICY, f"{s!r} py-unsafe but helper rc={res.rc}")
+                else:
+                    saw_accept += 1
+                    self.assertEqual(res.rc, 0, f"{s!r} py-safe but helper refused {res.err!r}")
+        self.assertGreater(saw_refusal, 20)
+        self.assertGreater(saw_accept, 0)
+        self.refused(self._helper("é"), RC_POLICY, "is not NFC-normalized")
+
+
+# -- governance: validated and displayed, never signed ------------------------------------------------------------------------
+
+
+def _enroll_active(fx: FX.RealFixtures, **kw: Any) -> dict[str, Any]:
+    with U1._env():
+        return FX.enrollment_active_record(fx.dev, **kw)
+
+
+def _safeguard(fx: FX.RealFixtures, **kw: Any) -> dict[str, Any]:
+    with U1._env():
+        return FX.safeguard_update_doc(fx.dev, **kw)
+
+
+Gov = Callable[[dict[str, Any]], Any]
+
+
+def _policy(key: str, value: Any) -> Gov:
+    return lambda d: d["safeguard_policy"].__setitem__(key, value)
+
+
+def _r9_on(d: dict[str, Any], sha: str | None = V11C.SAFEGUARD_R9_DISCLOSURE_SHA256, *, ack: bool = True) -> None:
+    d["safeguard_policy"].update(disabled_categories=["destructive_delete_or_overwrite"], r9_disclosure_acknowledged=ack)
+    if sha is None:
+        d.pop("r9_disclosure_sha256", None)
+    else:
+        d["r9_disclosure_sha256"] = sha
+
+
+ENROLL_ACTIVE_NEGATIVES: list[tuple[str, Gov, str]] = [
+    ("signer-in-covered", lambda r: r.__setitem__("covered_signers", [OWNER]), "owner signer key may not appear in covered_signers"),
+    ("host-in-covered", lambda r: r.__setitem__("covered_signers", [HOST]), "device host key may not appear in covered_signers"),
+    ("covered-empty", lambda r: r.__setitem__("covered_signers", []), "non-empty list of key ids"),
+    ("covered-not-list", lambda r: r.__setitem__("covered_signers", U1.ADVISOR_KEY), "non-empty list of key ids"),
+    ("covered-bad-entry", lambda r: r.__setitem__("covered_signers", [5]), "key id strings"),
+    ("covered-duplicate", lambda r: r.__setitem__("covered_signers", [U1.ADVISOR_KEY, U1.ADVISOR_KEY]), "duplicates"),
+    ("covered-unsorted", lambda r: r.__setitem__("covered_signers", ["ed25519:" + "f" * 64, U1.ADVISOR_KEY]), "ascending byte order"),
+    ("covered-malformed-key", lambda r: r.__setitem__("covered_signers", ["ed25519:XYZ"]), "ed25519"),
+    ("mode-unknown", lambda r: r.__setitem__("mode", "always-yes"), "proposal.mode is invalid"),
+    ("hold-seconds-on-standing-approval", lambda r: r.__setitem__("hold_seconds", 60), "only allowed for mode hold-window"),
+    ("hold-window-without-seconds", lambda r: r.__setitem__("mode", "hold-window"), "requires hold_seconds"),
+    ("hold-window-zero-seconds", lambda r: r.update(mode="hold-window", hold_seconds=0), "requires hold_seconds"),
+    ("class-unknown", lambda r: r.__setitem__("class", "root"), "proposal.class is invalid"),
+    ("developer-mode-string", lambda r: r.__setitem__("developer_mode", "false"), "developer_mode must be a boolean"),
+    ("developer-mode-on-privileged", lambda r: r.update(**{"class": "privileged", "developer_mode": True}), "developer_mode: true is permitted only for class 'ordinary'"),
+    ("not-after-missing", lambda r: r.pop("not_after"), "not_after is required"),
+    ("not-after-offset-form", lambda r: r.__setitem__("not_after", "2027-01-01T00:00:00+00:00"), "strict YYYY-MM-DDTHH:MM:SSZ"),
+    ("not-after-impossible-date", lambda r: r.__setitem__("not_after", "2027-02-30T00:00:00Z"), "strict YYYY-MM-DDTHH:MM:SSZ"),
+    ("not-after-year-zero", lambda r: r.__setitem__("not_after", "0000-01-01T00:00:00Z"), "strict YYYY-MM-DDTHH:MM:SSZ"),
+    ("grant-id-uppercase", lambda r: r.__setitem__("grant_id", "AI-Pilot"), "grant_id is invalid"),
+    ("grant-id-leading-dash", lambda r: r.__setitem__("grant_id", "-ai"), "grant_id is invalid"),
+    ("grant-id-too-long", lambda r: r.__setitem__("grant_id", "a" * 64), "grant_id is invalid"),
+    ("generation-zero", lambda r: r.__setitem__("generation", 0), "generation must be an integer"),
+    ("generation-string", lambda r: r.__setitem__("generation", "1"), "generation must be an integer"),
+    ("nonce-bad", lambda r: r.__setitem__("nonce", "short"), "length must be 22..128"),
+    ("nonce-missing", lambda r: r.pop("nonce"), "nonce length must be 22..128"),
+    ("extra-field", lambda r: r.__setitem__("refused", ["x"]), "disallowed field"),
+    ("signature-present", lambda r: r.__setitem__("signature", PLACEHOLDER), "disallowed field 'signature'"),
+    ("schema-version", lambda r: r.__setitem__("schema_version", 10), "schema_version must be 11"),
+    ("sig-alg", lambda r: r.__setitem__("sig_alg", "p256"), "sig_alg must be 'ed25519'"),
+    ("grant-state-unknown", lambda r: r.__setitem__("grant_state", "paused"), "grant_state must be 'active' or 'revoked'"),
+]
+
+ENROLL_REVOKED_NEGATIVES: list[tuple[str, Gov, str]] = [
+    ("active-field-on-revoked", lambda r: r.__setitem__("covered_signers", [U1.ADVISOR_KEY]), "disallowed field"),
+    ("mode-on-revoked", lambda r: r.__setitem__("mode", "standing-approval"), "disallowed field"),
+    ("nonce-on-revoked", lambda r: r.__setitem__("nonce", "n" * 22), "disallowed field"),
+    ("generation-zero", lambda r: r.__setitem__("generation", 0), "generation must be an integer"),
+    ("grant-id-invalid", lambda r: r.__setitem__("grant_id", "Bad Id"), "grant_id is invalid"),
+    ("missing-generation", lambda r: r.pop("generation"), "missing required field 'generation'"),
+]
+
+SAFEGUARD_NEGATIVES: list[tuple[str, Gov, str]] = [
+    ("trust-boundary-floor", _policy("disabled_categories", ["trust_or_policy_boundary"]), "cannot be disabled"),
+    ("unknown-category", _policy("disabled_categories", ["made_up"]), "cannot be disabled"),
+    ("categories-not-list", _policy("disabled_categories", "mass_blast_radius"), "must be a JSON array of strings"),
+    ("categories-non-string", _policy("disabled_categories", [3]), "must be a JSON array of strings"),
+    ("categories-duplicate", _policy("disabled_categories", ["mass_blast_radius", "mass_blast_radius"]), "sorted and unique"),
+    ("categories-unsorted", lambda d: (d["safeguard_policy"].update(disabled_categories=["privilege_or_persistence_surface", "mass_blast_radius"], r9_disclosure_acknowledged=True), d.__setitem__("r9_disclosure_sha256", V11C.SAFEGUARD_R9_DISCLOSURE_SHA256)), "sorted and unique"),
+    ("entries-zero", _policy("max_changed_entries", 0), "max_changed_entries must be an integer in 1..1000"),
+    ("entries-too-big", _policy("max_changed_entries", 1001), "max_changed_entries must be an integer in 1..1000"),
+    ("entries-string", _policy("max_changed_entries", "10"), "max_changed_entries must be an integer"),
+    ("domains-zero", _policy("max_changed_domains", 0), "max_changed_domains must be an integer in 1..64"),
+    ("domains-too-big", _policy("max_changed_domains", 65), "max_changed_domains must be an integer in 1..64"),
+    ("r9-ack-string", _policy("r9_disclosure_acknowledged", "false"), "r9_disclosure_acknowledged must be a JSON boolean"),
+    ("r9-ack-true-without-r9-category", _policy("r9_disclosure_acknowledged", True), "exactly when"),
+    ("r9-ack-false-with-r9-category", lambda d: _r9_on(d, ack=False), "exactly when"),
+    ("r9-sha-without-r9-category", lambda d: d.__setitem__("r9_disclosure_sha256", V11C.SAFEGUARD_R9_DISCLOSURE_SHA256), "must be omitted"),
+    ("r9-sha-missing-with-r9-category", lambda d: _r9_on(d, None), "requires r9_disclosure_sha256"),
+    ("r9-sha-wrong", lambda d: _r9_on(d, "0" * 64), "requires r9_disclosure_sha256"),
+    ("policy-extra-key", _policy("extra", 1), "exactly disabled_categories"),
+    ("policy-missing-key", lambda d: d["safeguard_policy"].pop("max_changed_domains"), "exactly disabled_categories"),
+    ("policy-not-object", lambda d: d.__setitem__("safeguard_policy", []), "exactly disabled_categories"),
+    ("host-id-invalid", lambda d: d.__setitem__("host_id", "Bad Host!"), "host_id is invalid"),
+    ("nonce-uppercase", lambda d: d.__setitem__("nonce", d["nonce"].upper()), "64 lowercase hex"),
+    ("nonce-short", lambda d: d.__setitem__("nonce", d["nonce"][:-1]), "64 lowercase hex"),
+    ("issued-at-offset", lambda d: d.__setitem__("issued_at", "2026-12-25T00:00:00+00:00"), "issued_at must be a strict"),
+    ("issued-at-impossible", lambda d: d.__setitem__("issued_at", "2026-02-30T00:00:00Z"), "issued_at must be a strict"),
+    ("sig-alg", lambda d: d.__setitem__("sig_alg", "p256"), "sig_alg must be 'ed25519'"),
+    ("wrong-host", lambda d: d.__setitem__("host", "ed25519:" + "7" * 64), "host does not match pinned --host"),
+    ("non-ascii", lambda d: d.__setitem__("host_id", "café"), "printable ASCII only"),
+    ("oversize", lambda d: d.__setitem__("pad", "a" * 20000), "bytes"),
+]
+
+
+class GovernanceTests(HelperBase):
+    """Governance records are validated, displayed and given a payload by `check-transaction`; `sign` refuses them."""
+
+    # ---- positive: real nonces, real validators, real device ---------------------------------------------------------
+    def test_active_enrollment_payload_signs_to_what_the_real_device_accepts(self) -> None:
+        fx = FX.RealFixtures()
+        try:
+            rec = _enroll_active(fx)
+            out = self.ok(self.check(rec))
+            self.assertEqual(out["kind"], "standing-enrollment-active")
+            self.assertFalse(out["sign_permitted"])
+            self.assertEqual(bytes.fromhex(out["signing_payload_hex"]), AE.signing_payload_bytes({**rec, "signature": PLACEHOLDER}))
+            signed = self.sign_placeholder_record(out)
+            AE.validate_approval_record_shape(json.loads(signed))
+            AE.verify_record_signature(json.loads(signed))
+            self.assertEqual(signed, U1._H._sign_approval_record(rec, SEED))
+            # Negative control first: a record whose bytes differ from the validated payload is refused by the same device.
+            with U1._env(), self.assertRaises(DV.DeviceValidateError):
+                DV.enroll_standing_grant(fx.dev.state, record_bytes=signed.replace(b'"generation":1', b'"generation":3'), now=FX.NOW, **fx.dev._anc_kw())
+            with U1._env():
+                res = DV.enroll_standing_grant(fx.dev.state, record_bytes=signed, now=FX.NOW, **fx.dev._anc_kw())
+            self.assertEqual(res["grant_state"], "active", res)
+        finally:
+            fx.close()
+
+    def test_revoked_enrollment_payload_signs_to_what_the_real_device_accepts(self) -> None:
+        fx = FX.RealFixtures()
+        try:
+            active = self.sign_placeholder_record(self.ok(self.check(_enroll_active(fx))))
+            with U1._env():
+                DV.enroll_standing_grant(fx.dev.state, record_bytes=active, now=FX.NOW, **fx.dev._anc_kw())
+            rec = FX.enrollment_revoked_record()
+            out = self.ok(self.check(rec))
+            self.assertEqual(out["kind"], "standing-enrollment-revoked")
+            self.assertFalse(out["sign_permitted"])
+            self.assertEqual(bytes.fromhex(out["signing_payload_hex"]), AE.signing_payload_bytes({**rec, "signature": PLACEHOLDER}))
+            signed = self.sign_placeholder_record(out)
+            AE.validate_approval_record_shape(json.loads(signed))
+            AE.verify_record_signature(json.loads(signed))
+            with U1._env():
+                res = DV.enroll_standing_grant(fx.dev.state, record_bytes=signed, now=FX.NOW, **fx.dev._anc_kw())
+            self.assertEqual(res["grant_state"], "revoked", res)
+        finally:
+            fx.close()
+
+    def test_safeguard_update_payload_signs_to_what_the_real_device_accepts(self) -> None:
+        for disabled in ((), ("mass_blast_radius",), ("destructive_delete_or_overwrite",), ("destructive_delete_or_overwrite", "privilege_or_persistence_surface")):
+            with self.subTest(disabled=disabled):
+                fx = FX.RealFixtures()
+                try:
+                    doc = _safeguard(fx, disabled=disabled)
+                    out = self.ok(self.check(doc))
+                    self.assertEqual(out["kind"], "safeguard-policy-update")
+                    self.assertFalse(out["sign_permitted"])
+                    self.assertEqual(bytes.fromhex(out["signing_payload_hex"]), V11C.canonical_safeguard_update_payload(doc))
+                    if any(c in V11C.SAFEGUARD_R9_CATEGORIES for c in disabled):
+                        self.assertIn(V11C.SAFEGUARD_R9_DISCLOSURE_TEXT, out["display_text"])
+                    # Negative control: signed by a key that is not the owner -> the same real device refuses.
+                    wrong = self.sign_placeholder_record(out, seed=bytes([0x43]) * 32)
+                    with U1._env(), self.assertRaises(Exception):
+                        DV.apply_safeguard_policy_update(fx.dev.state, record_bytes=wrong, now=FX.NOW, **fx.dev._anc_kw())
+                    signed = self.sign_placeholder_record(out)
+                    with U1._env():
+                        res = DV.apply_safeguard_policy_update(fx.dev.state, record_bytes=signed, now=FX.NOW, **fx.dev._anc_kw())
+                    self.assertTrue(res, res)
+                finally:
+                    fx.close()
+
+    # ---- negatives ---------------------------------------------------------------------------------------------------
+    def test_active_enrollment_refusals(self) -> None:
+        fx = FX.RealFixtures()
+        try:
+            self.assertEqual(self.ok(self.check(_enroll_active(fx)))["kind"], "standing-enrollment-active", "positive control")
+            for name, mutate, needle in ENROLL_ACTIVE_NEGATIVES:
+                with self.subTest(name=name):
+                    rec = _enroll_active(fx)
+                    mutate(rec)
+                    self.refused(self.check(rec, signer=OWNER), RC_POLICY, needle)
+            rec = _enroll_active(fx)
+            rec["signer"] = HOST
+            self.refused(self.check(rec, signer=HOST), RC_POLICY, "device host key may never be signer")
+        finally:
+            fx.close()
+
+    def test_revoked_enrollment_refusals(self) -> None:
+        self.assertEqual(self.ok(self.check(FX.enrollment_revoked_record()))["kind"], "standing-enrollment-revoked", "positive control")
+        for name, mutate, needle in ENROLL_REVOKED_NEGATIVES:
+            with self.subTest(name=name):
+                rec = FX.enrollment_revoked_record()
+                mutate(rec)
+                self.refused(self.check(rec, signer=OWNER), RC_POLICY, needle)
+
+    def test_safeguard_update_refusals(self) -> None:
+        fx = FX.RealFixtures()
+        try:
+            # The device caps outstanding safeguard nonces, so one real nonce is issued and every case mutates a copy of it.
+            base = _safeguard(fx)
+            self.assertEqual(self.ok(self.check(copy.deepcopy(base)))["kind"], "safeguard-policy-update", "positive control")
+            for name, mutate, needle in SAFEGUARD_NEGATIVES:
+                with self.subTest(name=name):
+                    doc = copy.deepcopy(base)
+                    mutate(doc)
+                    self.refused(self.check(doc, signer=OWNER), RC_POLICY, needle)
+            for name, field, value, needle in (
+                ("signer-is-host", "signer", HOST, "device host key may never sign"),
+                ("wrong-signer", "signer", "ed25519:" + "7" * 64, "signer does not match pinned --signer"),
+            ):
+                with self.subTest(name=name):
+                    doc = copy.deepcopy(base)
+                    doc[field] = value
+                    self.refused(self.check(doc, signer=OWNER if name == "wrong-signer" else HOST), RC_POLICY, needle)
+            doc = copy.deepcopy(base)
+            doc["signature"] = PLACEHOLDER
+            self.assertEqual(self.check(doc, signer=OWNER).rc, RC_POLICY)  # an already-signed document is never re-signed
+            doc = copy.deepcopy(base)
+            doc.pop("host_id")
+            self.assertEqual(self.check(doc, signer=OWNER).rc, RC_POLICY)
+        finally:
+            fx.close()
+
+    def test_standing_application_and_unknown_kinds_are_refused_permanently(self) -> None:
+        # E4: a record shaped like what a covered signer produces is never accepted, whoever is pinned as signer.
+        app = {"schema_version": 11, "record_kind": "standing-application", "host": HOST, "signer": U1.ADVISOR_KEY, "sig_alg": "ed25519",
+               "grant_id": "ai-pilot-1", "generation": 1, "nonce": "n" * 22}
+        for signer in (U1.ADVISOR_KEY, OWNER):
+            with self.subTest(signer=signer):
+                self.refused(self.check(dict(app, signer=signer), signer=signer), RC_POLICY, "E4 refused: 'standing-application'")
+        rec, brief = self.fx.per_change("update-accept")
+        # The helper never signs as the AI covered-signer: pinning the AI key for a record that names the owner is refused.
+        self.refused(self.check(rec, brief, signer=U1.ADVISOR_KEY), RC_POLICY, "proposal.signer does not match pinned --signer")
+        self.refused(self.check({"kind": "something-else"}, signer=OWNER), RC_POLICY, "E4 refused: unsupported record kind")
+
+    # ---- `sign` refuses governance records before any console or Secure Enclave step ----------------------------------------
+    def test_sign_refuses_governance_kinds_and_writes_nothing(self) -> None:
+        fx = FX.RealFixtures()
+        try:
+            blob = self.synthetic_blob()
+            for label, rec in (("active", _enroll_active(fx)), ("revoked", FX.enrollment_revoked_record()), ("safeguard", _safeguard(fx))):
+                with self.subTest(kind=label):
+                    out = self.work / f"out-{label}.json"
+                    self.refused(self.run_helper(*self.sign_args(blob, rec, None, out)), RC_POLICY, "does not sign them yet")
+                    self.assertFalse(out.exists())
+        finally:
+            fx.close()
+
+    def test_sign_refuses_standing_application(self) -> None:
+        out = self.work / "out-app.json"
+        rec = {"schema_version": 11, "record_kind": "standing-application", "host": HOST, "signer": OWNER, "sig_alg": "ed25519"}
+        self.refused(self.run_helper(*self.sign_args(self.synthetic_blob(), rec, None, out)), RC_POLICY, "E4 refused")
+        self.assertFalse(out.exists())
+
+
+# -- sign: input and blob gates that sit in front of any console / SE step --------------------------------------------------
+
+
+class SignGateTests(HelperBase):
+    def test_blob_gates(self) -> None:
+        rec, brief = self.fx.per_change("update-accept")
+        out = self.work / "never.json"
+        self.refused(self.run_helper(*self.sign_args(self.synthetic_blob(mode=0o644), rec, brief, out)), RC_IO, "accessible by group/others")
+        real = self.synthetic_blob()
+        link = self._path(".blob-link.json")
+        link.symlink_to(real)
+        self.refused(self.run_helper(*self.sign_args(link, rec, brief, out)), RC_IO, "key blob")
+        self.refused(self.run_helper(*self.sign_args(self.synthetic_blob(signer="ed25519:" + "5" * 64), rec, brief, out)), RC_POLICY,
+                     "key blob key_id does not match --signer")
+        self.refused(self.run_helper(*self.sign_args(self.synthetic_blob(host="ed25519:" + "6" * 64), rec, brief, out)), RC_POLICY,
+                     "key blob host mismatch")
+        good = json.loads(self.synthetic_blob().read_bytes())
+        for name, doc in (("extra", {**good, "x": 1}), ("missing", {k: v for k, v in good.items() if k != "salt_b64"}),
+                          ("version", {**good, "format_version": 2}), ("purpose", {**good, "purpose": "other"})):
+            with self.subTest(blob=name):
+                p = self._path(".blob.json")
+                p.write_bytes(jcs(doc))
+                p.chmod(0o600)
+                res = self.run_helper(*self.sign_args(p, rec, brief, out))
+                self.assertEqual(res.rc, RC_POLICY, res.err)
+                self.assertEqual(res.out, "")
+        self.assertFalse(out.exists())
+
+    def test_validation_runs_before_the_console_check(self) -> None:
+        rec, brief = self.fx.per_change("update-accept")
+        rec["briefing_sha256"] = "sha256:" + "0" * 64
+        out = self.work / "never2.json"
+        self.refused(self.run_helper(*self.sign_args(self.synthetic_blob(), rec, brief, out)), RC_POLICY, "does not match canonical briefing")
+        self.assertFalse(out.exists())
+
+    def test_per_change_sign_needs_a_briefing(self) -> None:
+        rec, _ = self.fx.per_change("update-accept")
+        out = self.work / "never3.json"
+        self.refused(self.run_helper(*self.sign_args(self.synthetic_blob(), rec, None, out)), RC_USAGE, "requires --briefing")
+        self.assertFalse(out.exists())
+
+
+# -- console enforcement (HIGH-3) -------------------------------------------------------------------------------------------------
+
+
+class ConsoleRefusalTests(HelperBase):
+    """Each check is exercised alone and must name itself on stderr. Nothing here ever supplies the confirmation phrase, so no
+    path can reach the Secure Enclave or Touch ID; every run must also leave no output file."""
+
+    def _args(self, out: Path) -> list[str]:
+        rec, brief = self.fx.per_change("update-accept")
+        return self.sign_args(self.synthetic_blob(), rec, brief, out)
+
+    @staticmethod
+    def _under_sshd() -> bool:
+        pid = os.getpid()
+        for _ in range(32):
+            cp = subprocess.run(["/bin/ps", "-o", "ppid=,comm=", "-p", str(pid)], capture_output=True, text=True, check=False)
+            parts = cp.stdout.split(None, 1)
+            if len(parts) < 2:
+                return False
+            ppid, comm = int(parts[0]), os.path.basename(parts[1].strip())
+            if comm.startswith("sshd"):
+                return True
+            if ppid <= 1:
+                return False
+            pid = ppid
+        return False
+
+    def _run_env(self, env: dict[str, str], out_path: Path) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run([str(self.binary), *self._args(out_path)], stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=60, check=False)
+
+    def _run_pty(
+        self,
+        args: list[str],
+        *,
+        stdin_pty: bool = True,
+        stderr_pty: bool = True,
+        controlling: bool = True,
+        background_pgrp: bool = False,
+        second_pty_for_stderr: bool = False,
+        controlling_is_other_pty: bool = False,
+        fake_sshd_parent: bool = False,
+    ) -> tuple[int, str, str]:
+        """Run the helper with the requested terminal topology and a scrubbed environment. Returns (rc, stdout, terminal+stderr text).
+        If the run reaches the typed-confirmation prompt, the terminal is closed WITHOUT typing anything."""
+        master, slave = pty.openpty()
+        master2 = slave2 = -1
+        if second_pty_for_stderr:
+            master2, slave2 = pty.openpty()
+        master3 = slave3 = -1
+        if controlling_is_other_pty:
+            master3, slave3 = pty.openpty()
+        launcher = "import os,subprocess,sys\np=subprocess.Popen(sys.argv[1:],preexec_fn=lambda: os.setpgid(0,0))\nsys.exit(p.wait())\n"
+        cmd = [sys.executable, "-c", launcher, str(self.binary), *args] if background_pgrp else [str(self.binary), *args]
+        if fake_sshd_parent:
+            # A parent whose process name starts with "sshd" (a symlink to this interpreter): the kernel-visible ancestry the
+            # helper walks. The terminal, process group and (scrubbed) environment are otherwise all correct.
+            link = self.work / "sshd-test-ancestor"
+            if not link.exists():
+                link.symlink_to(sys.executable)
+            cmd = [str(link), "-c", "import subprocess,sys\nsys.exit(subprocess.run(sys.argv[1:]).returncode)\n", str(self.binary), *args]
+
+        def child_setup() -> None:
+            os.setsid()
+            if controlling_is_other_pty:
+                fcntl.ioctl(slave3, termios.TIOCSCTTY, 0)  # the controlling terminal is NOT the one on stdin/stderr
+            elif controlling and stdin_pty:
+                fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+        proc = subprocess.Popen(
+            cmd,
+            stdin=slave if stdin_pty else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=(slave2 if second_pty_for_stderr else slave) if stderr_pty else subprocess.PIPE,
+            env=_clean_env(),
+            preexec_fn=child_setup,
+            close_fds=True,
+            pass_fds=(slave3,) if slave3 >= 0 else (),
         )
-        doc = json.loads(res.stdout)
-        self.assertEqual(doc["status"], "valid")
-        self.assertEqual(doc["key_id"], self.signer_key)
+        os.close(slave)
+        if slave3 >= 0:
+            os.close(slave3)
+        if slave2 >= 0:
+            os.close(slave2)
+        live = [fd for fd in (master, master2, master3) if fd >= 0]
+        captured = b""
+        deadline = time.time() + 60
+        while time.time() < deadline and proc.poll() is None:
+            if live:
+                ready, _, _ = select.select(live, [], [], 0.2)
+                for fd in ready:
+                    try:
+                        chunk = os.read(fd, 65536)
+                    except OSError:
+                        chunk = b""
+                        live.remove(fd)
+                        os.close(fd)
+                        continue
+                    captured += chunk
+                if b"Type '" in captured:
+                    for fd in live:  # hang up the terminal: the confirmation read fails; the phrase is NEVER sent
+                        os.close(fd)
+                    live = []
+            else:
+                time.sleep(0.05)
+        else:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+                self.fail("helper did not exit within 60s")
+        rc = proc.wait(timeout=10)
+        for fd in live:
+            try:
+                while select.select([fd], [], [], 0.05)[0]:
+                    data = os.read(fd, 65536)
+                    if not data:
+                        break
+                    captured += data
+            except OSError:
+                pass
+            os.close(fd)
+        out = proc.stdout.read().decode("utf-8", "replace") if proc.stdout else ""
+        err_pipe = proc.stderr.read() if proc.stderr is not None else b""
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
+        return rc, out, (captured + err_pipe).decode("utf-8", "replace")
 
-        # Wrong host fails closed (per-host boundary)
-        bad_host = "ed25519:" + "f" * 64
-        bad = subprocess.run(
-            [str(self.bin_path), "verify-blob", "--blob", str(self.blob_path), "--host", bad_host],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(bad.returncode, 5)
-        self.assertIn("host mismatch", bad.stderr)
+    def _assert_named(self, rc: int, out: str, text: str, check: str, out_path: Path) -> None:
+        self.assertEqual(rc, RC_TTY, text)
+        self.assertIn(f"refused by check '{check}'", text)
+        self.assertIn("Run this command yourself from a terminal opened on this Mac's local console", text)
+        self.assertEqual(out, "")
+        self.assertFalse(out_path.exists())
 
-    def test_refuses_standing_enrollment_and_standing_application_e4(self) -> None:
-        for kind in ("standing-enrollment", "standing-application"):
-            brief, prop, _ = _make_briefing_and_proposal(self.host_key, self.signer_key, record_kind=kind)
-            proc, out_p = self._run_sign(brief, prop)
-            self.assertEqual(proc.returncode, 5, f"{kind}: {proc.stderr}")
-            self.assertIn("E4 refused", proc.stderr)
-            self.assertFalse(out_p.exists())
+    def test_ssh_environment_markers(self) -> None:
+        for var in ("SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"):
+            with self.subTest(var=var):
+                out_path = self.work / f"o-{var}.json"
+                res = self._run_env(_clean_env(**{var: "1.2.3.4 5 6.7.8.9 22"}), out_path)
+                self._assert_named(res.returncode, res.stdout.decode(), res.stderr.decode(), "ssh-env", out_path)
 
-    def test_refuses_missing_or_mismatched_briefing_sha256_n2(self) -> None:
-        # Missing briefing_sha256 even on ordinary accept
-        brief, prop, _ = _make_briefing_and_proposal(
-            self.host_key,
-            self.signer_key,
-            ceremony_class="ordinary",
-            include_briefing_sha=False,
-        )
-        proc, out_p = self._run_sign(brief, prop)
-        self.assertEqual(proc.returncode, 5, proc.stderr)
-        self.assertIn("N2 refused", proc.stderr)
-        self.assertFalse(out_p.exists())
+    def test_agent_environment_markers(self) -> None:
+        for var in ("PASEO_AGENT_ID", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED", "TENDCF_AGENT_SESSION"):
+            with self.subTest(var=var):
+                out_path = self.work / f"o-{var}.json"
+                res = self._run_env(_clean_env(**{var: "1"}), out_path)
+                self._assert_named(res.returncode, res.stdout.decode(), res.stderr.decode(), "agent-env", out_path)
 
-        # Mismatched briefing_sha256
-        brief2, prop2, _ = _make_briefing_and_proposal(
-            self.host_key,
-            self.signer_key,
-            override_briefing_sha="a" * 64,
-        )
-        proc2, out_p2 = self._run_sign(brief2, prop2)
-        self.assertEqual(proc2.returncode, 5, proc2.stderr)
-        self.assertIn("N2 refused", proc2.stderr)
-        self.assertFalse(out_p2.exists())
+    def test_stdin_not_a_terminal(self) -> None:
+        out_path = self.work / "o-stdin.json"
+        rc, out, text = self._run_pty(self._args(out_path), stdin_pty=False, stderr_pty=False)
+        self._assert_named(rc, out, text, "stdin-tty", out_path)
 
-    def test_refuses_incomplete_display_n6_e10(self) -> None:
-        brief, prop, _ = _make_briefing_and_proposal(self.host_key, self.signer_key, complete=False)
-        proc, out_p = self._run_sign(brief, prop)
-        self.assertEqual(proc.returncode, 5, proc.stderr)
-        self.assertIn("N6/E10 refused", proc.stderr)
-        self.assertFalse(out_p.exists())
+    def test_stderr_not_a_terminal(self) -> None:
+        out_path = self.work / "o-stderr.json"
+        rc, out, text = self._run_pty(self._args(out_path), stderr_pty=False)
+        self._assert_named(rc, out, text, "stderr-tty", out_path)
 
-    def test_refuses_non_canonical_and_duplicate_key_json(self) -> None:
-        brief, prop, _ = _make_briefing_and_proposal(self.host_key, self.signer_key)
-        # Non-canonical whitespace
-        proc, out_p = self._run_sign(brief, prop + b"\n")
-        self.assertEqual(proc.returncode, 5, proc.stderr)
-        self.assertIn("canonical RFC 8785 JCS", proc.stderr)
-        self.assertFalse(out_p.exists())
+    def test_no_controlling_terminal(self) -> None:
+        out_path = self.work / "o-noctty.json"
+        rc, out, text = self._run_pty(self._args(out_path), controlling=False)
+        self._assert_named(rc, out, text, "controlling-tty", out_path)
 
-        # Duplicate key
-        dup = b'{"schema_version":11,"schema_version":11}'
-        proc2, out_p2 = self._run_sign(brief, dup)
-        self.assertEqual(proc2.returncode, 4, proc2.stderr)
-        self.assertIn("duplicate object key", proc2.stderr)
-        self.assertFalse(out_p2.exists())
+    def test_stdin_and_stderr_on_different_terminals(self) -> None:
+        out_path = self.work / "o-ident.json"
+        rc, out, text = self._run_pty(self._args(out_path), second_pty_for_stderr=True)
+        self._assert_named(rc, out, text, "tty-identity", out_path)
 
-    def test_refuses_piped_non_tty_and_ssh_session_n3(self) -> None:
-        brief, prop, _ = _make_briefing_and_proposal(self.host_key, self.signer_key)
-        # Non-TTY pipe (valid proposal + valid briefing passes policy, hits TTY guard)
-        proc, out_p = self._run_sign(brief, prop)
-        self.assertEqual(proc.returncode, 6, proc.stderr)
-        self.assertIn("TTY:", proc.stderr)
-        self.assertFalse(out_p.exists())
+    def test_stdin_terminal_is_not_the_controlling_terminal(self) -> None:
+        """stdin and stderr share one pty but the controlling terminal is another: /dev/tty opens, rdev of stdin == stderr, so
+        only the controlling-terminal comparison (tcgetpgrp on stdin) can catch it."""
+        out_path = self.work / "o-notctl.json"
+        rc, out, text = self._run_pty(self._args(out_path), controlling_is_other_pty=True)
+        self._assert_named(rc, out, text, "tty-identity", out_path)
 
-        # SSH session refused explicitly
-        proc_ssh, out_ssh = self._run_sign(
-            brief,
-            prop,
-            env_extra={"SSH_CONNECTION": "10.0.0.1 55555 10.0.0.2 22"},
-        )
-        self.assertEqual(proc_ssh.returncode, 6, proc_ssh.stderr)
-        self.assertIn("SSH session detected", proc_ssh.stderr)
-        self.assertFalse(out_ssh.exists())
+    def test_sshd_ancestor_is_refused_even_with_a_scrubbed_environment(self) -> None:
+        out_path = self.work / "o-sshd-anc.json"
+        rc, out, text = self._run_pty(self._args(out_path), fake_sshd_parent=True)
+        self._assert_named(rc, out, text, "ssh-ancestor", out_path)
 
-    def test_h2_lldb_attach_refused_if_lldb_installed(self) -> None:
-        if shutil.which("lldb") is None:
-            self.skipTest("lldb not installed")
-        # Attempting to run under lldb must not attach to a hardened-runtime binary without get-task-allow
-        res = subprocess.run(
-            ["lldb", "--batch", "-o", "run verify-blob --blob /nonexistent --host " + self.host_key, str(self.bin_path)],
-            capture_output=True,
-            text=True,
-            timeout=20,
-            check=False,
-        )
-        combined = (res.stdout + res.stderr).lower()
-        self.assertTrue(
-            res.returncode != 0 or "failed" in combined or "error" in combined or "not allowed" in combined,
-            f"expected lldb debug launch to be refused on hardened-runtime binary:\n{res.stdout}\n{res.stderr}",
-        )
+    def test_background_process_group(self) -> None:
+        out_path = self.work / "o-bg.json"
+        rc, out, text = self._run_pty(self._args(out_path), background_pgrp=True)
+        self._assert_named(rc, out, text, "foreground-pgrp", out_path)
+
+    def test_scrubbed_env_with_a_real_terminal_is_stopped_unless_this_is_the_console(self) -> None:
+        """No env markers and a real foreground controlling pty: only the kernel-level ancestry / login-session checks remain.
+        Under an SSH login they must refuse by name. At a real console the run reaches the typed-confirmation prompt, where this
+        test closes the terminal without ever typing the phrase, so it still cannot sign."""
+        out_path = self.work / "o-scrub.json"
+        rc, out, text = self._run_pty(self._args(out_path))
+        self.assertNotEqual(rc, 0, text)
+        self.assertFalse(out_path.exists())
+        self.assertEqual(out, "")
+        refused_by = re.search(r"refused by check '([a-z-]+)'", text)
+        if refused_by:
+            self.assertIn(refused_by.group(1), ("ssh-ancestor", "console-session"), text)
+            if self._under_sshd():
+                self.assertEqual(refused_by.group(1), "ssh-ancestor", "a scrubbed env under sshd must still be caught by ancestry")
+        else:
+            self.assertIn("Type 'accept'", text, "if no check refused, the run must have stopped at the typed confirmation")
+            self.assertNotIn("Touch ID unavailable", text)
+
+
+# -- hardening / build ---------------------------------------------------------------------------------------------------------
+
+
+class HardeningTests(HelperBase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls.unhardened = shared_unhardened_binary()
+
+    def _check_args(self) -> list[str]:
+        rec, brief = self.fx.per_change("update-accept")
+        pp, bp = self._path(".proposal.json"), self._path(".briefing.json")
+        pp.write_bytes(jcs(rec))
+        bp.write_bytes(jcs(brief))
+        return ["check-transaction", "--host", HOST, "--signer", OWNER, "--proposal", str(pp), "--briefing", str(bp)]
+
+    def test_helper_refuses_dyld_environment_when_dyld_does_not_strip_it(self) -> None:
+        """The unhardened build keeps DYLD_* in its environment, so the helper's own guard is what stops it (these variables load
+        nothing here; they are only markers). Control: the same run without one succeeds."""
+        args = self._check_args()
+        self.assertEqual(self.run_helper(*args, binary=self.unhardened).rc, 0)
+        for var in ("DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH"):
+            with self.subTest(var=var):
+                res = self.run_helper(*args, env=_clean_env(**{var: "/nonexistent-tendcf-dyld"}), binary=self.unhardened)
+                self.refused(res, RC_HARDEN, f"DYLD_* environment variable present ({var})")
+
+    def test_hardened_build_never_runs_with_a_dyld_marker(self) -> None:
+        """The hardened-runtime build either has dyld strip the variable (rc 0) or refuses it (rc 3); nothing else."""
+        res = self.run_helper(*self._check_args(), env=_clean_env(DYLD_LIBRARY_PATH="/nonexistent-tendcf-dyld"))
+        self.assertIn(res.rc, (0, RC_HARDEN), res.err)
+
+    def test_codesign_hardened_runtime_and_no_dangerous_entitlements(self) -> None:
+        info = subprocess.run(["/usr/bin/codesign", "-dvv", str(self.binary)], capture_output=True, text=True, check=False)
+        self.assertEqual(info.returncode, 0, info.stderr)
+        self.assertRegex(info.stderr, r"flags=0x[0-9a-f]+\([^)]*\bruntime\b")
+        self.assertIn("Identifier=org.tendcf.owner-sign", info.stderr)
+        ver = subprocess.run(["/usr/bin/codesign", "--verify", "--strict", "--verbose=2", str(self.binary)], capture_output=True, text=True, check=False)
+        self.assertEqual(ver.returncode, 0, ver.stderr)
+        ent = subprocess.run(["/usr/bin/codesign", "-d", "--entitlements", ":-", str(self.binary)], capture_output=True, text=True, check=False)
+        self.assertEqual(ent.returncode, 0, ent.stderr)
+        for forbidden in ("get-task-allow", "allow-dyld-environment-variables", "disable-library-validation", "allow-unsigned-executable-memory", "allow-jit"):
+            self.assertNotIn(forbidden, ent.stdout)
+        # Control: the unhardened build is NOT hardened-runtime signed, so the check above can fail.
+        un = subprocess.run(["/usr/bin/codesign", "-dvv", str(self.unhardened)], capture_output=True, text=True, check=False)
+        self.assertNotRegex(un.stderr, r"flags=0x[0-9a-f]+\([^)]*\bruntime\b")
+
+    def test_build_script_usage(self) -> None:
+        self.assertEqual(subprocess.run([str(BUILD_SH), "--help"], capture_output=True, check=False).returncode, 0)
+        bad = subprocess.run([str(BUILD_SH), "--nonsense"], capture_output=True, text=True, check=False)
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("USAGE", bad.stderr)
+        self.assertEqual(subprocess.run([str(BUILD_SH), "--out"], capture_output=True, text=True, check=False).returncode, 2)
+
+
+# -- opt-in Secure Enclave tests (operator only; never types the confirmation phrase) ---------------------------------------------
+
+
+@unittest.skipUnless(IS_DARWIN and RUN_SE, "set TENDCF_OWNER_SIGN_RUN_SE_TESTS=1 on the operator's Mac; creates a THROWAWAY Secure Enclave key")
+class SecureEnclaveOptInTests(HelperBase):
+    def test_init_verify_blob_and_no_overwrite(self) -> None:
+        blob = self.work / "throwaway.blob.json"
+        res = self.run_helper("init", "--blob", str(blob), "--host", HOST)
+        self.assertEqual(res.rc, 0, res.err)
+        key_id = res.json()["key_id"]
+        self.assertRegex(key_id, r"^ed25519:[0-9a-f]{64}$")
+        self.assertEqual(stat.S_IMODE(blob.stat().st_mode), 0o600)
+        ver = self.run_helper("verify-blob", "--blob", str(blob), "--host", HOST)
+        self.assertEqual(ver.rc, 0, ver.err)
+        self.assertEqual(ver.json()["key_id"], key_id)
+        self.assertTrue(ver.json()["se_key_biometry_gated"])
+        self.assertNotEqual(self.run_helper("verify-blob", "--blob", str(blob), "--host", "ed25519:" + "8" * 64).rc, 0)
+        self.assertNotEqual(self.run_helper("init", "--blob", str(blob), "--host", HOST).rc, 0)
 
 
 if __name__ == "__main__":
-    unittest.main()
+    unittest.main(verbosity=2)

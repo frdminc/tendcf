@@ -105,7 +105,7 @@ jobs:
           deploy/linux/canary/check.py
           deploy/darwin/canary/check.py
       - name: Installer shell lint
-        run: shellcheck deploy/linux/tendcf-install.sh deploy/darwin/tendcf-install.sh tests/deploy/linux-install.sh tests/deploy/bare-host-libs.sh tests/policy/run.sh deploy/darwin/state1-vm/guest/*.sh
+        run: shellcheck deploy/linux/tendcf-install.sh deploy/darwin/tendcf-install.sh tests/deploy/linux-install.sh tests/deploy/bare-host-libs.sh tests/policy/run.sh deploy/darwin/state1-vm/guest/*.sh deploy/darwin/owner-sign/*.sh
 
       # State 1 macOS VM harness (deploy/darwin/state1-vm/, issue 70): the driver,
       # ssh wrapper and guest-script checks run against a fake tart and ssh, so
