@@ -28,11 +28,11 @@ Usage: ./deploy/darwin/owner-sign/h1_probe.sh [--non-interactive-h2-only] [--ski
 
 Steps (all in one mktemp -d, deleted on exit; unprivileged):
   1. Build and hardened-runtime sign tendcf-owner-sign with build.sh.
-  2. H2 on the exact binary: `codesign --verify --strict`, the runtime flag, no forbidden entitlements, a DYLD_INSERT_LIBRARIES
+  2. H2 on the exact binary: `codesign --verify --strict`, the runtime flag, zero entitlements, a DYLD_INSERT_LIBRARIES
      sentinel dylib that must not load into the helper (positive control: it does load into an unhardened program), and, unless
      --skip-lldb, `lldb -p` against the live helper (it must refuse to be attached; positive control: a get-task-allow program).
   3. Create a throwaway biometry-gated Secure Enclave key (`init --consent-mode strict`) and re-check it (`verify-blob`, which
-     must report `"consent_mode":"strict"`).
+     must report `"consent_mode":"strict"` and `"se_noninteractive_agreement_refused":true`).
   4. Generate briefings with the repo's device code and construct the proposal records (tests/darwin/owner_sign_fixtures.py),
      bound to the throwaway key. Require `check-transaction` payloads to equal tools/approval_enforce.py:signing_payload_bytes.
   5. Negative checks: non-terminal `sign` is refused and names the check, standing-application is refused (E4), a tampered
@@ -98,11 +98,9 @@ if [[ "${CHECK_H2}" -eq 1 ]]; then
     SIGN_OUT="$(/usr/bin/codesign -dvv "${BIN}" 2>&1)" || fail "codesign -dvv failed"
     printf '%s\n' "${SIGN_OUT}" | grep -Eq '^CodeDirectory .*flags=0x[0-9a-f]+\([^)]*runtime[^)]*\)' || fail "runtime flag missing"
     pass "codesign verifies and the runtime flag is present"
-    ENT="$(/usr/bin/codesign -d --entitlements :- "${BIN}" 2>/dev/null)" || fail "cannot read entitlements"
-    for forbidden in get-task-allow allow-dyld-environment-variables disable-library-validation allow-unsigned-executable-memory allow-jit; do
-        if printf '%s\n' "${ENT}" | grep -q "${forbidden}"; then fail "forbidden entitlement ${forbidden}"; fi
-    done
-    pass "none of get-task-allow / DYLD / library-validation / JIT entitlements present"
+    ENT="$(/usr/bin/codesign -d --entitlements - "${BIN}" 2>/dev/null)" || fail "cannot read entitlements"
+    [[ -z "${ENT}" ]] || fail "owner-sign binary must have zero entitlements"
+    pass "zero entitlements"
 fi
 
 echo "==> [3/6] Initializing a throwaway biometry-gated SE key (no Touch ID prompt)..."
@@ -114,7 +112,9 @@ VERIFY_JSON="$("${BIN}" verify-blob --blob "${BLOB}" --host "${HOST_KEY}")" || f
     || fail "init did not report consent_mode strict: ${INIT_JSON}"
 "${PYTHON}" -I -S -c 'import json,sys; sys.exit(0 if json.loads(sys.argv[1]).get("consent_mode") == "strict" else 1)' "${VERIFY_JSON}" \
     || fail "verify-blob did not report consent_mode strict: ${VERIFY_JSON}"
-pass "verify-blob (the SE key is the pinned, biometry-gated key; consent_mode is strict)"
+"${PYTHON}" -I -S -c 'import json,sys; sys.exit(0 if json.loads(sys.argv[1]).get("se_noninteractive_agreement_refused") is True else 1)' "${VERIFY_JSON}" \
+    || fail "verify-blob did not report that non-interactive agreement was refused: ${VERIFY_JSON}"
+pass "verify-blob (pinned SE public key; non-interactive agreement refused; consent_mode is strict)"
 
 echo "==> [4/6] Generating REAL proposals and briefings (repo device code) bound to the throwaway key..."
 "${PYTHON}" -I "${REPO_ROOT}/tests/darwin/owner_sign_fixtures.py" --out "${FX_DIR}" --signer "${SIGNER_KEY}"

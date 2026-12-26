@@ -3,11 +3,11 @@
 // License: GPL-3.0-or-later (see repository LICENSE).
 //
 // Scope of this build (see deploy/darwin/owner-sign/README.md for the full contract):
-//   * `sign` signs ONLY strict per-change approval records (verdict accept/reject/withdraw).
+//   * `sign` signs per-change approval records with either consent mode.
+//   * `sign-governance` signs governance records with a delegated key.
 //   * `check-transaction` is a read-only, key-less, TTY-less dry run that validates ANY record kind this helper
 //     understands (per-change, standing-enrollment active/revoked, safeguard-policy-update) and prints exactly what
-//     would be shown and signed. It never signs. Governance signing stays disabled (see cmdSign) until the operator
-//     rules on how the helper selects strict vs Design A consent mode.
+//     would be shown and signed. It never signs.
 //   * `standing-application` is refused permanently; the helper never signs as an AI covered-signer.
 
 import CoreGraphics
@@ -846,14 +846,23 @@ private func writeFileAtomic0600(_ path: String, data: Data, allowOverwrite: Boo
             if errno == EINTR { continue }
             throw SignerError.io("write failed for \(label): \(String(cString: strerror(errno)))")
         }
+        guard n != 0 else {
+            throw SignerError.io("write made no progress for \(label)")
+        }
         written += n
     }
     if fchmod(tmpFd, 0o600) != 0 {
         throw SignerError.io("fchmod 0600 failed for \(label)")
     }
     // Durability is checked, not assumed: F_FULLFSYNC, falling back to fsync only where the FS lacks F_FULLFSYNC.
-    if fcntl(tmpFd, F_FULLFSYNC) != 0 && fsync(tmpFd) != 0 {
-        throw SignerError.io("cannot flush \(label) to stable storage: \(String(cString: strerror(errno)))")
+    if fcntl(tmpFd, F_FULLFSYNC) != 0 {
+        let err = errno
+        guard err == ENOTSUP || err == EINVAL || err == ENOTTY else {
+            throw SignerError.io("F_FULLFSYNC failed for \(label): \(String(cString: strerror(err)))")
+        }
+        guard fsync(tmpFd) == 0 else {
+            throw SignerError.io("fsync failed for \(label): \(String(cString: strerror(errno)))")
+        }
     }
     if allowOverwrite {
         guard renameat(dirFd, tmpName, dirFd, leaf) == 0 else {
@@ -975,12 +984,34 @@ private struct KeyEnvelope {
     }
 }
 
-/// Loads the Secure Enclave key reference from the blob and proves it is the key the blob pins, without any user
-/// interaction (`interactionNotAllowed`). It then attempts one key agreement with interaction forbidden: a key that
-/// was enrolled WITHOUT the biometric access control (a downgrade) would complete that agreement silently, so a
-/// completed agreement is a refusal; the expected outcome is an authentication-required failure (LAError -1004 /
-/// errSecInteractionNotAllowed, spike 2026-12-10 §2.3).
-private func requireBiometricGatedSeKey(_ env: KeyEnvelope) throws {
+private func isInteractionNotAllowedError(_ error: NSError) -> Bool {
+    var current: NSError? = error
+    var seen = Set<ObjectIdentifier>()
+    while let err = current, seen.insert(ObjectIdentifier(err)).inserted {
+        if (err.domain == LAError.errorDomain && err.code == LAError.Code.notInteractive.rawValue)
+            || (err.domain == NSOSStatusErrorDomain && err.code == Int(errSecInteractionNotAllowed)) {
+            return true
+        }
+        current = err.userInfo[NSUnderlyingErrorKey] as? NSError
+    }
+    return false
+}
+
+private func requireNoninteractiveAgreementRefusal(_ agreement: () throws -> Void) throws {
+    do {
+        try agreement()
+    } catch {
+        let err = error as NSError
+        guard isInteractionNotAllowedError(err) else {
+            throw SignerError.crypto("Secure Enclave non-interactive check failed with unexpected error (\(err.domain):\(err.code)): \(err.localizedDescription)")
+        }
+        return
+    }
+    throw SignerError.policy("refused: the Secure Enclave key performed a key agreement with user interaction disabled")
+}
+
+/// Checks the pinned public key and requires an explicit interaction-not-allowed result from key agreement.
+private func requireNoninteractiveSeAgreementRefusal(_ env: KeyEnvelope) throws {
     let noUi = LAContext()
     noUi.interactionNotAllowed = true
     let ephPub = try P256.KeyAgreement.PublicKey(x963Representation: env.ephPubX963)
@@ -991,15 +1022,8 @@ private func requireBiometricGatedSeKey(_ env: KeyEnvelope) throws {
     guard sePriv.publicKey.x963Representation == env.sePubX963 else {
         throw SignerError.crypto("SE public key mismatch against key blob")
     }
-    var agreementCompleted = false
-    do {
+    try requireNoninteractiveAgreementRefusal {
         _ = try sePriv.sharedSecretFromKeyAgreement(with: ephPub)
-        agreementCompleted = true
-    } catch {
-        agreementCompleted = false
-    }
-    if agreementCompleted {
-        throw SignerError.policy("refused: the Secure Enclave key performed a key agreement with user interaction disabled; the blob's key is not biometry-gated (downgraded or substituted key)")
     }
 }
 
@@ -1030,6 +1054,33 @@ private func parentAndName(of pid: pid_t) -> (pid_t, String)? {
         ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXCOMLEN) + 1) { String(cString: $0) }
     }
     return (ppid, name)
+}
+
+private func requireNonSSHAncestry(startingAt pid: pid_t, lookup: (pid_t) -> (pid_t, String)?) throws {
+    var cur = pid
+    var hops = 0
+    while cur > 1 && hops < 128 {
+        guard let (parent, name) = lookup(cur) else {
+            throw consoleRefusal("ssh-ancestor", "cannot inspect ancestor process (pid \(cur))")
+        }
+        if name.hasPrefix("sshd") {
+            throw consoleRefusal("ssh-ancestor", "an ancestor process (pid \(cur), '\(name)') is sshd")
+        }
+        cur = parent
+        hops += 1
+    }
+    guard cur == 1 else {
+        throw consoleRefusal("ssh-ancestor", "process ancestry did not reach PID 1 within 128 hops")
+    }
+}
+
+private func requireLocalSecuritySession() throws {
+    var sid: SecuritySessionId = 0
+    var attrs: SessionAttributeBits = []
+    let status = SessionGetInfo(callerSecuritySession, &sid, &attrs)
+    guard status == errSessionSuccess, attrs.contains(.sessionHasGraphicAccess), !attrs.contains(.sessionIsRemote) else {
+        throw consoleRefusal("console-session", "security session is unavailable, lacks graphical access, or is remote")
+    }
 }
 
 private func requireLocalConsole() throws -> Int32 {
@@ -1065,18 +1116,10 @@ private func requireLocalConsole() throws -> Int32 {
         throw consoleRefusal("foreground-pgrp", "this process is not in the foreground process group of the terminal")
     }
     // Ancestry: an sshd ancestor means the whole process tree belongs to a remote login, even if the env was scrubbed.
-    var cur = getppid()
-    var hops = 0
-    while cur > 1 && hops < 32 {
-        guard let (parent, name) = parentAndName(of: cur) else { break }
-        if name.hasPrefix("sshd") {
-            throw consoleRefusal("ssh-ancestor", "an ancestor process (pid \(cur), '\(name)') is sshd")
-        }
-        cur = parent
-        hops += 1
-    }
+    try requireNonSSHAncestry(startingAt: getppid(), lookup: parentAndName)
     // Login-session check: only a GUI login session that is on the console and unlocked may approve. SSH logins,
     // launchd daemons and detached sessions have no window-server session at all.
+    try requireLocalSecuritySession()
     guard let sess = CGSessionCopyCurrentDictionary() as? [String: Any] else {
         throw consoleRefusal("console-session", "no window-server login session (SSH, launchd daemon or detached session)")
     }
@@ -1100,6 +1143,9 @@ private func writeAll(_ fd: Int32, _ text: String) throws {
         if n < 0 {
             if errno == EINTR { continue }
             throw SignerError.tty("failed writing to /dev/tty")
+        }
+        guard n != 0 else {
+            throw SignerError.tty("write made no progress on /dev/tty")
         }
         sent += n
     }
@@ -1791,6 +1837,7 @@ private func cmdInit(blobPath: String, hostKeyRaw: String, consentMode: ConsentM
     )
     let seedView = Data(bytesNoCopy: gSecretBuf, count: 32, deallocator: .none)
     let sealed = try AES.GCM.seal(seedView, using: symKey, authenticating: info)
+    wipeSecretBuf()
     guard let combined = sealed.combined else {
         throw SignerError.crypto("AES-GCM combined representation unavailable")
     }
@@ -1823,14 +1870,13 @@ private func cmdVerifyBlob(blobPath: String, hostKeyRaw: String) throws {
     let env = try KeyEnvelope.parse(raw, expectedHost: hostKey)
     _ = try P256.KeyAgreement.PublicKey(x963Representation: env.sePubX963)
     _ = try P256.KeyAgreement.PublicKey(x963Representation: env.ephPubX963)
-    // Checks the pinned SE public key and requires key agreement with interaction disabled to fail.
-    try requireBiometricGatedSeKey(env)
+    try requireNoninteractiveSeAgreementRefusal(env)
     let report: JsonValue = .object([
         "consent_mode": .string(env.consentMode.rawValue),
         "host": .string(env.host),
         "key_id": .string(env.keyId),
         "se_blob_bytes": .int(Int64(env.sePrivBlob.count)),
-        "se_key_biometry_gated": .bool(true),
+        "se_noninteractive_agreement_refused": .bool(true),
         "status": .string("valid"),
     ])
     print(try jcsSerialize(report))
@@ -1919,8 +1965,8 @@ private func runSigningCeremony(env: KeyEnvelope, tx: ValidatedTransaction, sign
         throw SignerError.policy("aborted by owner at TTY confirmation prompt")
     }
 
-    // 4. Prove (without UI) the blob's SE key is the pinned, biometry-gated key; only then raise Touch ID.
-    try requireBiometricGatedSeKey(env)
+    // 4. Require the pinned SE key to report that key agreement needs interaction before requesting Touch ID.
+    try requireNoninteractiveSeAgreementRefusal(env)
     let ctx = LAContext()
     ctx.touchIDAuthenticationAllowableReuseDuration = 0
     ctx.localizedFallbackTitle = ""

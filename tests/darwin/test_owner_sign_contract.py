@@ -144,6 +144,43 @@ def tearDownModule() -> None:  # noqa: N802
 
 
 class StaticAndParityTests(unittest.TestCase):
+    def test_init_wipes_seed_before_publication_even_after_sealing(self) -> None:
+        body = _swift_text().split("private func cmdInit(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("defer { wipeSecretBuf() }", body)
+        self.assertRegex(body, r"let sealed = try AES\.GCM\.seal\([^\n]*\)\n\s+wipeSecretBuf\(\)")
+
+    def test_ceremony_calls_the_checked_console_and_se_paths(self) -> None:
+        text = _swift_text()
+        console = text.split("private func requireLocalConsole(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("try requireNonSSHAncestry(startingAt: getppid(), lookup: parentAndName)", console)
+        self.assertIn("try requireLocalSecuritySession()\n    guard let sess = CGSessionCopyCurrentDictionary()", console)
+        for name in ("cmdVerifyBlob", "runSigningCeremony"):
+            body = text.split(f"private func {name}(", 1)[1].split("\n}\n", 1)[0]
+            self.assertIn("try requireNoninteractiveSeAgreementRefusal(env)", body)
+        se = text.split("private func requireNoninteractiveSeAgreementRefusal(", 1)[1].split("\n}\n", 1)[0]
+        self.assertRegex(se, r"try requireNoninteractiveAgreementRefusal \{\n\s+_ = try sePriv\.sharedSecretFromKeyAgreement")
+        self.assertIn('"se_noninteractive_agreement_refused": .bool(true)', text)
+        self.assertNotIn('"se_key_biometry_gated"', text)
+        self.assertIn('get("se_noninteractive_agreement_refused") is True', PROBE_SH.read_text(encoding="utf-8"))
+
+    def test_both_scripts_refuse_any_entitlement(self) -> None:
+        for path, variable in ((BUILD_SH, "ENTITLEMENTS"), (PROBE_SH, "ENT")):
+            text = path.read_text(encoding="utf-8")
+            pattern = (r"^if \[\[ [^\n]*\$\{ENTITLEMENTS\}[^\n]*\]\]; then\n.*?^fi$" if path == BUILD_SH
+                       else r"^    \[\[ [^\n]*\$\{ENT\}[^\n]*\]\] [^\n]*$")
+            match = re.search(pattern, text, re.M | re.S)
+            self.assertIsNotNone(match, path)
+            assert match is not None
+            # Execute only the gate with controlled codesign output. No builder, probe or signing code runs.
+            gate = 'fail() { printf "%s\\n" "$*" >&2; exit 1; }\n' + match[0]
+            for output, status in (("", 0), ("[Dict]\n  org.tendcf.test-only = true", 1)):
+                with self.subTest(script=path.name, entitlements=output):
+                    result = subprocess.run(
+                        ["bash", "-c", gate], env={**os.environ, variable: output},
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(result.returncode, status, result.stderr)
+
     def test_terminal_flush_failure_guard_precedes_confirmation(self) -> None:
         # Source check: the real path requires a local console and an SE-capable host.
         self.assertRegex(
@@ -280,9 +317,7 @@ class StaticAndParityTests(unittest.TestCase):
 
     def test_build_script_contract(self) -> None:
         text = BUILD_SH.read_text(encoding="utf-8")
-        for tok in ("--options runtime", "--force", "--sign -", "-warnings-as-errors", "--verify --strict", "get-task-allow",
-                    "allow-dyld-environment-variables", "disable-library-validation", "allow-jit", "allow-unsigned-executable-memory",
-                    "trap cleanup EXIT"):
+        for tok in ("--options runtime", "--force", "--sign -", "-warnings-as-errors", "--verify --strict", "trap cleanup EXIT"):
             with self.subTest(token=tok):
                 self.assertIn(tok, text)
         self.assertNotIn("|| true", text, "a codesign failure must never be masked")
@@ -1065,6 +1100,32 @@ class GovernanceTests(HelperBase):
     with a `delegated` key; `sign` and strict keys refuse them."""
 
     # ---- positive: real nonces, real validators, real device ---------------------------------------------------------
+    def test_r6_ordinary_developer_enrollment_with_expiry(self) -> None:
+        fx = FX.RealFixtures()
+        try:
+            rec = _enroll_active(fx, mode="wait-for-user", developer_mode=True)
+            self.assertEqual(rec["class"], "ordinary")
+            out = self.ok(self.check(rec))
+            self.assertIn("Developer Mode:   true", out["display_text"])
+            self.assertIn(f'Not After:        {rec["not_after"]}', out["display_text"])
+            signed = self.sign_placeholder_record(out)
+            with U1._env():
+                result = DV.enroll_standing_grant(fx.dev.state, record_bytes=signed, now=FX.NOW, **fx.dev._anc_kw())
+            self.assertEqual(result["grant_state"], "active")
+        finally:
+            fx.close()
+
+    def test_r6_developer_mode_requires_expiry_even_without_auto_approval(self) -> None:
+        for mode in ("wait-for-user", "standing-refusal"):
+            with self.subTest(mode=mode):
+                rec = _enroll_active(self.fx, grant_id=f"r6-{mode}", mode=mode, developer_mode=True)
+                self.ok(self.check(rec))
+                del rec["not_after"]
+                self.refused(self.check(rec), RC_POLICY, "not_after is required")
+                # The same modes allow omitting expiry when developer mode is off.
+                rec["developer_mode"] = False
+                self.ok(self.check(rec))
+
     def test_enrollment_effect_and_r9_disclosure_for_every_mode_and_class(self) -> None:
         effects = {
             "standing-approval": "applies covered {scope} changes on this host without a per-change yes",
@@ -1628,6 +1689,167 @@ class ConsoleRefusalTests(HelperBase):
 # -- hardening / build ---------------------------------------------------------------------------------------------------------
 
 
+@unittest.skipUnless(IS_DARWIN, "isolated Darwin Swift hardening tests")
+class HardeningFaultTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        work = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="tendcf-owner-faults-")))
+        source = _swift_text()
+        names = (
+            "enum SignerError", "func hexEncode", "func writeFileAtomic0600", "func writeAll",
+            "func isInteractionNotAllowedError", "func requireNoninteractiveAgreementRefusal",
+            "func consoleRefusal", "func requireNonSSHAncestry", "func requireLocalSecuritySession",
+        )
+        # Compile these production definitions with fault-injected system calls. No signer entry point, LAContext or SE code.
+        definitions = ["private " + name + source.split("private " + name, 1)[1].split("\n}\n", 1)[0] + "\n}" for name in names]
+        driver = work / "main.swift"
+        driver.write_text(
+            "import Darwin\nimport Foundation\nimport LocalAuthentication\nimport Security\n"
+            + next(line for line in source.splitlines() if line.startswith("private let kRenameExcl")) + "\n"
+            + "\n\n".join(definitions) + r'''
+
+private func expect(_ condition: Bool, _ why: String) {
+    if !condition { print(why); exit(1) }
+}
+
+private func refuses(_ code: Int32, _ message: String, _ operation: () throws -> Void) {
+    do { try operation(); print("expected refusal: \(message)"); exit(1) }
+    catch let error as SignerError {
+        expect(error.exitCode == code && error.description.contains(message), error.description)
+    } catch { print(error); exit(1) }
+}
+
+private var sessionStatus: OSStatus = errSessionSuccess
+private var sessionAttrs: SessionAttributeBits = [.sessionHasGraphicAccess]
+private func SessionGetInfo(_ session: SecuritySessionId, _ sid: UnsafeMutablePointer<SecuritySessionId>,
+                            _ attrs: UnsafeMutablePointer<SessionAttributeBits>) -> OSStatus {
+    expect(session == callerSecuritySession, "expected caller's session")
+    sid.pointee = 42
+    attrs.pointee = sessionAttrs
+    return sessionStatus
+}
+
+private var zeroWrite = false
+private var fullSyncError: Int32 = 0
+private var fallbackError: Int32 = 0
+private var fallbackCalls = 0
+private var fullSyncFd: Int32 = -1
+private func write(_ fd: Int32, _ bytes: UnsafeRawPointer, _ count: Int) -> Int {
+    if zeroWrite { zeroWrite = false; return 0 }
+    return Darwin.write(fd, bytes, count)
+}
+private func fcntl(_ fd: Int32, _ command: Int32) -> Int32 {
+    expect(command == F_FULLFSYNC, "expected F_FULLFSYNC")
+    fullSyncFd = fd
+    errno = fullSyncError
+    return fullSyncError == 0 ? 0 : -1
+}
+private func fsync(_ fd: Int32) -> Int32 {
+    if fd != fullSyncFd { return 0 } // directory flush
+    fallbackCalls += 1
+    errno = fallbackError
+    return fallbackError == 0 ? 0 : -1
+}
+
+private final class CyclicError: NSError, @unchecked Sendable {
+    private var reads = 0
+    override var userInfo: [String: Any] {
+        reads += 1
+        let next = reads < 3 ? self : NSError(domain: LAError.errorDomain, code: -1004)
+        return [NSUnderlyingErrorKey: next]
+    }
+}
+
+do {
+    switch CommandLine.arguments[1] {
+    case "agreement":
+        let la = NSError(domain: LAError.errorDomain, code: -1004)
+        let os = NSError(domain: NSOSStatusErrorDomain, code: -25308)
+        func wrap(_ underlying: NSError) -> NSError {
+            NSError(domain: "Wrapper", code: 1, userInfo: [NSUnderlyingErrorKey: underlying])
+        }
+        for reason in [la, os, wrap(wrap(la)), wrap(os)] {
+            try requireNoninteractiveAgreementRefusal { throw reason }
+        }
+        for reason in [NSError(domain: "Unrelated", code: -1004),
+                       NSError(domain: "Unrelated", code: -25308),
+                       NSError(domain: LAError.errorDomain, code: -1003),
+                       NSError(domain: NSOSStatusErrorDomain, code: Int(errSecAuthFailed)),
+                       wrap(NSError(domain: LAError.errorDomain, code: -1003))] {
+            refuses(7, "unexpected error (\(reason.domain):\(reason.code))") {
+                try requireNoninteractiveAgreementRefusal { throw reason }
+            }
+        }
+        expect(!isInteractionNotAllowedError(CyclicError(domain: "Wrapper", code: 1)), "cyclic error chain was accepted")
+        refuses(5, "performed a key agreement") { try requireNoninteractiveAgreementRefusal {} }
+    case "ancestry":
+        try requireNonSSHAncestry(startingAt: 129) { ($0 - 1, "shell") }
+        refuses(6, "cannot inspect ancestor") { try requireNonSSHAncestry(startingAt: 9) { _ in nil } }
+        refuses(6, "did not reach PID 1") { try requireNonSSHAncestry(startingAt: 130) { ($0 - 1, "shell") } }
+        refuses(6, "did not reach PID 1") { try requireNonSSHAncestry(startingAt: 2) { _ in (0, "shell") } }
+        refuses(6, "is sshd") { try requireNonSSHAncestry(startingAt: 129) { ($0 - 1, $0 == 2 ? "sshd" : "shell") } }
+    case "session":
+        try requireLocalSecuritySession()
+        sessionStatus = -1
+        refuses(6, "console-session") { try requireLocalSecuritySession() }
+        sessionStatus = errSessionSuccess
+        sessionAttrs = []
+        refuses(6, "console-session") { try requireLocalSecuritySession() }
+        sessionAttrs = [.sessionHasGraphicAccess, .sessionIsRemote]
+        refuses(6, "console-session") { try requireLocalSecuritySession() }
+    case "io":
+        let path = CommandLine.arguments[2]
+        func publish() throws { try writeFileAtomic0600(path, data: Data([1]), allowOverwrite: false, label: "fixture") }
+        fullSyncError = EIO
+        refuses(8, "F_FULLFSYNC failed") { try publish() }
+        expect(fallbackCalls == 0 && !FileManager.default.fileExists(atPath: path), "published or fell back after EIO")
+        for unsupported in [ENOTSUP, EINVAL, ENOTTY] {
+            fullSyncError = unsupported
+            let before = fallbackCalls
+            try publish()
+            expect(fallbackCalls == before + 1, "missing fsync fallback")
+            try FileManager.default.removeItem(atPath: path)
+        }
+        fallbackError = EIO
+        refuses(8, "fsync failed") { try publish() }
+        zeroWrite = true
+        refuses(8, "write made no progress") { try publish() }
+        zeroWrite = true
+        refuses(6, "write made no progress") { try writeAll(-1, "test") }
+        expect(!FileManager.default.fileExists(atPath: path), "partial fixture published")
+    default:
+        exit(2)
+    }
+} catch { print(error); exit(1) }
+''',
+            encoding="utf-8",
+        )
+        cls.binary = work / "fault-tests"
+        cls.out = work / "fixture.bin"
+        build = subprocess.run(
+            ["swiftc", "-warnings-as-errors", "-o", str(cls.binary), str(driver)],
+            text=True, capture_output=True, check=False, timeout=60,
+        )
+        if build.returncode:
+            raise AssertionError(build.stderr)
+
+    def _run_fault_cases(self, case: str) -> None:
+        result = subprocess.run([str(self.binary), case, str(self.out)], capture_output=True, text=True, check=False, timeout=3)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_noninteractive_agreement_refuses_unrelated_errors(self) -> None:
+        self._run_fault_cases("agreement")
+
+    def test_ancestor_walk_refuses_lookup_failure_or_exhaustion(self) -> None:
+        self._run_fault_cases("ancestry")
+
+    def test_security_session_requires_success_graphics_and_locality(self) -> None:
+        self._run_fault_cases("session")
+
+    def test_output_refuses_io_faults_and_zero_writes(self) -> None:
+        self._run_fault_cases("io")
+
+
 class HardeningTests(HelperBase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -1656,17 +1878,16 @@ class HardeningTests(HelperBase):
         res = self.run_helper(*self._check_args(), env=_clean_env(DYLD_LIBRARY_PATH="/nonexistent-tendcf-dyld"))
         self.assertIn(res.rc, (0, RC_HARDEN), res.err)
 
-    def test_codesign_hardened_runtime_and_no_dangerous_entitlements(self) -> None:
+    def test_codesign_hardened_runtime_and_zero_entitlements(self) -> None:
         info = subprocess.run(["/usr/bin/codesign", "-dvv", str(self.binary)], capture_output=True, text=True, check=False)
         self.assertEqual(info.returncode, 0, info.stderr)
         self.assertRegex(info.stderr, r"flags=0x[0-9a-f]+\([^)]*\bruntime\b")
         self.assertIn("Identifier=org.tendcf.owner-sign", info.stderr)
         ver = subprocess.run(["/usr/bin/codesign", "--verify", "--strict", "--verbose=2", str(self.binary)], capture_output=True, text=True, check=False)
         self.assertEqual(ver.returncode, 0, ver.stderr)
-        ent = subprocess.run(["/usr/bin/codesign", "-d", "--entitlements", ":-", str(self.binary)], capture_output=True, text=True, check=False)
+        ent = subprocess.run(["/usr/bin/codesign", "-d", "--entitlements", "-", str(self.binary)], capture_output=True, text=True, check=False)
         self.assertEqual(ent.returncode, 0, ent.stderr)
-        for forbidden in ("get-task-allow", "allow-dyld-environment-variables", "disable-library-validation", "allow-unsigned-executable-memory", "allow-jit"):
-            self.assertNotIn(forbidden, ent.stdout)
+        self.assertEqual(ent.stdout, "")
         # Control: the unhardened build is NOT hardened-runtime signed, so the check above can fail.
         un = subprocess.run(["/usr/bin/codesign", "-dvv", str(self.unhardened)], capture_output=True, text=True, check=False)
         self.assertNotRegex(un.stderr, r"flags=0x[0-9a-f]+\([^)]*\bruntime\b")
@@ -1699,7 +1920,7 @@ class SecureEnclaveOptInTests(HelperBase):
                 self.assertEqual(ver.rc, 0, ver.err)
                 self.assertEqual(ver.json()["key_id"], key_id)
                 self.assertEqual(ver.json()["consent_mode"], mode)
-                self.assertTrue(ver.json()["se_key_biometry_gated"])
+                self.assertIs(ver.json()["se_noninteractive_agreement_refused"], True)
                 self.assertNotEqual(self.run_helper("verify-blob", "--blob", str(blob), "--host", "ed25519:" + "8" * 64).rc, 0)
                 self.assertNotEqual(self.run_helper("init", "--blob", str(blob), "--host", HOST, "--consent-mode", mode).rc, 0)
 

@@ -114,11 +114,11 @@ class RealFixtures:
 
 def enrollment_active_record(
     dev: Any, *, grant_id: str = "ai-pilot-1", signer: str = OWNER_KEY,
-    mode: str = "standing-approval", grant_class: str = "ordinary", hold_seconds: int | None = None,
+    mode: str = "standing-approval", grant_class: str = "ordinary", hold_seconds: int | None = None, developer_mode: bool = False,
 ) -> dict[str, Any]:
     """Unsigned active standing-enrollment record built from a nonce the real device issued."""
     not_after = None
-    if mode in ("standing-approval", "hold-window"):
+    if developer_mode or mode in ("standing-approval", "hold-window"):
         not_after = (NOW + datetime.timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
     en = DV.issue_enrollment_nonce_for_device(
         dev.state,
@@ -126,8 +126,8 @@ def enrollment_active_record(
         mode=mode,
         covered_signers=(U1.ADVISOR_KEY,),
         grant_class=grant_class,
-        developer_mode=False,
-        ceremony_level=grant_class,
+        developer_mode=developer_mode,
+        ceremony_level="privileged" if developer_mode else grant_class,
         hold_seconds=hold_seconds,
         not_after=not_after,
         now=NOW,
@@ -146,7 +146,7 @@ def enrollment_active_record(
         "mode": mode,
         "covered_signers": [U1.ADVISOR_KEY],
         "class": grant_class,
-        "developer_mode": False,
+        "developer_mode": developer_mode,
     }
     if hold_seconds is not None:
         record["hold_seconds"] = hold_seconds

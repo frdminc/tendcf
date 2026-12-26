@@ -76,22 +76,14 @@ if ! printf '%s\n' "${SIGN_INFO}" | grep -Eq '^CodeDirectory .*flags=0x[0-9a-f]+
     exit 1
 fi
 
-if ! ENTITLEMENTS="$(/usr/bin/codesign -d --entitlements :- "${TMP_BIN}" 2>/dev/null)"; then
+if ! ENTITLEMENTS="$(/usr/bin/codesign -d --entitlements - "${TMP_BIN}" 2>/dev/null)"; then
     echo "REFUSED: codesign could not dump the entitlements of the built binary" >&2
     exit 1
 fi
-for forbidden in \
-    "com.apple.security.get-task-allow" \
-    "com.apple.security.cs.allow-dyld-environment-variables" \
-    "com.apple.security.cs.disable-library-validation" \
-    "com.apple.security.cs.allow-unsigned-executable-memory" \
-    "com.apple.security.cs.allow-jit"
-do
-    if printf '%s\n' "${ENTITLEMENTS}" | grep -q "${forbidden}"; then
-        echo "REFUSED: forbidden entitlement '${forbidden}' present on binary" >&2
-        exit 1
-    fi
-done
+if [[ -n "${ENTITLEMENTS}" ]]; then
+    echo "REFUSED: owner-sign binary must have zero entitlements" >&2
+    exit 1
+fi
 
 chmod 0755 "${TMP_BIN}"
 mv -f "${TMP_BIN}" "${OUT}"
