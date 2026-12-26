@@ -17,7 +17,7 @@ import Foundation
 import LocalAuthentication
 import Security
 
-private let kBlobFormatVersion: Int64 = 1
+private let kBlobFormatVersion: Int64 = 2
 private let kBlobPurpose = "tendcf-v11-owner-ed25519-se-wrap"
 private let kMaxInputBytes = 16 * 1024 * 1024 // 16 MiB hard cap
 private let kMaxJsonDepth = 64
@@ -876,7 +876,17 @@ private func writeFileAtomic0600(_ path: String, data: Data, allowOverwrite: Boo
 
 // MARK: - SE key envelope (Ruling A Branch A1)
 
+/// Consent mode fixed at key creation (operator ruling 2026-12-25, MEDIUM-5, Option 1). It is bound into the key blob's
+/// HKDF sharedInfo and AES-GCM AAD, so editing it in the blob JSON makes the seed fail to unwrap.
+///  - strict:    the key signs per-change approvals only (`sign`). `sign-governance` refuses it.
+///  - delegated: the key may also sign owner-authenticated governance records (`sign-governance`), Design A (map §12 items 2, 9).
+private enum ConsentMode: String {
+    case strict
+    case delegated
+}
+
 private struct KeyEnvelope {
+    let consentMode: ConsentMode
     let host: String
     let keyId: String
     let sePubX963: Data
@@ -886,13 +896,14 @@ private struct KeyEnvelope {
     let sealedCombined: Data
 
     func aadAndInfo() -> Data {
-        let s = "tendcf-owner-key-v\(kBlobFormatVersion)\u{0}\(kBlobPurpose)\u{0}\(host)\u{0}\(keyId)\u{0}\(hexEncode(sePubX963))\u{0}\(hexEncode(ephPubX963))"
+        let s = "tendcf-owner-key-v\(kBlobFormatVersion)\u{0}\(kBlobPurpose)\u{0}\(consentMode.rawValue)\u{0}\(host)\u{0}\(keyId)\u{0}\(hexEncode(sePubX963))\u{0}\(hexEncode(ephPubX963))"
         return Data(s.utf8)
     }
 
     func toCanonicalJson() throws -> Data {
         let obj: JsonValue = .object([
             "aes_gcm_combined_b64": .string(sealedCombined.base64EncodedString()),
+            "consent_mode": .string(consentMode.rawValue),
             "ephemeral_public_key_x963_b64": .string(ephPubX963.base64EncodedString()),
             "format_version": .int(kBlobFormatVersion),
             "host": .string(host),
@@ -911,15 +922,19 @@ private struct KeyEnvelope {
             throw SignerError.policy("key blob root must be a JSON object")
         }
         let expectedKeys: Set<String> = [
-            "format_version", "purpose", "host", "key_id",
+            "format_version", "purpose", "consent_mode", "host", "key_id",
             "se_public_key_x963_b64", "se_private_key_blob_b64",
             "ephemeral_public_key_x963_b64", "salt_b64", "aes_gcm_combined_b64",
         ]
+        // Version first, so a format-1 blob (no consent_mode) is reported as an old format, not as "missing fields".
+        guard obj["format_version"]?.asInt == kBlobFormatVersion else {
+            throw SignerError.policy("unsupported key blob format_version (this helper reads format \(kBlobFormatVersion), which records a fixed consent_mode; re-create the key with 'init --consent-mode strict|delegated')")
+        }
         guard Set(obj.keys) == expectedKeys else {
             throw SignerError.policy("key blob contains unexpected or missing fields")
         }
-        guard obj["format_version"]?.asInt == kBlobFormatVersion else {
-            throw SignerError.policy("unsupported key blob format_version")
+        guard let modeRaw = obj["consent_mode"]?.asString, let mode = ConsentMode(rawValue: modeRaw) else {
+            throw SignerError.policy("key blob consent_mode must be 'strict' or 'delegated'")
         }
         guard obj["purpose"]?.asString == kBlobPurpose else {
             throw SignerError.policy("unexpected key blob purpose")
@@ -948,6 +963,7 @@ private struct KeyEnvelope {
             throw SignerError.policy("key blob sealed ciphertext has unexpected length")
         }
         return KeyEnvelope(
+            consentMode: mode,
             host: blobHost,
             keyId: keyId,
             sePubX963: sePub,
@@ -1113,9 +1129,10 @@ private enum TxKind: String {
     case enrollmentRevoked = "standing-enrollment-revoked"
     case safeguardUpdate = "safeguard-policy-update"
 
-    /// `sign` signs strict per-change records only. Governance kinds are validated and displayed by
-    /// `check-transaction` but not signed until the operator rules on consent-mode selection.
-    var signingPermitted: Bool { return self == .perChange }
+    /// Which subcommand signs this kind: `sign` for per-change records, `sign-governance` for the governance kinds.
+    var requiredSubcommand: String { return self == .perChange ? "sign" : "sign-governance" }
+    /// `sign` accepts either mode; `sign-governance` requires a `delegated` key.
+    var requiredConsentMode: String { return self == .perChange ? "strict-or-delegated" : "delegated" }
 }
 
 private struct ValidatedTransaction {
@@ -1237,7 +1254,7 @@ private func validateTransaction(
         }
         return try validateEnrollment(prop: prop, propCanon: propCanon, expectedHost: expectedHost, expectedSigner: expectedSigner)
     case "standing-application":
-        throw SignerError.policy("E4 refused: 'standing-application' records are never signed by the owner helper (they are produced by the enrolled covered-signer under its grant)")
+        throw standingApplicationRefusal()
     default:
         throw SignerError.policy("E4 refused: unsupported record kind '\(displayEscape(recordKind, escapeBackslash: true))'")
     }
@@ -1700,7 +1717,7 @@ private func assembleSignedRecord(_ record: [String: JsonValue], signature: Stri
 
 // MARK: - Subcommands
 
-private func cmdInit(blobPath: String, hostKeyRaw: String) throws {
+private func cmdInit(blobPath: String, hostKeyRaw: String, consentMode: ConsentMode) throws {
     let hostKey = try validateEd25519KeyId(hostKeyRaw, label: "--host")
     guard SecureEnclave.isAvailable else {
         throw SignerError.crypto("Secure Enclave is not available on this host")
@@ -1736,6 +1753,7 @@ private func cmdInit(blobPath: String, hostKeyRaw: String) throws {
     let sePubData = sePriv.publicKey.x963Representation
     let ephPubData = ephPriv.publicKey.x963Representation
     let envStub = KeyEnvelope(
+        consentMode: consentMode,
         host: hostKey,
         keyId: derivedKeyId,
         sePubX963: sePubData,
@@ -1758,6 +1776,7 @@ private func cmdInit(blobPath: String, hostKeyRaw: String) throws {
         throw SignerError.crypto("AES-GCM combined representation unavailable")
     }
     let finalEnv = KeyEnvelope(
+        consentMode: consentMode,
         host: hostKey,
         keyId: derivedKeyId,
         sePubX963: sePubData,
@@ -1771,6 +1790,7 @@ private func cmdInit(blobPath: String, hostKeyRaw: String) throws {
 
     let report: JsonValue = .object([
         "blob_path": .string(blobPath),
+        "consent_mode": .string(consentMode.rawValue),
         "host": .string(hostKey),
         "key_id": .string(derivedKeyId),
         "status": .string("initialized"),
@@ -1787,6 +1807,7 @@ private func cmdVerifyBlob(blobPath: String, hostKeyRaw: String) throws {
     // Loads the SE key reference from the blob, proves it is the pinned key, and proves it is biometry-gated (no UI).
     try requireBiometricGatedSeKey(env)
     let report: JsonValue = .object([
+        "consent_mode": .string(env.consentMode.rawValue),
         "host": .string(env.host),
         "key_id": .string(env.keyId),
         "se_blob_bytes": .int(Int64(env.sePrivBlob.count)),
@@ -1813,7 +1834,9 @@ private func cmdCheckTransaction(hostKeyRaw: String, signerKeyRaw: String, propo
         "display_text": .string(tx.displayText),
         "kind": .string(tx.kind.rawValue),
         "placeholder_signature": .string(kPlaceholderSignature),
-        "sign_permitted": .bool(tx.kind.signingPermitted),
+        "required_consent_mode": .string(tx.kind.requiredConsentMode),
+        "required_subcommand": .string(tx.kind.requiredSubcommand),
+        "sign_permitted": .bool(true),
         "signed_record_with_placeholder_signature": .string(String(decoding: placeholderRecord, as: UTF8.self)),
         "signing_payload_hex": .string(hexEncode(tx.signingPayload)),
         "touch_id_reason": .string(tx.touchIdReason),
@@ -1822,40 +1845,42 @@ private func cmdCheckTransaction(hostKeyRaw: String, signerKeyRaw: String, propo
     print(try jcsSerialize(.object(out)))
 }
 
-private let kGovernanceSignRefusal =
-    "governance records (standing-enrollment, safeguard-policy-update) are validated and displayed by 'check-transaction' "
-    + "but this helper does not sign them yet: how the helper selects strict per-change vs Design A delegated consent mode is an "
-    + "open operator decision (PR #231). Standing-application is refused permanently."
+private func standingApplicationRefusal() -> SignerError {
+    return SignerError.policy("E4 refused: 'standing-application' records are never signed by the owner helper (they are produced by the enrolled covered-signer under its grant)")
+}
 
-private func cmdSign(
-    blobPath: String,
-    hostKeyRaw: String,
-    signerKeyRaw: String,
-    proposalPath: String,
-    briefingPath: String?,
-    outPath: String
-) throws {
-    let hostKey = try validateEd25519KeyId(hostKeyRaw, label: "--host")
-    let signerKey = try validateEd25519KeyId(signerKeyRaw, label: "--signer")
+private enum RecordClass {
+    case perChange
+    case governance
+}
 
-    // 1. Validate inputs fail-closed BEFORE opening TTY or touching Secure Enclave
-    let blobBytes = try readRegularFileNoFollow(blobPath, label: "key blob", requirePrivate: true)
-    let env = try KeyEnvelope.parse(blobBytes, expectedHost: hostKey)
-    guard env.keyId == signerKey else {
-        throw SignerError.policy("key blob key_id does not match --signer")
+/// Classifies a proposal by `record_kind` (or the safeguard update's `kind`) without validating the rest, so each signing
+/// subcommand can refuse the wrong class before any other work. `standing-application` is refused here for every caller.
+private func classifyRecord(_ proposalBytes: Data) throws -> RecordClass {
+    let (propVal, _) = try parseStrictCanonicalJcs(proposalBytes, label: "proposal")
+    guard let prop = propVal.asObject else {
+        throw SignerError.policy("proposal root must be a JSON object")
     }
-    let proposalBytes = try readRegularFileNoFollow(proposalPath, label: "proposal")
-    let briefingBytes = try briefingPath.map { try readRegularFileNoFollow($0, label: "briefing") }
-    let tx = try validateTransaction(
-        proposalBytes: proposalBytes,
-        briefingBytes: briefingBytes,
-        expectedHost: hostKey,
-        expectedSigner: signerKey
-    )
-    guard tx.kind.signingPermitted else {
-        throw SignerError.policy(kGovernanceSignRefusal)
+    if prop["record_kind"] == nil, prop["kind"]?.asString == kSafeguardUpdateKind {
+        return .governance
     }
+    let recordKind = prop["record_kind"]?.asString ?? ""
+    switch recordKind {
+    case "per-change":
+        return .perChange
+    case "standing-enrollment":
+        return .governance
+    case "standing-application":
+        throw standingApplicationRefusal()
+    default:
+        throw SignerError.policy("E4 refused: unsupported record kind '\(displayEscape(recordKind, escapeBackslash: true))'")
+    }
+}
 
+/// Steps shared by both signing subcommands, run only after the blob and the transaction validated: console check,
+/// escaped complete display + typed confirmation, biometry-gated SE proof, Touch ID, unwrap, sign, self-verify, atomic
+/// no-clobber write. Returns nothing; the caller prints its own report.
+private func runSigningCeremony(env: KeyEnvelope, tx: ValidatedTransaction, signerKey: String, outPath: String) throws {
     // 2. Enforce owner-attended foreground console TTY (refuse piped/background/SSH/agent sessions)
     let ttyFd = try requireLocalConsole()
     defer { close(ttyFd) }
@@ -1933,6 +1958,38 @@ private func cmdSign(
 
     let signedJson = try assembleSignedRecord(tx.record, signature: sigStr)
     try writeFileAtomic0600(outPath, data: signedJson, allowOverwrite: false, label: "signed approval record")
+}
+
+private func cmdSign(
+    blobPath: String,
+    hostKeyRaw: String,
+    signerKeyRaw: String,
+    proposalPath: String,
+    briefingPath: String?,
+    outPath: String
+) throws {
+    let hostKey = try validateEd25519KeyId(hostKeyRaw, label: "--host")
+    let signerKey = try validateEd25519KeyId(signerKeyRaw, label: "--signer")
+
+    // Validate inputs fail-closed BEFORE opening the TTY or touching the Secure Enclave. A strict or a delegated key may
+    // sign per-change records; governance records are only signed by `sign-governance` with a delegated key.
+    let blobBytes = try readRegularFileNoFollow(blobPath, label: "key blob", requirePrivate: true)
+    let env = try KeyEnvelope.parse(blobBytes, expectedHost: hostKey)
+    guard env.keyId == signerKey else {
+        throw SignerError.policy("key blob key_id does not match --signer")
+    }
+    let proposalBytes = try readRegularFileNoFollow(proposalPath, label: "proposal")
+    guard try classifyRecord(proposalBytes) == .perChange else {
+        throw SignerError.policy("'sign' signs per-change approval records only; governance records (standing-enrollment, safeguard-policy-update) are signed by 'sign-governance' with a key created by 'init --consent-mode delegated' (a strict key refuses them)")
+    }
+    let briefingBytes = try briefingPath.map { try readRegularFileNoFollow($0, label: "briefing") }
+    let tx = try validateTransaction(
+        proposalBytes: proposalBytes,
+        briefingBytes: briefingBytes,
+        expectedHost: hostKey,
+        expectedSigner: signerKey
+    )
+    try runSigningCeremony(env: env, tx: tx, signerKey: signerKey, outPath: outPath)
 
     let report: JsonValue = .object([
         "briefing_sha256": tx.briefingSha256.map { .string($0) } ?? .null,
@@ -1943,6 +2000,48 @@ private func cmdSign(
         "verdict": tx.record["verdict"] ?? .null,
     ])
     print(try jcsSerialize(report))
+}
+
+private func cmdSignGovernance(
+    blobPath: String,
+    hostKeyRaw: String,
+    signerKeyRaw: String,
+    proposalPath: String,
+    outPath: String
+) throws {
+    let hostKey = try validateEd25519KeyId(hostKeyRaw, label: "--host")
+    let signerKey = try validateEd25519KeyId(signerKeyRaw, label: "--signer")
+
+    let blobBytes = try readRegularFileNoFollow(blobPath, label: "key blob", requirePrivate: true)
+    let env = try KeyEnvelope.parse(blobBytes, expectedHost: hostKey)
+    guard env.keyId == signerKey else {
+        throw SignerError.policy("key blob key_id does not match --signer")
+    }
+    guard env.consentMode == .delegated else {
+        throw SignerError.policy("refused: this key was created with consent mode 'strict', and a strict owner key cannot sign governance records; Design A governance requires enrolling a new owner key with 'init --consent-mode delegated'")
+    }
+    let proposalBytes = try readRegularFileNoFollow(proposalPath, label: "proposal")
+    guard try classifyRecord(proposalBytes) == .governance else {
+        throw SignerError.policy("'sign-governance' signs governance records only (standing-enrollment active/revoked, safeguard-policy-update); per-change approvals are signed by 'sign'")
+    }
+    let tx = try validateTransaction(
+        proposalBytes: proposalBytes,
+        briefingBytes: nil,
+        expectedHost: hostKey,
+        expectedSigner: signerKey
+    )
+    try runSigningCeremony(env: env, tx: tx, signerKey: signerKey, outPath: outPath)
+
+    var out: [String: JsonValue] = [
+        "kind": .string(tx.kind.rawValue),
+        "out_path": .string(outPath),
+        "signer": .string(signerKey),
+        "status": .string("signed"),
+    ]
+    for k in ["grant_id", "grant_state", "generation", "nonce", "host_id"] {
+        if let v = tx.record[k] { out[k] = v }
+    }
+    print(try jcsSerialize(.object(out)))
 }
 
 // MARK: - CLI argument parsing
@@ -1975,18 +2074,22 @@ private func runMain() throws {
     try installHardeningGuards()
     let args = Array(CommandLine.arguments.dropFirst())
     guard let sub = args.first else {
-        throw SignerError.usage("subcommand required: init | verify-blob | check-transaction | sign")
+        throw SignerError.usage("subcommand required: init | verify-blob | check-transaction | sign | sign-governance")
     }
     let rest = Array(args.dropFirst())
     switch sub {
     case "init":
         let flags = try parseFlagMap(rest)
-        guard Set(flags.keys) == ["--blob", "--host"] else {
-            throw SignerError.usage("init accepts strictly --blob PATH --host ed25519:<hex>")
+        guard Set(flags.keys) == ["--blob", "--host", "--consent-mode"] else {
+            throw SignerError.usage("init accepts strictly --blob PATH --host ed25519:<hex> --consent-mode strict|delegated")
+        }
+        guard let mode = ConsentMode(rawValue: try requireFlag(flags, "--consent-mode")) else {
+            throw SignerError.usage("--consent-mode must be exactly 'strict' or 'delegated'")
         }
         try cmdInit(
             blobPath: try requireFlag(flags, "--blob"),
-            hostKeyRaw: try requireFlag(flags, "--host")
+            hostKeyRaw: try requireFlag(flags, "--host"),
+            consentMode: mode
         )
     case "verify-blob":
         let flags = try parseFlagMap(rest)
@@ -2024,8 +2127,20 @@ private func runMain() throws {
             briefingPath: flags["--briefing"],
             outPath: try requireFlag(flags, "--out")
         )
+    case "sign-governance":
+        let flags = try parseFlagMap(rest)
+        guard Set(flags.keys) == ["--blob", "--host", "--signer", "--proposal", "--out"] else {
+            throw SignerError.usage("sign-governance accepts strictly --blob --host --signer --proposal --out (governance records take no --briefing)")
+        }
+        try cmdSignGovernance(
+            blobPath: try requireFlag(flags, "--blob"),
+            hostKeyRaw: try requireFlag(flags, "--host"),
+            signerKeyRaw: try requireFlag(flags, "--signer"),
+            proposalPath: try requireFlag(flags, "--proposal"),
+            outPath: try requireFlag(flags, "--out")
+        )
     default:
-        throw SignerError.usage("unknown subcommand '\(displayEscape(sub, escapeBackslash: true))' (expected: init | verify-blob | check-transaction | sign)")
+        throw SignerError.usage("unknown subcommand '\(displayEscape(sub, escapeBackslash: true))' (expected: init | verify-blob | check-transaction | sign | sign-governance)")
     }
 }
 

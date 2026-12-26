@@ -157,10 +157,31 @@ class StaticAndParityTests(unittest.TestCase):
             # policy
             "check-transaction", "E4 refused", "kUnicode14SafeRangesFlat", "kR9DisclosureText", "precomposedStringWithCanonicalMapping",
             "N6/E10 refused", "N2 refused", "tendcf-safeguard-policy-update-v1",
+            # consent mode (MEDIUM-5, Option 1)
+            "sign-governance", "--consent-mode", "consent_mode", "ConsentMode", "runSigningCeremony", "classifyRecord",
         ]
         for tok in required:
             with self.subTest(token=tok):
                 self.assertIn(tok, text)
+
+    def test_consent_mode_is_cryptographically_bound_and_versioned(self) -> None:
+        """The mode is part of HKDF sharedInfo AND the AES-GCM AAD (one string, `aadAndInfo`), so editing it in the blob JSON makes
+        the seed unwrap fail. Static check only: proving it at runtime needs the Secure Enclave key (operator-run)."""
+        text = _swift_text()
+        m = re.search(r"func aadAndInfo\(\) -> Data \{(.*?)\n    \}", text, re.S)
+        self.assertIsNotNone(m)
+        assert m is not None
+        body = m.group(1)
+        self.assertIn("consentMode.rawValue", body)
+        self.assertLess(body.index("kBlobPurpose"), body.index("consentMode.rawValue"))
+        self.assertLess(body.index("consentMode.rawValue"), body.index("(host)"))
+        # the same string feeds both the key derivation and the AEAD authentication, in `init` and in the signing ceremony
+        self.assertEqual(text.count("sharedInfo: info"), 2)
+        self.assertEqual(text.count("authenticating: info"), 2)
+        self.assertEqual(text.count("let info = envStub.aadAndInfo()") + text.count("let info = env.aadAndInfo()"), 2)
+        self.assertRegex(text, r"kBlobFormatVersion: Int64 = 2\b")
+        self.assertIn('"consent_mode": .string(consentMode.rawValue)', text)  # in the canonical blob JSON
+        self.assertEqual(text.count('"consent_mode": .string('), 3)  # blob JSON, `init` report, `verify-blob` report
 
     def test_forbidden_tokens_absent(self) -> None:
         text = _swift_text()
@@ -359,16 +380,27 @@ class HelperBase(unittest.TestCase):
         self.assertEqual(text.count(out["placeholder_signature"]), 1)
         return text.replace(out["placeholder_signature"], sig).encode()
 
-    def synthetic_blob(self, signer: str = OWNER, host: str = HOST, mode: int = 0o600) -> Path:
+    def synthetic_blob(
+        self,
+        signer: str = OWNER,
+        host: str = HOST,
+        mode: int = 0o600,
+        consent: str = "strict",
+        overrides: dict[str, Any] | None = None,
+        drop: tuple[str, ...] = (),
+    ) -> Path:
         """A structurally valid but cryptographically meaningless key blob. It holds no key; `sign` can never get past it."""
         def b64(n: int) -> str:
             return base64.b64encode(bytes([7]) * n).decode()
 
-        blob = {
-            "format_version": 1, "purpose": "tendcf-v11-owner-ed25519-se-wrap", "host": host, "key_id": signer,
+        blob: dict[str, Any] = {
+            "format_version": 2, "purpose": "tendcf-v11-owner-ed25519-se-wrap", "consent_mode": consent, "host": host, "key_id": signer,
             "se_public_key_x963_b64": b64(65), "se_private_key_blob_b64": b64(40), "ephemeral_public_key_x963_b64": b64(65),
             "salt_b64": b64(32), "aes_gcm_combined_b64": b64(12 + 32 + 16),
         }
+        blob.update(overrides or {})
+        for k in drop:
+            blob.pop(k)
         p = self._path(".blob.json")
         p.write_bytes(jcs(blob))
         p.chmod(mode)
@@ -384,6 +416,11 @@ class HelperBase(unittest.TestCase):
             args += ["--briefing", str(bp)]
         return args
 
+    def gov_args(self, blob: Path, rec: dict[str, Any], out: Path, *, signer: str = OWNER, host: str = HOST) -> list[str]:
+        pp = self._path(".proposal.json")
+        pp.write_bytes(jcs(rec))
+        return ["sign-governance", "--blob", str(blob), "--host", host, "--signer", signer, "--proposal", str(pp), "--out", str(out)]
+
 
 # -- positive: payload and assembled records equal what the repo's own tools produce ------------------------------------
 
@@ -396,6 +433,7 @@ class PerChangePositiveTests(HelperBase):
                 out = self.ok(self.check(rec, brief))
                 self.assertEqual(out["kind"], "per-change")
                 self.assertTrue(out["sign_permitted"])
+                self.assertEqual((out["required_subcommand"], out["required_consent_mode"]), ("sign", "strict-or-delegated"))
                 self.assertEqual(out["confirm_phrase"], rec["verdict"])
                 self.assertEqual(out["briefing_sha256"], rec["briefing_sha256"])
                 # The payload the helper would sign is exactly what the validator verifies against.
@@ -750,7 +788,14 @@ class StrictJsonTests(HelperBase):
             (("check-transaction", "--host", HOST, "--signer", OWNER, "--proposal", "/x", "--bogus", "1"), "check-transaction accepts"),
             (("sign", "--host", HOST), "sign accepts"),
             (("init", "--blob", "/x", "--host", HOST, "--extra", "1"), "init accepts strictly"),
+            (("init", "--blob", "/x", "--host", HOST), "init accepts strictly"),  # --consent-mode is required
+            (("init", "--blob", "/x", "--host", HOST, "--consent-mode", "bogus"), "--consent-mode must be exactly"),
+            (("init", "--blob", "/x", "--host", HOST, "--consent-mode", "Strict"), "--consent-mode must be exactly"),
+            (("init", "--blob", "/x", "--host", HOST, "--consent-mode", ""), "missing required flag --consent-mode"),
             (("verify-blob", "--blob", "/x"), "verify-blob accepts strictly"),
+            (("sign-governance", "--host", HOST), "sign-governance accepts strictly"),
+            (("sign-governance", "--blob", "/x", "--host", HOST, "--signer", OWNER, "--proposal", "/x", "--out", "/x", "--briefing", "/x"),
+             "sign-governance accepts strictly"),
         ):
             with self.subTest(args=args):
                 self.refused(self.run_helper(*args), RC_USAGE, needle)
@@ -944,7 +989,8 @@ SAFEGUARD_NEGATIVES: list[tuple[str, Gov, str]] = [
 
 
 class GovernanceTests(HelperBase):
-    """Governance records are validated, displayed and given a payload by `check-transaction`; `sign` refuses them."""
+    """Governance records are validated, displayed and given a payload by `check-transaction`, and signed only by `sign-governance`
+    with a `delegated` key; `sign` and strict keys refuse them."""
 
     # ---- positive: real nonces, real validators, real device ---------------------------------------------------------
     def test_active_enrollment_payload_signs_to_what_the_real_device_accepts(self) -> None:
@@ -953,7 +999,8 @@ class GovernanceTests(HelperBase):
             rec = _enroll_active(fx)
             out = self.ok(self.check(rec))
             self.assertEqual(out["kind"], "standing-enrollment-active")
-            self.assertFalse(out["sign_permitted"])
+            self.assertTrue(out["sign_permitted"])
+            self.assertEqual((out["required_subcommand"], out["required_consent_mode"]), ("sign-governance", "delegated"))
             self.assertEqual(bytes.fromhex(out["signing_payload_hex"]), AE.signing_payload_bytes({**rec, "signature": PLACEHOLDER}))
             signed = self.sign_placeholder_record(out)
             AE.validate_approval_record_shape(json.loads(signed))
@@ -977,7 +1024,8 @@ class GovernanceTests(HelperBase):
             rec = FX.enrollment_revoked_record()
             out = self.ok(self.check(rec))
             self.assertEqual(out["kind"], "standing-enrollment-revoked")
-            self.assertFalse(out["sign_permitted"])
+            self.assertTrue(out["sign_permitted"])
+            self.assertEqual((out["required_subcommand"], out["required_consent_mode"]), ("sign-governance", "delegated"))
             self.assertEqual(bytes.fromhex(out["signing_payload_hex"]), AE.signing_payload_bytes({**rec, "signature": PLACEHOLDER}))
             signed = self.sign_placeholder_record(out)
             AE.validate_approval_record_shape(json.loads(signed))
@@ -996,7 +1044,8 @@ class GovernanceTests(HelperBase):
                     doc = _safeguard(fx, disabled=disabled)
                     out = self.ok(self.check(doc))
                     self.assertEqual(out["kind"], "safeguard-policy-update")
-                    self.assertFalse(out["sign_permitted"])
+                    self.assertTrue(out["sign_permitted"])
+                    self.assertEqual((out["required_subcommand"], out["required_consent_mode"]), ("sign-governance", "delegated"))
                     self.assertEqual(bytes.fromhex(out["signing_payload_hex"]), V11C.canonical_safeguard_update_payload(doc))
                     if any(c in V11C.SAFEGUARD_R9_CATEGORIES for c in disabled):
                         self.assertIn(V11C.SAFEGUARD_R9_DISCLOSURE_TEXT, out["display_text"])
@@ -1076,22 +1125,106 @@ class GovernanceTests(HelperBase):
         self.refused(self.check({"kind": "something-else"}, signer=OWNER), RC_POLICY, "E4 refused: unsupported record kind")
 
     # ---- `sign` refuses governance records before any console or Secure Enclave step ----------------------------------------
-    def test_sign_refuses_governance_kinds_and_writes_nothing(self) -> None:
+    def _governance_records(self, fx: FX.RealFixtures) -> tuple[tuple[str, dict[str, Any]], ...]:
+        return (("active", _enroll_active(fx)), ("revoked", FX.enrollment_revoked_record()), ("safeguard", _safeguard(fx)))
+
+    # ---- `sign`: per-change only, for either key mode -------------------------------------------------------------------------
+    def test_sign_refuses_governance_kinds_for_either_key_mode_and_writes_nothing(self) -> None:
         fx = FX.RealFixtures()
         try:
-            blob = self.synthetic_blob()
-            for label, rec in (("active", _enroll_active(fx)), ("revoked", FX.enrollment_revoked_record()), ("safeguard", _safeguard(fx))):
+            rec_pc, brief_pc = self.fx.per_change("update-accept")
+            for mode in ("strict", "delegated"):
+                blob = self.synthetic_blob(consent=mode)
+                for label, rec in self._governance_records(fx):
+                    with self.subTest(mode=mode, kind=label):
+                        out = self.work / f"out-{mode}-{label}.json"
+                        res = self.run_helper(*self.sign_args(blob, rec, None, out))
+                        self.refused(res, RC_POLICY, "'sign-governance'")
+                        self.assertIn("a strict key refuses them", res.err)
+                        self.assertFalse(out.exists())
+                        # even with a briefing alongside, the class check refuses first (policy, not usage)
+                        self.refused(self.run_helper(*self.sign_args(blob, rec, brief_pc, out)), RC_POLICY, "'sign-governance'")
+                        self.assertFalse(out.exists())
+        finally:
+            fx.close()
+
+    def test_sign_accepts_either_key_mode_for_per_change_up_to_the_console_check(self) -> None:
+        rec, brief = self.fx.per_change("update-accept")
+        for mode in ("strict", "delegated"):
+            with self.subTest(mode=mode):
+                out = self.work / f"out-pc-{mode}.json"
+                res = self.run_helper(*self.sign_args(self.synthetic_blob(consent=mode), rec, brief, out))
+                self.assertEqual(res.rc, RC_TTY, res.err)
+                self.assertIn("refused by check '", res.err)
+                self.assertEqual(res.out, "")
+                self.assertFalse(out.exists())
+
+    def test_sign_refuses_standing_application_for_either_key_mode(self) -> None:
+        rec = {"schema_version": 11, "record_kind": "standing-application", "host": HOST, "signer": OWNER, "sig_alg": "ed25519"}
+        for mode in ("strict", "delegated"):
+            with self.subTest(mode=mode):
+                out = self.work / f"out-app-{mode}.json"
+                self.refused(self.run_helper(*self.sign_args(self.synthetic_blob(consent=mode), rec, None, out)), RC_POLICY, "E4 refused")
+                self.assertFalse(out.exists())
+
+    # ---- `sign-governance`: delegated keys only, governance records only -----------------------------------------------------
+    def test_sign_governance_refuses_a_strict_key_before_the_console_check(self) -> None:
+        fx = FX.RealFixtures()
+        try:
+            blob = self.synthetic_blob(consent="strict")
+            rec_pc, _ = self.fx.per_change("update-accept")
+            for label, rec in (*self._governance_records(fx), ("per-change", rec_pc)):
                 with self.subTest(kind=label):
-                    out = self.work / f"out-{label}.json"
-                    self.refused(self.run_helper(*self.sign_args(blob, rec, None, out)), RC_POLICY, "does not sign them yet")
+                    out = self.work / f"out-gov-strict-{label}.json"
+                    res = self.run_helper(*self.gov_args(blob, rec, out))
+                    self.refused(res, RC_POLICY, "a strict owner key cannot sign governance records")
+                    self.assertIn("init --consent-mode delegated", res.err)
+                    self.assertNotIn("refused by check '", res.err)  # policy gate, not the console check
                     self.assertFalse(out.exists())
         finally:
             fx.close()
 
-    def test_sign_refuses_standing_application(self) -> None:
-        out = self.work / "out-app.json"
-        rec = {"schema_version": 11, "record_kind": "standing-application", "host": HOST, "signer": OWNER, "sig_alg": "ed25519"}
-        self.refused(self.run_helper(*self.sign_args(self.synthetic_blob(), rec, None, out)), RC_POLICY, "E4 refused")
+    def test_sign_governance_with_a_delegated_key_validates_then_reaches_the_console_check(self) -> None:
+        fx = FX.RealFixtures()
+        try:
+            blob = self.synthetic_blob(consent="delegated")
+            for label, rec in self._governance_records(fx):
+                with self.subTest(kind=label):
+                    out = self.work / f"out-gov-deleg-{label}.json"
+                    res = self.run_helper(*self.gov_args(blob, rec, out))
+                    # exit 6 and a named console check: blob, consent mode, class and the full transaction validation all passed
+                    self.assertEqual(res.rc, RC_TTY, res.err)
+                    self.assertIn("refused by check '", res.err)
+                    self.assertNotIn("consent mode", res.err)
+                    self.assertEqual(res.out, "")
+                    self.assertFalse(out.exists())
+            # control: the validation really runs first; a malformed governance record is a policy refusal, not a console refusal
+            bad = _safeguard(fx)
+            bad["sig_alg"] = "rsa"
+            out = self.work / "out-gov-bad.json"
+            self.refused(self.run_helper(*self.gov_args(blob, bad, out)), RC_POLICY, "sig_alg")
+            self.assertFalse(out.exists())
+        finally:
+            fx.close()
+
+    def test_sign_governance_refuses_per_change_and_standing_application(self) -> None:
+        rec_pc, _ = self.fx.per_change("update-accept")
+        blob = self.synthetic_blob(consent="delegated")
+        out = self.work / "out-gov-wrong.json"
+        self.refused(self.run_helper(*self.gov_args(blob, rec_pc, out)), RC_POLICY, "'sign-governance' signs governance records only")
+        self.assertFalse(out.exists())
+        app = {"schema_version": 11, "record_kind": "standing-application", "host": HOST, "signer": OWNER, "sig_alg": "ed25519"}
+        self.refused(self.run_helper(*self.gov_args(blob, app, out)), RC_POLICY, "E4 refused")
+        self.assertFalse(out.exists())
+
+    def test_sign_governance_blob_gates(self) -> None:
+        rec = FX.enrollment_revoked_record()
+        out = self.work / "out-gov-gates.json"
+        self.refused(self.run_helper(*self.gov_args(self.synthetic_blob(consent="delegated", mode=0o644), rec, out)), RC_IO, "accessible by group/others")
+        self.refused(self.run_helper(*self.gov_args(self.synthetic_blob(consent="delegated", signer="ed25519:" + "5" * 64), rec, out)), RC_POLICY,
+                     "key blob key_id does not match --signer")
+        self.refused(self.run_helper(*self.gov_args(self.synthetic_blob(consent="delegated", host="ed25519:" + "6" * 64), rec, out)), RC_POLICY,
+                     "key blob host mismatch")
         self.assertFalse(out.exists())
 
 
@@ -1113,7 +1246,7 @@ class SignGateTests(HelperBase):
                      "key blob host mismatch")
         good = json.loads(self.synthetic_blob().read_bytes())
         for name, doc in (("extra", {**good, "x": 1}), ("missing", {k: v for k, v in good.items() if k != "salt_b64"}),
-                          ("version", {**good, "format_version": 2}), ("purpose", {**good, "purpose": "other"})):
+                          ("version-3", {**good, "format_version": 3}), ("purpose", {**good, "purpose": "other"})):
             with self.subTest(blob=name):
                 p = self._path(".blob.json")
                 p.write_bytes(jcs(doc))
@@ -1122,6 +1255,30 @@ class SignGateTests(HelperBase):
                 self.assertEqual(res.rc, RC_POLICY, res.err)
                 self.assertEqual(res.out, "")
         self.assertFalse(out.exists())
+
+    def test_blob_consent_mode_and_format_version_are_enforced(self) -> None:
+        """format_version 2 carries a required consent_mode; a format-1 blob, or any other value or type, never parses."""
+        rec, brief = self.fx.per_change("update-accept")
+        out = self.work / "never-consent.json"
+        cases = [
+            ("v1-without-mode", self.synthetic_blob(overrides={"format_version": 1}, drop=("consent_mode",)), "unsupported key blob format_version"),
+            ("v1-with-mode", self.synthetic_blob(overrides={"format_version": 1}), "unsupported key blob format_version"),
+            ("missing-mode", self.synthetic_blob(drop=("consent_mode",)), "unexpected or missing fields"),
+        ]
+        for bad in ("Strict", "DELEGATED", "", "both", "strict ", 1, None, True, ["strict"]):
+            cases.append((f"mode-{bad!r}", self.synthetic_blob(overrides={"consent_mode": bad}), "consent_mode must be 'strict' or 'delegated'"))
+        for name, blob, needle in cases:
+            with self.subTest(blob=name):
+                self.refused(self.run_helper(*self.sign_args(blob, rec, brief, out)), RC_POLICY, needle)
+                self.assertFalse(out.exists())
+                # the same parser guards sign-governance (a delegated-looking blob that is malformed is refused as a blob)
+                self.refused(self.run_helper(*self.gov_args(blob, FX.enrollment_revoked_record(), out)), RC_POLICY, needle)
+                self.assertFalse(out.exists())
+        # control: both valid modes parse and get past the blob gate (they stop at the console check, not the blob check)
+        for mode in ("strict", "delegated"):
+            res = self.run_helper(*self.sign_args(self.synthetic_blob(consent=mode), rec, brief, out))
+            self.assertEqual(res.rc, RC_TTY, res.err)
+            self.assertIn("refused by check '", res.err)
 
     def test_validation_runs_before_the_console_check(self) -> None:
         rec, brief = self.fx.per_change("update-accept")
@@ -1401,18 +1558,23 @@ class HardeningTests(HelperBase):
 @unittest.skipUnless(IS_DARWIN and RUN_SE, "set TENDCF_OWNER_SIGN_RUN_SE_TESTS=1 on the operator's Mac; creates a THROWAWAY Secure Enclave key")
 class SecureEnclaveOptInTests(HelperBase):
     def test_init_verify_blob_and_no_overwrite(self) -> None:
-        blob = self.work / "throwaway.blob.json"
-        res = self.run_helper("init", "--blob", str(blob), "--host", HOST)
-        self.assertEqual(res.rc, 0, res.err)
-        key_id = res.json()["key_id"]
-        self.assertRegex(key_id, r"^ed25519:[0-9a-f]{64}$")
-        self.assertEqual(stat.S_IMODE(blob.stat().st_mode), 0o600)
-        ver = self.run_helper("verify-blob", "--blob", str(blob), "--host", HOST)
-        self.assertEqual(ver.rc, 0, ver.err)
-        self.assertEqual(ver.json()["key_id"], key_id)
-        self.assertTrue(ver.json()["se_key_biometry_gated"])
-        self.assertNotEqual(self.run_helper("verify-blob", "--blob", str(blob), "--host", "ed25519:" + "8" * 64).rc, 0)
-        self.assertNotEqual(self.run_helper("init", "--blob", str(blob), "--host", HOST).rc, 0)
+        for mode in ("strict", "delegated"):
+            with self.subTest(mode=mode):
+                blob = self.work / f"throwaway-{mode}.blob.json"
+                res = self.run_helper("init", "--blob", str(blob), "--host", HOST, "--consent-mode", mode)
+                self.assertEqual(res.rc, 0, res.err)
+                self.assertEqual(res.json()["consent_mode"], mode)
+                key_id = res.json()["key_id"]
+                self.assertRegex(key_id, r"^ed25519:[0-9a-f]{64}$")
+                self.assertEqual(stat.S_IMODE(blob.stat().st_mode), 0o600)
+                self.assertEqual(json.loads(blob.read_bytes())["consent_mode"], mode)
+                ver = self.run_helper("verify-blob", "--blob", str(blob), "--host", HOST)
+                self.assertEqual(ver.rc, 0, ver.err)
+                self.assertEqual(ver.json()["key_id"], key_id)
+                self.assertEqual(ver.json()["consent_mode"], mode)
+                self.assertTrue(ver.json()["se_key_biometry_gated"])
+                self.assertNotEqual(self.run_helper("verify-blob", "--blob", str(blob), "--host", "ed25519:" + "8" * 64).rc, 0)
+                self.assertNotEqual(self.run_helper("init", "--blob", str(blob), "--host", HOST, "--consent-mode", mode).rc, 0)
 
 
 if __name__ == "__main__":

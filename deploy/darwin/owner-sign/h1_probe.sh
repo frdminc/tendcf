@@ -31,11 +31,12 @@ Steps (all in one mktemp -d, deleted on exit; unprivileged):
   2. H2 on the exact binary: `codesign --verify --strict`, the runtime flag, no forbidden entitlements, a DYLD_INSERT_LIBRARIES
      sentinel dylib that must not load into the helper (positive control: it does load into an unhardened program), and, unless
      --skip-lldb, `lldb -p` against the live helper (it must refuse to be attached; positive control: a get-task-allow program).
-  3. Create a throwaway biometry-gated Secure Enclave key (`init`) and re-check it (`verify-blob`).
+  3. Create a throwaway biometry-gated Secure Enclave key (`init --consent-mode strict`) and re-check it (`verify-blob`, which
+     must report `"consent_mode":"strict"`).
   4. Generate REAL proposals and briefings with the repo's own device code (tests/darwin/owner_sign_fixtures.py), bound to the
      throwaway key, and require `check-transaction` payloads to equal tools/approval_enforce.py:signing_payload_bytes.
   5. Negative checks: non-terminal `sign` is refused and names the check, standing-application is refused (E4), a tampered
-     briefing is refused (N2).
+     briefing is refused (N2), and `sign-governance` refuses the strict throwaway key (exit 5, nothing written).
   6. H1(a) (unless --non-interactive-h2-only): `sign` a first-adoption `accept`. Read the briefing on the terminal, type `accept`,
      and touch the sensor. Confirm macOS offers NO "Use Password" fallback. The signed record must pass BOTH
      approval_enforce.validate_approval_record_shape and verify_record_signature.
@@ -105,11 +106,15 @@ if [[ "${CHECK_H2}" -eq 1 ]]; then
 fi
 
 echo "==> [3/6] Initializing a throwaway biometry-gated SE key (no Touch ID prompt)..."
-INIT_JSON="$("${BIN}" init --blob "${BLOB}" --host "${HOST_KEY}")" || fail "init failed"
+INIT_JSON="$("${BIN}" init --blob "${BLOB}" --host "${HOST_KEY}" --consent-mode strict)" || fail "init failed"
 SIGNER_KEY="$("${PYTHON}" -I -S -c 'import json,sys; print(json.loads(sys.argv[1])["key_id"])' "${INIT_JSON}")"
 pass "throwaway key ${SIGNER_KEY}"
-"${BIN}" verify-blob --blob "${BLOB}" --host "${HOST_KEY}" >/dev/null || fail "verify-blob failed"
-pass "verify-blob (the SE key is the pinned, biometry-gated key)"
+VERIFY_JSON="$("${BIN}" verify-blob --blob "${BLOB}" --host "${HOST_KEY}")" || fail "verify-blob failed"
+"${PYTHON}" -I -S -c 'import json,sys; sys.exit(0 if json.loads(sys.argv[1]).get("consent_mode") == "strict" else 1)' "${INIT_JSON}" \
+    || fail "init did not report consent_mode strict: ${INIT_JSON}"
+"${PYTHON}" -I -S -c 'import json,sys; sys.exit(0 if json.loads(sys.argv[1]).get("consent_mode") == "strict" else 1)' "${VERIFY_JSON}" \
+    || fail "verify-blob did not report consent_mode strict: ${VERIFY_JSON}"
+pass "verify-blob (the SE key is the pinned, biometry-gated key; consent_mode is strict)"
 
 echo "==> [4/6] Generating REAL proposals and briefings (repo device code) bound to the throwaway key..."
 "${PYTHON}" -I "${REPO_ROOT}/tests/darwin/owner_sign_fixtures.py" --out "${FX_DIR}" --signer "${SIGNER_KEY}"
@@ -270,6 +275,25 @@ with tempfile.TemporaryDirectory(dir=fxdir) as d:
         print("FAIL: tampered briefing was not refused:", r.returncode, r.stderr); sys.exit(1)
     print("  PASS: tampered briefing refused (N2):", r.stderr.strip().splitlines()[0])
 PY
+
+# MEDIUM-5: a strict owner key never signs governance records. Use a REAL governance record (a revoked standing-enrollment from the
+# repo's fixtures, bound to the throwaway signer) so the refusal is the consent-mode refusal, not a validation failure.
+GOV_PROPOSAL="${FX_DIR}/gov-revoke.proposal.json"
+"${PYTHON}" -I - "${REPO_ROOT}" "${SIGNER_KEY}" "${GOV_PROPOSAL}" <<'PY' || fail "could not build the governance fixture"
+import importlib.util, sys
+repo, signer, out = sys.argv[1:4]
+spec = importlib.util.spec_from_file_location("fx", repo + "/tests/darwin/owner_sign_fixtures.py")
+fx = importlib.util.module_from_spec(spec); sys.modules["fx"] = fx; spec.loader.exec_module(fx)
+open(out, "wb").write(fx.jcs(fx.enrollment_revoked_record(signer=signer)))
+PY
+GOV_OUT="${TMPDIR_WORK}/never-written-governance.json"
+GOV_RC=0
+GOV_MSG="$("${BIN}" sign-governance --blob "${BLOB}" --host "${HOST_KEY}" --signer "${SIGNER_KEY}" \
+    --proposal "${GOV_PROPOSAL}" --out "${GOV_OUT}" 2>&1 </dev/null)" || GOV_RC=$?
+[[ "${GOV_RC}" -eq 5 ]] || fail "expected rc 5 (policy refusal) for sign-governance with a strict key, got ${GOV_RC}: ${GOV_MSG}"
+printf '%s\n' "${GOV_MSG}" | grep -q "consent mode 'strict'" || fail "the refusal did not name the strict consent mode: ${GOV_MSG}"
+[[ ! -e "${GOV_OUT}" ]] || fail "an output file was written by a refused sign-governance"
+pass "sign-governance refused the strict key (exit 5, nothing written)"
 
 if [[ "${INTERACTIVE}" -eq 0 ]]; then
     echo "==> [6/6] Skipping the interactive Touch ID check (--non-interactive-h2-only)"
