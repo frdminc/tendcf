@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Contract tests for `deploy/darwin/owner-sign/tendcf-owner-sign` (PR #231, map §12 Ruling A Branch A1).
 
-Three layers, each judged by the repo's REAL validators and REAL tool output (never hand-made look-alikes):
+Three layers, using the repo's validators, device-issued briefings and nonces, and constructed records:
 
 1. Static / parity (any OS): the helper's embedded Unicode-14 range table, R9 disclosure text and display-gap enums equal
    `tools/v11_contract.py`; the real-tool fixtures are accepted by `tools/approval_enforce.py` (shape AND signature).
@@ -17,9 +17,11 @@ Three layers, each judged by the repo's REAL validators and REAL tool output (ne
 
 from __future__ import annotations
 
+import ast
 import base64
 import concurrent.futures
 import copy
+import io
 import fcntl
 import hashlib
 import itertools
@@ -37,8 +39,10 @@ import termios
 import time
 import unicodedata
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any, Callable
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
@@ -140,6 +144,54 @@ def tearDownModule() -> None:  # noqa: N802
 
 
 class StaticAndParityTests(unittest.TestCase):
+    def test_terminal_flush_failure_guard_precedes_confirmation(self) -> None:
+        # Source check: the real path requires a local console and an SE-capable host.
+        self.assertRegex(
+            _swift_text(),
+            r'guard tcflush\(ttyFd, TCIFLUSH\) == 0 else \{\n'
+            r'\s+throw SignerError\.tty\([^\n]*\)\n\s+\}\n'
+            r'\s+try writeAll\(ttyFd, "Type ',
+        )
+
+    def test_debugger_probe_accepts_only_affirmative_attach_denial(self) -> None:
+        # Run the embedded Python's decision logic with synthetic LLDB results. Never launch the probe or LLDB.
+        driver = next(
+            block.split("\nPY", 1)[0]
+            for block in PROBE_SH.read_text(encoding="utf-8").split("<<'PY'")[1:]
+            if "def lldb_attaches(" in block
+        ).split("\n", 1)[1]
+        tree = ast.parse(driver)
+        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)]
+        ns = {"re": re, "subprocess": subprocess, "sys": sys}
+        exec(compile(ast.Module(body=functions, type_ignores=[]), str(PROBE_SH), "exec"), ns)
+        cases = (
+            (0, "Process 42 stopped\n", "", "attached", 1),
+            (1, "Process 42 stopped\n", "error: detach failed", "attached", 1),
+            (0, "Process 43 stopped\n", "", "inconclusive", 3),
+            (1, "", "error: attach failed: attach failed (Not allowed to attach to process.)", "denied", None),
+            (0, "", "error: attach failed: Not allowed to attach to process.", "inconclusive", 3),
+            (1, "", "error: attach failed: no such process", "inconclusive", 3),
+            (1, "", "error: attach failed: an unknown error", "inconclusive", 3),
+            (0, "", "", "inconclusive", 3),
+        )
+        for rc, stdout, stderr, expected, exit_code in cases:
+            with self.subTest(rc=rc, stdout=stdout, stderr=stderr):
+                with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], rc, stdout, stderr)):
+                    outcome, text = ns["lldb_attaches"](42)
+                self.assertEqual(outcome, expected)
+                with redirect_stdout(io.StringIO()) as output:
+                    if exit_code is None:
+                        ns["report_lldb_denial"](outcome, text)
+                        self.assertIn("PASS", output.getvalue())
+                    else:
+                        with self.assertRaises(SystemExit) as caught:
+                            ns["report_lldb_denial"](outcome, text)
+                        self.assertEqual(caught.exception.code, exit_code)
+                        self.assertNotIn("PASS", output.getvalue())
+        for exc in (FileNotFoundError("lldb"), subprocess.TimeoutExpired(["lldb"], 120)):
+            with patch.object(subprocess, "run", side_effect=exc):
+                self.assertEqual(ns["lldb_attaches"](42)[0], "inconclusive")
+
     def test_required_tokens_present(self) -> None:
         text = _swift_text()
         required = [
@@ -436,6 +488,11 @@ class PerChangePositiveTests(HelperBase):
                 self.assertEqual((out["required_subcommand"], out["required_consent_mode"]), ("sign", "strict-or-delegated"))
                 self.assertEqual(out["confirm_phrase"], rec["verdict"])
                 self.assertEqual(out["briefing_sha256"], rec["briefing_sha256"])
+                self.assertEqual(
+                    out["touch_id_reason"],
+                    f'tendcf {rec["verdict"]} {brief["host_id"]} v{brief["new_release_version"]}'
+                    f' prop={rec["proposed_sha256"][7:19]} nonce={rec["nonce"][:12]} brief={rec["briefing_sha256"][7:19]}',
+                )
                 # The payload the helper would sign is exactly what the validator verifies against.
                 self.assertEqual(bytes.fromhex(out["signing_payload_hex"]), AE.signing_payload_bytes({**rec, "signature": PLACEHOLDER}))
                 signed = self.sign_placeholder_record(out)
@@ -444,6 +501,21 @@ class PerChangePositiveTests(HelperBase):
                 AE.verify_record_signature(parsed)
                 # Byte-identical to the repo's own signing path (deterministic Ed25519 over canonical bytes).
                 self.assertEqual(signed, U1._H._sign_approval_record(rec, SEED))
+
+    def test_per_change_prompt_at_maximum_field_lengths(self) -> None:
+        rec, brief = self.fx.per_change("update-accept")
+        brief["host_id"] = "h" * 128
+        brief["new_release_version"] = 2**53 - 1
+        rec["nonce"] = "\\" * 128
+        rec["briefing_sha256"] = AE.canonical_sha256(brief)
+        reason = self.ok(self.check(rec, brief))["touch_id_reason"]
+        escaped_nonce = "\\" * 24
+        self.assertEqual(
+            reason,
+            f'tendcf accept {brief["host_id"]} v{brief["new_release_version"]}'
+            f' prop={rec["proposed_sha256"][7:19]} nonce={escaped_nonce} brief={rec["briefing_sha256"][7:19]}',
+        )
+        self.assertLessEqual(len(reason.encode()), 384)
 
     def test_display_shows_what_is_being_signed(self) -> None:
         rec, brief = self.fx.per_change("update-reject")
@@ -993,6 +1065,54 @@ class GovernanceTests(HelperBase):
     with a `delegated` key; `sign` and strict keys refuse them."""
 
     # ---- positive: real nonces, real validators, real device ---------------------------------------------------------
+    def test_enrollment_effect_and_r9_disclosure_for_every_mode_and_class(self) -> None:
+        effects = {
+            "standing-approval": "applies covered {scope} changes on this host without a per-change yes",
+            "hold-window": "shows covered {scope} changes on this host and applies them after 173 s unless the owner refuses first",
+            "wait-for-user": "holds covered {scope} changes on this host until the owner answers per change",
+            "standing-refusal": "refuses covered {scope} changes on this host",
+        }
+        for mode, grant_class in itertools.product(effects, ("ordinary", "privileged", "baseline")):
+            with self.subTest(mode=mode, grant_class=grant_class):
+                hold_seconds = 173 if mode == "hold-window" else None
+                rec = _enroll_active(self.fx, grant_id=f"{mode}-{grant_class}", mode=mode,
+                                     grant_class=grant_class, hold_seconds=hold_seconds)
+                out = self.ok(self.check(rec))
+                summary = out["display_text"].split("FULL CANONICAL RECORD", 1)[0].splitlines()
+                self.assertIn(f'Mode:             {mode}' + (" (hold 173 s)" if hold_seconds else ""), summary)
+                self.assertIn(f"Class:            {grant_class}", summary)
+                self.assertIn(
+                    f"Effect:           {effects[mode].format(scope=grant_class)} while this grant is active",
+                    summary,
+                )
+                r9 = next((line for line in summary if line.startswith("R9 DISCLOSURE:")), "")
+                self.assertIn("delegates root-equivalent authority to its covered signers", r9)
+                self.assertIn("Already applied changes survive revocation or expiry.", r9)
+                AE.validate_approval_record_shape(json.loads(self.sign_placeholder_record(out)))
+
+    def test_governance_prompt_at_maximum_field_lengths(self) -> None:
+        grant_id = "g" * 63
+        generation = 2**53 - 1
+        active = _enroll_active(self.fx, grant_id=grant_id)
+        active.update(generation=generation, nonce="\\" * 128)
+        revoked = FX.enrollment_revoked_record(grant_id=grant_id, generation=generation)
+        disabled = tuple(sorted(V11C.SAFEGUARD_OPTOUTABLE_CATEGORIES))
+        update = _safeguard(self.fx, disabled=disabled, max_entries=1000, max_domains=64)
+        update["host_id"] = "h" * 128
+        host_prefix = HOST[8:20]
+        escaped_nonce = "\\" * 24
+        for record, expected in (
+            (active, f"tendcf enroll {grant_id} gen={generation} host={host_prefix} nonce={escaped_nonce}"),
+            (revoked, f"tendcf revoke {grant_id} gen={generation} host={host_prefix}"),
+            (update, f'tendcf safeguards {update["host_id"]} nonce={update["nonce"][:12]}'
+                     f' off={",".join(disabled)} max_entries=1000 max_domains=64'
+                     f' r9_disclosure_sha256={update["r9_disclosure_sha256"]}'),
+        ):
+            with self.subTest(kind=record.get("grant_state", "safeguard-policy-update")):
+                reason = self.ok(self.check(record))["touch_id_reason"]
+                self.assertEqual(reason, expected)
+                self.assertLessEqual(len(reason.encode()), 384)
+
     def test_active_enrollment_payload_signs_to_what_the_real_device_accepts(self) -> None:
         fx = FX.RealFixtures()
         try:
@@ -1001,6 +1121,8 @@ class GovernanceTests(HelperBase):
             self.assertEqual(out["kind"], "standing-enrollment-active")
             self.assertTrue(out["sign_permitted"])
             self.assertEqual((out["required_subcommand"], out["required_consent_mode"]), ("sign-governance", "delegated"))
+            self.assertEqual(out["touch_id_reason"], f'tendcf enroll {rec["grant_id"]} gen={rec["generation"]}'
+                             f' host={HOST[8:20]} nonce={rec["nonce"][:12]}')
             self.assertEqual(bytes.fromhex(out["signing_payload_hex"]), AE.signing_payload_bytes({**rec, "signature": PLACEHOLDER}))
             signed = self.sign_placeholder_record(out)
             AE.validate_approval_record_shape(json.loads(signed))
@@ -1026,6 +1148,7 @@ class GovernanceTests(HelperBase):
             self.assertEqual(out["kind"], "standing-enrollment-revoked")
             self.assertTrue(out["sign_permitted"])
             self.assertEqual((out["required_subcommand"], out["required_consent_mode"]), ("sign-governance", "delegated"))
+            self.assertEqual(out["touch_id_reason"], f'tendcf revoke {rec["grant_id"]} gen={rec["generation"]} host={HOST[8:20]}')
             self.assertEqual(bytes.fromhex(out["signing_payload_hex"]), AE.signing_payload_bytes({**rec, "signature": PLACEHOLDER}))
             signed = self.sign_placeholder_record(out)
             AE.validate_approval_record_shape(json.loads(signed))
@@ -1047,8 +1170,12 @@ class GovernanceTests(HelperBase):
                     self.assertTrue(out["sign_permitted"])
                     self.assertEqual((out["required_subcommand"], out["required_consent_mode"]), ("sign-governance", "delegated"))
                     self.assertEqual(bytes.fromhex(out["signing_payload_hex"]), V11C.canonical_safeguard_update_payload(doc))
-                    if any(c in V11C.SAFEGUARD_R9_CATEGORIES for c in disabled):
+                    summary = "off=" + ",".join(disabled) if disabled else "all-on"
+                    reason = f'tendcf safeguards {doc["host_id"]} nonce={doc["nonce"][:12]} {summary} max_entries=10 max_domains=2'
+                    if "r9_disclosure_sha256" in doc:
+                        reason += f' r9_disclosure_sha256={doc["r9_disclosure_sha256"]}'
                         self.assertIn(V11C.SAFEGUARD_R9_DISCLOSURE_TEXT, out["display_text"])
+                    self.assertEqual(out["touch_id_reason"], reason)
                     # Negative control: signed by a key that is not the owner -> the same real device refuses.
                     wrong = self.sign_placeholder_record(out, seed=bytes([0x43]) * 32)
                     with U1._env(), self.assertRaises(DV.DeviceValidateError):
@@ -1263,17 +1390,17 @@ class SignGateTests(HelperBase):
         cases = [
             ("v1-without-mode", self.synthetic_blob(overrides={"format_version": 1}, drop=("consent_mode",)), "unsupported key blob format_version"),
             ("v1-with-mode", self.synthetic_blob(overrides={"format_version": 1}), "unsupported key blob format_version"),
-            ("missing-mode", self.synthetic_blob(drop=("consent_mode",)), "unexpected or missing fields"),
+            ("missing-mode", self.synthetic_blob(drop=("consent_mode",)), "consent_mode is required"),
         ]
         for bad in ("Strict", "DELEGATED", "", "both", "strict ", 1, None, True, ["strict"]):
-            cases.append((f"mode-{bad!r}", self.synthetic_blob(overrides={"consent_mode": bad}), "consent_mode must be 'strict' or 'delegated'"))
+            cases.append((f"mode-{bad!r}", self.synthetic_blob(overrides={"consent_mode": bad}), "must be 'strict' or 'delegated'"))
         for name, blob, needle in cases:
             with self.subTest(blob=name):
-                self.refused(self.run_helper(*self.sign_args(blob, rec, brief, out)), RC_POLICY, needle)
-                self.assertFalse(out.exists())
-                # the same parser guards sign-governance (a delegated-looking blob that is malformed is refused as a blob)
-                self.refused(self.run_helper(*self.gov_args(blob, FX.enrollment_revoked_record(), out)), RC_POLICY, needle)
-                self.assertFalse(out.exists())
+                for args in (self.sign_args(blob, rec, brief, out), self.gov_args(blob, FX.enrollment_revoked_record(), out)):
+                    result = self.run_helper(*args)
+                    self.refused(result, RC_POLICY, needle)
+                    self.assertIn("re-create the key with 'init --consent-mode strict|delegated'", result.err)
+                    self.assertFalse(out.exists())
         # control: both valid modes parse and get past the blob gate (they stop at the console check, not the blob check)
         for mode in ("strict", "delegated"):
             res = self.run_helper(*self.sign_args(self.synthetic_blob(consent=mode), rec, brief, out))

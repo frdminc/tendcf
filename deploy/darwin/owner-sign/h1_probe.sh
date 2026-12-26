@@ -33,8 +33,8 @@ Steps (all in one mktemp -d, deleted on exit; unprivileged):
      --skip-lldb, `lldb -p` against the live helper (it must refuse to be attached; positive control: a get-task-allow program).
   3. Create a throwaway biometry-gated Secure Enclave key (`init --consent-mode strict`) and re-check it (`verify-blob`, which
      must report `"consent_mode":"strict"`).
-  4. Generate REAL proposals and briefings with the repo's own device code (tests/darwin/owner_sign_fixtures.py), bound to the
-     throwaway key, and require `check-transaction` payloads to equal tools/approval_enforce.py:signing_payload_bytes.
+  4. Generate briefings with the repo's device code and construct the proposal records (tests/darwin/owner_sign_fixtures.py),
+     bound to the throwaway key. Require `check-transaction` payloads to equal tools/approval_enforce.py:signing_payload_bytes.
   5. Negative checks: non-terminal `sign` is refused and names the check, standing-application is refused (E4), a tampered
      briefing is refused (N2), and `sign-governance` refuses the strict throwaway key (exit 5, nothing written).
   6. H1(a) (unless --non-interactive-h2-only): `sign` a first-adoption `accept`. Read the briefing on the terminal, type `accept`,
@@ -169,22 +169,40 @@ EOF
         clang -o "${TMPDIR_WORK}/sleeper" "${TMPDIR_WORK}/sleeper.c"
         printf '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict><key>com.apple.security.get-task-allow</key><true/></dict></plist>\n' >"${TMPDIR_WORK}/debuggable.plist"
         /usr/bin/codesign --force --sign - --options runtime --entitlements "${TMPDIR_WORK}/debuggable.plist" "${TMPDIR_WORK}/sleeper"
-        "${PYTHON}" -I - "${BIN}" "${BLOB}" "${HOST_KEY}" "${SIGNER_KEY}" "${TMPDIR_WORK}/sleeper" "${FX_DIR}" "${TMPDIR_WORK}" <<'PY' || fail "debugger-attach check failed"
-import os, pty, select, signal, subprocess, sys, time
+        "${PYTHON}" -I - "${BIN}" "${BLOB}" "${HOST_KEY}" "${SIGNER_KEY}" "${TMPDIR_WORK}/sleeper" "${FX_DIR}" "${TMPDIR_WORK}" <<'PY' || exit "$?"
+import os, pty, re, select, signal, subprocess, sys, time
 binary, blob, host, signer, sleeper, fxdir, work = sys.argv[1:8]
 
 def lldb_attaches(pid):
-    cp = subprocess.run(["lldb", "--batch", "-o", f"process attach --pid {pid}", "-o", "process detach", "-o", "quit"],
-                        capture_output=True, text=True, timeout=120)
+    try:
+        cp = subprocess.run(["lldb", "--batch", "-o", f"process attach --pid {pid}", "-o", "process detach", "-o", "quit"],
+                            capture_output=True, text=True, errors="replace", timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return "inconclusive", str(exc)
     text = cp.stdout + cp.stderr
-    return ("stopped" in text and "attach failed" not in text.lower()), text
+    if re.search(rf"^Process {pid} stopped\b", text, re.M):
+        return "attached", text
+    if cp.returncode > 0 and re.search(
+        r"^error: attach failed: (?:attach failed \()?not allowed to attach to process\b", text, re.I | re.M
+    ):
+        return "denied", text
+    return "inconclusive", text
+
+def report_lldb_denial(outcome, text):
+    if outcome == "attached":
+        print("FAIL: lldb ATTACHED to the live hardened helper:\n" + text[-600:])
+        sys.exit(1)
+    if outcome != "denied":
+        print("INCONCLUSIVE: no affirmative lldb attachment denial for the live hardened helper:\n" + text[-600:])
+        sys.exit(3)
+    print("  PASS: lldb explicitly denied attachment to the live hardened helper")
 
 # Positive control: a hardened program that DOES carry get-task-allow can be attached, so the refusal below is meaningful.
 ctl = subprocess.Popen([sleeper])
 try:
     time.sleep(0.5)
-    ok, text = lldb_attaches(ctl.pid)
-    if not ok:
+    outcome, text = lldb_attaches(ctl.pid)
+    if outcome != "attached":
         print("INCONCLUSIVE: lldb could not attach even to a get-task-allow control:\n" + text[-600:])
         sys.exit(3)
 finally:
@@ -217,7 +235,7 @@ if b"Type '" not in captured:
         pass
     sys.exit(3)
 try:
-    ok, text = lldb_attaches(pid)
+    outcome, text = lldb_attaches(pid)
 finally:
     os.close(master)  # EOF on the terminal: the helper aborts; the confirmation phrase is never typed
     try:
@@ -225,10 +243,7 @@ finally:
     except OSError:
         pass
     os.waitpid(pid, 0)
-if ok:
-    print("FAIL: lldb ATTACHED to the live hardened helper:\n" + text[-600:])
-    sys.exit(1)
-print("  PASS: lldb could not attach to the live hardened helper")
+report_lldb_denial(outcome, text)
 PY
     else
         echo "    (live-process debugger-attach check skipped by --skip-lldb)"

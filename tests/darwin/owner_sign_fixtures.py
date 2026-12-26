@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Real-tool fixtures for the `tendcf-owner-sign` tests and `deploy/darwin/owner-sign/h1_probe.sh`.
 
-Every briefing and proposal here is produced by the repo's own device code (`tendcf_validate.propose_release`,
-`issue_enrollment_nonce_for_device`, `issue_safeguard_update_nonce`) on a real, committed Schema v11 device built by
-`tests/release/test_v11_u1_doctor_and_gates.py::_Device`. Nothing is hand-assembled to look like tool output: that gap
-(bare-hex hashes and a made-up `gaps` field) is how the original `sha256:` format bug passed review.
+The repo's device code produces briefings and nonces on a committed Schema v11 test device built by
+`tests/release/test_v11_u1_doctor_and_gates.py::_Device`. The fixtures construct unsigned per-change proposals,
+active enrollments and safeguard updates from this device output. A revoked enrollment is a literal record with no nonce.
 
 Run as a script it writes proposal/briefing files for the H1 probe:
 
@@ -113,22 +112,28 @@ class RealFixtures:
         return proposal, briefing
 
 
-def enrollment_active_record(dev: Any, *, grant_id: str = "ai-pilot-1", signer: str = OWNER_KEY) -> dict[str, Any]:
+def enrollment_active_record(
+    dev: Any, *, grant_id: str = "ai-pilot-1", signer: str = OWNER_KEY,
+    mode: str = "standing-approval", grant_class: str = "ordinary", hold_seconds: int | None = None,
+) -> dict[str, Any]:
     """Unsigned active standing-enrollment record built from a nonce the real device issued."""
-    not_after = (NOW + datetime.timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    not_after = None
+    if mode in ("standing-approval", "hold-window"):
+        not_after = (NOW + datetime.timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
     en = DV.issue_enrollment_nonce_for_device(
         dev.state,
         grant_id=grant_id,
-        mode="standing-approval",
+        mode=mode,
         covered_signers=(U1.ADVISOR_KEY,),
-        grant_class="ordinary",
+        grant_class=grant_class,
         developer_mode=False,
-        ceremony_level="privileged",
+        ceremony_level=grant_class,
+        hold_seconds=hold_seconds,
         not_after=not_after,
         now=NOW,
         **dev._anc_kw(),
     )
-    return {
+    record = {
         "schema_version": 11,
         "record_kind": "standing-enrollment",
         "host": HOST_KEY,
@@ -138,12 +143,16 @@ def enrollment_active_record(dev: Any, *, grant_id: str = "ai-pilot-1", signer: 
         "grant_id": grant_id,
         "grant_state": "active",
         "generation": 1,
-        "mode": "standing-approval",
+        "mode": mode,
         "covered_signers": [U1.ADVISOR_KEY],
-        "class": "ordinary",
+        "class": grant_class,
         "developer_mode": False,
-        "not_after": not_after,
     }
+    if hold_seconds is not None:
+        record["hold_seconds"] = hold_seconds
+    if not_after is not None:
+        record["not_after"] = not_after
+    return record
 
 
 def enrollment_revoked_record(*, grant_id: str = "ai-pilot-1", generation: int = 2, signer: str = OWNER_KEY) -> dict[str, Any]:

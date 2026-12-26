@@ -930,11 +930,11 @@ private struct KeyEnvelope {
         guard obj["format_version"]?.asInt == kBlobFormatVersion else {
             throw SignerError.policy("unsupported key blob format_version (this helper reads format \(kBlobFormatVersion), which records a fixed consent_mode; re-create the key with 'init --consent-mode strict|delegated')")
         }
+        guard let modeRaw = obj["consent_mode"]?.asString, let mode = ConsentMode(rawValue: modeRaw) else {
+            throw SignerError.policy("key blob consent_mode is required and must be 'strict' or 'delegated'; re-create the key with 'init --consent-mode strict|delegated'")
+        }
         guard Set(obj.keys) == expectedKeys else {
             throw SignerError.policy("key blob contains unexpected or missing fields")
-        }
-        guard let modeRaw = obj["consent_mode"]?.asString, let mode = ConsentMode(rawValue: modeRaw) else {
-            throw SignerError.policy("key blob consent_mode must be 'strict' or 'delegated'")
         }
         guard obj["purpose"]?.asString == kBlobPurpose else {
             throw SignerError.policy("unexpected key blob purpose")
@@ -1455,7 +1455,7 @@ private func validatePerChange(
         signer: propSigner,
         displayText: lines.joined(separator: "\n") + "\n",
         confirmPhrase: verdict,
-        touchIdReason: reason
+        touchIdReason: displayEscape(reason, escapeBackslash: true)
     )
 }
 
@@ -1490,6 +1490,7 @@ private func validateEnrollment(
     var lines: [String]
     let reason: String
     let phrase: String
+    let hostPrefix = propHost.dropFirst("ed25519:".count).prefix(12)
     if !isActive {
         lines = banner("REVOKE standing enrollment (owner-authenticated governance)")
         lines.append("Host Key:         \(propHost)")
@@ -1497,7 +1498,7 @@ private func validateEnrollment(
         lines.append("Grant ID:         \(grantId)")
         lines.append("Generation:       \(generation)")
         lines.append("Effect:           revokes grant '\(grantId)' generation \(generation); the covered signers lose this standing authority")
-        reason = "tendcf revoke \(grantId) gen=\(generation) host=\(propHost.dropFirst("ed25519:".count).prefix(12))"
+        reason = "tendcf revoke \(grantId) gen=\(generation) host=\(hostPrefix)"
         phrase = "revoke"
     } else {
         let nonce = try validateNonce(prop["nonce"]?.asString ?? "", label: "enrollment nonce")
@@ -1564,10 +1565,24 @@ private func validateEnrollment(
         lines.append("Class:            \(grantClass)")
         lines.append("Developer Mode:   \(devMode)")
         lines.append("Not After:        \(notAfter ?? "<none>")")
-        lines.append("Covered signers (AI keys that may approve under this grant):")
+        lines.append("Covered signers:")
         for c in covered { lines.append("  - \(c)") }
-        lines.append("Effect:           the covered signers above may approve ordinary in-grant changes on this host while it is active; governance, R1/R7 changes and safeguards stay owner-authenticated")
-        reason = "tendcf enroll \(grantId) gen=\(generation) nonce=\(nonce.prefix(12))"
+        let scope = "covered \(grantClass) changes on this host"
+        let effect: String
+        if let holdSeconds = holdSeconds {
+            effect = "shows \(scope) and applies them after \(holdSeconds) s unless the owner refuses first"
+        } else if mode == "standing-approval" {
+            effect = "applies \(scope) without a per-change yes"
+        } else if mode == "wait-for-user" {
+            effect = "holds \(scope) until the owner answers per change"
+        } else {
+            // The only remaining validated mode is standing-refusal.
+            effect = "refuses \(scope)"
+        }
+        lines.append("Effect:           \(effect) while this grant is active")
+        lines.append("Governance, R1/R7 changes and safeguard settings stay owner-authenticated on the approval path.")
+        lines.append("R9 DISCLOSURE: A standing grant delegates root-equivalent authority to its covered signers. Revocation or expiry stops future applications and pending holds. Already applied changes survive revocation or expiry.")
+        reason = "tendcf enroll \(grantId) gen=\(generation) host=\(hostPrefix) nonce=\(nonce.prefix(12))"
         phrase = "enroll"
     }
     lines.append(String(repeating: "-", count: 72))
@@ -1583,7 +1598,7 @@ private func validateEnrollment(
         signer: propSigner,
         displayText: lines.joined(separator: "\n") + "\n",
         confirmPhrase: phrase,
-        touchIdReason: reason
+        touchIdReason: displayEscape(reason, escapeBackslash: true)
     )
 }
 
@@ -1696,6 +1711,10 @@ private func validateSafeguardUpdate(
     lines.append("FULL CANONICAL DOCUMENT TO BE SIGNED (\(propCanon.count) bytes, signed under domain separator tendcf-safeguard-policy-update-v1):")
     lines.append(String(decoding: propCanon, as: UTF8.self))
     lines.append(String(repeating: "=", count: 72))
+    // Validated ASCII host ID, nonce and bounded policy values keep this below 384 bytes, even with every opt-out.
+    let disabledSummary = disabled.isEmpty ? "all-on" : "off=" + disabled.joined(separator: ",")
+    let policySummary = "\(disabledSummary) max_entries=\(maxEntries) max_domains=\(maxDomains)"
+    let disclosure = r9Disabled ? " r9_disclosure_sha256=\(r9Sha)" : ""
     return ValidatedTransaction(
         kind: .safeguardUpdate,
         record: prop,
@@ -1705,7 +1724,7 @@ private func validateSafeguardUpdate(
         signer: signer,
         displayText: lines.joined(separator: "\n") + "\n",
         confirmPhrase: "safeguards",
-        touchIdReason: "tendcf safeguards \(hostId) nonce=\(nonce.prefix(12))"
+        touchIdReason: "tendcf safeguards \(hostId) nonce=\(nonce.prefix(12)) \(policySummary)\(disclosure)"
     )
 }
 
@@ -1804,7 +1823,7 @@ private func cmdVerifyBlob(blobPath: String, hostKeyRaw: String) throws {
     let env = try KeyEnvelope.parse(raw, expectedHost: hostKey)
     _ = try P256.KeyAgreement.PublicKey(x963Representation: env.sePubX963)
     _ = try P256.KeyAgreement.PublicKey(x963Representation: env.ephPubX963)
-    // Loads the SE key reference from the blob, proves it is the pinned key, and proves it is biometry-gated (no UI).
+    // Checks the pinned SE public key and requires key agreement with interaction disabled to fail.
     try requireBiometricGatedSeKey(env)
     let report: JsonValue = .object([
         "consent_mode": .string(env.consentMode.rawValue),
@@ -1891,7 +1910,9 @@ private func runSigningCeremony(env: KeyEnvelope, tx: ValidatedTransaction, sign
 
     // 3. Render the complete briefing to /dev/tty, discard type-ahead, and require the owner to type the verdict.
     try writeAll(ttyFd, tx.displayText)
-    _ = tcflush(ttyFd, TCIFLUSH)
+    guard tcflush(ttyFd, TCIFLUSH) == 0 else {
+        throw SignerError.tty("could not discard terminal type-ahead (tcflush): \(String(cString: strerror(errno)))")
+    }
     try writeAll(ttyFd, "Type '\(tx.confirmPhrase)' and press Enter to proceed to Touch ID (anything else aborts): ")
     let answer = try readLineFromFd(ttyFd).trimmingCharacters(in: .whitespacesAndNewlines)
     guard answer == tx.confirmPhrase else {
