@@ -139,23 +139,29 @@ path cannot preserve these checks, hold the review and report the missing check.
    the host itself) instead of assuming. Take the slower path. Never narrow
    scope or call something verified that you did not run, and say what you did
    not check.
-2. **Models.** Every lead session runs Opus 5.5 `high`, pipeline-only sessions
-   (merges, waiters) included; `[lead].pipeline_model` does not apply here.
-   Never Sonnet as a lead, and Fable is never a lead. Code slices run on
-   Sonnet 5.5 `high` or better (the antigravity provider's Opus pool is fine) on whichever pool
-   `route_agent.py plan` picks, through `/bigteam`. Never use a weaker tier
-   (GLM, Gemini Flash, Cursor Auto, `gpt-6-luna`) in these repos. A slice
-   climbs a tier only on evidence of failure.
+2. **Models.** Every lead session runs the newest Opus (`claude-opus-*`) at
+   `high`, pipeline-only sessions (merges, waiters) included;
+   `[lead].pipeline_model` does not apply here. Never Sonnet as a lead, and
+   Fable is never a lead. Code slices run on the newest Sonnet
+   (`claude-sonnet-*`) at `high` or better (the antigravity provider's Opus
+   pool is fine) on whichever pool `route_agent.py plan` picks, through
+   `/bigteam`. Never use a weaker tier (GLM, Gemini Flash, Cursor Auto,
+   `gpt-*-luna`) in these repos. A slice climbs a tier only on evidence of
+   failure.
 3. **Review is cross-model, never same-model, and its depth is tiered by what
    the change can break.** The full text, with every operator ruling quoted
    and dated, the lead notes in force under L64 and the launch mechanics, is
    [`docs/agents/review-rule-3.md`](docs/agents/review-rule-3.md); read it
    before you open, review or merge a PR. In brief:
    - **Family.** No PR merges on a review by the model family that wrote the
-     change. For Opus- or Sonnet-authored work astra, Fable or Argon count;
-     for a Codex-authored slice, Fable or Argon. Opus and Sonnet are one
-     family (lead reading in force). An Opus review of Opus work is not an
-     independent check.
+     change. For Opus- or Sonnet-authored work, astra, Fable or Antigravity
+     Gemini (Neon or Carbon) count; for a Codex-authored slice, Fable or
+     Antigravity Gemini (Neon or Carbon); for an Antigravity Gemini-authored
+     slice, astra or Fable. Opus and Sonnet are one family (lead reading in
+     force), and Antigravity Gemini models (Neon and Carbon) are one family
+     (not cross-family with each other, though both are outside the Anthropic
+     and Codex families). An Opus review of Opus work is not an independent
+     check.
    - **Tiers** (operator ruling B10, O2, 2026-11-14; Q2 and L64): a light
      review for docs and spike notes, by any model outside the author's family
      that is not on rule 2's ban list (light changes depth, never routing,
@@ -178,22 +184,30 @@ path cannot preserve these checks, hold the review and report the missing check.
      longer in force across `tendcf` (O1 spike lane, O2 tiered review, and the
      lead preference for errata and schema over new prose remain unchanged;
      full text in `docs/agents/review-rule-3.md`).
-   - **Reviewers**, in order: Astra (`gpt-6-astra`, `high`), Fable (`high`),
-     Gemini 4 Argon (`gemini-4-argon`, `high`; fallback only, on a fresh
-     Google AI Pro subscription reading). Plan with
+   - **Reviewers**, in order: Astra (newest `gpt-*-astra`, resolved by
+     `route_agent.py`, `high`), Fable (`high`), Gemini 4 Neon / Gemini 4
+     Carbon (`gemini-*-neon` then `gemini-*-carbon`, `high`, via
+     `antigravity-neon` / `antigravity-carbon` sharing the Google AI Ultra 20x
+     `google:gemini` subscription pool; replacing Gemini 4 Argon, retired
+     2026-11-30 in `djbclark-ade`; fallback only, on a fresh `google:gemini`
+     subscription reading). Plan with
      `~/src/djbclark-ade/bin/route_agent.py plan --kinds frontier --repo tendcf --json`,
      re-plan immediately before admission and launch, and record the reason
      `tendcf standing rule: cross-model review`. Missing or stale quota
      readings do not establish availability; a short pool moves you to the
-     next reviewer, never to forced admission. Astra's fallback estimate floor and cap
-     here are 20 points, which is not a minimum quota balance. Launch only
-     after admission, through the current ADE review path, keeping the
+     next reviewer, never to forced admission. Astra's fallback estimate floor
+     and cap here are 20 points, which is not a minimum quota balance. Launch
+     only after admission, through the current ADE review path, keeping the
      enforced `bin/review-launch` boundary for untrusted external input.
-   - **Two-review cases:** Argon stands in for one of the two and never counts
-     twice; with astra and Fable both short, take the Argon review now and
-     wait for a reset for the second. A disagreement goes to djbclark.
-   - **All short:** wait for the reset. Never merge on a weaker review, never
-     substitute an Opus review; a GitHub app review is not the frontier
+   - **Two-review cases:** Antigravity Gemini (Neon or Carbon) stands in for
+     at most one of the two and never counts twice (Neon and Carbon share one
+     model family and cannot serve as both reviews unless explicitly excepted
+     by the operator); with astra and Fable both short, take one Gemini review
+     (Neon or Carbon) now and wait for a reset for the second. A disagreement
+     goes to djbclark.
+   - **All short:** if all three families (Astra, Fable, and Antigravity
+     Gemini) are short, wait for the reset. Never merge on a weaker review,
+     never substitute an Opus review; a GitHub app review is not the frontier
      review, and neither is the adversary round.
    - **PR body:** each reviewer model and effort (light: reviewer and tier),
      the verdict quoted (or "no findings"), and what was fixed.
@@ -214,11 +228,11 @@ path cannot preserve these checks, hold the review and report the missing check.
    reconciliation. If that cannot be proven, hold the review; do not launch
    unguarded or revive retired tools. Missing admission parity remains a
    blocker to operational migration completion.
-5. **Gemini 4 Carbon** (announced 2026-10-28, availability unverified here):
-   recheck weekly with `paseo provider models antigravity` and
-   `aiuse --available --json`. Adopt it as the Google frontier model only
-   after confirming the intended subscription pool, native routing and
-   admission checks.
+5. **Gemini 4 Carbon (adopted 2026-11-30):** adopted into `djbclark-ade`
+   routing alongside Gemini 4 Neon (`antigravity-neon` and
+   `antigravity-carbon`, sharing the Google AI Ultra 20x `google:gemini`
+   pool), replacing retired Gemini 4 Argon and retiring the earlier weekly
+   availability check.
 
 <!-- graft:start -->
 ## Graft — repo context graph
