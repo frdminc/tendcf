@@ -142,34 +142,40 @@ path cannot preserve these checks, hold the review and report the missing check.
 2. **Models.** Every lead session runs the newest Opus (`claude-opus-*`) at
    `high`, pipeline-only sessions (merges, waiters) included;
    `[lead].pipeline_model` does not apply here. Never Sonnet as a lead, and
-   Fable is never a lead. Code slices run on the newest Sonnet
-   (`claude-sonnet-*`) at `high` or better (the antigravity provider's Opus
-   pool is fine) on whichever pool `route_agent.py plan` picks, through
-   `/bigteam`. Never use a weaker tier (GLM, Gemini Flash, Cursor Auto,
-   `gpt-*-luna`) in these repos. A slice climbs a tier only on evidence of
-   failure.
+   Fable (Mythos on the default Claude login) is never a lead. Code slices
+   run on the newest Sonnet (`claude-sonnet-*`) at `high` or better on
+   whichever routed pool `route_agent.py plan` picks, through `/fan-out`.
+   Never use a weaker tier (GLM, Gemini Flash, Cursor Auto, `gpt-*-luna`) in
+   these repos. A slice climbs a tier only on evidence of failure.
 3. **Review is cross-model, never same-model, and its depth is tiered by what
    the change can break.** The full text, with every operator ruling quoted
    and dated, the lead notes in force under L64 and the launch mechanics, is
    [`docs/agents/review-rule-3.md`](docs/agents/review-rule-3.md); read it
    before you open, review or merge a PR. In brief:
    - **Family.** No PR merges on a review by the model family that wrote the
-     change. For Opus- or Sonnet-authored work, astra, Fable or Antigravity
-     Gemini (Neon or Carbon) count; for a Codex-authored slice, Fable or
-     Antigravity Gemini (Neon or Carbon); for an Antigravity Gemini-authored
-     slice, astra or Fable. Opus and Sonnet are one family (lead reading in
-     force), and Antigravity Gemini models (Neon and Carbon) are one family
-     (not cross-family with each other, though both are outside the Anthropic
-     and Codex families). An Opus review of Opus work is not an independent
+     change (absent an explicit operator ruling or the environment
+     availability exception above). Exclude the author's model family first,
+     then select reviewers in order from the remaining eligible families. For
+     Opus- or Sonnet-authored work, astra, Fable (Mythos on the default
+     Claude login) or Antigravity Gemini (Neon or Carbon) count; for a
+     Codex-authored slice, Fable (Mythos) or Antigravity Gemini (Neon or
+     Carbon); for a Fable/Mythos-authored slice, astra or Antigravity Gemini
+     (Neon or Carbon); for an Antigravity Gemini-authored slice, astra or
+     Fable (Mythos). Opus and Sonnet are one family (lead reading in force),
+     and Antigravity Gemini models (Neon and Carbon) are one family (not
+     cross-family with each other, though both are outside the Anthropic and
+     Codex families). An Opus review of Opus work is not an independent
      check.
    - **Tiers** (operator ruling B10, O2, 2026-11-14; Q2 and L64): a light
      review for docs and spike notes, by any model outside the author's family
      that is not on rule 2's ban list (light changes depth, never routing,
      quota or admission); one frontier review for device code, and (lead
      practice) for compiler, CI and tooling PRs; two frontier reviews (astra
-     and Fable) for root, trust-root, key and handshake code and for design
-     rulings (a `schema_version` bump, the privilege or enforcement scope on
-     a host, a deploy plan, the unit-writer or consent-diff design). Never
+     and Fable by default, or the two eligible independent families after
+     excluding the author's family; see **Two-review cases** below) for root,
+     trust-root, key and handshake code and for design rulings (a
+     `schema_version` bump, the privilege or enforcement scope on a host, a
+     deploy plan, the unit-writer or consent-diff design). Never
      light, at least one frontier review and two if it changes a design
      ruling: every edit to this file (and, per the reading above, to
      `docs/agents/`), and every doc that defines or instructs privileged,
@@ -184,36 +190,58 @@ path cannot preserve these checks, hold the review and report the missing check.
      longer in force across `tendcf` (O1 spike lane, O2 tiered review, and the
      lead preference for errata and schema over new prose remain unchanged;
      full text in `docs/agents/review-rule-3.md`).
-   - **Reviewers**, in order: Astra (newest `gpt-*-astra`, resolved by
-     `route_agent.py`, `high`), Fable (`high`), Gemini 4 Neon / Gemini 4
-     Carbon (`gemini-*-neon` then `gemini-*-carbon`, `high`, via
-     `antigravity-neon` / `antigravity-carbon` sharing the Google AI Ultra 20x
-     `google:gemini` subscription pool; replacing Gemini 4 Argon, retired
-     2026-11-30 in `djbclark-ade`; fallback only, on a fresh `google:gemini`
-     subscription reading). Plan with
-     `~/src/djbclark-ade/bin/route_agent.py plan --kinds frontier --repo tendcf --json`,
-     re-plan immediately before admission and launch, and record the reason
-     `tendcf standing rule: cross-model review`. Missing or stale quota
-     readings do not establish availability; a short pool moves you to the
-     next reviewer, never to forced admission. Astra's fallback estimate floor
-     and cap here are 20 points, which is not a minimum quota balance. Launch
-     only after admission, through the current ADE review path, keeping the
-     enforced `bin/review-launch` boundary for untrusted external input.
-   - **Two-review cases:** Antigravity Gemini (Neon or Carbon) stands in for
-     at most one of the two and never counts twice (Neon and Carbon share one
-     model family and cannot serve as both reviews unless explicitly excepted
-     by the operator); with astra and Fable both short, take one Gemini review
-     (Neon or Carbon) now and wait for a reset for the second. A disagreement
-     goes to djbclark.
-   - **All short:** if all three families (Astra, Fable, and Antigravity
-     Gemini) are short, wait for the reset. Never merge on a weaker review,
-     never substitute an Opus review; a GitHub app review is not the frontier
-     review, and neither is the adversary round.
+   - **Reviewers**, in order from the eligible families remaining after
+     excluding the author's family: Astra (newest `gpt-*-astra`, resolved by
+     `route_agent.py`, `high`), Fable (Mythos `claude-mythos-*`, currently
+     Mythos 5.2, on the default Claude login per `djbclark-ade`
+     `skills/model-routing/SKILL.md` A6a, operator 2026-12-06; `Fable` is
+     preserved in historical rulings and named-account usage; `high`),
+     Gemini 4 Neon / Gemini 4 Carbon (`gemini-*-neon` then `gemini-*-carbon`,
+     `high`, via `antigravity-neon` / `antigravity-carbon` sharing the Google
+     AI Ultra 20x `google:gemini` subscription pool; replacing Gemini 4 Argon,
+     retired 2026-11-30 in `djbclark-ade`; fallback behind eligible Astra /
+     Fable (Mythos) on a fresh `google:gemini` subscription reading — so
+     eligible on Codex-authored work where Astra is excluded even when Astra
+     is healthy, and never selected for Antigravity Gemini-authored work even
+     if Astra and Fable are short, absent explicit exception). Plan with
+     `~/src/djbclark-ade/bin/route_agent.py plan --kinds frontier --repo tendcf --json`;
+     `plan` does not filter out the author's family automatically, so pass
+     `--exclude codex` for Codex-authored slices, `--exclude claude` for
+     Claude-authored slices when excluding the Claude frontier seat (e.g.
+     Fable/Mythos-authored work), or `--exclude-pool antigravity-neon` for
+     Antigravity Gemini-authored slices (since Neon and Carbon share the
+     `google:gemini` pool/family). Re-plan immediately before admission and
+     launch, and record the reason `tendcf standing rule: cross-model review`.
+     Missing or stale quota readings do not establish availability; a short
+     pool moves you to the next eligible reviewer, never to forced admission.
+     Astra's fallback estimate floor and cap here are 20 points, which is not
+     a minimum quota balance. Launch only after admission, through the current
+     ADE review path, keeping the enforced `bin/review-launch` boundary for
+     untrusted external input.
+   - **Two-review cases:** exclude the author's family first, then pick two
+     eligible independent families in order. Antigravity Gemini (Neon or
+     Carbon) stands in for at most one of the two and never counts twice
+     (Neon and Carbon share one model family and cannot serve as both reviews
+     unless explicitly excepted by the operator), and never reviews
+     Antigravity Gemini-authored work unless explicitly excepted under the
+     environment availability exception above or an explicit operator ruling.
+     For non-Gemini work when eligible Astra and Fable (Mythos) are both short
+     (or when the one eligible primary is short because the other primary was
+     excluded as author), take one eligible Gemini review (Neon or Carbon) now
+     and wait for a reset for the second; for Antigravity Gemini-authored
+     work, both reviews must come from Astra and Fable (Mythos), waiting for a
+     reset if either is short (absent explicit exception). A disagreement goes
+     to djbclark.
+   - **No eligible seat remaining:** wait for the reset whenever no eligible
+     reviewer family has room (preserving the explicit environment
+     availability exception above and explicit operator rulings). Never merge
+     on a weaker review, never substitute an Opus review; a GitHub app review
+     is not the frontier review, and neither is the adversary round.
    - **PR body:** each reviewer model and effort (light: reviewer and tier),
      the verdict quoted (or "no findings"), and what was fixed.
 4. **Limits that still hold.** Preserve the effective frontier allowance
-   and per-wave caps from ADE's `config/gates.toml [frontier]`, estimate
-   floors/caps, headroom and in-flight reservation accounting. The 20-point
+   and per-wave caps from ADE's `config/ade.toml` (`[gates.frontier]`),
+   estimate floors/caps, headroom and in-flight reservation accounting. The 20-point
    Astra estimate override is not a permanent minimum quota balance and
    waives no other check. Fable remains advisory; execution or elevated
    effort requires the operator approvals prescribed by ADE. No Fable
