@@ -62,6 +62,7 @@ from typing import Any
 import rfc8785
 import yaml
 
+from ._security_primitives import reject_duplicate_keys as _reject_duplicate_keys
 from .compile import RESERVED_LAUNCHD_UNIT
 from .input_cache import (
     MAX_CACHED_TREE_DEPTH,
@@ -203,15 +204,6 @@ class FlakeSource:
 
 def _reject_constant(token: str) -> Any:
     raise ValueError(f"non-finite JSON constant {token}")
-
-
-def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in out:
-            raise ValueError(f"duplicate JSON key {key!r}")
-        out[key] = value
-    return out
 
 
 class _DataLoader(yaml.SafeLoader):

@@ -90,6 +90,10 @@ from typing import Any
 import rfc8785
 import yaml
 
+from ._security_primitives import (
+    HOME_PRIVILEGED_RELPATHS_FOLDED,
+    rel_hits_home_floor as _rel_hits_home_floor,
+)
 from .compile import GOAL_FILE_SCHEMA_VERSION
 from .lockfile import _reject_duplicate_keys
 from .plugins import in_tree_tendcf_for_file
@@ -251,50 +255,6 @@ _DOCTOR_SAFEGUARD_POLICY_KEYS: frozenset[str] = frozenset(
 
 _ORACLE_INDEPENDENCE_VALUES: frozenset[str] = frozenset(
     {"caller-supplied", "non-independent-goal-entry-check", "registered-library-oracle"}
-)
-
-# Exact parity with tools/v11_contract.py privileged home path floor (E9 / D6).
-HOME_PRIVILEGED_RELPATHS_FOLDED: tuple[str, ...] = (
-    ".claude/settings.json",
-    ".claude/settings.local.json",
-    ".claude/claude.md",
-    ".claude/hooks",
-    ".claude/skills",
-    ".claude/agents",
-    ".claude/commands",
-    ".claude/plugins",
-    ".claude.json",
-    ".agents/skills",
-    ".gemini/skills",
-    ".gemini/settings.json",
-    ".codex/config.toml",
-    ".local/bin",
-    ".paseo",
-    ".paseo/config.json",
-    ".zshrc",
-    ".zprofile",
-    ".zshenv",
-    ".zlogin",
-    ".zlogout",
-    ".bashrc",
-    ".bash_profile",
-    ".bash_login",
-    ".profile",
-    ".config/fish",
-    ".ssh",
-    ".gitconfig",
-    ".config/git",
-    "library/launchagents",
-    ".config/systemd/user",
-    ".local/state/tendcf",
-    ".local/state/fiefd",
-    ".config/gh",
-    ".aws",
-    ".npmrc",
-    ".gnupg",
-    ".cargo",
-    "agents.md",
-    "claude.md",
 )
 
 SYSTEM_VALIDATOR_STATE_PATHS_FOLDED: tuple[str, ...] = (
@@ -822,15 +782,6 @@ def _normalize_extra_state_dirs(extra_state_dirs: Collection[str]) -> tuple[str,
         if isinstance(sd, str) and sd.startswith("/") and sd != "/":
             out.append(darwin_norm_key(sd.rstrip("/")))
     return tuple(out)
-
-
-def _rel_hits_home_floor(rel: str) -> bool:
-    if not rel:
-        return True
-    for hrel in HOME_PRIVILEGED_RELPATHS_FOLDED:
-        if rel == hrel or rel.startswith(hrel + "/") or hrel.startswith(rel + "/"):
-            return True
-    return False
 
 
 def _is_at_or_under_rel(rel: str, targets: tuple[str, ...]) -> bool:

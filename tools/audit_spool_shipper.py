@@ -112,6 +112,7 @@ def _load_sibling_module(filename: str, mod_name: str) -> Any:
 
 
 audit_log = _load_sibling_module("audit_log.py", "_tendcf_audit_log_sibling")
+_SP = _load_sibling_module("_security_primitives.py", "_tendcf_security_primitives")
 
 
 def _get_audit_index_module() -> Any:
@@ -359,8 +360,7 @@ class DrainResult:
 # Strict validation & filesystem security helpers
 # ---------------------------------------------------------------------------
 
-def _is_exact_int(val: Any) -> bool:
-    return type(val) is int
+_is_exact_int = _SP.is_exact_int
 
 
 def _validate_device_id(device_id: Any, *, field: str = "device_id") -> str:

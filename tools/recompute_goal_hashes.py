@@ -37,7 +37,6 @@ from __future__ import annotations
 
 import argparse
 import errno
-import hashlib
 import importlib.util
 import json
 import os
@@ -88,8 +87,32 @@ def _load_bundled_jcs_dumps():
     return mod._jcs_dumps
 
 
+def _load_security_primitives():
+    mod_name = "_tendcf_security_primitives"
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        return existing
+    sp_path = REPO_ROOT / "tools" / "_security_primitives.py"
+    if not sp_path.is_file() or sp_path.is_symlink():
+        raise RuntimeError(f"bundled security primitives missing or symlink: {sp_path}")
+    spec = importlib.util.spec_from_file_location(mod_name, sp_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load bundled security primitives from {sp_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except BaseException:
+        sys.modules.pop(mod_name, None)
+        raise
+    return mod
+
+
+_SP = _load_security_primitives()
+
+
 def canonical_sha256(doc: Any, jcs_dumps) -> str:
-    return "sha256:" + hashlib.sha256(jcs_dumps(doc)).hexdigest()
+    return _SP.canonical_sha256(doc, jcs_dumps)
 
 
 def _open_root_dir_fd(root: Path) -> int:

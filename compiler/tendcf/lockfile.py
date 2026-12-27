@@ -35,6 +35,7 @@ from urllib.parse import urlsplit
 
 import rfc8785
 
+from ._security_primitives import reject_duplicate_keys as _reject_duplicate_keys
 from .sitemodel import Schemas
 
 SITE_LOCK_FILENAME = "site.lock"
@@ -293,15 +294,6 @@ def _read_leaf_from_dir_fd(
         raise LockfileError(f"cannot read {label} {display_path}: {exc}") from exc
     finally:
         os.close(fd)
-
-
-def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for k, v in pairs:
-        if k in out:
-            raise ValueError(f"duplicate JSON key {k!r}")
-        out[k] = v
-    return out
 
 
 def open_trusted_child_dir_fd(

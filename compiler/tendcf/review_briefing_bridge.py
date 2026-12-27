@@ -54,6 +54,10 @@ from typing import Any
 
 import rfc8785
 
+from ._security_primitives import (
+    has_c0_c1_surrogate_or_line_sep as _has_control_chars,
+    is_exact_int as _is_exact_int,
+)
 from .prechange_review import (
     SUBSTANTIVE_RISK_FLAGS,
     HunkCitation,
@@ -272,23 +276,11 @@ def _safe_diag(value: Any) -> str:
     return sanitize_plain_text(repr(value))
 
 
-def _is_exact_int(value: Any) -> bool:
-    return type(value) is int
-
-
 def _is_exact_bool(value: Any) -> bool:
     return type(value) is bool
 
 
 _INVISIBLE_UNICODE_CATEGORIES: frozenset[str] = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp", "Zs"})
-
-
-def _has_control_chars(text: str) -> bool:
-    for ch in text:
-        cp = ord(ch)
-        if cp < 0x20 or cp == 0x7F or (0x80 <= cp <= 0x9F) or (0xD800 <= cp <= 0xDFFF) or cp in (0x2028, 0x2029):
-            return True
-    return False
 
 
 def _has_visible_char(text: str) -> bool:

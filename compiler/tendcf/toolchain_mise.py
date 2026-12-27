@@ -50,6 +50,10 @@ from urllib.parse import urlsplit
 
 import yaml
 
+from ._security_primitives import (
+    HOME_PRIVILEGED_RELPATHS_FOLDED,
+    rel_hits_home_floor as _rel_hits_home_floor,
+)
 from .user_scope import (
     EMBEDDED_TRUST_LITERAL_RE,
     FILE_MODE_RE,
@@ -156,50 +160,6 @@ FORBIDDEN_D13_R5_KEYS: frozenset[str] = frozenset(
         "use_nix",
         "flake",
     }
-)
-
-# Exact parity with `tools/v11_contract.py` privileged home path floor (E9 / D6).
-HOME_PRIVILEGED_RELPATHS_FOLDED: tuple[str, ...] = (
-    ".claude/settings.json",
-    ".claude/settings.local.json",
-    ".claude/claude.md",
-    ".claude/hooks",
-    ".claude/skills",
-    ".claude/agents",
-    ".claude/commands",
-    ".claude/plugins",
-    ".claude.json",
-    ".agents/skills",
-    ".gemini/skills",
-    ".gemini/settings.json",
-    ".codex/config.toml",
-    ".local/bin",
-    ".paseo",
-    ".paseo/config.json",
-    ".zshrc",
-    ".zprofile",
-    ".zshenv",
-    ".zlogin",
-    ".zlogout",
-    ".bashrc",
-    ".bash_profile",
-    ".bash_login",
-    ".profile",
-    ".config/fish",
-    ".ssh",
-    ".gitconfig",
-    ".config/git",
-    "library/launchagents",
-    ".config/systemd/user",
-    ".local/state/tendcf",
-    ".local/state/fiefd",
-    ".config/gh",
-    ".aws",
-    ".npmrc",
-    ".gnupg",
-    ".cargo",
-    "agents.md",
-    "claude.md",
 )
 
 SYSTEM_VALIDATOR_STATE_PATHS_FOLDED: tuple[str, ...] = (
@@ -669,15 +629,6 @@ def _validate_alias(alias: Any, *, label: str) -> str | None:
 # ---------------------------------------------------------------------------
 # Privileged-path floor & Schema v11 target path validation (E9 / D6 parity)
 # ---------------------------------------------------------------------------
-
-
-def _rel_hits_home_floor(rel_folded: str) -> bool:
-    if not rel_folded:
-        return True
-    for hrel in HOME_PRIVILEGED_RELPATHS_FOLDED:
-        if rel_folded == hrel or rel_folded.startswith(hrel + "/") or hrel.startswith(rel_folded + "/"):
-            return True
-    return False
 
 
 def _parent_prefix_hits_home_floor(parent_rel_folded: str, prefix_no_star_folded: str) -> bool:

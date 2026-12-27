@@ -65,7 +65,6 @@ from __future__ import annotations
 
 import argparse
 import copy
-import hashlib
 import importlib.util
 import itertools
 import json
@@ -90,6 +89,30 @@ BYTE_CLASS_DIR = EXAMPLE_DIR / "broken-bytes"
 PROJECTION_DIR = EXAMPLE_DIR / "broken-projection"
 GOLDEN = EXAMPLE_DIR / "host_specific.json"
 PROJECTOR = Path(__file__).resolve().with_name("projector.py")
+
+
+def _load_security_primitives() -> Any:
+    mod_name = "_tendcf_security_primitives"
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        return existing
+    sp_path = Path(__file__).resolve().with_name("_security_primitives.py")
+    if not sp_path.is_file() or sp_path.is_symlink():
+        raise RuntimeError(f"security primitives missing or symlink: {sp_path}")
+    spec = importlib.util.spec_from_file_location(mod_name, sp_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {sp_path.name} as a module")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except BaseException:
+        sys.modules.pop(mod_name, None)
+        raise
+    return mod
+
+
+_SP = _load_security_primitives()
 EXPECTED_BROKEN = 284
 EXPECTED_BYTE_CLASS = 6
 EXPECTED_PROJECTION = 38
@@ -2817,7 +2840,7 @@ def canonical_sha256(doc: Any) -> str:
     fixture's overlay too. That the happy fixtures' disk bytes already ARE
     those bytes is layer 3's claim, checked separately.
     """
-    return "sha256:" + hashlib.sha256(rfc8785.dumps(doc)).hexdigest()
+    return _SP.canonical_sha256(doc, rfc8785.dumps)
 
 
 def derive_ceremony_class(diff: dict[str, Any]) -> str:

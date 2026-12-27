@@ -99,26 +99,25 @@ class ToolchainCheckUsageError(ToolchainCheckError):
         super().__init__(message, code=code)
 
 
-def _load_sibling_contract() -> Any:
-    module_name = "_toolchain_mise_v11_contract"
+def _load_sibling_file(module_name: str, filename: str) -> Any:
     existing = sys.modules.get(module_name)
     if existing is not None:
         return existing
-    path = Path(__file__).resolve().with_name("v11_contract.py")
+    path = Path(__file__).resolve().with_name(filename)
     try:
         st = os.lstat(os.fspath(path))
     except OSError as exc:
         raise ToolchainCheckError(
-            f"missing sibling contract module at {path}: {exc}", code="missing_sibling"
+            f"missing sibling module {filename} at {path}: {exc}", code="missing_sibling"
         ) from exc
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         raise ToolchainCheckError(
-            f"sibling contract module {path} must be a regular non-symlink file",
+            f"sibling module {path} must be a regular non-symlink file",
             code="missing_sibling",
         )
     spec = importlib.util.spec_from_file_location(module_name, path)
     if spec is None or spec.loader is None:
-        raise ToolchainCheckError(f"cannot load sibling contract module {path}", code="missing_sibling")
+        raise ToolchainCheckError(f"cannot load sibling module {path}", code="missing_sibling")
     mod = importlib.util.module_from_spec(spec)
     sys.modules[module_name] = mod
     try:
@@ -129,7 +128,12 @@ def _load_sibling_contract() -> Any:
     return mod
 
 
+def _load_sibling_contract() -> Any:
+    return _load_sibling_file("_toolchain_mise_v11_contract", "v11_contract.py")
+
+
 _V11C = _load_sibling_contract()
+_SP = _load_sibling_file("_tendcf_security_primitives", "_security_primitives.py")
 
 DEFAULT_DOMAIN = "toolchains"
 DEFAULT_TOOLCHAIN_ROOT_REL = ".config/mise"
@@ -424,8 +428,7 @@ def _is_exact_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _canonical_casefold(text: str) -> str:
-    return unicodedata.normalize("NFC", unicodedata.normalize("NFD", text).casefold())
+_canonical_casefold = _SP.canonical_casefold
 
 
 def _sanitize_detail(text: str, *, max_chars: int = MAX_DETAIL_CHARS) -> str:
@@ -513,13 +516,7 @@ def _validate_timeout(timeout_seconds: Any, *, label: str = "timeout_seconds") -
     return val
 
 
-def _rel_hits_home_floor(rel_folded: str) -> bool:
-    if not rel_folded:
-        return True
-    for hrel in HOME_PRIVILEGED_RELPATHS_FOLDED:
-        if rel_folded == hrel or rel_folded.startswith(hrel + "/") or hrel.startswith(rel_folded + "/"):
-            return True
-    return False
+_rel_hits_home_floor = _SP.rel_hits_home_floor
 
 
 def _path_hits_privileged_floor(abs_path: str) -> str | None:

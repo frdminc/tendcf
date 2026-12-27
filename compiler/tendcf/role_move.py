@@ -48,7 +48,6 @@ from __future__ import annotations
 import argparse
 import copy
 import errno
-import hashlib
 import json
 import os
 import re
@@ -81,11 +80,15 @@ from .compile import (
     compile_host,
     select_services,
 )
+from ._security_primitives import (
+    canonical_sha256 as _shared_canonical_sha256,
+    rel_hits_home_floor as _rel_hits_home_floor,
+)
 from .plugins import in_tree_tendcf_for_file
 from .sitemodel import GOAL_FILE_SCHEMA, Schemas, SiteModel, SiteModelError
 from .toolchain_mise import (
     FORBIDDEN_HOME_USER_NAMES_FOLDED,
-    HOME_PRIVILEGED_RELPATHS_FOLDED,
+    HOME_PRIVILEGED_RELPATHS_FOLDED as HOME_PRIVILEGED_RELPATHS_FOLDED,
     HOME_ROOT_ANCESTORS_FOLDED,
     SYSTEM_VALIDATOR_STATE_PATHS_FOLDED,
 )
@@ -683,7 +686,7 @@ def canonical_json_bytes(doc: Mapping[str, Any]) -> bytes:
 
 def canonical_sha256(doc: Mapping[str, Any]) -> str:
     """Compute ``sha256:<hex>`` of a document's RFC 8785 canonical bytes."""
-    return "sha256:" + hashlib.sha256(canonical_json_bytes(doc)).hexdigest()
+    return _shared_canonical_sha256(doc, canonical_json_bytes)
 
 
 def _load_required_schemas(schema_dir: Path, *, source: str) -> Schemas:
@@ -878,15 +881,6 @@ def _extract_goal_supervisor(goal_file: Any) -> str | None:
         return None
     name = host_entry.get("name")
     return name if isinstance(name, str) else None
-
-
-def _rel_hits_home_floor(rel: str) -> bool:
-    if not rel:
-        return True
-    for hrel in HOME_PRIVILEGED_RELPATHS_FOLDED:
-        if rel == hrel or rel.startswith(hrel + "/") or hrel.startswith(rel + "/"):
-            return True
-    return False
 
 
 def _is_privileged_path(path: str, *, owner: str | None) -> bool:

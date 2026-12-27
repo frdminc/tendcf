@@ -33,15 +33,40 @@ from __future__ import annotations
 import argparse
 import datetime
 import errno
+import importlib.util
 import json
 import math
 import os
 import re
 import stat
 import sys
-import unicodedata
 from pathlib import Path
 from typing import Any, Mapping, Sequence
+
+
+def _load_security_primitives() -> Any:
+    mod_name = "_tendcf_security_primitives"
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        return existing
+    sibling = Path(__file__).resolve().with_name("_security_primitives.py")
+    st = os.lstat(sibling)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise RuntimeError(f"refusing symlink or non-regular sibling: {sibling}")
+    spec = importlib.util.spec_from_file_location(mod_name, sibling)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"unable to load sibling module {sibling}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except BaseException:
+        sys.modules.pop(mod_name, None)
+        raise
+    return mod
+
+
+_SP = _load_security_primitives()
 
 # ---------------------------------------------------------------------------
 # Constants & Closed Vocabularies
@@ -162,7 +187,7 @@ _RFC3339_RE = re.compile(
     r"(?:\.[0-9]{1,9})?(Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])\Z"
 )
 
-_DARWIN_DATA_VOLUME_PREFIX = "/system/volumes/data"
+_DARWIN_DATA_VOLUME_PREFIX = _SP.DARWIN_DATA_VOLUME_PREFIX
 
 # Closed mapping from `tools/unit_classifier.py` rule numbers to L6-opaque typed codes.
 _UC_RULE_REASON_CODES: dict[int, str] = {
@@ -202,8 +227,7 @@ class InvalidInputError(ExtraEntriesError):
 # ---------------------------------------------------------------------------
 
 
-def _is_exact_int(value: Any) -> bool:
-    return type(value) is int
+_is_exact_int = _SP.is_exact_int
 
 
 def _require_nonneg_int(value: Any, field: str) -> int:
@@ -227,20 +251,8 @@ def _check_safe_string(value: Any, field: str, *, max_len: int = MAX_ENTRY_ID_LE
     return value
 
 
-def _canonical_casefold(text: str) -> str:
-    """Full Unicode canonical caseless closure matching tools/v11_contract.py."""
-    return unicodedata.normalize("NFC", unicodedata.normalize("NFD", text).casefold())
-
-
-def darwin_norm_key(path: str) -> str:
-    """Canonical Darwin comparison key matching tools/v11_contract.py."""
-    norm = _canonical_casefold(path)
-    if norm.startswith(_DARWIN_DATA_VOLUME_PREFIX + "/"):
-        norm = norm[len(_DARWIN_DATA_VOLUME_PREFIX) :]
-    for alias in ("/etc", "/var", "/tmp"):
-        if norm == alias or norm.startswith(alias + "/"):
-            return "/private" + norm
-    return norm
+_canonical_casefold = _SP.canonical_casefold
+darwin_norm_key = _SP.darwin_norm_key
 
 
 def _validate_abs_path(path: str, field: str) -> str:

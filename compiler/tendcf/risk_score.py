@@ -44,7 +44,6 @@ import math
 import os
 import re
 import sys
-import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -52,6 +51,15 @@ from typing import Any
 
 import rfc8785
 
+from ._security_primitives import (
+    HOME_PRIVILEGED_RELPATHS_FOLDED,
+    canonical_casefold as _canonical_casefold,
+    darwin_norm_key,
+    has_c0_c1_surrogate_or_line_sep as _has_control_chars,
+    is_exact_int as _is_exact_int,
+    reject_json_constant as _reject_json_constant,
+    rel_hits_home_floor as _rel_hits_home_floor,
+)
 from .lockfile import (
     LockfileError,
     _reject_duplicate_keys,
@@ -261,50 +269,6 @@ _HOST_RE = re.compile(r"^ed25519:[0-9a-f]{64}\Z")
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")
 _FILE_MODE_RE = re.compile(r"^0[0-7]{3}\Z")
 
-# Exact parity with `tools/v11_contract.py` E9 / D6 privileged home path floor.
-HOME_PRIVILEGED_RELPATHS_FOLDED: tuple[str, ...] = (
-    ".claude/settings.json",
-    ".claude/settings.local.json",
-    ".claude/claude.md",
-    ".claude/hooks",
-    ".claude/skills",
-    ".claude/agents",
-    ".claude/commands",
-    ".claude/plugins",
-    ".claude.json",
-    ".agents/skills",
-    ".gemini/skills",
-    ".gemini/settings.json",
-    ".codex/config.toml",
-    ".local/bin",
-    ".paseo",
-    ".paseo/config.json",
-    ".zshrc",
-    ".zprofile",
-    ".zshenv",
-    ".zlogin",
-    ".zlogout",
-    ".bashrc",
-    ".bash_profile",
-    ".bash_login",
-    ".profile",
-    ".config/fish",
-    ".ssh",
-    ".gitconfig",
-    ".config/git",
-    "library/launchagents",
-    ".config/systemd/user",
-    ".local/state/tendcf",
-    ".local/state/fiefd",
-    ".config/gh",
-    ".aws",
-    ".npmrc",
-    ".gnupg",
-    ".cargo",
-    "agents.md",
-    "claude.md",
-)
-
 _SYSTEM_VALIDATOR_STATE_PATHS_FOLDED: tuple[str, ...] = (
     "/opt/tendcf",
     "/private/etc/tendcf",
@@ -314,7 +278,6 @@ _FORBIDDEN_HOME_USER_NAMES_FOLDED: frozenset[str] = frozenset(
     {"root", "shared", "guest", "deleted users", "nobody", "daemon"}
 )
 
-_DARWIN_DATA_VOLUME_PREFIX = "/system/volumes/data"
 _DARWIN_UNRESOLVED_ALIAS_PREFIXES: tuple[str, ...] = (
     "/system/volumes/data",
     "/volumes",
@@ -1032,25 +995,8 @@ class ScoreResult:
 # ---------------------------------------------------------------------------
 
 
-def _is_exact_int(value: Any) -> bool:
-    return type(value) is int
-
-
 def _is_exact_bool(value: Any) -> bool:
     return type(value) is bool
-
-
-def _has_control_chars(text: str) -> bool:
-    """Return True if text contains C0/C1 controls (incl. NUL/NEL), DEL, surrogates, or Unicode line separators."""
-    for ch in text:
-        cp = ord(ch)
-        if cp < 0x20 or cp == 0x7F or (0x80 <= cp <= 0x9F) or (0xD800 <= cp <= 0xDFFF) or cp in (0x2028, 0x2029):
-            return True
-    return False
-
-
-def _reject_json_constant(token: str) -> Any:
-    raise ValueError(f"non-standard JSON constant {token!r} is forbidden")
 
 
 def score_band(score: int) -> str:
@@ -1149,11 +1095,6 @@ def _canonical_sha256(doc: Any) -> str:
     return "sha256:" + hashlib.sha256(raw).hexdigest()
 
 
-def _canonical_casefold(text: str) -> str:
-    """Canonical Unicode caseless closure matching `tools/v11_contract.py`."""
-    return unicodedata.normalize("NFC", unicodedata.normalize("NFD", text).casefold())
-
-
 def is_darwin_unresolved_alias(path: str) -> bool:
     """Return True iff `path` uses an unresolved macOS alias prefix."""
     norm = _canonical_casefold(path)
@@ -1161,17 +1102,6 @@ def is_darwin_unresolved_alias(path: str) -> bool:
         if norm == pref or norm.startswith(pref + "/"):
             return True
     return False
-
-
-def darwin_norm_key(path: str) -> str:
-    """Canonical Darwin comparison key (NFC+casefold, strip firmlink, /etc,/var,/tmp -> /private/...)."""
-    norm = _canonical_casefold(path)
-    if norm.startswith(_DARWIN_DATA_VOLUME_PREFIX + "/"):
-        norm = norm[len(_DARWIN_DATA_VOLUME_PREFIX) :]
-    for alias in ("/etc", "/var", "/tmp"):
-        if norm == alias or norm.startswith(alias + "/"):
-            return "/private" + norm
-    return norm
 
 
 def _proper_ancestors(norm_path: str) -> list[str]:
@@ -1182,15 +1112,6 @@ def _proper_ancestors(norm_path: str) -> list[str]:
         cur = f"{cur}/{part}"
         out.append(cur)
     return out
-
-
-def _rel_hits_home_floor(rel: str) -> bool:
-    if not rel:
-        return True
-    for hrel in HOME_PRIVILEGED_RELPATHS_FOLDED:
-        if rel == hrel or rel.startswith(hrel + "/") or hrel.startswith(rel + "/"):
-            return True
-    return False
 
 
 def _is_at_or_under_rel(rel: str, targets: tuple[str, ...]) -> bool:

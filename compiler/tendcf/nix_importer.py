@@ -60,6 +60,11 @@ import tomllib
 from typing import Any
 import unicodedata
 
+from ._security_primitives import (
+    HOME_PRIVILEGED_RELPATHS_FOLDED,
+    canonical_casefold as _canonical_casefold,
+)
+
 import rfc8785
 import yaml
 
@@ -86,50 +91,6 @@ NOT_CARRIED_REASONS: frozenset[str] = frozenset(
         "secret_field_refused",
         "unknown_option",
     }
-)
-
-# Exact parity with `tools/v11_contract.py` privileged home path floor (E9 / D6).
-HOME_PRIVILEGED_RELPATHS_FOLDED: tuple[str, ...] = (
-    ".claude/settings.json",
-    ".claude/settings.local.json",
-    ".claude/claude.md",
-    ".claude/hooks",
-    ".claude/skills",
-    ".claude/agents",
-    ".claude/commands",
-    ".claude/plugins",
-    ".claude.json",
-    ".agents/skills",
-    ".gemini/skills",
-    ".gemini/settings.json",
-    ".codex/config.toml",
-    ".local/bin",
-    ".paseo",
-    ".paseo/config.json",
-    ".zshrc",
-    ".zprofile",
-    ".zshenv",
-    ".zlogin",
-    ".zlogout",
-    ".bashrc",
-    ".bash_profile",
-    ".bash_login",
-    ".profile",
-    ".config/fish",
-    ".ssh",
-    ".gitconfig",
-    ".config/git",
-    "library/launchagents",
-    ".config/systemd/user",
-    ".local/state/tendcf",
-    ".local/state/fiefd",
-    ".config/gh",
-    ".aws",
-    ".npmrc",
-    ".gnupg",
-    ".cargo",
-    "agents.md",
-    "claude.md",
 )
 
 SYSTEM_VALIDATOR_ETC_RELPATHS_FOLDED: tuple[str, ...] = ("tendcf",)
@@ -773,11 +734,6 @@ class NixImportResult:
 # ---------------------------------------------------------------------------
 # Strict JSON parsing & path/secret safety helpers
 # ---------------------------------------------------------------------------
-
-
-def _canonical_casefold(text: str) -> str:
-    """Full Unicode canonical caseless closure matching `tools/v11_contract.py`."""
-    return unicodedata.normalize("NFC", unicodedata.normalize("NFD", text).casefold())
 
 
 def _is_exact_int(value: Any) -> bool:

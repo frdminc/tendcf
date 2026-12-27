@@ -95,6 +95,7 @@ def _load_sibling_tool(module_name: str, filename: str) -> Any:
 
 _TUF = _load_sibling_tool("_advisor_slot_tuf", "tuf_release.py")
 _APPROVAL = _TUF._APPROVAL
+_SP = _load_sibling_tool("_tendcf_security_primitives", "_security_primitives.py")
 
 
 # ---------------------------------------------------------------------------
@@ -251,7 +252,7 @@ def jcs_bytes(obj: Any) -> bytes:
 
 def canonical_sha256(obj: Any) -> str:
     """Return `sha256:<64hex>` over the canonical RFC 8785 JCS bytes of `obj`."""
-    return "sha256:" + hashlib.sha256(jcs_bytes(obj)).hexdigest()
+    return _SP.canonical_sha256(obj, jcs_bytes)
 
 
 def sha256_prefixed(data: bytes) -> str:

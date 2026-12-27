@@ -63,6 +63,10 @@ from typing import Any
 import rfc8785
 import yaml
 
+from ._security_primitives import (
+    HOME_PRIVILEGED_RELPATHS_FOLDED as HOME_PRIVILEGED_RELPATHS_FOLDED,
+    rel_hits_home_floor as _rel_hits_home_floor,
+)
 from .user_scope import (
     EMBEDDED_TRUST_LITERAL_RE,
     FILE_MODE_RE,
@@ -115,50 +119,6 @@ RESERVED_SYSTEMD_UNITS: frozenset[str] = frozenset(
         "tendcf-execd.socket",
         "tendcf-execd.path",
     }
-)
-
-# Exact parity with `tools/v11_contract.py` privileged home path floor (E9 / D6).
-HOME_PRIVILEGED_RELPATHS_FOLDED: tuple[str, ...] = (
-    ".claude/settings.json",
-    ".claude/settings.local.json",
-    ".claude/claude.md",
-    ".claude/hooks",
-    ".claude/skills",
-    ".claude/agents",
-    ".claude/commands",
-    ".claude/plugins",
-    ".claude.json",
-    ".agents/skills",
-    ".gemini/skills",
-    ".gemini/settings.json",
-    ".codex/config.toml",
-    ".local/bin",
-    ".paseo",
-    ".paseo/config.json",
-    ".zshrc",
-    ".zprofile",
-    ".zshenv",
-    ".zlogin",
-    ".zlogout",
-    ".bashrc",
-    ".bash_profile",
-    ".bash_login",
-    ".profile",
-    ".config/fish",
-    ".ssh",
-    ".gitconfig",
-    ".config/git",
-    "library/launchagents",
-    ".config/systemd/user",
-    ".local/state/tendcf",
-    ".local/state/fiefd",
-    ".config/gh",
-    ".aws",
-    ".npmrc",
-    ".gnupg",
-    ".cargo",
-    "agents.md",
-    "claude.md",
 )
 
 SYSTEM_VALIDATOR_STATE_PATHS_FOLDED: tuple[str, ...] = (
@@ -662,15 +622,6 @@ def _opaque_token(raw: Any, *, max_len: int = 48) -> str:
 
 def _is_exact_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
-
-
-def _rel_hits_home_floor(rel_folded: str) -> bool:
-    if not rel_folded:
-        return True
-    for hrel in HOME_PRIVILEGED_RELPATHS_FOLDED:
-        if rel_folded == hrel or rel_folded.startswith(hrel + "/") or hrel.startswith(rel_folded + "/"):
-            return True
-    return False
 
 
 def _validate_user_home(user_home: str, *, owner: str, platform: str) -> None:

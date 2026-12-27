@@ -82,16 +82,15 @@ class IndexFileSecurityError(AuditIndexError):
 # Safe sibling loader for `tools/audit_log.py` (no sys.path mutation)
 # ---------------------------------------------------------------------------
 
-def _load_audit_log_module() -> Any:
-    mod_name = "_tendcf_audit_log_sibling"
+def _load_sibling_module(filename: str, mod_name: str) -> Any:
     existing = sys.modules.get(mod_name)
     if existing is not None:
         return existing
-    sibling = Path(__file__).resolve().with_name("audit_log.py")
+    sibling = Path(__file__).resolve().with_name(filename)
     try:
         st = os.lstat(sibling)
     except OSError as exc:
-        raise IndexFileSecurityError(f"missing sibling audit_log.py at {sibling}") from exc
+        raise IndexFileSecurityError(f"missing sibling {filename} at {sibling}") from exc
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         raise IndexFileSecurityError(f"refusing symlink or non-regular sibling: {sibling}")
     spec = importlib.util.spec_from_file_location(mod_name, sibling)
@@ -107,7 +106,12 @@ def _load_audit_log_module() -> Any:
     return mod
 
 
+def _load_audit_log_module() -> Any:
+    return _load_sibling_module("audit_log.py", "_tendcf_audit_log_sibling")
+
+
 audit_log = _load_audit_log_module()
+_SP = _load_sibling_module("_security_primitives.py", "_tendcf_security_primitives")
 
 
 # ---------------------------------------------------------------------------
@@ -719,8 +723,7 @@ def _sha256_prefixed(data: bytes) -> str:
     return f"sha256:{hashlib.sha256(data).hexdigest()}"
 
 
-def _is_exact_int(val: Any) -> bool:
-    return type(val) is int
+_is_exact_int = _SP.is_exact_int
 
 
 def _validate_pagination(limit: int | None, offset: int) -> tuple[int | None, int]:

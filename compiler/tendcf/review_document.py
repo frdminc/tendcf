@@ -49,6 +49,8 @@ from typing import Any, NoReturn
 
 import rfc8785
 
+from ._security_primitives import is_exact_int as _is_exact_int
+
 __all__ = [
     "AI_VERDICTS",
     "BAND_MARKERS",
@@ -252,10 +254,6 @@ class ReviewDocumentError(ValueError):
         super().__init__(f"{safe_code}: {safe_detail}")
         self.code = safe_code
         self.detail = safe_detail
-
-
-def _is_exact_int(value: Any) -> bool:
-    return type(value) is int
 
 
 def _validate_utf8_str(value: Any, *, label: str, allow_empty: bool = False) -> str:

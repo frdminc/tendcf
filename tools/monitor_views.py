@@ -49,6 +49,7 @@ import argparse
 import contextlib
 import datetime
 import errno
+import importlib.util
 import json
 import os
 import re
@@ -58,6 +59,31 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
+
+
+def _load_security_primitives() -> Any:
+    mod_name = "_tendcf_security_primitives"
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        return existing
+    sibling = Path(__file__).resolve().with_name("_security_primitives.py")
+    st = os.lstat(sibling)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise RuntimeError(f"refusing symlink or non-regular sibling: {sibling}")
+    spec = importlib.util.spec_from_file_location(mod_name, sibling)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"unable to load sibling module {sibling}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except BaseException:
+        sys.modules.pop(mod_name, None)
+        raise
+    return mod
+
+
+_SP = _load_security_primitives()
 
 # ---------------------------------------------------------------------------
 # Typed fail-closed error hierarchy
@@ -558,8 +584,7 @@ DIAGNOSTIC_VIEW_SQL: dict[str, str] = {
 # ---------------------------------------------------------------------------
 
 
-def _is_exact_int(val: Any) -> bool:
-    return type(val) is int
+_is_exact_int = _SP.is_exact_int
 
 
 def _validate_nonneg_int(val: Any, *, field: str) -> int:

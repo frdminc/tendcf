@@ -50,6 +50,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ._security_primitives import (
+    DARWIN_DATA_VOLUME_PREFIX as DARWIN_DATA_VOLUME_PREFIX,
+    canonical_casefold,
+    darwin_norm_key,
+)
 from .sitemodel import Document
 
 MAX_FILE_BLOB_BYTES = 16 * 1024 * 1024  # 16 MiB (D3 / O-3)
@@ -216,7 +221,6 @@ def find_unsafe_path_char(text: str) -> str | None:
             return f"U+{cp:04X} (outside Unicode 14.0 safe repertoire)"
     return None
 
-DARWIN_DATA_VOLUME_PREFIX = "/system/volumes/data"
 DARWIN_UNRESOLVED_ALIAS_PREFIXES: tuple[str, ...] = (
     "/system/volumes/data",
     "/volumes",
@@ -279,28 +283,12 @@ class CompiledUserScope:
     diagnostics: list[str] = field(default_factory=list)
 
 
-def canonical_casefold(text: str) -> str:
-    """Full Unicode canonical caseless closure matching `tools/v11_contract.py`."""
-    return unicodedata.normalize("NFC", unicodedata.normalize("NFD", text).casefold())
-
-
 def is_darwin_unresolved_alias(path: str) -> bool:
     norm = canonical_casefold(path)
     for pref in DARWIN_UNRESOLVED_ALIAS_PREFIXES:
         if norm == pref or norm.startswith(pref + "/"):
             return True
     return False
-
-
-def darwin_norm_key(path: str) -> str:
-    """Canonical Darwin comparison key matching `tools/v11_contract.py`."""
-    norm = canonical_casefold(path)
-    if norm.startswith(DARWIN_DATA_VOLUME_PREFIX + "/"):
-        norm = norm[len(DARWIN_DATA_VOLUME_PREFIX) :]
-    for alias in ("/etc", "/var", "/tmp"):
-        if norm == alias or norm.startswith(alias + "/"):
-            return "/private" + norm
-    return norm
 
 
 def proper_ancestors(norm_path: str) -> list[str]:

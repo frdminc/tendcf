@@ -80,6 +80,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ._security_primitives import (
+    DARWIN_DATA_VOLUME_PREFIX as DARWIN_DATA_VOLUME_PREFIX,
+    HOME_PRIVILEGED_RELPATHS_FOLDED,
+    canonical_casefold,
+    darwin_norm_key,
+)
+
 import rfc8785
 import yaml
 
@@ -151,50 +158,6 @@ MAX_JSON_DEPTH = 32
 MAX_JSON_NODES = 50_000
 MAX_SAFE_JSON_INT = (1 << 53) - 1  # RFC 8785 JCS safe integer ceiling (2^53 - 1)
 
-# Exact parity with `tools/v11_contract.py` privileged home path floor (E9 / D6 / L2).
-HOME_PRIVILEGED_RELPATHS_FOLDED: tuple[str, ...] = (
-    ".claude/settings.json",
-    ".claude/settings.local.json",
-    ".claude/claude.md",
-    ".claude/hooks",
-    ".claude/skills",
-    ".claude/agents",
-    ".claude/commands",
-    ".claude/plugins",
-    ".claude.json",
-    ".agents/skills",
-    ".gemini/skills",
-    ".gemini/settings.json",
-    ".codex/config.toml",
-    ".local/bin",
-    ".paseo",
-    ".paseo/config.json",
-    ".zshrc",
-    ".zprofile",
-    ".zshenv",
-    ".zlogin",
-    ".zlogout",
-    ".bashrc",
-    ".bash_profile",
-    ".bash_login",
-    ".profile",
-    ".config/fish",
-    ".ssh",
-    ".gitconfig",
-    ".config/git",
-    "library/launchagents",
-    ".config/systemd/user",
-    ".local/state/tendcf",
-    ".local/state/fiefd",
-    ".config/gh",
-    ".aws",
-    ".npmrc",
-    ".gnupg",
-    ".cargo",
-    "agents.md",
-    "claude.md",
-)
-
 # Additional credential dotfiles/directories under user home always refused on adopt.
 _EXTRA_CREDENTIAL_HOME_RELPATHS_FOLDED: tuple[str, ...] = (
     ".kube",
@@ -230,8 +193,6 @@ HOME_ROOT_ANCESTORS_FOLDED: frozenset[str] = frozenset(
         "/system/volumes/data",
     }
 )
-
-DARWIN_DATA_VOLUME_PREFIX = "/system/volumes/data"
 
 DARWIN_UNRESOLVED_ALIAS_PREFIXES: tuple[str, ...] = (
     "/system/volumes/data",
@@ -587,11 +548,6 @@ def _has_control_chars(text: str) -> bool:
     return False
 
 
-def canonical_casefold(text: str) -> str:
-    """Full Unicode canonical caseless closure matching ``tools/v11_contract.py``."""
-    return unicodedata.normalize("NFC", unicodedata.normalize("NFD", text).casefold())
-
-
 def is_darwin_unresolved_alias(path: str) -> bool:
     """True iff ``path`` uses an unresolved macOS firmlink/volume/volfs prefix."""
     norm = canonical_casefold(path)
@@ -599,17 +555,6 @@ def is_darwin_unresolved_alias(path: str) -> bool:
         if norm == pref or norm.startswith(pref + "/"):
             return True
     return False
-
-
-def darwin_norm_key(path: str) -> str:
-    """Canonical Darwin comparison key matching ``tools/v11_contract.py``."""
-    norm = canonical_casefold(path)
-    if norm.startswith(DARWIN_DATA_VOLUME_PREFIX + "/"):
-        norm = norm[len(DARWIN_DATA_VOLUME_PREFIX) :]
-    for alias in ("/etc", "/var", "/tmp"):
-        if norm == alias or norm.startswith(alias + "/"):
-            return "/private" + norm
-    return norm
 
 
 def _rel_hits_home_floor(rel_folded: str) -> bool:
